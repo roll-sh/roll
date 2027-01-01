@@ -694,8 +694,9 @@ pub struct Apps {
     job_slots: Arc<tokio::sync::Semaphore>,
     /// Services whose project reached its spend limit this month (`spend`), as last read.
     capped: Mutex<std::collections::HashSet<String>>,
-    /// Those of them whose account used its allowance (`AppsConfig::account_usd`).
-    over_allowance: Mutex<std::collections::HashSet<String>>,
+    /// Those of them whose account used its allowance (`AppsConfig::account_usd`), or whose plan
+    /// covers no more (true).
+    over_allowance: Mutex<std::collections::HashMap<String, bool>>,
     payers: std::sync::OnceLock<Arc<dyn integrations::Payers>>,
     /// Held while the capped services are read and applied ([`Apps::refresh_capped`]).
     capped_refresh: tokio::sync::Mutex<()>,
@@ -7834,7 +7835,7 @@ impl Apps {
         let _ = self.preview_snapshots.set(s);
     }
 
-    /// Who pays for a project's services (`AppsConfig::account_usd`). Set once.
+    /// Who pays for a project's services ([`integrations::Payers`]). Set once.
     pub fn set_payers(&self, p: Arc<dyn integrations::Payers>) {
         let _ = self.payers.set(p);
     }

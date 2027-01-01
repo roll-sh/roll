@@ -903,7 +903,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     billing::Started::run(&billing);
     // (Once it's known who is roll's own.)
     if let Some(a) = &apps {
-        a.apps.set_payers(std::sync::Arc::new(apps::Payers { workspace: workspace.clone(), orgs: billing_orgs.clone() }));
+        a.apps.set_payers(std::sync::Arc::new(apps::Payers { workspace: workspace.clone(), orgs: billing_orgs.clone(), billing: billing.clone() }));
     }
     // Notifications (docs/notifications.md): what's wrong, told where a person or an org chose.
     let notify = notify::start(&args, &home, workspace.clone(), accounts.clone(), cluster.clone())?;
@@ -1160,6 +1160,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     workspace.set_owners(std::sync::Arc::new(people.clone()));
     // Orgs (docs/orgs.md): each has a roll code owner of its name, and roll code reads what a
     // person reaches of their orgs on every request.
+    let accounts = people.accounts.clone();
+    workspace.set_txt_lookup(std::sync::Arc::new(move |host| {
+        let accounts = accounts.clone();
+        Box::pin(async move { accounts.txt(&host).await })
+    }));
     workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone(), packages: packages_slot.clone() }));
     if let Some(b) = &billing {
         workspace.set_affiliate_rules(std::sync::Arc::new(billing::AffiliateRules(b.clone())));

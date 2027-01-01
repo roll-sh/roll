@@ -182,12 +182,13 @@ impl code_control::OrgReach for OrgReach {
         Ok(code_control::Affiliations { parent: parent.map(shown), orgs: orgs.into_iter().map(shown).collect() })
     }
 
-    fn name_kept(&self, name: &str, viewer: Option<&str>) -> Result<Option<String>, String> {
+    fn name_kept(&self, name: &str, viewer: Option<&str>) -> Result<Option<code_control::NameKept>, String> {
         let viewer = match viewer {
             Some(v) => self.accounts.user_of_code_owner(v).map_err(|e| e.to_string())?,
             None => None,
         };
-        self.workspace.name_kept(name, viewer.as_deref()).map_err(|e| e.to_string())
+        let kept = self.workspace.name_kept(name, viewer.as_deref()).map_err(|e| e.to_string())?;
+        Ok(kept.map(|k| code_control::NameKept { message: k.message, domain: k.domain.map(str::to_string) }))
     }
 
     fn member_machines(&self, code_owner: &str) -> Result<Option<bool>, String> {

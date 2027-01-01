@@ -247,7 +247,7 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `GET /v1/workspace/shortcuts` | | the signed-in person's `Shortcut[]` they still reach, newest first ([Shortcuts](#shortcuts)) |
 | `PUT /v1/workspace/shortcuts/{kind}/{ref}` | | `Shortcut`; `kind` is `org` or `project` (`ref` its id) or a resource kind; `project` is null for an org; 404 unless it's an org they're in, or in one and they reach it |
 | `DELETE /v1/workspace/shortcuts/{kind}/{ref}` | | 204 |
-| `/v1/orgs…`, `/v1/org-invites…` | | orgs, their members, invites and base permissions: docs/orgs.md |
+| `/v1/orgs…`, `/v1/org-invites…`, `/v1/org-names…` | | orgs, their members, invites, base permissions and names: docs/orgs.md |
 | `GET /v1/workspace/projects/{id}/groups` | | `GroupRole[]` |
 | `PUT /v1/workspace/projects/{id}/groups/{group}` | `{role, environments?}` | `GroupRole` |
 | `DELETE /v1/workspace/projects/{id}/groups/{group}` | | 204 |

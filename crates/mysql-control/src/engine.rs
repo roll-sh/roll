@@ -57,6 +57,8 @@ pub struct Signals {
     pub memory: usize,
     /// Of what commits may take until they are in tables, in percent.
     pub unflushed: usize,
+    /// From how many networks somebody tried wrong passwords of one user within a day, where it's most.
+    pub guessed_from: usize,
 }
 
 /// Whose leases say which databases are this node's. Without one all are.
@@ -120,7 +122,7 @@ impl Engine {
             let idle = b.spare().saturating_sub(b.nothing(&budget::Who::new("", "")).spare_in_use().node);
             b.held().saturating_sub(idle) * 100 / b.share().node.max(1)
         };
-        Signals { told: mysql_server::told_so_far(), open: self.node.loaded(), memory: part(&self.node.cfg.memory), unflushed: part(&self.store.unflushed) }
+        Signals { told: mysql_server::told_so_far(), open: self.node.loaded(), memory: part(&self.node.cfg.memory), unflushed: part(&self.store.unflushed), guessed_from: self.node.guessed_from() }
     }
 
     /// Databases are served here only while this node holds their leases. Once, before any is opened.

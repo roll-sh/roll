@@ -997,8 +997,9 @@ impl<E: Engine> Conn<E> {
             _ => who.user,
         };
         // Whatever goes wrong from here ends the connection, as MySQL does.
-        let asked = self.node.check(&mut self.wire, self.peer, self.tls.is_some(), &self.db, &user, true, None);
-        let account = match tokio::time::timeout(self.node.cfg.handshake_timeout, asked).await {
+        let until = tokio::time::Instant::now() + self.node.cfg.handshake_timeout;
+        let asked = self.node.check(&mut self.wire, self.peer, self.tls.is_some(), &self.db, &user, true, None, until);
+        let account = match tokio::time::timeout_at(until, asked).await {
             Ok(checked) => checked.map_err(Stop::Close)?,
             Err(_) => return Err(Stop::Close(Some(SqlError::new(1159, "08S01", "Got timeout reading communication packets")))),
         };

@@ -108,6 +108,16 @@ impl Usage {
     }
 }
 
+/// What a meter has counted so far ([`Billing::meter`]).
+#[derive(Clone, Debug)]
+pub struct Metered {
+    /// `key` is the meter's, one for each thing and day; `quantity` and `amount_nanos` are all of it
+    /// so far, and only ever grow.
+    pub usage: Usage,
+    /// Whether what it grew by since last time goes on `usage.account`'s bill.
+    pub billed: bool,
+}
+
 /// A minimum charge shared by the items with the same `key`: when their quantities add up to
 /// less than `minimum`, the rest is charged at `rate` per unit, once, in the period the first of
 /// them fell in.
@@ -302,6 +312,8 @@ pub struct Config {
 }
 
 pub const DAY_MS: i64 = 86_400_000;
+/// How long a meter's last word is kept ([`Billing::meter`]): its days are said for two after.
+const METERS_KEPT_MS: i64 = 30 * DAY_MS;
 /// Into a month, how long a plan that was paid the month before counts as paid: Stripe makes the new
 /// month's invoice as it begins and takes the payment about an hour later. One that fails ends it
 /// at once.
@@ -808,6 +820,57 @@ impl Billing {
         Ok(())
     }
 
+    /// Takes what `product`'s meters have counted so far, and puts what each grew by since last time
+    /// on its account's bill: said again, or by another node, it's charged once, and a day whose
+    /// account changed is on each one's for its part. What was counted before the first day a product
+    /// said anything is nobody's.
+    pub async fn meter(&self, product: &str, meters: &[Metered]) -> Result<()> {
+        let (now, open) = (self.now(), period_of(self.now()));
+        let usages: Vec<Usage> = meters.iter().map(|m| m.usage.clone()).collect();
+        let items = self.charged(&usages)?;
+        let made = self.db.write(|c| {
+            let cursor = format!("meter:{product}");
+            let since = match store::cursor(c, &cursor)?.parse::<i64>() {
+                Ok(ms) => ms,
+                Err(_) => {
+                    let today = now.div_euclid(DAY_MS) * DAY_MS;
+                    store::set_cursor(c, &cursor, &today.to_string(), now)?;
+                    today
+                }
+            };
+            let mut grown = Vec::new();
+            for (m, item) in meters.iter().zip(&items).filter(|(m, _)| m.usage.at_ms >= since) {
+                let u = &m.usage;
+                let (quantity, amount) = store::meter(c, &u.key)?;
+                if u.amount_nanos <= amount {
+                    continue;
+                }
+                store::set_meter(c, &u.key, u.quantity, u.amount_nanos, now)?;
+                if m.billed {
+                    let usage = Usage { key: format!("{}:{}", u.key, u.account), quantity: u.quantity - quantity, amount_nanos: u.amount_nanos - amount, ..u.clone() };
+                    grown.push((usage, item.account.clone(), item.org));
+                }
+            }
+            let grown: Vec<store::Item<'_>> = grown.iter().map(|(usage, account, org)| store::Item { usage, account: account.clone(), org }).collect();
+            store::record(c, &grown, true, &open, now)
+        })?;
+        for a in made {
+            self.sync_account(&a, false).await;
+        }
+        Ok(())
+    }
+
+    /// Whether what `account` uses goes on a bill: it, or who pays for it, has a plan, or owes for
+    /// one. On `free` and for roll's own, it doesn't.
+    pub fn bills(&self, account: &str) -> Result<bool> {
+        if kind_of(account) == "other" {
+            return Ok(false);
+        }
+        let a = self.paying(account)?;
+        let t = self.terms_in(&a, &period_of(self.now()))?;
+        Ok(t.internal.is_none() && (a.stripe_subscription.is_some() || a.past_due_since.is_some() || t.plan.id != self.cfg.plans.free().id))
+    }
+
     /// Makes `account`'s row on `free` if it has none and pushes its quotas: before roll makes
     /// anything on machines for an account, so machines never holds it to nothing (unset quotas
     /// are unlimited there). An account that isn't an org's or a person's (roll's own) is left
@@ -1034,6 +1097,8 @@ impl Billing {
                 Ok::<_, Error>(())
             })?;
         }
+        // A meter's day is long over: nothing says it again.
+        self.db.write(|c| c.execute("DELETE FROM billing_meters WHERE at < ?", code_sql::params![now - METERS_KEPT_MS]))?;
         self.charge_open()?;
         self.send_charges().await
     }

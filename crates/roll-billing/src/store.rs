@@ -62,6 +62,13 @@ CREATE TABLE IF NOT EXISTS billing_cursors (
     cursor TEXT NOT NULL,
     at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS billing_meters (
+    key TEXT PRIMARY KEY,
+    quantity REAL NOT NULL,
+    amount_nanos INTEGER NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS billing_meters_at ON billing_meters (at);
 CREATE TABLE IF NOT EXISTS billing_stripe_events (
     id TEXT PRIMARY KEY,
     type TEXT NOT NULL,
@@ -486,6 +493,19 @@ pub fn set_cursor(c: &Conn<'_>, product: &str, cursor: &str, now: i64) -> code_s
     c.execute(
         "INSERT INTO billing_cursors (product, cursor, at) VALUES (?, ?, ?) ON CONFLICT (product) DO UPDATE SET cursor = excluded.cursor, at = excluded.at",
         params![product, cursor, now],
+    )?;
+    Ok(())
+}
+
+/// What a meter said last: its quantity and amount so far.
+pub fn meter(c: &Conn<'_>, key: &str) -> code_sql::Result<(f64, Nanos)> {
+    Ok(c.query_row("SELECT quantity, amount_nanos FROM billing_meters WHERE key = ?", params![key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.unwrap_or_default())
+}
+
+pub fn set_meter(c: &Conn<'_>, key: &str, quantity: f64, amount: Nanos, now: i64) -> code_sql::Result<()> {
+    c.execute(
+        "INSERT INTO billing_meters (key, quantity, amount_nanos, at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET quantity = excluded.quantity, amount_nanos = excluded.amount_nanos, at = excluded.at",
+        params![key, quantity, amount, now],
     )?;
     Ok(())
 }

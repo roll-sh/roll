@@ -404,10 +404,13 @@ async fn a_swap_to_another_build_fails_no_request() {
     let (new_tls, old_tls) = (https(https_port, roots.clone()).await.unwrap(), kept(https(https_port, roots).await.unwrap()).await);
     assert_eq!(node.answering().await, [IMAGE.to_string()].into());
     desire(&node.source, "new", None);
-    // The old build takes nothing more, and still answers on what it took.
-    while node.answering().await != ["new".to_string()].into() {}
-    let late = [info_on(new, "").await, http2_info_on(new2).await, info_on(old, "").await, info_on(new_tls, "").await, info_on(old_tls, "").await];
+    // It still answers on what it took. Asked at once: it closes what stays silent for 10 s (`HANDOVER_LINGER`), which a busy machine
+    // can take for a few requests one after the other.
+    node.wait("the switch", |r| r["serving"] == "new").await;
+    let late: [_; 5] = tokio::join!(info_on(new, ""), http2_info_on(new2), info_on(old, ""), info_on(new_tls, ""), info_on(old_tls, "")).into();
     assert_eq!(late, std::array::from_fn(|_| Ok(IMAGE.to_string())), "the API's: new, HTTP/2, kept; the edge's: new, kept\n{}", tail(dir.path()));
+    // And takes nothing more.
+    while node.answering().await != ["new".to_string()].into() {}
     node.wait("the old build to hand over and go", |r| r["serving"] == "new" && r["staged"].is_null() && r["retiring"] == 0).await;
     // Past the handover, only the new build answers.
     tokio::time::sleep(Duration::from_millis(500)).await;

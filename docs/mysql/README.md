@@ -529,6 +529,34 @@ counts for both, down to 32 MB, which any database has.
 | A look at the users | one at a time for all strangers together, and whoever waits is in the next one with the others: up to 256 of them, 16 of one network and 16 of one database. So a pool behind one address that connects again all at once is in after a few looks. Sessions that wake, and logged in clients that change their user, have looks of their own, so they never stand behind strangers. Who waits there for 10 s is told to try again (1105) |
 | A TLS handshake | up to 70 KB while it goes on, which nothing counts: 70 MB for all places |
 
+**Wrong passwords** are braked (`brake.rs`), on each node by itself. A login takes one from each of these for the moment in which its password is
+compared, and only a wrong one costs it:
+
+| Store of | Full | Comes back |
+| --- | ---: | --- |
+| a network (an IPv4 address, an IPv6 /48) and a user of a database | 20 | 1 a second |
+| the same for the day, but for those who logged in rightly within the last one | 1,000 | 1 in 10 s |
+| a network and a database, all its users | 200 | 2 a second |
+
+- **Whoever finds one empty waits in line, with a right password too.** If that were let in at once, whoever guesses would take "no answer yet"
+  for "wrong". 8 wait for a user and 16 for a database. One more hears 1040, "too many wrong passwords for this user from this address", with the
+  advice to look for an application there that still uses a wrong or an old one. Not 1045: an application would take its right password for a wrong one. Who still waits when the time of a login is over is cut off.
+- **A worker with a wrong password hurts the good ones behind its address once it tries more than once a second.** One with ten connections, each trying
+  again after 0.1 s, beside a pool of 50 that connects again every second: 4 in 100 of the good logins got in, after 3 s, and the rest heard 1040
+  (`brake.rs`, `a_good_pool_beside_a_worker_with_a_wrong_password`). That's two connections a second, so a pool of 50 that lost all of its own would have them
+  back after about half a minute (reckoned, not measured). Connections that are open notice nothing.
+- **Who guesses elsewhere is in nobody's way**, and a user or a database that doesn't exist counts like any other. Who waits or is refused costs the
+  catalog nothing, and no wrong password wakes a database.
+- **An old worker that goes on with the password from before a change** hears 1045 like everybody, and it costs the good ones beside it nothing. The
+  node remembers for that the last two passwords (what `caching_sha2_password` checks with) that were right from there. It's in memory only: after each
+  of roll's releases such a worker counts as one who guesses, and the good ones behind its address wait, until it's stopped.
+- **65,536 users and databases are counted at most, 1,024 of one network**, by a hash and without their names, and apart from them as many right
+  logins. When there are too many, those counts go that have used least, and the oldest right logins. Right ones never push out wrong ones, nor the other
+  way round. What was used within a day is kept, also of a database that sleeps: some 200 bytes, without a timer.
+- **What it doesn't stop:** somebody with many addresses, who has as many stores, about 9,500 tries a day for a user with each of them on each node.
+  That's why a password set in SQL has to be a good one. And who shares an outgoing address with a customer, and knows the database's id and the
+  user, can make that user wait from there. Apps of several customers on roll apps may leave by one address too; they aren't told apart yet.
+
 **What this doesn't hold:** strangers from about a thousand networks at once, all logging in. A login then waits for a round of all of them and may be the oldest before it's looked
 up, so it ends without a word, whoever it is. And a customer in the same network as many strangers stands in line with them. Sessions that are logged in notice neither.
 

@@ -7325,7 +7325,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/tunnel": {
       "get": {
-        "description": "Answers one TCP connection to the web service's own port, or with `port` another port of the app (a debugger's; reached inside its instance by a relay in its network namespace, published or not), binary both ways (`roll apps proxy`); wakes an instance and holds it while open; at most 20 per environment (409); 409 for a worker, a cron service or a static site.",
+        "description": "Answers one TCP connection to the web service's own port, or with `port` another port of the app (a debugger's; reached inside its instance by a relay in its network namespace, published or not), binary both ways (`roll apps proxy`); wakes an instance and holds it while open; at most 20 per environment (409). One whose client has paused (a dump somebody stopped for a while) keeps the instance awake and counts among the 20 all the same; 409 for a worker, a cron service or a static site.",
         "operationId": "getServicesIdEnvironmentsEnvTunnel",
         "parameters": [
           {
@@ -7357,7 +7357,7 @@
         },
         "responses": {
           "200": {
-            "description": "one TCP connection to the web service's own port, or with `port` another port of the app (a debugger's; reached inside its instance by a relay in its network namespace, published or not), binary both ways (`roll apps proxy`); wakes an instance and holds it while open; at most 20 per environment (409); 409 for a worker, a cron service or a static site"
+            "description": "one TCP connection to the web service's own port, or with `port` another port of the app (a debugger's; reached inside its instance by a relay in its network namespace, published or not), binary both ways (`roll apps proxy`); wakes an instance and holds it while open; at most 20 per environment (409). One whose client has paused (a dump somebody stopped for a while) keeps the instance awake and counts among the 20 all the same; 409 for a worker, a cron service or a static site"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

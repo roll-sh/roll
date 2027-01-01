@@ -155,6 +155,15 @@ export interface Affiliated {
 /** What `PATCH /v1/orgs/{org}` changes: the fields given. Renaming is an owner's; the old name redirects, and is kept for the org for 90 days. */
 export type OrgPatch = Partial<Pick<Org, "name" | "display_name" | "base_repo_permission" | "base_project_role" | "member_machines">>;
 
+/** The record that shows a well-known name's domain is the caller's, and whether it was there (docs/orgs.md, "Names"). */
+export interface NameProof {
+  name: string;
+  domain: string;
+  /** A TXT record. */
+  dns: { name: string; value: string };
+  proved: boolean;
+}
+
 /** An org's name: a roll code owner's (crates/code-control/src/names.rs), 1–39 of a-z, 0-9 and single hyphens. */
 export const ORG_NAME = /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
 
@@ -163,8 +172,10 @@ const org = (o: string) => `/v1/orgs/${encodeURIComponent(o)}`;
 export const orgsApi = {
   /** The orgs the caller is in (every one for the operator). */
   list: () => call<Org[]>("GET", "/v1/orgs"),
-  /** Anyone signed in makes one, and is its owner. 409 `taken` (an org's until lately too), 400 `invalid` (or reserved), 429 `too_fast`: five at once, then one a day. */
+  /** Anyone signed in makes one, and is its owner. 409 `taken` (an org's until lately too) or `kept_for` (`proveName`), 400 `invalid` (or reserved), 429 `too_fast`: five at once, then one a day. */
   create: (name: string, display_name?: string) => call<Org>("POST", "/v1/orgs", { name, display_name }),
+  /** What proves a well-known name is theirs to take; asked again, it's looked for. A person's session's. */
+  proveName: (name: string) => call<NameProof>("POST", `/v1/org-names/${encodeURIComponent(name)}/proof`),
   /** By name or id; an old name answers 301 to `/v1/orgs/{name}`, a stranger a 404. */
   get: (o: string) => call<Org>("GET", org(o)),
   update: (o: string, patch: OrgPatch) => call<Org>("PATCH", org(o), patch),

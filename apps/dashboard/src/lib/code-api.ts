@@ -129,13 +129,15 @@ export interface AffiliatedOrg {
   public: boolean;
 }
 
-export type NameReason = "taken" | "reserved" | "invalid";
+export type NameReason = "taken" | "reserved" | "invalid" | "kept_for";
 
 export interface NameCheck {
   name: string;
   available: boolean;
   reason: NameReason | null;
   message: string | null;
+  /** `kept_for`: a well-known name is for whoever proves that this domain is theirs (an owner's name only). */
+  domain?: string | null;
 }
 
 // ── repos ──

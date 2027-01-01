@@ -6,6 +6,7 @@
 
 #[cfg(feature = "egress")]
 pub mod egress;
+pub mod ends;
 pub mod isolated;
 pub mod subnets;
 

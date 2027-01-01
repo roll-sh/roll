@@ -67,15 +67,14 @@ async fn a_wrong_password_costs_a_look_at_the_users() {
     for (what, user, db) in each {
         let before = asked.load(SeqCst);
         let began = Instant::now();
-        let all = (0..32).map(|_| { let (n, db) = (n.clone(), db.clone()); tokio::spawn(async move {
-            for _ in 0..25 {
-                assert_eq!(login(&n, &db, user, "rlmy_wrong").await.map(drop).unwrap_err(), 1045);
-            }
+        // (Twenty of each in all: after that they are braked, and cost not even the look.)
+        let all = (0..10).map(|_| { let (n, db) = (n.clone(), db.clone()); tokio::spawn(async move {
+            assert_eq!(login(&n, &db, user, "rlmy_wrong").await.map(drop).unwrap_err(), 1045);
         }) }).collect::<Vec<_>>();
         for t in all {
             t.await.unwrap();
         }
-        took.push(format!("{what}: 800 in {:?}, payer asked {} times", began.elapsed(), asked.load(SeqCst) - before));
+        took.push(format!("{what}: 10 in {:?}, payer asked {} times", began.elapsed(), asked.load(SeqCst) - before));
         assert_eq!(n.engine.node.loaded(), 0, "{what} woke it");
     }
     println!("{took:#?}");

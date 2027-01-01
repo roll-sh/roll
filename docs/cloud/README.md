@@ -883,6 +883,9 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `MysqlNoPlace`, `MysqlNoMemory`, `MysqlFailed` | Count | `service` | how often roll mysql's clients on this node were told 1040, 1041, and 1105 or 1030 in the last minute, without what they raised themselves (docs/databases/README.md, "What to watch"); only where it's on, like the next |
 | `MysqlMemory`, `MysqlUnflushed` | Percent | `service` | how much is taken of what its clients may hold of this node's memory, and of what commits may take until they are in tables, once a minute |
 | `MysqlOpen` | Count | `service` | its databases that are loaded on this node |
+| `MysqlWrong`, `MysqlOldPassword` | Count | `service` | logins of the last minute with a wrong password (or a user that doesn't exist), and apart from those the ones with a password that was right until lately |
+| `MysqlBraked` | Count | `service` | logins that waited or were refused after too many wrong passwords (docs/mysql/README.md, "Wrong passwords") |
+| `MysqlGuessedFrom` | Count | `service` | from how many networks wrong passwords of one user came within a day, where it's most |
 | `MysqlHeld`, `MysqlReady` | Milliseconds | `service` | of its commands of the last minute, the longest that one had a thread without a break, and that one could have gone on and had none |
 | `PreviewConverges`, `PreviewConvergeFailures` | Count | `service` | roll previews' converges on this node, and those that failed (retried with backoff) |
 | `McpUpstreamCalls`, `McpUpstreamToolErrors`, `McpUpstreamUnreachable`, `McpUpstreamLimited` | Count | `upstream` (its id, `mcpu_…`); `product` = `mcp` | the MCP gateway's calls of each upstream's tools on this node, and how they failed (docs/mcp.md, "Limits and health"); an upstream nothing called writes no line |

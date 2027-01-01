@@ -7898,6 +7898,9 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 if let (Some(used), Some(most)) = (v["account"]["month_usd"].as_f64(), v["account"]["limit_usd"].as_f64()) {
                     println!("account     ${used:.2} of ${most:.2} a month over all its projects{}", if v["account"]["capped"] == true { "  (paused until next month)" } else { "" });
                 }
+                if v["account"]["billed"] == true && v["account"]["capped"] == true {
+                    println!("account     its plan covers no more this month: its spend cap, or an unpaid invoice (roll billing)");
+                }
                 return Ok(());
             }
             v
