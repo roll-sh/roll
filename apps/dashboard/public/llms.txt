@@ -59,6 +59,21 @@ Paste this into your coding agent: “Read https://roll.sh/SKILL.md and set me u
 - [Queues](https://roll.sh/products/queues): Keeps your jobs in line and gives each one to a single worker. If a worker stops halfway, another one gets it. Code for RabbitMQ only needs a new address. Works with: RabbitMQ 4: AMQP, MQTT, STOMP. Used instead of: RabbitMQ, Amazon MQ, CloudAMQP, SQS.
 - [Tasks](https://roll.sh/products/tasks): Say when a job should run and roll calls your address then. It tries again when that fails, and a workflow goes on where it stopped. Works with: HTTP messages, schedules, workflows. Used instead of: a job queue, cron boxes, a workflow engine.
 
+## Docs
+
+What each page is about: https://roll.sh/docs/llms.txt
+
+- Start: [What roll is](https://roll.sh/docs/start/what-is-roll), [With your agent](https://roll.sh/docs/start/with-your-agent), [By hand](https://roll.sh/docs/start/by-hand), [Projects and environments](https://roll.sh/docs/start/projects), [The beta and the plans](https://roll.sh/docs/start/beta-and-plans)
+- Apps: [Deploy a folder](https://roll.sh/docs/apps/deploy), [From GitHub](https://roll.sh/docs/apps/github), [A Dockerfile or image](https://roll.sh/docs/apps/docker), [Variables](https://roll.sh/docs/apps/variables), [Addresses and domains](https://roll.sh/docs/apps/domains), [Logs and older versions](https://roll.sh/docs/apps/logs-and-versions), [Workers and scheduled jobs](https://roll.sh/docs/apps/workers-and-cron), [Sleep, waking and size](https://roll.sh/docs/apps/sleep), [Moving from another host](https://roll.sh/docs/apps/moving)
+- Sandboxes and agents: [Run one command](https://roll.sh/docs/sandboxes/one-command), [One for a whole task](https://roll.sh/docs/sandboxes/whole-task), [Claude Code and Codex](https://roll.sh/docs/sandboxes/coding-agents), [Your own computer](https://roll.sh/docs/sandboxes/your-computer), [Sleep and cost](https://roll.sh/docs/sandboxes/sleep-and-cost)
+- Redis: [Make a database](https://roll.sh/docs/redis/create), [Connect from code](https://roll.sh/docs/redis/connect), [REST API](https://roll.sh/docs/redis/rest), [Copies and history](https://roll.sh/docs/redis/copies)
+- Search: [Make a cluster](https://roll.sh/docs/search/create), [A search box](https://roll.sh/docs/search/search-box), [Moving from Algolia](https://roll.sh/docs/search/algolia)
+- Secrets: [Getting started](https://roll.sh/docs/secrets/getting-started), [roll run](https://roll.sh/docs/secrets/run), [In CI](https://roll.sh/docs/secrets/ci), [The SDKs](https://roll.sh/docs/secrets/sdks), [Moving here](https://roll.sh/docs/secrets/moving)
+- Previews, CI and gateway: [Previews](https://roll.sh/docs/more/previews), [CI](https://roll.sh/docs/more/ci), [The gateway](https://roll.sh/docs/more/gateway), [Connect to the gateway](https://roll.sh/docs/more/gateway-clients)
+- MCP and permissions: [Connect an agent](https://roll.sh/docs/access/connect), [Rights and approvals](https://roll.sh/docs/access/approvals), [Tokens](https://roll.sh/docs/access/tokens)
+- Reference: [HTTP API](https://roll.sh/docs/reference/http-api), [Limits](https://roll.sh/docs/reference/limits), [Problems](https://roll.sh/docs/reference/problems)
+- Command line: [roll: install, sign in and help](https://roll.sh/docs/cli/basics), [roll up, roll logs and roll apps](https://roll.sh/docs/cli/apps), [roll sandbox and roll agent](https://roll.sh/docs/cli/sandboxes), [roll redis](https://roll.sh/docs/cli/redis), [roll search](https://roll.sh/docs/cli/search), [roll run and roll secrets](https://roll.sh/docs/cli/secrets), [roll secrets: rotation, syncs, backups](https://roll.sh/docs/cli/secrets-rotation), [roll preview](https://roll.sh/docs/cli/previews), [roll clone, push, land and roll code](https://roll.sh/docs/cli/code), [roll ci](https://roll.sh/docs/cli/ci), [roll token, roll mcp and roll access](https://roll.sh/docs/cli/access), [roll projects, org and invites](https://roll.sh/docs/cli/projects)
+
 ## More
 
 - [All products: hosting, databases and agents · roll](https://roll.sh/products): Everything roll has: app hosting, databases, files, search, git, coding agents, secrets and more. See what each one is for, or say what you need.

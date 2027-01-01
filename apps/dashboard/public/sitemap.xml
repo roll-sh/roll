@@ -23,5 +23,59 @@
   <url><loc>https://roll.sh/legal/terms</loc></url>
   <url><loc>https://roll.sh/legal/privacy</loc></url>
   <url><loc>https://roll.sh/legal/data-processing</loc></url>
+  <url><loc>https://roll.sh/docs</loc></url>
+  <url><loc>https://roll.sh/docs/start/what-is-roll</loc></url>
+  <url><loc>https://roll.sh/docs/start/with-your-agent</loc></url>
+  <url><loc>https://roll.sh/docs/start/by-hand</loc></url>
+  <url><loc>https://roll.sh/docs/start/projects</loc></url>
+  <url><loc>https://roll.sh/docs/start/beta-and-plans</loc></url>
+  <url><loc>https://roll.sh/docs/apps/deploy</loc></url>
+  <url><loc>https://roll.sh/docs/apps/github</loc></url>
+  <url><loc>https://roll.sh/docs/apps/docker</loc></url>
+  <url><loc>https://roll.sh/docs/apps/variables</loc></url>
+  <url><loc>https://roll.sh/docs/apps/domains</loc></url>
+  <url><loc>https://roll.sh/docs/apps/logs-and-versions</loc></url>
+  <url><loc>https://roll.sh/docs/apps/workers-and-cron</loc></url>
+  <url><loc>https://roll.sh/docs/apps/sleep</loc></url>
+  <url><loc>https://roll.sh/docs/apps/moving</loc></url>
+  <url><loc>https://roll.sh/docs/sandboxes/one-command</loc></url>
+  <url><loc>https://roll.sh/docs/sandboxes/whole-task</loc></url>
+  <url><loc>https://roll.sh/docs/sandboxes/coding-agents</loc></url>
+  <url><loc>https://roll.sh/docs/sandboxes/your-computer</loc></url>
+  <url><loc>https://roll.sh/docs/sandboxes/sleep-and-cost</loc></url>
+  <url><loc>https://roll.sh/docs/redis/create</loc></url>
+  <url><loc>https://roll.sh/docs/redis/connect</loc></url>
+  <url><loc>https://roll.sh/docs/redis/rest</loc></url>
+  <url><loc>https://roll.sh/docs/redis/copies</loc></url>
+  <url><loc>https://roll.sh/docs/search/create</loc></url>
+  <url><loc>https://roll.sh/docs/search/search-box</loc></url>
+  <url><loc>https://roll.sh/docs/search/algolia</loc></url>
+  <url><loc>https://roll.sh/docs/secrets/getting-started</loc></url>
+  <url><loc>https://roll.sh/docs/secrets/run</loc></url>
+  <url><loc>https://roll.sh/docs/secrets/ci</loc></url>
+  <url><loc>https://roll.sh/docs/secrets/sdks</loc></url>
+  <url><loc>https://roll.sh/docs/secrets/moving</loc></url>
+  <url><loc>https://roll.sh/docs/more/previews</loc></url>
+  <url><loc>https://roll.sh/docs/more/ci</loc></url>
+  <url><loc>https://roll.sh/docs/more/gateway</loc></url>
+  <url><loc>https://roll.sh/docs/more/gateway-clients</loc></url>
+  <url><loc>https://roll.sh/docs/access/connect</loc></url>
+  <url><loc>https://roll.sh/docs/access/approvals</loc></url>
+  <url><loc>https://roll.sh/docs/access/tokens</loc></url>
+  <url><loc>https://roll.sh/docs/reference/http-api</loc></url>
+  <url><loc>https://roll.sh/docs/reference/limits</loc></url>
+  <url><loc>https://roll.sh/docs/reference/problems</loc></url>
+  <url><loc>https://roll.sh/docs/cli/basics</loc></url>
+  <url><loc>https://roll.sh/docs/cli/apps</loc></url>
+  <url><loc>https://roll.sh/docs/cli/sandboxes</loc></url>
+  <url><loc>https://roll.sh/docs/cli/redis</loc></url>
+  <url><loc>https://roll.sh/docs/cli/search</loc></url>
+  <url><loc>https://roll.sh/docs/cli/secrets</loc></url>
+  <url><loc>https://roll.sh/docs/cli/secrets-rotation</loc></url>
+  <url><loc>https://roll.sh/docs/cli/previews</loc></url>
+  <url><loc>https://roll.sh/docs/cli/code</loc></url>
+  <url><loc>https://roll.sh/docs/cli/ci</loc></url>
+  <url><loc>https://roll.sh/docs/cli/access</loc></url>
+  <url><loc>https://roll.sh/docs/cli/projects</loc></url>
   <url><loc>https://roll.sh/explore</loc></url>
 </urlset>
