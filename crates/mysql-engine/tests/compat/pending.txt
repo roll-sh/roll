@@ -5403,6 +5403,7 @@ types/refused_changes fc52510b answer
 types/refused_changes fc8468fb answer
 types/refused_changes fcad6467 answer
 types/refused_changes fe12c6c7 answer
+types/rounded_to_their_digits 5e8c6a68 answer
 types/sent_and_stored 15f761ed columns
 types/sent_and_stored 2999cd0d answer
 types/sent_and_stored 2b7c6286 columns

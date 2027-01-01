@@ -209,10 +209,17 @@ pub fn float_text(v: f32) -> String {
     text_of(v as f64, format!("{v:.5e}"))
 }
 
-/// A double with so many digits after the point: its shortest digits, rounded or filled up.
+/// A double with so many digits after the point: its shortest digits, filled up, or rounded as what it is exactly, a half to the even
+/// digit. Without any, one that is rounded to nothing is `0.`, or `-0.`.
 pub fn fixed_text(r: f64, digits: u8) -> String {
-    if let Some(Ok(d)) = Decimal::from_f64(r).map(|d| d.round(digits)) {
-        return d.to_string();
+    if let Some(d) = Decimal::from_f64(r) {
+        if d.scale() > digits {
+            let out = format!("{r:.0$}", digits as usize);
+            return if matches!(&*out, "0" | "-0") { out + "." } else { out };
+        }
+        if let Ok(d) = d.round(digits) {
+            return d.to_string();
+        }
     }
     // Too large for a decimal.
     let sci = shortest(r);

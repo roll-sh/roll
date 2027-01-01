@@ -1069,7 +1069,9 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
             }
             if to.scale != NOT_FIXED {
                 let p = 10f64.powi(to.scale as i32);
-                let rounded = (r * p).round_ties_even() / p;
+                // (What is after the point is rounded by itself, and a half of it to the even digit: 1.5 is 1 without digits, and -0.5 is -1.)
+                let whole = r.floor();
+                let rounded = whole + ((r - whole) * p).round_ties_even() / p;
                 let max = 10f64.powi(to.length as i32 - to.scale as i32) - 1.0 / p;
                 r = rounded.clamp(-max, max);
                 if r != rounded {

@@ -916,6 +916,9 @@ in both.
   `COALESCE(? / ?, 0)`, `IF(…, ? / ?, 0)` and GREATEST. `tests/compat/sql/query/sent_quotients.sql` has it as a difference that is meant.)
 - **A number that is sent to a text column**, `SET v = ?, d = ? / ?`, makes MySQL prepare the statement anew by what was sent, and `d` is then
   calculated exactly, 0.333333333. Here it is the double that it is without `v`.
+- **A number of a `FLOAT(M,D)` or `DOUBLE(M,D)` column that goes straight into a text column**, calculated with or not, has the D digits it shows here, 0.3333. MySQL
+  stores all of its digits, 0.3333333333333333, but for a `DOUBLE(M,D)` column that goes into a `TEXT` as it is. In CONCAT and the like it has the D digits in both. (MySQL calls
+  these types deprecated: a DECIMAL has none of this.)
 - **Zeros at the end of a number that goes into a text column**: `IF(g > 1, ? / ?, w)` beside a text `w` stores a sent quotient's thirty places there and those it has here; and `n + ?` through a
   UNION stores thirty places here and those of `n` there. The number is the same.
 - **IF or CASE beside a DECIMAL column, with a text sent**, `IF(price IS NULL, ?, price)` with 'n/a': as in MySQL a text that is no number is shown as it is where the IF itself is
