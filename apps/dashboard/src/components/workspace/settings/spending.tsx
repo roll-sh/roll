@@ -59,7 +59,9 @@ export function Spending({ project, may, kept, address, services = [], runs = tr
       {l?.account?.capped ? (
         <p className="ps-stopped" role="status">
           <CircleAlert />
-          {`Its apps are stopped: this account's projects used all of the ${amount(l.account.limit_usd)} its apps have a month. They start again in ${named(monthBy(thisMonth(), 1))}.`}
+          {l.account.limit_usd == null
+            ? "Its apps are stopped: this account's plan covers no more this month. It reached its spend cap, or an invoice isn't paid. Billing says which."
+            : `Its apps are stopped: this account's projects used all of the ${amount(l.account.limit_usd)} its apps have a month. They start again in ${named(monthBy(thisMonth(), 1))}.`}
         </p>
       ) : l?.capped ? (
         <p className="ps-stopped" role="status">
@@ -69,7 +71,7 @@ export function Spending({ project, may, kept, address, services = [], runs = tr
       ) : null}
       {costsMore(project) && <Whole project={project} capped={l?.capped || l?.account?.capped} />}
       <Month project={project} address={address} services={services} limit={l?.hard_usd ?? null} capped={l?.capped || l?.account?.capped} asked={asked} pick={pick} />
-      {!asked && l?.account && (
+      {!asked && l?.account?.limit_usd != null && (
         <Setting
           name="Every project's apps"
           hint={`This account's apps have ${amount(l.account.limit_usd)} a month together. Once that's used, they stop until ${named(monthBy(thisMonth(), 1))}.`}

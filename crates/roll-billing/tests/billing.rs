@@ -1815,3 +1815,45 @@ async fn an_affiliated_orgs_use_is_on_the_bill_of_who_pays() {
     w.b.tick().await.unwrap();
     assert_eq!(w.statement("org_rocket", "2026-12")["overage_usd"], "0.000000000");
 }
+
+/// A product that says what it has counted so far (roll apps): what that grew by is billed once, to
+/// whoever had it then, and what was used on `free` isn't there once a plan is bought.
+#[tokio::test]
+async fn a_meter_is_billed_for_what_it_grew_by() {
+    let w = world().await;
+    let day = at("2026-12", 9 * DAY_MS);
+    w.b.set_now(Some(day + HOUR));
+    let meter = |account: &str, day_ms: i64, cents: i64, billed: bool| roll_billing::Metered {
+        billed,
+        usage: roll_billing::Usage {
+            key: format!("apps:prj_1:cpu:{}", day_ms / DAY_MS),
+            account: account.into(),
+            product: "apps".into(),
+            resource: "prj_1".into(),
+            description: "shop: CPU".into(),
+            quantity: cents as f64,
+            unit: "vCPU-hours".into(),
+            amount_nanos: cents * 10_000_000,
+            asleep_gb_ms: 0,
+            at_ms: day_ms + HOUR,
+            floor: None,
+        },
+    };
+    let used = |account: &str| w.statement(account, "2026-12")["usage_usd"].as_str().unwrap()[..4].to_string();
+    assert!(!w.b.bills("org_acme").unwrap());
+    // The day before billing first heard of it, and what was used before the plan.
+    w.b.meter("apps", &[meter("org_acme", day - DAY_MS, 700, true), meter("org_acme", day, 100, false)]).await.unwrap();
+    w.buys("price_pro", 2_000).await;
+    assert!(w.b.bills("org_acme").unwrap());
+    for cents in [150, 150, 180] {
+        w.b.meter("apps", &[meter("org_acme", day, cents, true)]).await.unwrap();
+    }
+    assert_eq!(used("org_acme"), "0.80");
+    // The project went to someone else within the day.
+    w.b.meter("apps", &[meter("usr_ada", day, 200, true)]).await.unwrap();
+    assert_eq!((used("org_acme"), used("usr_ada")), ("0.80".into(), "0.20".into()));
+    assert_eq!(w.statement("org_acme", "2026-12")["lines"].as_array().unwrap().len(), 1);
+    // An account that owes still pays for what it uses.
+    w.stripe_says("evt_f", "invoice.payment_failed", json!({ "id": "in_9", "customer": "cus_9", "billing_reason": "manual", "total": 500, "metadata": { "roll_account": "org_acme" } })).await;
+    assert!(w.b.bills("org_acme").unwrap() && matches!(w.b.check_spend("org_acme"), Err(roll_billing::Error::SpendCap(_))));
+}

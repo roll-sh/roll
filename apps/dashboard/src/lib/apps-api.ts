@@ -2371,8 +2371,9 @@ export interface SpendLimits {
   month_usd: number;
   /** Past `hard_usd` this month: its services are stopped, nothing wakes or deploys. */
   capped: boolean;
-  /** What the project's account may use over all its projects this month; null: as much as it likes. */
-  account: { limit_usd: number; month_usd: number; capped: boolean } | null;
+  /** What the project's account used over all its projects this month, and the most it may (`limit_usd`;
+   *  null when it's `billed`: that's its plan's to say). null: nothing limits it. */
+  account: { limit_usd: number | null; month_usd: number; capped: boolean; billed?: boolean } | null;
 }
 
 export interface NotifyDelivery {
