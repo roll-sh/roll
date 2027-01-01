@@ -883,7 +883,7 @@ fn rests() {
         let computed = thread_clock().saturating_sub(RESTED.get());
         if computed >= Duration::from_millis(2) {
             std::thread::sleep(computed * 3);
-            RESTED.set(thread_clock());
+            RESTED.set(RESTED.get() + computed);
         }
     }
 }
