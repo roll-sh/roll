@@ -773,8 +773,12 @@ direction.
 There's a new rule in `Code::blockers` (`crates/code-control/src/queue.rs:225`), next to
 `untrusted`:
 
-- **`bot_authored`**: the change's author is a bot, or any commit since the merge base was
-  pushed by a bot caller. It is lifted by an approving review from a person with write access.
+- **`bot_authored`**: a bot opened the change or gave it the head it has, or any of its own
+  commits (those the branch it's into doesn't have, by whichever parent) was brought by a bot
+  caller. All the commits a push brings are noted before they're stored. A commit somebody else
+  brought first stays theirs, whoever names it or pushes it again; "Update branch" carries the
+  note over to the commits it makes. A bot's suggestion that a person applies is the person's. Past 5,000 commits of its own, in a repo bots write in, a
+  change waits too. It is lifted by an approving review from a person with write access.
   With `owner_bot_settings.second_person`, that person can't be the session's asker.
 - Message: "Written by @rev: a person with write access must approve it." With
   `second_person`: "…must approve it, and not @ana, who asked for it."

@@ -9,12 +9,101 @@ use crate::db::now;
 use crate::model::{Blocker, Change, ChangeState, RepoRow};
 use crate::review::{ReviewerKind, Verdict};
 use crate::{Caller, Code, Error, RepoPermission, Result};
-use code_sql::{OptionalExtension, params};
+use code_sql::{OptionalExtension, ValueRef, params};
 use code_store::ChangesetId;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
-/// How far back from a change's head the blocker looks for a bot's changesets.
-const WALK: usize = 500;
+/// The most changesets of a change's own that the blocker looks through for a bot's.
+const WALK: usize = crate::review::MAX_MERGE_BASE_WALK;
+/// In place of the bot of a change that has more, in a repo bots write in: whether a bot wrote one isn't told, so it's held.
+const UNTOLD: &str = "";
+
+/// What a walk through a change's own changesets found.
+#[derive(Clone)]
+enum Found {
+    Nobody,
+    /// The newest one that a bot wrote, and the bot.
+    Bot(ChangesetId, String),
+    /// Nobody's among the newest [`WALK`], and there are more.
+    More,
+}
+
+/// What was found of a head, kept until it can have changed ([`Code::still`]).
+#[derive(Clone)]
+pub(crate) struct Walked {
+    onto: Option<ChangesetId>,
+    notes: i64,
+    found: Found,
+}
+
+/// A walk down what a head has and `onto` hasn't, newest first by generation: a changeset comes after all that have it as a parent.
+struct Walk<'a> {
+    code: &'a Code,
+    repo: &'a str,
+    onto: Option<ChangesetId>,
+    /// Those known to have no bot's in them or below.
+    clean: &'a mut HashSet<ChangesetId>,
+    queue: BinaryHeap<(u64, ChangesetId)>,
+    seen: HashSet<ChangesetId>,
+    /// Those `onto` has by a merge: not the change's, nor is anything below them.
+    theirs: HashSet<ChangesetId>,
+    walked: Vec<ChangesetId>,
+    ahead: usize,
+}
+
+impl Walk<'_> {
+    fn generation(&self, id: &ChangesetId) -> Result<u64> {
+        Ok(self.code.store.meta(self.repo, id)?.map_or(0, |m| m.generation))
+    }
+
+    /// The next `most` of them, in one question for every 200. `None`: there's more to walk.
+    fn part(&mut self, most: usize) -> Result<Option<Found>> {
+        let (store, repo) = (&self.code.store, self.repo);
+        let mut some = Vec::new();
+        while some.len() < most
+            && let Some((_, id)) = self.queue.pop()
+        {
+            if self.clean.contains(&id) || self.onto.map_or(Ok(false), |onto| store.is_fp_ancestor(repo, &id, &onto))? {
+                continue;
+            }
+            let parents = store.parents_ahead(repo, &id, &mut self.ahead)?;
+            if self.theirs.contains(&id) {
+                self.theirs.extend(parents);
+                continue;
+            }
+            for p in &parents {
+                if self.seen.insert(*p) {
+                    self.queue.push((self.generation(p)?, *p));
+                }
+            }
+            some.push((id, parents));
+        }
+        if some.is_empty() {
+            self.clean.extend(self.walked.drain(..));
+            return Ok(Some(Found::Nobody));
+        }
+        let ids: Vec<String> = some.iter().map(|(id, _)| crate::cs_id(id)).collect();
+        let mut wrote: HashMap<String, String> = HashMap::new();
+        for (list, mut args) in crate::change_reads::in_lists(&ids) {
+            args.push(repo.to_string());
+            wrote.extend(self.code.db.sql().query(&format!("SELECT changeset, bot_id FROM bot_written WHERE changeset IN ({list}) AND repo_id = ?"), args, |row| Ok((row.get(0)?, row.get(1)?)))?);
+        }
+        for ((id, parents), cs) in some.into_iter().zip(ids) {
+            self.walked.push(id);
+            if let Some(bot) = wrote.remove(&cs).filter(|_| !self.theirs.contains(&id)) {
+                // (That branch may be far ahead of it.)
+                if !self.onto.map_or(Ok(false), |onto| steps::aside(|| store.is_ancestor(repo, &id, &onto)))? {
+                    return Ok(Some(Found::Bot(id, bot)));
+                }
+                self.theirs.insert(id);
+            }
+            if self.theirs.contains(&id) {
+                self.theirs.extend(parents);
+            }
+        }
+        Ok((self.walked.len() > WALK).then_some(Found::More))
+    }
+}
 
 impl BotCaller {
     /// A manager works directly for a person in chat. Leading a goal, routine work
@@ -157,11 +246,31 @@ impl Code {
         }
     }
 
-    /// Note that a bot pushed or wrote `changeset` in `repo_id` (the blocker reads it).
-    /// Before it's anywhere it can land from: without the note it isn't written.
-    pub(crate) fn note_bot_write(&self, repo_id: &str, changeset: &str, bot_id: &str) -> Result<()> {
+    /// Note that a bot pushed or wrote `changesets` in `repo_id` (the blocker reads it), all of them or none.
+    /// Before they're anywhere they can land from: without the note they aren't written.
+    pub(crate) fn note_bot_writes(&self, repo_id: &str, changesets: &[String], bot_id: &str) -> Result<()> {
+        const ROWS: usize = 200;
+        if changesets.is_empty() {
+            return Ok(());
+        }
+        let at = now();
         self.db.sql().write(|c| {
-            c.execute("INSERT INTO bot_written (repo_id, changeset, bot_id, at) VALUES (?, ?, ?, ?) ON CONFLICT (repo_id, changeset) DO NOTHING", params![repo_id, changeset, bot_id, now()])
+            for some in changesets.chunks(ROWS) {
+                let rows = vec!["(?, ?, ?, ?)"; some.len()].join(", ");
+                let args = some.iter().flat_map(|cs| [ValueRef::Text(repo_id), ValueRef::Text(cs), ValueRef::Text(bot_id), ValueRef::Int(at)]).collect::<Vec<_>>();
+                c.execute(&format!("INSERT INTO bot_written (repo_id, changeset, bot_id, at) VALUES {rows} ON CONFLICT (repo_id, changeset) DO NOTHING"), args)?;
+            }
+            c.execute("INSERT INTO bot_notes (repo_id, n) VALUES (?, 1) ON CONFLICT (repo_id) DO UPDATE SET n = bot_notes.n + 1", [repo_id])?;
+            Ok::<_, code_sql::Error>(())
+        })?;
+        Ok(())
+    }
+
+    /// Note that a bot opens `change` (`None`), or gives it this head: before it has it. Whose its changesets are is another matter:
+    /// naming somebody's makes none of them the bot's, in whatever other change they are.
+    pub(crate) fn note_bot_move(&self, change: &str, head: Option<&str>, bot_id: &str) -> Result<()> {
+        self.db.sql().write(|c| {
+            c.execute("INSERT INTO bot_moved (change_id, head, bot_id, at) VALUES (?, ?, ?, ?) ON CONFLICT (change_id, head) DO NOTHING", params![change, head.unwrap_or_default(), bot_id, now()])
         })?;
         Ok(())
     }
@@ -173,56 +282,113 @@ impl Code {
         super::assistant::audit_repo(self, bot_id, repo_id, None, "pushed", serde_json::json!({ "repo": repo, "changeset": changeset }));
     }
 
-    /// The bot that wrote a changeset between `c`'s base and head, first-parent from its head.
+    /// The bot that opened `c` or gave it a head, or that wrote one of its own changesets ([`bot_among`](Self::bot_among)).
     pub(crate) fn bot_in(&self, r: &RepoRow, c: &Change) -> Result<Option<String>> {
-        // Most repos hold no changeset a bot wrote: then there's nothing to walk. Every GitHub
-        // sync checks each open change's blockers, and the walk reads a changeset a step.
-        let any = self.db.sql().query_row("SELECT 1 FROM bot_written WHERE repo_id = ? LIMIT 1", params![r.id], |_| Ok(())).optional()?;
-        if any.is_none() {
-            return Ok(None);
-        }
-        let Some(mut at) = self.store.resolve(&r.id, &c.head)? else { return Ok(None) };
-        let base = self.store.resolve(&r.id, &c.base)?;
-        for _ in 0..WALK {
-            if Some(at) == base {
-                return Ok(None);
-            }
-            let id = crate::cs_id(&at);
-            let bot: Option<String> =
-                self.db.sql().query_row("SELECT bot_id FROM bot_written WHERE repo_id = ? AND changeset = ?", params![r.id, id], |row| row.get(0)).optional()?;
-            if bot.is_some() {
-                return Ok(bot);
-            }
-            let Some(parent) = self.store.meta(&r.id, &at)?.and_then(|m| m.cs.parents.first().copied()) else { return Ok(None) };
-            at = parent;
-        }
-        Ok(None)
+        let revisions = HashMap::from([(c.head.clone(), self.store.resolve(&r.id, &c.head)?)]);
+        Ok(self.bots_in(r, &[c], &revisions, self.head(r)?)?.remove(&c.id))
     }
 
-    /// [`bot_in`](Self::bot_in) of several changes, by change, with their heads and bases resolved.
-    pub(crate) fn bots_in(&self, r: &RepoRow, changes: &[&Change], revisions: &HashMap<String, Option<ChangesetId>>) -> Result<HashMap<String, String>> {
-        let any = self.db.sql().query_row("SELECT 1 FROM bot_written WHERE repo_id = ? LIMIT 1", params![r.id], |_| Ok(())).optional()?;
-        if changes.is_empty() || any.is_none() {
-            return Ok(HashMap::new());
+    /// [`bot_in`](Self::bot_in) of several changes, by change, with their heads resolved, and the default branch's head.
+    pub(crate) fn bots_in(&self, r: &RepoRow, changes: &[&Change], revisions: &HashMap<String, Option<ChangesetId>>, main: Option<ChangesetId>) -> Result<HashMap<String, String>> {
+        let mut bots: HashMap<String, String> = HashMap::new();
+        let heads: HashMap<&str, &str> = changes.iter().map(|c| (c.id.as_str(), c.head.as_str())).collect();
+        for (list, args) in crate::change_reads::in_lists(&changes.iter().map(|c| c.id.clone()).collect::<Vec<_>>()) {
+            let moved: Vec<(String, String, String)> = self.db.sql().query(&format!("SELECT change_id, head, bot_id FROM bot_moved WHERE change_id IN ({list})"), args, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            bots.extend(moved.into_iter().filter(|(id, head, _)| head.is_empty() || heads.get(id.as_str()) == Some(&head.as_str())).map(|(id, _, bot)| (id, bot)));
         }
-        let at = |rev: &str| revisions.get(rev).copied().flatten();
-        let mut walks = Vec::new();
+        // Most repos hold no changeset a bot wrote: then there's nothing to walk. Every GitHub
+        // sync checks each open change's blockers, and the walk reads a changeset a step.
+        let notes: Option<i64> = self
+            .db
+            .sql()
+            .query_row("SELECT COALESCE((SELECT n FROM bot_notes WHERE repo_id = ?), 0) FROM bot_written WHERE repo_id = ? LIMIT 1", params![r.id, r.id], |row| row.get(0))
+            .optional()?;
+        let Some(notes) = notes else { return Ok(bots) };
+        // (What's found to have none, by the branch it's into: changes of one list share much of their history.)
+        let mut clean: HashMap<Option<ChangesetId>, HashSet<ChangesetId>> = HashMap::new();
         for c in changes {
-            let (mut next, base) = (at(&c.head), at(&c.base));
-            let mut walk = Vec::new();
-            while let Some(id) = next.filter(|id| Some(*id) != base && walk.len() < WALK) {
-                walk.push(crate::cs_id(&id));
-                next = self.store.meta(&r.id, &id)?.and_then(|m| m.cs.parents.first().copied());
+            let Some(head) = revisions.get(&c.head).copied().flatten().filter(|_| !bots.contains_key(&c.id)) else { continue };
+            let onto = match &c.base_branch {
+                Some(b) => self.store.get_ref(&r.id, &format!("refs/heads/{b}"))?.or(main),
+                None => main,
+            };
+            let key = (r.id.clone(), head);
+            let found = match self.bot_walks.get(&key) {
+                Some(w) if self.still(&r.id, &w, onto, notes)? => w.found,
+                _ => self.bot_among(&r.id, head, onto, clean.entry(onto).or_default())?,
+            };
+            if let Some(bot) = match &found {
+                Found::Nobody => None,
+                Found::Bot(_, bot) => Some(bot.clone()),
+                Found::More => Some(UNTOLD.into()),
+            } {
+                bots.insert(c.id.clone(), bot);
             }
-            walks.push((&c.id, walk));
+            self.bot_walks.put(key, Walked { onto, notes, found });
         }
-        let all: Vec<String> = walks.iter().flat_map(|(_, w)| w).cloned().collect();
-        let mut wrote: HashMap<String, String> = HashMap::new();
-        for (list, mut args) in crate::change_reads::in_lists(&all) {
-            args.push(r.id.clone());
-            wrote.extend(self.db.sql().query(&format!("SELECT changeset, bot_id FROM bot_written WHERE changeset IN ({list}) AND repo_id = ?"), args, |row| Ok((row.get(0)?, row.get(1)?)))?);
+        Ok(bots)
+    }
+
+    /// Whether what a walk found holds with `onto` where it is now and as many `notes` as there are. A head's history never changes:
+    /// only what's noted of it does, and what the branch it's into has, which grows when that moves on.
+    fn still(&self, repo: &str, w: &Walked, onto: Option<ChangesetId>, notes: i64) -> Result<bool> {
+        let (Some(was), Some(now)) = (w.onto, onto) else { return Ok(w.onto == onto && w.notes == notes) };
+        Ok(match &w.found {
+            Found::Bot(cs, _) => was == now || self.store.is_fp_ancestor(repo, &was, &now)? && !self.got(repo, cs, was, now)?,
+            Found::Nobody => w.notes == notes && self.store.is_fp_ancestor(repo, &was, &now)?,
+            Found::More => w.notes == notes && was == now,
+        })
+    }
+
+    /// Whether a branch that moved on from `was`, which didn't have `cs`, has it at `now`: only what came since is looked through.
+    fn got(&self, repo: &str, cs: &ChangesetId, was: ChangesetId, now: ChangesetId) -> Result<bool> {
+        let least = self.store.meta(repo, cs)?.map_or(0, |m| m.generation);
+        steps::aside(|| {
+            let (mut next, mut seen, mut ahead) = (vec![now], HashSet::from([now]), 8);
+            while let Some(id) = next.pop() {
+                if id == *cs {
+                    return Ok(true);
+                }
+                if self.store.meta(repo, &id)?.is_none_or(|m| m.generation <= least) || self.store.is_fp_ancestor(repo, &id, &was)? {
+                    continue;
+                }
+                next.extend(self.store.parents_ahead(repo, &id, &mut ahead)?.into_iter().filter(|p| seen.insert(*p)));
+            }
+            Ok(false)
+        })
+    }
+
+    /// The bot that wrote one of the changesets `head` has, by whatever parent, and `onto`, the branch it's into, hasn't: the newest
+    /// such. Where the change left that branch as its record says (`Change::base`) doesn't count: far from it, or with no history in
+    /// common, that's only its head's parent.
+    fn bot_among(&self, repo: &str, head: ChangesetId, onto: Option<ChangesetId>, clean: &mut HashSet<ChangesetId>) -> Result<Found> {
+        let mut walk = Walk { code: self, repo, onto, clean, queue: BinaryHeap::new(), seen: HashSet::from([head]), theirs: HashSet::new(), walked: Vec::new(), ahead: 8 };
+        walk.queue.push((walk.generation(&head)?, head));
+        // Nearly every change is through with its first part. A long one goes on aside: it computes for longer than a runtime thread may.
+        if let Some(found) = walk.part(50)? {
+            return Ok(found);
         }
-        Ok(walks.into_iter().filter_map(|(id, walk)| Some((id.clone(), walk.iter().find_map(|cs| wrote.get(cs))?.clone()))).collect())
+        steps::aside(|| {
+            let mut most = 100;
+            loop {
+                if let Some(found) = walk.part(most)? {
+                    return Ok(found);
+                }
+                most = (most * 2).min(400);
+            }
+        })
+    }
+
+    /// `rebased` is `c` replayed onto `onto`: its changesets are new ones, and what a bot had a part in stays so. Whoever asked for it,
+    /// a bot too, wrote none of it.
+    pub(crate) fn note_replayed(&self, r: &RepoRow, c: &Change, rebased: ChangesetId, onto: ChangesetId) -> Result<()> {
+        let Some(bot) = self.bot_in(r, c)? else { return Ok(()) };
+        let (mut own, mut next) = (Vec::new(), Some(rebased));
+        while let Some(id) = next.filter(|id| *id != onto) {
+            own.push(crate::cs_id(&id));
+            next = self.store.meta(&r.id, &id)?.and_then(|m| m.cs.parents.first().copied());
+        }
+        self.note_bot_writes(&r.id, &own, &bot)
     }
 
     /// `owner_bot_settings.second_person` (§4.3) of the repo's owner, read now: the approver
@@ -231,13 +397,14 @@ impl Code {
         Ok(super::credential::owner_settings(self.db.sql(), owner_id)?.second_person)
     }
 
-    /// `bot_authored` (§4.3): a bot wrote a changeset of `c` since its base, and no person with
+    /// `bot_authored` (§4.3): a bot opened `c`, gave it a head or wrote one of its own changesets, and no person with
     /// write access to `r` now has approved it at its current revision.
     pub(crate) fn bot_blocker(&self, r: &RepoRow, c: &Change, reads: &Reads) -> Result<Option<Blocker>> {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
             return Ok(None);
         }
         let Some(bot_id) = reads.bot_in(self, r, c)? else { return Ok(None) };
+        let untold = bot_id == UNTOLD;
         // A person's own bot in an org's repo is "@ana's bot" there (§4.7).
         let handle = super::bot_by_id(self.db.sql(), &bot_id).ok().flatten().map_or_else(
             || "a bot".to_string(),
@@ -270,6 +437,7 @@ impl Code {
             return Ok(None);
         }
         let msg = match (second, asker_name) {
+            _ if untold => format!("It has more than {WALK} commits of its own, too many to tell whether a bot wrote one: a person with write access must approve it."),
             (true, Some(a)) => format!("Written by {handle}: a person with write access must approve it, and not @{a}, who asked for it."),
             _ => format!("Written by {handle}: a person with write access must approve it."),
         };

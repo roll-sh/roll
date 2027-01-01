@@ -66,6 +66,14 @@ impl Store {
     ///
     /// That's hashing, parsing and comparing for as long as there are objects: never on one of the runtime's own threads.
     pub async fn import_git(&self, repo: &str, objects: Vec<(Kind, Bytes)>) -> anyhow::Result<ImportReport> {
+        self.import_git_telling(repo, objects, &|_| Ok(())).await
+    }
+
+    /// [`import_git`](Self::import_git) that tells `before` which changesets are new, a part of them at a time, before that part is
+    /// stored: an error of its stores no more of them.
+    pub async fn import_git_telling(
+        &self, repo: &str, objects: Vec<(Kind, Bytes)>, before: &(dyn Fn(&[ChangesetId]) -> anyhow::Result<()> + Send + Sync),
+    ) -> anyhow::Result<ImportReport> {
         self.check_repo(repo)?;
         let mut report = ImportReport::default();
         let mut blobs = Vec::new();
@@ -208,12 +216,12 @@ impl Store {
             rows.push((meta, oid, parts.tree, raw));
             if rows.len() >= CHUNK || held >= CHUNK_BYTES {
                 held = 0;
-                self.write_imported(repo, &mut rows)?;
+                self.write_imported(repo, &mut rows, before)?;
                 pending.clear();
                 pending_meta.clear();
             }
         }
-        self.write_imported(repo, &mut rows)?;
+        self.write_imported(repo, &mut rows, before)?;
         // Last: a tag that's there has what it names.
         if !tags.is_empty() {
             let mut steps = crate::db::Steps::default();
@@ -227,10 +235,13 @@ impl Store {
         Ok(report)
     }
 
-    fn write_imported(&self, repo: &str, rows: &mut Vec<(Arc<Meta>, Oid, Oid, Bytes)>) -> anyhow::Result<()> {
+    fn write_imported(
+        &self, repo: &str, rows: &mut Vec<(Arc<Meta>, Oid, Oid, Bytes)>, before: &(dyn Fn(&[ChangesetId]) -> anyhow::Result<()> + Send + Sync),
+    ) -> anyhow::Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
+        before(&rows.iter().map(|(meta, ..)| meta.id).collect::<Vec<_>>())?;
         let changesets: Vec<crate::ChangesetRow> = rows.iter().map(|(meta, ..)| crate::ChangesetRow::new(meta)).collect();
         let git: Vec<(ChangesetId, Oid, Oid, Bytes)> = rows.iter().map(|(meta, oid, tree, raw)| (meta.id, *oid, *tree, raw.clone())).collect();
         let mut steps = crate::db::Steps::default();

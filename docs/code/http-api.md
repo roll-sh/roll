@@ -2021,9 +2021,9 @@ as it moves. `live` and `log` come from the home's mirror and are gone when it f
 What a bot may not do (§4.2), whatever its access: push anywhere but `bot/<handle>/…` or the
 branch of the change its turn is on (git refuses the whole push, `bot_ref: …`), delete a branch,
 land, enqueue, set a lane or bypass (403 `bot_land`), approve a change or a fork's run (403
-`bot_approve`), or resolve a thread it didn't start (403 `bot_resolve`). A change with a
-changeset a bot wrote holds with the blocker `bot_authored` until a person with write access
-approves it at its current revision.
+`bot_approve`), or resolve a thread it didn't start (403 `bot_resolve`). A change a bot
+opened or gave its head, or with a changeset a bot brought, holds with the blocker `bot_authored`
+until a person with write access approves it at its current revision.
 
 ### Settings, plans and requests
 

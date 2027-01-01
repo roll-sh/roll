@@ -328,4 +328,23 @@ async fn an_import_that_ends_early_is_gone_on_with() {
         let again = broken.import_git(REPO, objects).await.unwrap();
         assert!(again.commits.is_empty() && again.trees > 0);
     }
+
+    // Who wants to know of them first is told of all, before they're there; when it can't take that in, they aren't stored.
+    let told = store(&dir.path().join("told"));
+    told.create_repo(REPO).unwrap();
+    let objects: Vec<(Kind, Bytes)> = all_objects(&src).into_iter().map(|(_, k, d)| (k, d)).collect();
+    told.import_git_telling(REPO, objects.clone(), &|_| anyhow::bail!("not now")).await.unwrap_err();
+    assert!(expected.iter().all(|(oid, _)| told.changeset_of_git(REPO, oid).unwrap().is_none()));
+    let heard = std::sync::Mutex::new(Vec::new());
+    let before = |new: &[code_store::ChangesetId]| {
+        assert!(new.iter().all(|cs| told.changeset(REPO, cs).unwrap().is_none()));
+        heard.lock().unwrap().extend_from_slice(new);
+        Ok(())
+    };
+    told.import_git_telling(REPO, objects.clone(), &before).await.unwrap();
+    told.import_git_telling(REPO, objects, &before).await.unwrap();
+    let (mut heard, mut all) = (heard.into_inner().unwrap(), expected.iter().map(|(_, cs)| *cs).collect::<Vec<_>>());
+    heard.sort();
+    all.sort();
+    assert_eq!(heard, all, "each once");
 }
