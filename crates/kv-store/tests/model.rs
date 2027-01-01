@@ -174,8 +174,8 @@ impl World {
                 // (It's done later if it fails.)
                 let _ = self.db.flush().await;
             }
-            // For the merges: where they stand when the next comes isn't to be luck alone.
-            tokio::time::sleep(Duration::from_millis(3)).await;
+            // Where the merges stand when the next comes isn't to be luck.
+            merged(&self.db).await;
         }
     }
 
@@ -395,7 +395,7 @@ impl World {
                 self.burst().await;
             }
         }
-        self.levels = self.levels.max(self.db.shape().iter().filter(|n| **n > 0).count());
+        self.levels = self.levels.max(self.db.shape().map_or(0, |s| s.iter().filter(|n| **n > 0).count()));
         if let Err(Error::Gone(_)) = self.db.begin(TxOptions::default()) {
             self.reopen(true, None).await;
         }

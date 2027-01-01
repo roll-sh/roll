@@ -471,11 +471,13 @@ impl Db {
         }
     }
 
-    /// How many tables are in each level, level 0 first: for tests that need a certain shape.
+    /// How many tables are in each level, level 0 first: for tests that need a certain shape. None while tables are merged, which begins
+    /// before a flush that gives cause for it returns.
     #[doc(hidden)]
-    pub fn shape(&self) -> Vec<usize> {
+    pub fn shape(&self) -> Option<Vec<usize>> {
+        let merging = self.0.merging.lock();
         let l = &self.0.tree().levels;
-        std::iter::once(l.level0.iter().map(|r| r.len()).sum()).chain(l.deep.iter().map(|r| r.len())).collect()
+        (!merging.running).then(|| std::iter::once(l.level0.iter().map(|r| r.len()).sum()).chain(l.deep.iter().map(|r| r.len())).collect())
     }
 
     /// Transactions open now: with none, the database may be closed.
