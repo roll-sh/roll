@@ -246,7 +246,7 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
 | Workers: databases in use | 512 | 64 | 4 (1 and those just ending) | `workers` |
 | Requests being served, until their answer is read | 4,096 | 256 | 128 | `sqlite_server::Config::requests` |
 | Streams of Hrana over HTTP, those between two requests too | 8,192 | 1,024 | 1,024 | `streams` |
-| WebSockets | 50,000 | 5,000 | 5,000 | `sockets`: on a smaller node fewer, about 10,000 with 4 GB (`budget::counts::connections`) |
+| WebSockets | 50,000 | 5,000 | 5,000 | `sockets` |
 | WebSockets that haven't said who they are | 2,000 | | | `strangers`: 16 KB each, for 10 s; one more ends the oldest |
 
 - **A few owners don't fill a node.** The more an owner holds, the less of the node is open to them. Who holds

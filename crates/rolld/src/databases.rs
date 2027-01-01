@@ -190,7 +190,8 @@ impl Databases {
         std::fs::create_dir_all(&home)?;
         let node = if clustered { cluster.node_id().to_string() } else { args.node.clone() };
         let log = Log::start(&node, pg_storage::Objects::new(storage)?, LogConfig::default()).await?;
-        let room = Room::of(memory_mb.unwrap_or(16 << 10));
+        let memory_mb = memory_mb.unwrap_or(16 << 10);
+        let room = Room::of(memory_mb);
         // What the two take without asking: up to their bounds, less what's there already.
         let rest: Arc<OnceLock<Weak<kv_store::Store>>> = Arc::default();
         let (mysql_store, mysql_most) = (rest.clone(), if on.on(Product::Mysql) { room.never_asks() } else { 0 });
@@ -244,7 +245,7 @@ impl Databases {
             };
             // Behind the edge passwords and data only go over TLS. (How many look up users at once isn't set here: they share questions,
             // mysql-server's `together.rs`, so they take few of the catalog's connections however many they are.)
-            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST).beside(&free), asleep: room.mysql_asleep, cores, ..Default::default() };
+            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST).beside(&free), asleep: room.mysql_asleep, connections: budget::counts::connections(memory_mb), cores, ..Default::default() };
             let users = mysql_control::users::Users::open(catalog.clone(), address.clone())?;
             let engine = mysql_control::engine::Engine::start(log.clone(), store, work, cfg, catalog.clone(), usage.clone(), users);
             mysql_front = Some(Front::new(&engine, clustered.then(|| cluster.clone()))?);
