@@ -170,7 +170,7 @@ export const QUESTIONS: { q: string; a: string }[] = [
   { q: "Is VAT included?", a: "No. Prices are in US dollars, without VAT or similar taxes. Where we have to charge tax, we add it and show it before you pay." },
   { q: "Can I get a refund?", a: "We don’t refund a month that has started or usage you didn’t use, except where the law or our terms say we must. Usage that’s left at the end of a month doesn’t move to the next one." },
   { q: "How do I cancel?", a: "On your billing page, at any time. The plan runs to the end of the month you’ve paid for and isn’t charged again." },
-  { q: "What if a payment fails?", a: "We try again and tell you. After 7 days your account has the limits of Free, and what’s running may go to sleep. Nothing is deleted." },
+  { q: "What if a payment fails?", a: "We try again and tell you. As long as it isn’t paid, your account can fall back to the limits of Free, and what’s running past them goes to sleep. Nothing is deleted, and your plan is back once it’s paid." },
   { q: "Are AI models included?", a: "No. Your agents use the Claude, ChatGPT or other plan you already have, or your own key. roll adds nothing to what those cost." },
 ];
 
