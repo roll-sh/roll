@@ -620,7 +620,7 @@ impl Upgrade<'_, '_> {
         if let Some(f) = self.settings.get(&owner) {
             return f.clone();
         }
-        let f = Rc::new(self.sets(owner, &["timezone", "datestyle", "intervalstyle", "timezone_abbreviations"]).format_ctx());
+        let f = Rc::new(self.sets(owner, &["timezone", "datestyle", "intervalstyle", "timezone_abbreviations"]).format_ctx(self.ctx.fmt().clock));
         self.settings.insert(owner, f.clone());
         f
     }
@@ -684,7 +684,7 @@ impl Upgrade<'_, '_> {
         use crate::types::datetime::Clock;
         let plain = FormatCtx::default();
         let mut then = under.clone();
-        then.clock = Clock { now: self.ctx.fmt().clock.now + 40 * 86_400_000_000 };
+        then.clock = Clock::at(self.ctx.fmt().clock.now() + 40 * 86_400_000_000);
         let mut out = Vec::new();
         for (ty, _, text, value) in uses.values() {
             let Some(ty) = DataType::from_oid(ty).filter(|t| matches!(t.category(), Category::DateTime)) else { continue };
@@ -866,7 +866,7 @@ impl Upgrade<'_, '_> {
             let mut f = under.clone();
             f.tz = TimeZone::parse(zone).unwrap_or_default();
             (f.date_style.order, f.interval_style) = (order, style);
-            f.clock = Clock { now: self.ctx.fmt().clock.now + day * 86_400_000_000 };
+            f.clock = Clock::at(self.ctx.fmt().clock.now() + day * 86_400_000_000);
             others.push(f);
         }
         let mut out: Vec<String> = Vec::new();

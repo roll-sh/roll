@@ -374,7 +374,7 @@ fn evaluate(items: Vec<Item>, running: &Loaded, startup: Option<&Loaded>) -> Out
 }
 
 fn now() -> i64 {
-    crate::types::datetime::Clock::system().now
+    crate::types::datetime::Clock::system().now()
 }
 
 /// The cluster's configuration files.

@@ -967,7 +967,7 @@ impl Session {
     }
 
     pub(crate) fn now() -> i64 {
-        Clock::system().now
+        Clock::system().now()
     }
 
     /// A client message starts (Query, Parse, Bind, Execute, a fastpath call): the clock
@@ -1650,9 +1650,16 @@ impl Session {
         }
     }
 
-    /// How values are rendered as text for this session (settings plus catalog names).
+    /// The values a message brings are read next: in its transaction, which begins with it if none is open ('now' is its start).
+    fn begin_input(&mut self) {
+        if self.status == TxnStatus::Idle {
+            self.ensure_txn();
+        }
+    }
+
+    /// How values are rendered as text for this session (settings plus catalog names), and read in its transaction.
     pub fn format_ctx(&self) -> crate::types::text::FormatCtx {
-        let mut f = self.state.settings.borrow().format_ctx();
+        let mut f = self.state.settings.borrow().format_ctx(crate::types::datetime::Clock::at(self.txn_time));
         let cat = self.visible_catalog();
         let path = self.state.lookup_path(&cat);
         f.names = Some(Arc::new(crate::catalog::names::CatalogNames::new(cat, path)));
@@ -3634,10 +3641,12 @@ impl Session {
                 _ => false,
             }
         }
-        let fmt = if p.param_types.iter().any(needs_names) {
-            self.format_ctx()
-        } else {
-            self.state.settings.borrow().format_ctx()
+        if !params.is_empty() {
+            self.begin_input();
+        }
+        let fmt = match p.param_types.iter().any(needs_names) {
+            true => self.format_ctx(),
+            false => self.state.settings.borrow().format_ctx(crate::types::datetime::Clock::at(self.txn_time)),
         };
         let mut values = Vec::with_capacity(params.len());
         // Parameters of a domain type: their input is domain_in / domain_recv, which checks

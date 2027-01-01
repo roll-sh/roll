@@ -1564,7 +1564,7 @@ impl<'a> ExecCtx<'a> {
         search_path: impl Into<crate::catalog::names::RawPath>,
     ) -> ExecCtx<'a> {
         let settings = sess.settings.borrow();
-        let mut fmt = settings.format_ctx();
+        let mut fmt = settings.format_ctx(crate::types::datetime::Clock::at(txn_time));
         drop(settings);
         let catalog = txn.borrow().catalog();
         let (search_path, path_role) = usable_path(&catalog, sess, &search_path.into());
@@ -1577,7 +1577,6 @@ impl<'a> ExecCtx<'a> {
             kb => kb,
         });
         drop(settings);
-        fmt.clock = crate::types::datetime::Clock { now: txn_time };
         fmt.names = Some(Arc::new(CatalogNames::new(catalog, search_path.clone())));
         ExecCtx {
             txn,
@@ -2078,10 +2077,7 @@ impl<'a> ExecCtx<'a> {
     /// function's SET clauses (search_path, DateStyle, …) apply inside it.
     pub fn refreshed(&self) -> ExecCtx<'_> {
         let mut c = self.child(self.params);
-        let mut fmt = self.sess.settings.borrow().format_ctx();
-        fmt.clock = crate::types::datetime::Clock {
-            now: self.fmt.clock.now,
-        };
+        let mut fmt = self.sess.settings.borrow().format_ctx(self.fmt.clock);
         (c.search_path, c.path_role) = self.session_path_role();
         fmt.names = Some(Arc::new(CatalogNames::new(
             self.catalog(),

@@ -78,7 +78,7 @@ pub fn before_commit(sess: &SessionState, txn: &mut Txn) -> Option<(u64, Stamp)>
     let origin = so.map_or(0, |o| o.id);
     let ts = match so {
         Some(o) if o.xact_time != 0 => o.xact_time,
-        _ => crate::types::datetime::Clock::system().now,
+        _ => crate::types::datetime::Clock::system().now(),
     };
     let stamp = Stamp { ts, origin };
     for x in std::iter::once(xid).chain(txn.committed_subxids()) {

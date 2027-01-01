@@ -127,7 +127,7 @@ impl FormatCtx {
     pub fn dt_ctx(&self) -> datetime::DtCtx<'_> {
         datetime::DtCtx {
             tz: &self.tz,
-            now: self.clock.now,
+            now: self.clock,
             order: self.date_style.order,
             interval_style: self.interval_style,
             abbrevs: self.tz_abbrevs,
@@ -143,7 +143,7 @@ impl Default for FormatCtx {
             date_style: datetime::DateStyle::default(),
             extra_float_digits: 1,
             bytea_hex: true,
-            clock: Clock { now: 0 },
+            clock: Clock::NONE,
             names: None,
             xml_document: false,
             xml_binary_hex: false,

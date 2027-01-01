@@ -1210,7 +1210,7 @@ impl Session {
         let f = &c.format;
         let enc = self.copy_encoding(f);
         let processed = self.with_ctx(&[], |ctx| {
-            let mut fmt = ctx.sess.settings.borrow().format_ctx();
+            let mut fmt = ctx.sess.settings.borrow().format_ctx(ctx.fmt().clock);
             // (regclass, regtype, ... input looks names up: the transaction's catalog, the
             // path.)
             fmt.names = Some(Arc::new(crate::catalog::names::CatalogNames::new(

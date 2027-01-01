@@ -2840,9 +2840,10 @@ impl Settings {
         self.derived().fmt.tz.clone()
     }
 
-    /// How values are rendered as text under these settings (no clock or names).
-    pub fn format_ctx(&self) -> FormatCtx {
-        self.derived().fmt.clone()
+    /// How values are rendered as text under these settings (no names), and read: `clock` is the transaction's that reads any, or
+    /// `Clock::NONE` where they are only written.
+    pub fn format_ctx(&self, clock: crate::types::datetime::Clock) -> FormatCtx {
+        FormatCtx { clock, ..self.derived().fmt.clone() }
     }
 
     /// (client_encoding, server_encoding) as encoding ids, as `format_ctx` has them.

@@ -83,7 +83,7 @@ pub struct Slots {
 }
 
 fn now() -> i64 {
-    crate::types::datetime::Clock::system().now
+    crate::types::datetime::Clock::system().now()
 }
 
 /// ReplicationSlotValidateName.

@@ -983,7 +983,7 @@ pub(crate) fn relation_lock_rows(ctx: &ExecCtx) -> Vec<Vec<Value>> {
         Some(p) => running.iter().find(|r| r.0 == p).map_or_else(|| "-1/0".to_string(), |r| r.2.to_string()),
         None => by_owner(owner).unwrap_or_default().to_string(),
     };
-    let now = crate::types::datetime::Clock::system().now;
+    let now = crate::types::datetime::Clock::system().now();
     // The cluster's locks: this database's, then the other open ones' (a closed database
     // has no sessions).
     let others = ctx.sess.cluster.locking_databases();
