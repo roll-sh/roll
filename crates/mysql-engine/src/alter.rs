@@ -62,7 +62,14 @@ pub fn alter(old: &Table, a: &ast::AlterTable, schema: &str, cx: &mut Context) -
             A::SetDefault { column, default } => {
                 let at = x.place(&column.name)?;
                 let c = &mut x.table.columns[at];
-                c.default = Some(ddl::default(default, &c.ty.to_type()?, &c.name, c.nullable, cx)?);
+                let ty = c.ty.to_type()?;
+                // (A literal is one in parentheses too, and only here: `a INT DEFAULT (1)` is an expression. BINARY's stays one, as what fills it up
+                // isn't text.)
+                let plain = match default {
+                    ast::ColumnDefault::Expr(e) if matches!(e.kind, ast::ExprKind::Literal(_)) && !(ty.kind == Kind::Char && ty.is_binary()) => Some(ast::ColumnDefault::Value(e.clone())),
+                    _ => None,
+                };
+                c.default = Some(ddl::default(plain.as_ref().unwrap_or(default), &ty, &c.name, c.nullable, cx)?);
             }
             A::DropDefault(name) => {
                 let at = x.place(&name.name)?;

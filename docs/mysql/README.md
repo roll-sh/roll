@@ -1155,6 +1155,11 @@ Some more are refused here than there: `id IN (1, LOG(0))`, where a row is found
 reached, and in rows in an IF that isn't asked, `HAVING MAX(i) = MAX(s)`. Where a time or a year is written beside something odd, MySQL finds rows that the condition doesn't
 mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it. That isn't copied.
 
+**`LOAD DATA` gives a column its default** where a line has no field for it, or `\N` for one that takes no NULL. MySQL gives the zero of the type: 0 for an
+`INT NOT NULL DEFAULT 5`. The warnings are the same (1261, 1263). A column that isn't in the list gets its default in both.
+
+**A literal in parentheses** is a plain default in `ALTER TABLE … ALTER COLUMN c SET DEFAULT ('ab')`, as in MySQL, but for a `BINARY(n)`, where it stays an expression here. It stores the same.
+
 **A zero date is refused** in strict mode (1292, NO_ZERO_DATE) also when it's copied from another table or comes from a function, as in MySQL. A
 table that has some keeps them, and what mysqldump writes of it loads, as a dump sets a mode of its own (`types/zero_dates_loaded`).
 

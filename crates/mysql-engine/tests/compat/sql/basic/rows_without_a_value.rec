@@ -1,0 +1,400 @@
+>>> 59dd7eb3 s1 CREATE TABLE t1 (k INT, a INT DEFAULT (1), b INT, c DECIMAL(5,2), d VARCHAR(9), e INT, f DATE, g DAT
+  ok 0
+>>> 4f7fd2da s1 ALTER TABLE t1 ALTER COLUMN b SET DEFAULT (1)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> c8789925 s1 ALTER TABLE t1 ALTER COLUMN c SET DEFAULT (1)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> d37638ca s1 ALTER TABLE t1 ALTER COLUMN d SET DEFAULT ('a')
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 28dddc85 s1 ALTER TABLE t1 ALTER COLUMN e SET DEFAULT (1 + 1)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 4092c3c9 s1 ALTER TABLE t1 ALTER COLUMN f SET DEFAULT ('2024-01-01')
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 5e6961ed s1 ALTER TABLE t1 ALTER COLUMN g SET DEFAULT (NOW())
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e9a456d3 s1 ALTER TABLE t1 ALTER COLUMN h SET DEFAULT ('[]')
+  error 1101 42000 BLOB, TEXT, GEOMETRY or JSON column 'h' can't have a default value
+>>> d956d91d s1 ALTER TABLE t1 ALTER COLUMN i SET DEFAULT ('a')
+  error 1101 42000 BLOB, TEXT, GEOMETRY or JSON column 'i' can't have a default value
+>>> fa6f7717 s1 ALTER TABLE t1 ALTER COLUMN l SET DEFAULT (-1)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 241839a4 s1 ALTER TABLE t1 ALTER COLUMN m SET DEFAULT (1.5)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 475977f1 s1 ALTER TABLE t1 ALTER COLUMN n SET DEFAULT (b'101')
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 986e7976 s1 ALTER TABLE t1 ALTER COLUMN p SET DEFAULT ('y')
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ea50b8df s1 ALTER TABLE t1 ALTER COLUMN q SET DEFAULT (NULL)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 3d9088f1 s1 ALTER TABLE t1 ALTER COLUMN r SET DEFAULT ((1))
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a1d41586 s1 SHOW CREATE TABLE t1
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  t1 | CREATE TABLE `t1` (\n  `k` int DEFAULT NULL,\n  `a` int DEFAULT (1),\n  `b` int DEFAULT '1',\n  `c` decimal(5,2) DEFAULT '1.00',\n  `d` varchar(9) DEFAULT 'a',\n  `e` int DEFAULT ((1 + 1)),\n  `f` date DEFAULT '2024-01-01',\n  `g` datetime DEFAULT (now()),\n  `h` json DEFAULT NULL,\n  `i` text,\n  `l` int DEFAULT (-(1)),\n  `m` double DEFAULT '1.5',\n  `n` bit(3) DEFAULT b'101',\n  `p` enum('x','y') DEFAULT 'y',\n  `q` int DEFAULT NULL,\n  `r` int DEFAULT '1'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 90376844 s1 ALTER TABLE t1 ALTER COLUMN b SET DEFAULT ('q')
+  error 1067 42000 Invalid default value for 'b'
+>>> 06662fdf s1 ALTER TABLE t1 ALTER COLUMN b SET DEFAULT (1.7)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> c31cec97 s1 ALTER TABLE t1 ALTER COLUMN b SET DEFAULT (TRUE)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 0dbd8583 s1 ALTER TABLE t1 ALTER COLUMN d SET DEFAULT ('too long a text')
+  error 1067 42000 Invalid default value for 'd'
+>>> c14b2538 s1 ALTER TABLE t1 ALTER COLUMN a SET DEFAULT (+1)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a2d41719 s1 SHOW CREATE TABLE t1
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  t1 | CREATE TABLE `t1` (\n  `k` int DEFAULT NULL,\n  `a` int DEFAULT '1',\n  `b` int DEFAULT '1',\n  `c` decimal(5,2) DEFAULT '1.00',\n  `d` varchar(9) DEFAULT 'a',\n  `e` int DEFAULT ((1 + 1)),\n  `f` date DEFAULT '2024-01-01',\n  `g` datetime DEFAULT (now()),\n  `h` json DEFAULT NULL,\n  `i` text,\n  `l` int DEFAULT (-(1)),\n  `m` double DEFAULT '1.5',\n  `n` bit(3) DEFAULT b'101',\n  `p` enum('x','y') DEFAULT 'y',\n  `q` int DEFAULT NULL,\n  `r` int DEFAULT '1'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 35565b7a s1 ALTER TABLE t1 ADD s INT DEFAULT (1), MODIFY b INT DEFAULT (2), ADD u INT DEFAULT (NULL)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 9fd41260 s1 SHOW CREATE TABLE t1
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  t1 | CREATE TABLE `t1` (\n  `k` int DEFAULT NULL,\n  `a` int DEFAULT '1',\n  `b` int DEFAULT (2),\n  `c` decimal(5,2) DEFAULT '1.00',\n  `d` varchar(9) DEFAULT 'a',\n  `e` int DEFAULT ((1 + 1)),\n  `f` date DEFAULT '2024-01-01',\n  `g` datetime DEFAULT (now()),\n  `h` json DEFAULT NULL,\n  `i` text,\n  `l` int DEFAULT (-(1)),\n  `m` double DEFAULT '1.5',\n  `n` bit(3) DEFAULT b'101',\n  `p` enum('x','y') DEFAULT 'y',\n  `q` int DEFAULT NULL,\n  `r` int DEFAULT '1',\n  `s` int DEFAULT (1),\n  `u` int DEFAULT (NULL)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 0da6a820 s1 SET SESSION sql_mode = DEFAULT
+  ok 0
+>>> e874a670 s1 DROP TABLE t1
+  ok 0
+>>> 00c47107 s1 CREATE TABLE t2 (k INT, e ENUM('x','y'), f ENUM('x','y') NOT NULL, s SET('x','y') NOT NULL, j JSON N
+  ok 0
+>>> 2dc293f1 s1 ALTER TABLE t2 ALTER COLUMN e DROP DEFAULT
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> c24e959b s1 SHOW CREATE TABLE t2
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  t2 | CREATE TABLE `t2` (\n  `k` int DEFAULT NULL,\n  `e` enum('x','y'),\n  `f` enum('x','y') NOT NULL,\n  `s` set('x','y') NOT NULL,\n  `j` json NOT NULL,\n  `b` binary(3) NOT NULL,\n  `v` varbinary(3) NOT NULL,\n  `tx` text NOT NULL,\n  `bl` blob NOT NULL,\n  `bt` bit(3) NOT NULL,\n  `y` year NOT NULL,\n  `c` char(3) NOT NULL,\n  `d` date NOT NULL,\n  `tm` time(2) NOT NULL,\n  `ts` timestamp(2) NOT NULL,\n  `de` decimal(5,2) NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 2794eb5b s1 INSERT INTO t2 (k) VALUES (1)
+  error 1364 HY000 Field 's' doesn't have a default value
+>>> c1ef0e80 s1 INSERT IGNORE INTO t2 (k) VALUES (2)
+  ok 1
+  warning 1364 Field 's' doesn't have a default value
+  warning 1364 Field 'j' doesn't have a default value
+  warning 1364 Field 'b' doesn't have a default value
+  warning 1364 Field 'v' doesn't have a default value
+  warning 1364 Field 'tx' doesn't have a default value
+  warning 1364 Field 'bl' doesn't have a default value
+  warning 1364 Field 'bt' doesn't have a default value
+  warning 1364 Field 'y' doesn't have a default value
+  warning 1364 Field 'c' doesn't have a default value
+  warning 1364 Field 'd' doesn't have a default value
+  warning 1364 Field 'tm' doesn't have a default value
+  warning 1364 Field 'ts' doesn't have a default value
+  warning 1364 Field 'de' doesn't have a default value
+>>> 210bd15d s1 SET SESSION sql_mode = ''
+  ok 0
+>>> 6edefe9d s1 INSERT INTO t2 (k) VALUES (3)
+  ok 1
+  warning 1364 Field 's' doesn't have a default value
+  warning 1364 Field 'j' doesn't have a default value
+  warning 1364 Field 'b' doesn't have a default value
+  warning 1364 Field 'v' doesn't have a default value
+  warning 1364 Field 'tx' doesn't have a default value
+  warning 1364 Field 'bl' doesn't have a default value
+  warning 1364 Field 'bt' doesn't have a default value
+  warning 1364 Field 'y' doesn't have a default value
+  warning 1364 Field 'c' doesn't have a default value
+  warning 1364 Field 'd' doesn't have a default value
+  warning 1364 Field 'tm' doesn't have a default value
+  warning 1364 Field 'ts' doesn't have a default value
+  warning 1364 Field 'de' doesn't have a default value
+>>> 956e97d0 s1 INSERT INTO t2 (k, j, b) VALUES (4, NULL, NULL), (5, NULL, NULL)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 13
+  warning 1048 Column 'j' cannot be null
+  warning 1048 Column 'b' cannot be null
+  warning 1364 Field 's' doesn't have a default value
+  warning 1364 Field 'v' doesn't have a default value
+  warning 1364 Field 'tx' doesn't have a default value
+  warning 1364 Field 'bl' doesn't have a default value
+  warning 1364 Field 'bt' doesn't have a default value
+  warning 1364 Field 'y' doesn't have a default value
+  warning 1364 Field 'c' doesn't have a default value
+  warning 1364 Field 'd' doesn't have a default value
+  warning 1364 Field 'tm' doesn't have a default value
+  warning 1364 Field 'ts' doesn't have a default value
+  warning 1364 Field 'de' doesn't have a default value
+>>> ca0a9669 s1 INSERT INTO t2 () VALUES ()
+  ok 1
+  warning 1364 Field 's' doesn't have a default value
+  warning 1364 Field 'j' doesn't have a default value
+  warning 1364 Field 'b' doesn't have a default value
+  warning 1364 Field 'v' doesn't have a default value
+  warning 1364 Field 'tx' doesn't have a default value
+  warning 1364 Field 'bl' doesn't have a default value
+  warning 1364 Field 'bt' doesn't have a default value
+  warning 1364 Field 'y' doesn't have a default value
+  warning 1364 Field 'c' doesn't have a default value
+  warning 1364 Field 'd' doesn't have a default value
+  warning 1364 Field 'tm' doesn't have a default value
+  warning 1364 Field 'ts' doesn't have a default value
+  warning 1364 Field 'de' doesn't have a default value
+>>> 09cbdd2f s1 SELECT k, e, f, s, j, HEX(b), HEX(v), tx, bl, bt + 0, y, c, d, tm, ts, de FROM t2 ORDER BY k
+# k long(11) charset 63 from test.t2
+# e string(4) charset 255 enum no_default_value from test.t2
+# f string(4) charset 255 not_null enum no_default_value from test.t2
+# s string(12) charset 255 not_null set no_default_value from test.t2
+# j json(4294967295) charset 63 not_null blob binary no_default_value from test.t2
+# HEX(b) var_string(24,31) charset 255 not_null
+# HEX(v) var_string(24,31) charset 255 not_null
+# tx blob(262140) charset 255 not_null blob no_default_value from test.t2
+# bl blob(65535) charset 63 not_null blob binary no_default_value from test.t2
+# bt + 0 longlong(4) charset 63 not_null unsigned binary
+# y year(4) charset 63 not_null unsigned zerofill no_default_value from test.t2
+# c string(12) charset 255 not_null no_default_value from test.t2
+# d date(10) charset 63 not_null binary no_default_value from test.t2
+# tm time(13,2) charset 63 not_null binary no_default_value from test.t2
+# ts timestamp(22,2) charset 63 not_null binary no_default_value from test.t2
+# de newdecimal(7,2) charset 63 not_null no_default_value from test.t2
+  = k | e | f | s | j | HEX(b) | HEX(v) | tx | bl | bt + 0 | y | c | d | tm | ts | de
+  \N | \N | x |  | null | 000000 |  |  |  | 0 | 0000 |  | 0000-00-00 | 00:00:00.00 | 0000-00-00 00:00:00.00 | 0.00
+  2 | \N | x |  | null | 000000 |  |  |  | 0 | 0000 |  | 0000-00-00 | 00:00:00.00 | 0000-00-00 00:00:00.00 | 0.00
+  3 | \N | x |  | null | 000000 |  |  |  | 0 | 0000 |  | 0000-00-00 | 00:00:00.00 | 0000-00-00 00:00:00.00 | 0.00
+  4 | \N | x |  | null | 000000 |  |  |  | 0 | 0000 |  | 0000-00-00 | 00:00:00.00 | 0000-00-00 00:00:00.00 | 0.00
+  5 | \N | x |  | null | 000000 |  |  |  | 0 | 0000 |  | 0000-00-00 | 00:00:00.00 | 0000-00-00 00:00:00.00 | 0.00
+  rows 5
+>>> 3f032bbf s1 SELECT k FROM t2 WHERE b = '\0\0\0' ORDER BY k
+# k long(11) charset 63 from test.t2
+  = k
+  \N
+  2
+  3
+  4
+  5
+  rows 5
+>>> b2e354c8 s1 UPDATE t2 SET j = NULL, b = NULL, e = NULL, f = NULL WHERE k = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 3
+  warning 1048 Column 'j' cannot be null
+  warning 1048 Column 'b' cannot be null
+  warning 1048 Column 'f' cannot be null
+>>> e65aa2b0 s1 SELECT k, e, f, j, HEX(b) FROM t2 WHERE k = 3
+# k long(11) charset 63 from test.t2
+# e string(4) charset 255 enum no_default_value from test.t2
+# f string(4) charset 255 not_null enum no_default_value from test.t2
+# j json(4294967295) charset 63 not_null blob binary no_default_value from test.t2
+# HEX(b) var_string(24,31) charset 255 not_null
+  = k | e | f | j | HEX(b)
+  3 | \N |  | null | 000000
+  rows 1
+>>> 8c6ae502 s1 UPDATE t2 SET j = '[1]', b = DEFAULT, f = DEFAULT, e = DEFAULT WHERE k = 3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1364 Field 'b' doesn't have a default value
+>>> e75aa443 s1 SELECT k, e, f, j, HEX(b) FROM t2 WHERE k = 3
+# k long(11) charset 63 from test.t2
+# e string(4) charset 255 enum no_default_value from test.t2
+# f string(4) charset 255 not_null enum no_default_value from test.t2
+# j json(4294967295) charset 63 not_null blob binary no_default_value from test.t2
+# HEX(b) var_string(24,31) charset 255 not_null
+  = k | e | f | j | HEX(b)
+  3 | \N | x | [1] | 000000
+  rows 1
+>>> 0ea6a9b3 s1 SET SESSION sql_mode = DEFAULT
+  ok 0
+>>> 65fd28fc s1 UPDATE IGNORE t2 SET j = NULL, b = NULL, f = NULL WHERE k = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 3
+  warning 1048 Column 'j' cannot be null
+  warning 1048 Column 'b' cannot be null
+  warning 1048 Column 'f' cannot be null
+>>> b39aee7f s1 UPDATE t2 SET j = '[]' WHERE k = 4
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7ea9575d s1 SELECT k, e, f, j, HEX(b) FROM t2 WHERE k = 4
+# k long(11) charset 63 from test.t2
+# e string(4) charset 255 enum no_default_value from test.t2
+# f string(4) charset 255 not_null enum no_default_value from test.t2
+# j json(4294967295) charset 63 not_null blob binary no_default_value from test.t2
+# HEX(b) var_string(24,31) charset 255
+  = k | e | f | j | HEX(b)
+  4 | \N |  | [] | 000000
+  rows 1
+>>> f3b0cafb s1 SELECT DEFAULT(e) FROM t2 LIMIT 1
+  error 1364 HY000 Field 'e' doesn't have a default value
+>>> ad6c190c s1 SELECT DEFAULT(f) FROM t2 LIMIT 1
+  error 1364 HY000 Field 'f' doesn't have a default value
+>>> 77d95449 s1 UPDATE t2 SET j = '{}' WHERE k = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 601c2971 s1 UPDATE t2 SET j = JSON_ARRAY_APPEND(j, '$', 1) WHERE k = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c1528b4e s1 ALTER TABLE t2 ADD j2 JSON NOT NULL, ADD b2 BINARY(2) NOT NULL, ADD f2 ENUM('q','r') NOT NULL, ADD s
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 9983d8ba s1 SELECT k, j, j2, HEX(b2), f2, s2 FROM t2 ORDER BY k
+# k long(11) charset 63 from test.t2
+# j json(4294967295) charset 63 not_null blob binary no_default_value from test.t2
+# j2 json(4294967295) charset 63 not_null blob binary no_default_value from test.t2
+# HEX(b2) var_string(16,31) charset 255
+# f2 string(4) charset 255 not_null enum no_default_value from test.t2
+# s2 string(4) charset 255 not_null set no_default_value from test.t2
+  = k | j | j2 | HEX(b2) | f2 | s2
+  \N | null | null | 0000 | q | 
+  2 | {} | null | 0000 | q | 
+  3 | [1] | null | 0000 | q | 
+  4 | [] | null | 0000 | q | 
+  5 | [null, 1] | null | 0000 | q | 
+  rows 5
+>>> 5c6c30d0 s1 ALTER TABLE t2 MODIFY k BIGINT, DROP COLUMN d, DROP COLUMN ts, ADD KEY (b)
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 89abd31b s1 SELECT k, j, JSON_TYPE(j), j2, HEX(b) FROM t2 ORDER BY k
+# k longlong(20) charset 63 from test.t2
+# j json(4294967295) charset 63 not_null blob binary no_default_value from test.t2
+# JSON_TYPE(j) var_string(68,31) charset 255 binary
+# j2 json(4294967295) charset 63 not_null blob binary no_default_value from test.t2
+# HEX(b) var_string(24,31) charset 255
+  = k | j | JSON_TYPE(j) | j2 | HEX(b)
+  \N | null | NULL | null | 000000
+  2 | {} | OBJECT | null | 000000
+  3 | [1] | ARRAY | null | 000000
+  4 | [] | ARRAY | null | 000000
+  5 | [null, 1] | ARRAY | null | 000000
+  rows 5
+>>> 80ddee76 s1 DELETE FROM t2 WHERE k = 2
+  ok 1
+>>> 0fa6ab46 s1 SET SESSION sql_mode = DEFAULT
+  ok 0
+>>> 448a5871 s1 DROP TABLE t2
+  ok 0
+>>> 2b613baa s1 CREATE TABLE t3 (k INT, e ENUM('x','y'), f ENUM('x','y') NOT NULL, v INT)
+  ok 0
+>>> 035e12ce s1 ALTER TABLE t3 ALTER COLUMN e DROP DEFAULT
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 0c4e876e s1 INSERT INTO t3 (k) VALUES (1)
+  ok 1
+>>> d20a189a s1 INSERT INTO t3 (k, f) VALUES (2, 'y')
+  ok 1
+>>> 95ae055d s1 INSERT INTO t3 (k, e, f) VALUES (3, DEFAULT, DEFAULT)
+  ok 1
+>>> 3b4d1a6e s1 INSERT INTO t3 (k) SELECT 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a66aec84 s1 UPDATE t3 SET f = DEFAULT, e = DEFAULT WHERE k = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 166dbced s1 REPLACE INTO t3 (k) VALUES (5)
+  ok 1
+>>> c4785739 s1 CREATE TRIGGER g BEFORE INSERT ON t3 FOR EACH ROW SET NEW.v = CONCAT(IFNULL(NEW.e, 9), IFNULL(NEW.f,
+  ok 0
+>>> 414c2439 s1 INSERT INTO t3 (k) VALUES (6)
+  ok 1
+>>> ee80032d s1 SELECT * FROM t3 ORDER BY k
+# k long(11) charset 63 from test.t3
+# e string(4) charset 255 enum no_default_value from test.t3
+# f string(4) charset 255 not_null enum no_default_value from test.t3
+# v long(11) charset 63 from test.t3
+  = k | e | f | v
+  1 | \N | x | \N
+  2 | \N | x | \N
+  3 | \N | x | \N
+  4 | \N | x | \N
+  5 | \N | x | \N
+  6 | \N | x | 1
+  rows 6
+>>> a89ebb3e s1 SELECT DEFAULT(f), DEFAULT(e) FROM t3 LIMIT 1
+  error 1364 HY000 Field 'f' doesn't have a default value
+>>> d2e18cb7 s1 SHOW COLUMNS FROM t3
+# Field var_string(256) charset 255
+# Type blob(67108860) charset 255 not_null blob binary no_default_value
+# Null var_string(12) charset 255 not_null
+# Key string(12) charset 255 not_null binary enum no_default_value
+# Default blob(262140) charset 255 blob binary
+# Extra var_string(1024) charset 255
+  = Field | Type | Null | Key | Default | Extra
+  k | int | YES |  | \N | 
+  e | enum('x','y') | YES |  | \N | 
+  f | enum('x','y') | NO |  | \N | 
+  v | int | YES |  | \N | 
+  rows 4
+>>> 10a6acd9 s1 SET SESSION sql_mode = DEFAULT
+  ok 0
+>>> c5a34066 s1 DROP TABLE t3
+  ok 0
+>>> 38d99c79 s1 CREATE TABLE t4 (c DECIMAL(5,2) DEFAULT 3)
+  ok 0
+>>> 14a53998 s1 ALTER TABLE t4 ALTER COLUMN c SET DEFAULT (1)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b7af14e8 s1 CREATE TABLE z AS SELECT c FROM (SELECT c FROM t4) q
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 3390a855 s1 SHOW CREATE TABLE z
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z | CREATE TABLE `z` (\n  `c` decimal(5,2) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 73d88c47 s1 DROP TABLE z
+  ok 0
+>>> 91df7f12 s1 CREATE TABLE z AS SELECT c FROM (SELECT DISTINCT c FROM t4) q
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 3290a6c2 s1 SHOW CREATE TABLE z
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z | CREATE TABLE `z` (\n  `c` decimal(5,2) DEFAULT '1.00'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 72d88ab4 s1 DROP TABLE z
+  ok 0
+>>> 11a6ae6c s1 SET SESSION sql_mode = DEFAULT
+  ok 0
+>>> 22f626e7 s1 DROP TABLE t4
+  ok 0
+>>> 545637e3 s1 CREATE TABLE t5 (k INT, f ENUM('x','y') NOT NULL, g ENUM('x','y') NOT NULL DEFAULT 'y')
+  ok 0
+>>> a19591ef s1 INSERT INTO t5 VALUES (1, NULL, 'x')
+  error 1048 23000 Column 'f' cannot be null
+>>> 2482c0c5 s1 INSERT INTO t5 VALUES (1, NULL, NULL), (2, NULL, NULL)
+  error 1048 23000 Column 'f' cannot be null
+>>> 436ed3c6 s1 INSERT IGNORE INTO t5 VALUES (3, NULL, NULL)
+  ok 1
+  warning 1048 Column 'f' cannot be null
+  warning 1048 Column 'g' cannot be null
+>>> ac743621 s1 INSERT IGNORE INTO t5 VALUES (4, NULL, NULL), (5, NULL, NULL)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 2
+  warning 1048 Column 'f' cannot be null
+  warning 1048 Column 'g' cannot be null
+>>> 2a3a7086 s1 INSERT IGNORE INTO t5 SELECT 6, NULL, NULL
+  ok 1 Records: 1  Duplicates: 0  Warnings: 2
+  warning 1048 Column 'f' cannot be null
+  warning 1048 Column 'g' cannot be null
+>>> 200bcfca s1 SET SESSION sql_mode = ''
+  ok 0
+>>> 11885d9e s1 INSERT INTO t5 VALUES (7, NULL, NULL), (8, 'x', NULL)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 2
+  warning 1048 Column 'f' cannot be null
+  warning 1048 Column 'g' cannot be null
+>>> 5cf9fa37 s1 INSERT INTO t5 SELECT 9, NULL, NULL
+  ok 1 Records: 1  Duplicates: 0  Warnings: 2
+  warning 1048 Column 'f' cannot be null
+  warning 1048 Column 'g' cannot be null
+>>> 33ca03dc s1 INSERT INTO t5 VALUES (10, 'y', 'y')
+  ok 1
+>>> fe783981 s1 UPDATE t5 SET f = NULL, g = NULL WHERE k = 10
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 2
+  warning 1048 Column 'f' cannot be null
+  warning 1048 Column 'g' cannot be null
+>>> a00cdc56 s1 INSERT INTO t5 (k, f) VALUES (11, 'y') ON DUPLICATE KEY UPDATE f = NULL
+  ok 1
+>>> 6285ff18 s1 ALTER TABLE t5 ADD h ENUM('p') NOT NULL, MODIFY g ENUM('x','y') NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 575e4d79 s1 SELECT k, f, f + 0, g, g + 0, h + 0 FROM t5 ORDER BY k
+# k long(11) charset 63 from test.t5
+# f string(4) charset 255 not_null enum no_default_value from test.t5
+# f + 0 double(23,31) charset 63 not_null binary
+# g string(4) charset 255 not_null enum no_default_value from test.t5
+# g + 0 double(23,31) charset 63 not_null binary
+# h + 0 double(23,31) charset 63 not_null binary
+  = k | f | f + 0 | g | g + 0 | h + 0
+  3 |  | 0 |  | 0 | 1
+  4 |  | 0 |  | 0 | 1
+  5 |  | 0 |  | 0 | 1
+  6 |  | 0 |  | 0 | 1
+  7 |  | 0 |  | 0 | 1
+  8 | x | 1 |  | 0 | 1
+  9 |  | 0 |  | 0 | 1
+  10 |  | 0 |  | 0 | 1
+  11 | y | 2 | y | 2 | 1
+  rows 9
+>>> 12a6afff s1 SET SESSION sql_mode = DEFAULT
+  ok 0
+>>> 240fd85c s1 DROP TABLE t5
+  ok 0
