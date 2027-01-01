@@ -543,7 +543,8 @@ compared, and only a wrong one costs it:
   advice to look for an application there that still uses a wrong or an old one. Not 1045: an application would take its right password for a wrong one. Who still waits when the time of a login is over is cut off.
 - **A worker with a wrong password hurts the good ones behind its address once it tries more than once a second.** One with ten connections, each trying
   again after 0.1 s, beside a pool of 50 that connects again every second: 4 in 100 of the good logins got in, after 3 s, and the rest heard 1040
-  (`brake.rs`, `a_good_pool_beside_a_worker_with_a_wrong_password`). Connections that are open notice nothing.
+  (`brake.rs`, `a_good_pool_beside_a_worker_with_a_wrong_password`). That's two connections a second, so a pool of 50 that lost all of its own would have them
+  back after about half a minute (reckoned, not measured). Connections that are open notice nothing.
 - **Who guesses elsewhere is in nobody's way**, and a user or a database that doesn't exist counts like any other. Who waits or is refused costs the
   catalog nothing, and no wrong password wakes a database.
 - **An old worker that goes on with the password from before a change** hears 1045 like everybody, and it costs the good ones beside it nothing. The
