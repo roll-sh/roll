@@ -348,6 +348,8 @@ struct State {
     closing: bool,
     abandon: bool,
     failed: Option<String>,
+    /// …because a file's number was taken ([`Failed::taken`]).
+    taken: bool,
     ship_inflight: usize,
     /// Append counters live under the lock the append holds anyway (no shared atomics on the
     /// hot path).
@@ -400,6 +402,14 @@ pub(crate) struct WalShared {
     replay_cache: replay::ReplayCache,
     flusher_done: watch::Sender<bool>,
     shipper_done: watch::Sender<bool>,
+}
+
+/// Why a log failed ([`Wal::failed`]).
+#[derive(Clone, Debug)]
+pub struct Failed {
+    pub why: String,
+    /// A file's number was somebody else's: the next process takes one past it. Otherwise it's the disk.
+    pub taken: bool,
 }
 
 /// The node's WAL. Cheap to clone.
@@ -499,6 +509,7 @@ impl Wal {
                 closing: false,
                 abandon: false,
                 failed: None,
+                taken: false,
                 ship_inflight: 0,
                 appends: 0,
                 append_bytes: 0,
@@ -596,6 +607,17 @@ impl Wal {
             return Err(WalFull { unshipped_bytes: unshipped, limit: cap }.into());
         }
         Ok(())
+    }
+
+    /// Resolves once the log has failed, with why: from then on every append is refused, until another
+    /// process opens it. Two things do that: a write to the local disk that failed, and a file's number
+    /// that somebody else has. Object storage that's away, slow or refuses never does: uploads are
+    /// tried again for as long as it takes, and [`WalFull`] holds writes back meanwhile.
+    pub async fn failed(&self) -> Failed {
+        let mut durable = self.sh.durable.subscribe();
+        let _ = durable.wait_for(|m| m.failed).await;
+        let st = self.sh.st.lock();
+        Failed { why: st.failed.clone().unwrap_or_default(), taken: st.taken }
     }
 
     /// The last LSN handed out (0 before the first append).
@@ -1527,6 +1549,7 @@ async fn ship_one(sh: &Arc<WalShared>, seq: u64, recovered: bool) -> Shipped {
             }
             Ok(false) => {
                 let mut st = sh.st.lock();
+                st.taken = true;
                 sh.fail(&mut st, format!("{key} was written by another process with this node's name"));
                 return Shipped::No;
             }
@@ -1542,8 +1565,9 @@ async fn ship_one(sh: &Arc<WalShared>, seq: u64, recovered: bool) -> Shipped {
 
 /// Whether the object `key` is the file with this header.
 async fn is_file(objects: &Objects, key: &str, header: record::FileHeader) -> anyhow::Result<bool> {
-    let there = objects.get_range(key, 0..record::FILE_HEADER as u64).await?;
-    Ok(there.is_some_and(|b| object::header(&b) == Some(header)))
+    // (Gone again by now: nobody's.)
+    let there = objects.get_range(key, 0..record::FILE_HEADER as u64).await?.ok_or_else(|| anyhow::anyhow!("{key} was there a moment ago"))?;
+    Ok(object::header(&there) == Some(header))
 }
 
 /// Uploads a file. False: its number is taken by an object that isn't this file.

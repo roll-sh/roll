@@ -842,6 +842,7 @@ async fn a_taken_number_is_never_written_over() {
     let e = store.wal().durable_remote(lsn).await.unwrap_err();
     assert!(e.to_string().contains("another process"), "{e:#}");
     assert!(wal.append(1, b"more").is_err(), "nothing more is taken");
+    assert!(tokio::time::timeout(Duration::from_secs(5), store.wal().failed()).await.unwrap().taken);
     assert_eq!(objects.get(&key).await.unwrap().unwrap(), theirs);
     drop((wal, store));
 
@@ -863,4 +864,28 @@ async fn starts_at_the_same_moment_take_numbers_of_their_own() {
     futures::future::join_all(dirs.iter().map(|d| open(&objects, d, fast_config("n1")))).await;
     let runs = objects.list("search/wal/n1/").await.unwrap().iter().filter(|(k, _)| search_store::keys::parse_run_key(k).is_some()).count();
     assert_eq!(runs, 4);
+}
+
+/// Object storage that refuses for five minutes fails nothing: what was logged waits, and is stored
+/// once it's back.
+#[tokio::test(start_paused = true)]
+async fn object_storage_that_is_away_fails_no_log() {
+    let (objects, refuses) = pg_storage::pages::refusing();
+    let s = shard("idxAWAY", 0);
+    let store = open(&objects, &temp_dir("wal-away"), fast_config("n1")).await;
+    let (wal, _, _) = recover(&store, "c1", &s).await;
+    refuses.store(true, std::sync::atomic::Ordering::SeqCst);
+    let lsn = wal.append(0, &payload("c1", 0)).unwrap();
+    // (The log seals its files by the real clock; simulated time stands still for a blocking thread.)
+    while store.wal().stats().ship_retries == 0 {
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(10))).await.unwrap();
+    }
+    assert!(tokio::time::timeout(Duration::from_secs(300), store.wal().durable_remote(lsn)).await.is_err());
+    assert!(store.wal().stats().ship_retries >= 50, "{:?}", store.wal().stats());
+    assert!(tokio::time::timeout(Duration::from_secs(1), store.wal().failed()).await.is_err());
+    let lsn = wal.append(1, &payload("c1", 1)).unwrap();
+    refuses.store(false, std::sync::atomic::Ordering::SeqCst);
+    store.wal().durable_remote(lsn).await.unwrap();
+    let other = open(&objects, &temp_dir("wal-away-b"), fast_config("n2")).await;
+    assert_eq!(replay_only(&other, "c1", &s).await, [(0, payload("c1", 0)), (1, payload("c1", 1))]);
 }
