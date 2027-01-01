@@ -125,7 +125,7 @@ pub fn objects_from_url(url: &str) -> Result<(Arc<dyn ObjectStore>, String)> {
         "memory" => (Arc::new(object_store::memory::InMemory::new()), prefix),
         "file" => {
             std::fs::create_dir_all(rest)?;
-            (Arc::new(object_store::local::LocalFileSystem::new_with_prefix(rest)?), "tasks".into())
+            (Arc::new(object_store::local::LocalFileSystem::new_with_prefix(rest)?.with_fsync(true)), "tasks".into())
         }
         "s3" | "s3express" => {
             let mut b = object_store::aws::AmazonS3Builder::from_env().with_bucket_name(root);
