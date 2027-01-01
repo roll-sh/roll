@@ -23,7 +23,19 @@ struct Group {
     requests: u64,
     errors: u64,
     client_errors: u64,
+    /// (Not a WebSocket's: its line says how long it was open, which is no latency.)
     ms: Vec<u32>,
+}
+
+impl Group {
+    fn count(&mut self, status: u64, line: &Value) {
+        self.requests += 1;
+        self.errors += u64::from(status >= 500);
+        self.client_errors += u64::from((400..500).contains(&status));
+        if status != 101 {
+            self.ms.push(line["ms"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32);
+        }
+    }
 }
 
 impl Apps {
@@ -49,19 +61,12 @@ impl Apps {
             if !groups.contains_key(&key) && groups.len() >= MAX_GROUPS {
                 key = ("*".into(), "*".into());
             }
-            let ms = v["ms"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
-            let count = |g: &mut Group| {
-                g.requests += 1;
-                g.errors += u64::from(status >= 500);
-                g.client_errors += u64::from((400..500).contains(&status));
-                g.ms.push(ms);
-            };
-            count(groups.entry(key).or_default());
+            groups.entry(key).or_default().count(status, &v);
             if let Some(d) = v["deployment"].as_str().filter(|d| by_dep.contains_key(*d) || by_dep.len() < MAX_GROUPS) {
-                count(by_dep.entry(d.to_string()).or_default());
+                by_dep.entry(d.to_string()).or_default().count(status, &v);
             }
             if let Some(i) = v["instance"].as_str().filter(|i| *i != "site" && (by_inst.contains_key(*i) || by_inst.len() < MAX_GROUPS)) {
-                count(by_inst.entry(i.to_string()).or_default());
+                by_inst.entry(i.to_string()).or_default().count(status, &v);
             }
         }
         let mut rows: Vec<(String, String, Group)> = groups.into_iter().map(|((m, r), g)| (m, r, g)).collect();
@@ -115,9 +120,7 @@ impl Apps {
             let route = route_of(path);
             for (a, g) in alerts.iter().zip(counted.iter_mut()) {
                 if a.matches(method, &route) {
-                    g.requests += 1;
-                    g.errors += u64::from(status >= 500);
-                    g.ms.push(v["ms"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32);
+                    g.count(status, &v);
                 }
             }
         }
@@ -132,7 +135,7 @@ impl Apps {
             }
             g.ms.sort_unstable();
             let p95 = g.ms.get(((g.ms.len() as f64 * 0.95).ceil() as usize).saturating_sub(1)).copied().unwrap_or(0);
-            if a.p95_ms > 0 && p95 >= a.p95_ms {
+            if a.p95_ms > 0 && g.ms.len() >= 20 && p95 >= a.p95_ms {
                 out.push((label, "latency", json!({ "route": a.route, "method": a.method, "kind": "latency", "value": p95, "threshold": a.p95_ms, "requests": g.requests })));
             }
         }

@@ -74,9 +74,9 @@ impl Apps {
         // lifetime isn't a latency).
         let reached = began.elapsed();
         let _ = (conn.set_nodelay(true), app.set_nodelay(true));
-        let (up, down) = roll_net::both_ways::both_ways(&mut conn, &mut app).await.unwrap_or((0, 0));
-        live.meter.lock().request(code_sql::now_ms(), reached.as_secs_f64() * 1000.0, 200, up + down);
-        drop(lease);
+        // (It goes before the lease does.)
+        let mut carried = crate::carried::Carried::new(live.clone(), 200, reached, |(up, down)| up + down, |_| {});
+        carried.between(&mut conn, &mut app).await;
     }
 
     /// A TCP check ([`crate::model::Check::tcp`]): the app's port connected to as a client's

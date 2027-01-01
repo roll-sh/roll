@@ -13250,6 +13250,88 @@ async fn a_tcp_service_answers_on_its_own_port() {
 }
 
 
+/// A WebSocket and a TCP connection that break off are metered like those that end, and the WebSocket is a line in the access log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_that_breaks_off_is_metered() {
+    use futures::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    const SAID: usize = 300_000;
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let w = world_with(|c| {
+        c.tcp_ports = Some((free, free));
+        c.tcp_host = "127.0.0.1".into();
+    })
+    .await;
+    let usage = async |id: &str| {
+        w.apps.flush_meters(true).await;
+        let today = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/usage?days=1"), None).await.1["days"][0].clone();
+        (today["requests"].as_f64().unwrap_or(0.0), today["egress_bytes"].as_f64().unwrap_or(0.0))
+    };
+    let metered = async |id: &str, bytes: usize| {
+        let mut now = (0.0, 0.0);
+        for _ in 0..300 {
+            now = usage(id).await;
+            if now.0 >= 1.0 && now.1 >= bytes as f64 {
+                // (Right away: what's written next of the same minute takes its row's place.)
+                return (now.0, w.apps.store.minutes(id, "production", 0).unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{now:?} of {bytes}");
+    };
+
+    let slo = json!({"objective": 99.0, "window_days": 7, "routes": [{"route": "/ws", "method": "get", "objective": 99.9}]});
+    let (svc, _) = image_service(&w, "says", json!({"port": 80, "slo": slo})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(axum::serve(l, w.public.clone()).into_future());
+    let mut ask = format!("ws://{at}/ws").into_client_request().unwrap();
+    ask.headers_mut().insert("host", host(&svc["environments"][0]["url"]).parse().unwrap());
+    let began = std::time::Instant::now();
+    let (mut ws, _) = tokio_tungstenite::client_async(ask, tokio::net::TcpStream::connect(at).await.unwrap()).await.unwrap();
+    let reached = began.elapsed();
+    ws.send(Message::Binary(vec![7u8; SAID].into())).await.unwrap();
+    assert_eq!(ws.next().await.unwrap().unwrap().into_data().len(), SAID);
+    tokio::time::sleep(Duration::from_millis(2100) + 3 * reached).await;
+    ws.get_ref().set_zero_linger().unwrap();
+    drop(ws);
+    let (requests, all) = metered(&id, SAID).await;
+    assert_eq!(requests, 1.0);
+    let lines: Vec<Value> = w.apps.logs.follow(&format!("http:{id}/production"), 50).0.into_iter().filter_map(|l| serde_json::from_str(&l.text).ok()).collect();
+    let line = lines.iter().find(|l| l["status"] == 101).unwrap_or_else(|| panic!("{lines:?}"));
+    assert!(line["path"] == "/ws" && line["bytes"].as_u64() >= Some(SAID as u64), "{line}");
+    // How long it was open isn't how slow the app is. (A p95 is said as the end of its step, at most three times as much.)
+    let (open, route) = (line["ms"].as_f64().unwrap(), w.apps.store.route_minutes(&id, "production", "GET /ws", 0).unwrap().0);
+    let most = f64::max(2000.0, 3000.0 * reached.as_secs_f64());
+    assert!(open > most && all.iter().any(|m| m.requests == 1) && all.iter().all(|m| m.p95_ms <= most), "{open} {all:?}");
+    assert!(route.iter().any(|m| m.requests == 1) && route.iter().all(|m| m.p95_ms <= most), "{open} {route:?}");
+    let routes = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/routes?minutes=15"), None).await.1;
+    assert!(routes["routes"][0]["requests"] == 1 && routes["routes"][0]["max_ms"] == 0, "{routes}");
+
+    let (svc, _) = image_service(&w, "mqtt", json!({"port": 80, "tcp": true})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    tokio::spawn(w.apps.clone().serve_tcp_ports("127.0.0.1".parse().unwrap()));
+    let mut conn = None;
+    for _ in 0..200 {
+        if let Ok(c) = tokio::net::TcpStream::connect(("127.0.0.1", free)).await {
+            conn = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let mut conn = conn.expect("its port listens");
+    let ask = format!("GET /raw HTTP/1.1\r\nHost: x\r\nX-Long: {}\r\n\r\n", "x".repeat(5000));
+    conn.write_all(ask.as_bytes()).await.unwrap();
+    let mut b = vec![0; 64 << 10];
+    let n = conn.read(&mut b).await.unwrap();
+    assert!(b.starts_with(b"HTTP/1.1 200"));
+    conn.set_zero_linger().unwrap();
+    drop(conn);
+    assert_eq!(metered(&id, ask.len() + n).await.0, 1.0);
+}
+
 /// Firewall rules: the first that matches a request decides (allow or deny), on its path (one
 /// an app would read the same way included), methods and user agent, before anything wakes; an
 /// allow list and a rate limit decide before that too.
