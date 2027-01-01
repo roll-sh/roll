@@ -128,13 +128,14 @@ pub struct AccountRow {
     /// The subscription that ended last: an event of it that comes late changes nothing.
     pub ended_subscription: Option<String>,
     /// Stripe's id of what the subscription is (or was) paid with (`pm_…`): usage is charged to it.
+    /// None once the customer chose another in Stripe's portal: that one is the customer's default.
     pub payment_method: Option<String>,
 }
 
 impl AccountRow {
     /// Whether there's something to charge for what it uses past its plan.
     pub fn pays(&self) -> bool {
-        self.stripe_customer.is_some() && (self.stripe_subscription.is_some() || self.payment_method.is_some())
+        self.stripe_customer.is_some() && (self.stripe_subscription.is_some() || self.ended_subscription.is_some())
     }
 }
 

@@ -1469,7 +1469,15 @@ async fn a_plan_that_ends_is_charged_for_its_last_month_once() {
     w.feed((1..=3).map(|i| iv(i, "org_acme", &format!("v{i}"), "vm", 2, 4, 8, "running", false, 1, at("2026-12", 0), 500 * HOUR)).collect());
     w.b.set_now(Some(at("2026-12", 30 * DAY_MS)));
     w.b.tick().await.unwrap();
-    w.stripe_says("evt_b", "customer.subscription.deleted", subscription("org_acme", "price_pro", "canceled")).await;
+    // Another card, chosen in Stripe's portal: it's the customer's default, and the subscription
+    // names none.
+    let on_default = |status| {
+        let mut s = subscription("org_acme", "price_pro", status);
+        s["default_payment_method"] = Value::Null;
+        s
+    };
+    w.stripe_says("evt_card", "customer.subscription.updated", on_default("active")).await;
+    w.stripe_says("evt_b", "customer.subscription.deleted", on_default("canceled")).await;
     w.stripe_says("evt_c", "customer.subscription.updated", subscription("org_acme", "price_pro", "active")).await;
     let s = w.b.summary("org_acme").unwrap();
     assert_eq!((&s["plan"], &s["subscribed"]), (&json!("pro"), &json!(false)), "what it paid for, to the month's end: {s}");
@@ -1477,7 +1485,7 @@ async fn a_plan_that_ends_is_charged_for_its_last_month_once() {
     w.b.tick().await.unwrap();
     w.b.tick().await.unwrap();
     assert_eq!(w.charged(), [430]);
-    assert_eq!(w.stripe.charges.lock().unwrap()[0].payment_method.as_deref(), Some("pm_1"));
+    assert_eq!(w.stripe.charges.lock().unwrap()[0].payment_method, None);
     assert_eq!(w.statement("org_acme", "2027-01")["plan"], "free");
     assert!(w.awake() == 1);
 }

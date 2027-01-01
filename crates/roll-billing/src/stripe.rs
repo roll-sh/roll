@@ -357,7 +357,15 @@ impl Stripe for Http {
         if let Some(pm) = &c.payment_method {
             form.push(("default_payment_method", pm.clone()));
         }
-        let made = self.post("/v1/invoices", &form, Some(&c.idempotency_key)).await?;
+        let made = match self.post("/v1/invoices", &form, Some(&c.idempotency_key)).await {
+            // What the plan was paid with was taken off since: the customer's default pays, or
+            // nothing does and it's owed.
+            Err(StripeError(why)) if c.payment_method.is_some() && why.starts_with("Stripe answered 400") => {
+                form.retain(|(k, _)| *k != "default_payment_method");
+                self.post("/v1/invoices", &form, Some(&format!("{}-default", c.idempotency_key))).await?
+            }
+            made => made?,
+        };
         let invoice = Self::field(&made, "id")?;
         let item = [
             ("customer", c.customer.clone()),
