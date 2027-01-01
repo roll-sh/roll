@@ -1622,6 +1622,47 @@ async fn a_slow_handoff_answers_every_produce() {
     assert_eq!(consume(other, "steady", 20).await, (0..20).collect::<Vec<_>>());
 }
 
+/// An HTTP request that comes while its stream changes nodes waits for the next owner, through
+/// whichever node, as a connection does. A record is written once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn requests_wait_while_their_stream_moves() {
+    let mut f = Fleet::new(Kind::Memory, "waits").unwrap();
+    f.handoff_timeout = Some(Duration::from_secs(20));
+    let nodes = f.nodes(&["a", "b"]).await;
+    let (owner, other) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    create_topic(owner, "steady", serde_json::json!({})).await;
+    let key = fleet::key(&id);
+    let Ok(roll_cluster::Route::Local(running)) = owner.cluster.route_async(&key).await else { panic!("the owner doesn't have it") };
+    let drained = tokio::spawn({
+        let c = owner.cluster.clone();
+        async move { c.drain(Duration::from_secs(20)).await }
+    });
+    let deadline = Instant::now() + T;
+    while !matches!(owner.cluster.route_async(&key).await, Ok(roll_cluster::Route::Unavailable { .. })) {
+        assert!(Instant::now() < deadline, "the stream never left");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let cluster_id = owner.broker.find_stream("test").unwrap().cluster_id.clone();
+    let mut asked = vec![];
+    for n in &nodes {
+        let (base, topics) = (n.http.clone(), format!("{}/kafka/v3/clusters/{cluster_id}/topics", n.http));
+        asked.push(tokio::spawn(async move { http_produce(&base, "steady", "x").await.status().as_u16() }));
+        asked.push(tokio::spawn(async move { reqwest::get(topics).await.unwrap().status().as_u16() }));
+    }
+    // Longer than a node asks again for by itself.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = asked.iter().filter(|a| a.is_finished()).count();
+    drop(running);
+    let mut statuses = vec![];
+    for a in asked {
+        statuses.push(tokio::time::timeout(T, a).await.expect("the request ends").unwrap());
+    }
+    assert!(statuses.iter().all(|s| (200..300).contains(s)) && early == 0, "{statuses:?}, {early} of them early");
+    drained.await.unwrap();
+    assert_eq!(http_read(&other.http, "steady").await.len(), 2);
+}
+
 /// The stream moves while a client that reads slowly has a large answer to take, and a produce's behind it: it has both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_slow_client_has_its_answers_when_the_stream_moves() {
