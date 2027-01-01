@@ -9,6 +9,7 @@
 //! branches/<branch>/base/<name>.json            their metadata, so state can be rebuilt from S3 alone
 //! ```
 
+use crate::pages::PAGE;
 use bytes::Bytes;
 use futures::StreamExt;
 use object_store::aws::AmazonS3Builder;
@@ -39,6 +40,9 @@ pub struct Objects {
     durable: bool,
     /// A local directory: conditional replaces are emulated ([`Objects::put_if`]).
     local: bool,
+    /// A listing can begin after a key without reading what comes before it: not in a directory, nor in
+    /// a directory bucket, which doesn't sort its listings either.
+    seeks: bool,
 }
 
 /// Which version of an object a conditional write expects to replace (its ETag, and its version
@@ -77,13 +81,17 @@ fn local_cas_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// An S3 Express One Zone directory bucket: AWS reserves the suffix for them.
+fn express(bucket: &str) -> bool {
+    bucket.ends_with("--x-s3")
+}
+
 /// The S3 client of every [`Objects`], before it's built: for whoever looks at what goes over the wire
 /// (`storage-check`).
 pub fn s3_builder(bucket: &str, region: Option<&str>, endpoint: Option<&str>) -> anyhow::Result<AmazonS3Builder> {
     let mut b = AmazonS3Builder::from_env().with_bucket_name(bucket);
-    // AWS reserves the `--x-s3` suffix for S3 Express One Zone directory buckets,
-    // which need session authentication and zonal endpoints.
-    if bucket.ends_with("--x-s3") {
+    // They need session authentication and zonal endpoints.
+    if express(bucket) {
         b = b.with_s3_express(true);
     }
     if let Some(r) = region {
@@ -99,6 +107,17 @@ pub fn s3_builder(bucket: &str, region: Option<&str>, endpoint: Option<&str>) ->
 }
 
 const PART_SIZE: usize = 8 * 1024 * 1024;
+
+/// What [`Objects::highest`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Highest {
+    pub number: Option<u64>,
+    /// The pages of the listing it took.
+    pub pages: usize,
+}
+
+/// The last number [`Objects::highest`] looks for: sixteen digits.
+const LAST_NUMBER: u64 = 9_999_999_999_999_999;
 
 /// An upload in parts that is ended when it fails and when whoever makes it goes away: S3 keeps the
 /// parts of one that nobody ends, and bills them, where no list of objects shows them.
@@ -179,13 +198,13 @@ impl Objects {
             b = b.with_endpoint(e).with_allow_http(e.starts_with("http://"));
         }
         let store = Arc::new(PrefixStore::new(b.build()?, prefix.as_deref().unwrap_or_default()));
-        Ok(Self { store: store.clone(), signer: Some(store), description: format!("s3://{bucket}"), durable: true, local: false })
+        Ok(Self { store: store.clone(), signer: Some(store), description: format!("s3://{bucket}"), durable: true, local: false, seeks: !express(bucket) })
     }
 
     /// Over an object store of the caller's own, whose writes are durable when they return (tests
     /// that hold a request up).
     pub fn over(store: Arc<dyn ObjectStore>, description: &str) -> Self {
-        Self { store, signer: None, description: description.into(), durable: true, local: false }
+        Self { store, signer: None, description: description.into(), durable: true, local: false, seeks: true }
     }
 
     /// The same storage with every request going through `layer` (one that counts them, say).
@@ -203,7 +222,7 @@ impl Objects {
             StorageConfig::Local(dir) => {
                 std::fs::create_dir_all(dir)?;
                 let store = LocalFileSystem::new_with_prefix(dir)?.with_automatic_cleanup(true).with_fsync(fsync);
-                Self { store: Arc::new(store), signer: None, description: format!("file://{}", dir.display()), durable: fsync, local: true }
+                Self { store: Arc::new(store), signer: None, description: format!("file://{}", dir.display()), durable: fsync, local: true, seeks: false }
             }
             StorageConfig::S3 { bucket, region, endpoint, prefix } => {
                 let s3 = s3_builder(bucket, region.as_deref(), endpoint.as_deref())?.build()?;
@@ -212,7 +231,7 @@ impl Objects {
                     None => format!("s3://{bucket}"),
                 };
                 let store = Arc::new(PrefixStore::new(s3, prefix.as_deref().unwrap_or_default()));
-                Self { store: store.clone(), signer: Some(store), description, durable: true, local: false }
+                Self { store: store.clone(), signer: Some(store), description, durable: true, local: false, seeks: !express(bucket) }
             }
         })
     }
@@ -411,6 +430,65 @@ impl Objects {
     /// [`Objects::list`] for more keys than belong in memory: each goes to `f` with its size.
     pub async fn list_each(&self, prefix: &str, f: impl FnMut(&str, u64)) -> anyhow::Result<()> {
         Self::each(self.store.list(Some(&ObjPath::from(prefix.trim_end_matches('/')))), f).await
+    }
+
+    /// The highest number among the objects under `prefix`, in a few dozen requests however many there
+    /// are: what a log needs to go on after its last entry. `number` reads an object's, and `key(n)`
+    /// sorts after every object numbered `n` and before those with higher ones (sixteen digits, filled
+    /// with zeros). Numbers may be missing anywhere.
+    pub async fn highest(&self, prefix: &str, key: impl Fn(u64) -> String, number: impl Fn(&str) -> Option<u64>) -> anyhow::Result<Highest> {
+        if !self.seeks {
+            return self.highest_of_all(prefix, number, 0).await;
+        }
+        let under = ObjPath::from(prefix.trim_end_matches('/'));
+        let (mut top, mut pages) = (None, 0);
+        // Where the last page began, how far ahead the next one does, and a number nothing is above.
+        let (mut after, mut step, mut end) = (None, PAGE as u64, None);
+        loop {
+            pages += 1;
+            let listed = match after {
+                None => self.store.list(Some(&under)),
+                Some(n) => self.store.list_with_offset(Some(&under), &ObjPath::from(key(n))),
+            };
+            let (mut keys, mut highest) = (0, None);
+            Self::each(listed.take(PAGE).boxed(), |k, _| {
+                keys += 1;
+                highest = highest.max(number(k));
+            })
+            .await?;
+            if keys < PAGE && highest.is_some() {
+                return Ok(Highest { number: top.max(highest), pages });
+            } else if keys < PAGE {
+                // No number after `after`, but there may be some between `top` and it.
+                if after == top {
+                    return Ok(Highest { number: top, pages });
+                }
+                end = after;
+            } else if highest > top {
+                top = highest;
+            } else {
+                // A page of something else: that's no log to jump about in.
+                return self.highest_of_all(prefix, number, pages).await;
+            }
+            let low = top.unwrap_or(0);
+            after = Some(match end {
+                Some(end) if end - low <= PAGE as u64 => low,
+                Some(end) => low + (end - low) / 2,
+                None => (low + step).min(LAST_NUMBER).max(low),
+            });
+            step *= 2;
+        }
+    }
+
+    /// [`Objects::highest`] from the whole listing, after `pages` of it.
+    async fn highest_of_all(&self, prefix: &str, number: impl Fn(&str) -> Option<u64>, pages: usize) -> anyhow::Result<Highest> {
+        let (mut top, mut keys) = (None, 0);
+        self.list_each(prefix, |k, _| {
+            keys += 1;
+            top = top.max(number(k));
+        })
+        .await?;
+        Ok(Highest { number: top, pages: pages + keys / PAGE + 1 })
     }
 
     async fn listed(stream: futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>) -> anyhow::Result<Vec<(String, u64)>> {
@@ -751,6 +829,61 @@ pub(crate) mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("{what}");
+    }
+
+    /// The last number of a log, in a few requests however long the log is, and the same as from all of
+    /// its keys: with numbers missing, two objects of one number, and others that have none.
+    #[tokio::test]
+    async fn the_highest_number_of_a_long_log_takes_a_few_pages() {
+        let key = |n: u64| format!("log/n1/{n:016}.zst");
+        let number = |k: &str| k.rsplit('/').next()?.split_once('.')?.0.parse().ok();
+        let filled = async |o: &Objects, keys: Vec<String>| {
+            for k in keys {
+                o.put(&k, Bytes::new()).await.unwrap();
+            }
+        };
+        // More than a hundred pages' worth. Its neighbours' logs don't count.
+        let (o, asked) = crate::pages::counted();
+        filled(&o, (1..=120_000).map(key).collect()).await;
+        filled(&o, vec!["log/n10/0000000000999999.zst".into(), "log/n0/0000000000999999.zst".into()]).await;
+        assert_eq!(o.highest("log/n1/", key, number).await.unwrap(), Highest { number: Some(120_000), pages: asked.load(SeqCst) });
+        assert!(asked.load(SeqCst) <= 20, "{} pages", asked.load(SeqCst));
+        assert_eq!(o.highest("log/none/", key, number).await.unwrap().number, None);
+
+        let marker = |n: u64| format!("log/n1/{n:016}.run");
+        let all = |r: std::ops::RangeInclusive<u64>| r.map(key).collect::<Vec<_>>();
+        let logs: Vec<Vec<String>> = vec![
+            all(1..=1),
+            all(1..=999),
+            all(1..=1000),
+            all(1..=1001),
+            all(5_000_000..=5_002_500),
+            [all(1..=1500), all(9_000_000..=9_000_000)].concat(),
+            [all(1..=1500), all(40_000..=42_000), vec![marker(42_001)]].concat(),
+            (1..=2500).flat_map(|n| [key(n), marker(n)]).collect(),
+            (1..=4000).map(|n| key(n * 977)).collect(),
+            [all(1..=1200), all(LAST_NUMBER..=LAST_NUMBER)].concat(),
+            [(0..1200).map(|n| format!("log/n1/0-{n:04}")).collect(), all(1..=1200)].concat(),
+            [all(1..=10), vec!["log/n1/other".into()]].concat(),
+            [all(1..=1500), vec!["log/n1/other".into()]].concat(),
+            [all(1..=30_000), vec!["log/n1/other".into()]].concat(),
+            [all(1..=3000), (0..1500).map(|n| format!("log/n1/other-{n:04}")).collect()].concat(),
+            vec!["log/n1/other".into()],
+        ];
+        for keys in logs {
+            let (o, asked) = crate::pages::counted();
+            let (count, last) = (keys.len(), keys.iter().filter_map(|k| number(k)).max());
+            filled(&o, keys).await;
+            assert_eq!(o.highest("log/n1/", key, number).await.unwrap().number, last, "{count} keys, the last is {last:?}");
+            assert!(asked.load(SeqCst) <= 100, "{} pages for {count} keys", asked.load(SeqCst));
+        }
+
+        // A directory's listing has no order to go by.
+        let dir = std::env::temp_dir().join(format!("roll-highest-{}", std::process::id()));
+        let o = Objects::new(&StorageConfig::Local(dir.clone())).unwrap();
+        filled(&o, all(1..=1100)).await;
+        assert_eq!(o.highest("log/n1/", key, number).await.unwrap().number, Some(1100));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

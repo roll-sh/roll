@@ -622,7 +622,7 @@ impl Source {
             let mut later = Vec::new();
             let mut until_lsn = m.next_lsn.saturating_sub(1);
             if let Some(node) = &m.node {
-                for (k, _) in objects.list(&manifest::log_prefix(node)).await? {
+                for (k, _) in objects.list_after(&manifest::log_prefix(node), &manifest::segment_key(node, m.after_seq)).await? {
                     if let Some(seq) = manifest::segment_seq(&k)
                         && seq > m.after_seq
                         && !m.segments.iter().any(|s| s.node == *node && s.seq == seq)

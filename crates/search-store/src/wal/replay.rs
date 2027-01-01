@@ -67,11 +67,27 @@ enum Loaded {
 /// Listings of nodes' WAL objects, shared by the freezes and replays of one operation (a
 /// branch freezes every shard's ranges against the same listing).
 #[derive(Default)]
-pub(crate) struct Listings(parking_lot::Mutex<HashMap<String, Arc<NodeListing>>>);
+pub(crate) struct Listings {
+    nodes: parking_lot::Mutex<HashMap<String, Arc<NodeListing>>>,
+    /// The first file of a node that anybody asks for: what's below it isn't listed.
+    from: HashMap<String, u64>,
+}
+
+impl Listings {
+    /// For these ranges alone.
+    fn of(sources: &[WalSource]) -> Self {
+        let mut from = HashMap::new();
+        for s in sources {
+            let f = from.entry(s.node.clone()).or_insert(s.from);
+            *f = s.from.min(*f);
+        }
+        Self { nodes: Default::default(), from }
+    }
+}
 
 impl std::fmt::Debug for Listings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Listings({} nodes)", self.0.lock().len())
+        write!(f, "Listings({} nodes)", self.nodes.lock().len())
     }
 }
 
@@ -272,11 +288,16 @@ impl Wal {
 
     /// `node`'s WAL objects and run markers (listed once per [`Listings`]).
     async fn listed(&self, node: &str, cache: &Listings) -> anyhow::Result<Arc<NodeListing>> {
-        if let Some(v) = cache.0.lock().get(node) {
+        if let Some(v) = cache.nodes.lock().get(node) {
             return Ok(v.clone());
         }
         let mut v = NodeListing::default();
-        for (k, _) in self.sh.objects.list(&keys::wal_prefix(node)).await? {
+        let prefix = keys::wal_prefix(node);
+        let listed = match cache.from.get(node).and_then(|f| f.checked_sub(1)) {
+            Some(before) => self.sh.objects.list_after(&prefix, &keys::wal_key(node, before)).await?,
+            None => self.sh.objects.list(&prefix).await?,
+        };
+        for (k, _) in listed {
             if let Some((n, seq)) = keys::parse_wal_key(&k) {
                 if n == node {
                     v.files.push(seq);
@@ -292,7 +313,7 @@ impl Wal {
         let v = Arc::new(v);
         // A concurrent lister may have won: keep the first, so every user of the cache sees one
         // snapshot per node.
-        Ok(cache.0.lock().entry(node.to_string()).or_insert(v).clone())
+        Ok(cache.nodes.lock().entry(node.to_string()).or_insert(v).clone())
     }
 
     /// One node's WAL objects and run markers, for a reader that picks its own files.
@@ -389,7 +410,7 @@ impl Wal {
         // node's takeover) then share the cache, rather than one finishing and emptying it
         // while the others still list.
         let _active = self.sh.replay_cache.begin();
-        let cache = Listings::default();
+        let cache = Listings::of(sources);
         self.freeze(sources, &cache).await?;
         let mut stats = ReplayStats { max_seq_no: after_seq_no, ..Default::default() };
         for (src, local) in sources.iter_mut().zip(locals) {

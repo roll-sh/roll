@@ -450,19 +450,16 @@ impl Wal {
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let scan_dir = dir.clone();
         let recovered = tokio::task::spawn_blocking(move || recover_dir(&scan_dir)).await??;
-        let (mut remote_max, mut last_run) = (0, 0);
-        for (k, _) in objects.list(&keys::wal_prefix(node)).await? {
-            match (keys::parse_wal_key(&k), keys::parse_run_key(&k)) {
-                (Some((n, seq)), _) if n == node => remote_max = remote_max.max(seq),
-                (_, Some((n, first))) if n == node => last_run = last_run.max(first),
-                _ => {}
-            }
-        }
+        let number = |k: &str| keys::parse_wal_key(k).or_else(|| keys::parse_run_key(k)).filter(|(n, _)| *n == node).map(|(_, n)| n);
+        let asked = Instant::now();
+        let last = objects.highest(&keys::wal_prefix(node), |n| keys::wal_key(node, n), number).await?;
+        let (remote_max, ms) = (last.number.unwrap_or(0), asked.elapsed().as_millis() as u64);
+        tracing::info!(node, file = remote_max, pages = last.pages, ms, "search log: found its end");
         let local_max = recovered.keys().next_back().copied().unwrap_or(0);
-        // Past every earlier run's start too: once garbage collection deleted a run's files,
+        // Past every earlier run's start too (`remote_max` counts the markers): once garbage collection deleted a run's files,
         // numbering could otherwise restart below an existing run marker, which would end this
         // run's own ranges early (markers must grow with time).
-        let first_file = remote_max.max(local_max).max(last_run) + 1;
+        let first_file = remote_max.max(local_max) + 1;
         // Mark where this run starts before appending anything: an earlier run that died
         // without closing its shards' ranges wrote only files below it, so garbage collection
         // and replay can end those ranges here instead of reading (and keeping) every file
