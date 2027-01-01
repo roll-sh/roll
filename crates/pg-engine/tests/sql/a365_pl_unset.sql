@@ -1,0 +1,22 @@
+-- A composite variable that was never set is NULL wherever it goes, not a row of NULLs.
+CREATE TYPE pair AS (a int, b text); CREATE DOMAIN dp AS pair; CREATE TABLE tp(k int, p pair);
+CREATE FUNCTION stp(p pair) RETURNS text LANGUAGE plpgsql STRICT AS 'BEGIN RETURN ''called''; END';
+CREATE FUNCTION say(p pair) RETURNS text LANGUAGE plpgsql AS 'DECLARE q pair; BEGIN q := p; RETURN concat_ws(''/'', num_nulls(p), num_nulls(q), p IS NULL, p.a IS NULL, coalesce(p::text, ''null'')); END';
+CREATE FUNCTION u1() RETURNS text LANGUAGE plpgsql AS 'DECLARE p pair; BEGIN RETURN concat_ws(''|'', num_nulls(p), stp(p), p IS NULL, coalesce(p::text, ''null''), p IS NOT DISTINCT FROM NULL, format(''%s'', p), say(p)); END';
+SELECT u1();
+CREATE FUNCTION u2() RETURNS text LANGUAGE plpgsql AS 'DECLARE p pair; q pair; s text := ''''; BEGIN q := p; s := s || num_nulls(q); p.a := NULL; s := s || num_nulls(p); q := p; s := s || num_nulls(q); p := NULL; s := s || num_nulls(p); p := ROW(NULL, NULL); s := s || num_nulls(p); SELECT NULL, NULL INTO p; s := s || num_nulls(p); SELECT 1, ''x'' INTO p WHERE false; s := s || num_nulls(p); RETURN s; END';
+SELECT u2();
+CREATE FUNCTION u3() RETURNS SETOF tp LANGUAGE plpgsql AS 'DECLARE p pair; r tp; BEGIN INSERT INTO tp VALUES (1, p); INSERT INTO tp SELECT 2, p; EXECUTE ''INSERT INTO tp VALUES (3, $1)'' USING p; r.k := 4; r.p := p; INSERT INTO tp VALUES (r.*); RETURN QUERY SELECT * FROM tp ORDER BY k; END';
+SELECT k, p, num_nulls(p) FROM u3();
+CREATE FUNCTION u4() RETURNS text LANGUAGE plpgsql AS 'DECLARE r tp%ROWTYPE; a pair[]; n pair; BEGIN a := ARRAY[n]; a[3] := n; RETURN concat_ws(''|'', a, num_nulls(a[1]), num_nulls(r), jsonb_build_object(''r'', r, ''n'', n), row_to_json(n), to_jsonb(n)); END';
+SELECT u4();
+CREATE FUNCTION u5(OUT p pair, OUT n int) LANGUAGE plpgsql AS 'BEGIN n := num_nulls(p); END';
+SELECT p, n, num_nulls(p) FROM u5();
+CREATE FUNCTION u6() RETURNS pair LANGUAGE plpgsql AS 'DECLARE p pair; BEGIN RETURN p; END';
+SELECT num_nulls(u6()), u6();
+CREATE FUNCTION u7() RETURNS text LANGUAGE plpgsql AS 'DECLARE p pair; c refcursor; n int; BEGIN OPEN c FOR SELECT num_nulls(p); FETCH c INTO n; CLOSE c; IF p = p THEN RETURN n || ''eq''; ELSIF p IS DISTINCT FROM p THEN RETURN n || ''d''; END IF; RETURN n || ''null''; END';
+SELECT u7();
+CREATE FUNCTION u8() RETURNS text LANGUAGE plpgsql AS 'DECLARE p dp; r record; BEGIN RETURN num_nulls(p) || coalesce(p::text, ''null''); END';
+SELECT u8();
+CREATE PROCEDURE u9(INOUT p pair, INOUT n int) LANGUAGE plpgsql AS 'BEGIN n := num_nulls(p); END';
+DO 'DECLARE p pair; n int; BEGIN CALL u9(p, n); RAISE NOTICE ''% % %'', p, num_nulls(p), n; END';
