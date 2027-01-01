@@ -10,6 +10,7 @@ const ONLY_READ_OR_TESTS: [(&str, &str); 9] = [
     ("redis-server/src/persist.rs", "`test_objects`"),
     ("rolld/src/pg_engine.rs", "reads a release, from a bucket"),
     ("rolld/src/supervise.rs", "reads releases; its reports are written anew all the time"),
+    ("rolld/src/supervise.rs", "reads a release, on a thread that gives way"),
     ("search-server/src/bin/search-dev.rs", "a tool for measuring"),
     ("search-store/src/lib.rs", "`test_objects`"),
     ("search-store/src/lib.rs", "clears what earlier tests left"),
