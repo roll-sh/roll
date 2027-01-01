@@ -132,8 +132,8 @@ build roll or run their own server. The docs are not.
 - A page is a Markdown file in `apps/dashboard/src/content/docs/<section>/`, with a `title`, a `description` and, when the
   sidebar needs a shorter one, a `name`. `lib/docs.ts` has the sections and their order. The list of pages loads with the
   docs, a page's text only with that page (`docs-front.ts`, `lib/docs-server.ts`).
-- Only what works on roll.sh today goes in. When a product opens to customers, or custom domains get their certificates
-  (`apps/domains.md` says they don't yet), its page changes in the same pull request.
+- Only what works on roll.sh today goes in. When a product opens to customers, its page changes in the
+  same pull request.
 - `{{name}}` in a page is a price or a limit from the site's own constants (`lib/docs-text.ts`). A number without one was
   read from the code, so change it there and here together.
 - The command line's pages (`content/docs/cli/`) are made from the help of the released `roll`. Run
