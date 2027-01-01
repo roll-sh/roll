@@ -2,6 +2,7 @@ import { availableParallelism } from "node:os";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 import { cardCode } from "./card-code.ts";
+import { docsFront } from "./docs-front.ts";
 
 /**
  * `pnpm --filter dashboard test`: the pure logic in node (`*.test.ts`) and React components in
@@ -13,7 +14,7 @@ import { cardCode } from "./card-code.ts";
  * a whole page can take over 5 s on a busy machine.
  */
 export default defineConfig({
-  plugins: [cardCode()],
+  plugins: [cardCode(), docsFront()],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   test: {
     pool: "vmThreads",

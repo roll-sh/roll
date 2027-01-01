@@ -403,6 +403,8 @@ struct Inner {
     tail_bytes: usize,
     producers: ProducerStates,
     aborted: Vec<AbortedTxn>,
+    /// The aborted ranges the catalog had when the log was opened, until [`Log::settle_aborted`].
+    recorded: Option<Vec<AbortedTxn>>,
     /// Offsets below this have been compacted.
     cleaned_to: i64,
     /// Under which tenure of its stream it was opened (the broker's; nothing here reads it).
@@ -525,7 +527,7 @@ impl Log {
         std::fs::create_dir_all(&dir)?;
         let mut chunks = recovered.chunks;
         chunks.sort_by_key(|c| c.first);
-        let uploaded_end = chunks.last().map(|c| c.last + 1).unwrap_or(0).max(recovered.log_start);
+        let uploaded_end = chunks.iter().map(|c| c.last + 1).max().unwrap_or(0).max(recovered.log_start);
 
         let mut bases: Vec<i64> = std::fs::read_dir(&dir)?
             .filter_map(|e| e.ok())
@@ -535,6 +537,7 @@ impl Log {
 
         let clean = read_clean_marker(&dir);
         let mut producers = ProducerStates::default();
+        let mut ended: Vec<AbortedTxn> = Vec::new();
         let mut segments: Vec<Segment> = Vec::new();
         let n = bases.len();
         for (i, base) in bases.into_iter().enumerate() {
@@ -549,7 +552,7 @@ impl Log {
                 remove_from(&dir, base)?;
                 break;
             }
-            let seg = Self::recover_segment(&path, base, validate, &config, uploaded_end, &mut producers, now_ms)?;
+            let seg = Self::recover_segment(&path, base, validate, &config, uploaded_end, (&mut producers, &mut ended), now_ms)?;
             if seg.size > 0 || i + 1 == n {
                 segments.push(seg);
             } else {
@@ -581,7 +584,7 @@ impl Log {
         let mut aborted = recovered.aborted;
         aborted.sort_by_key(|a| a.first_offset);
         let hw = leo;
-        let inner = Inner {
+        let mut inner = Inner {
             config,
             log_start,
             leo,
@@ -592,6 +595,7 @@ impl Log {
             tail: VecDeque::new(),
             tail_bytes: 0,
             producers,
+            recorded: Some(aborted.clone()),
             aborted,
             cleaned_to: 0,
             tenure: None,
@@ -600,6 +604,9 @@ impl Log {
             wal_first: leo,
             wal_taken: VecDeque::new(),
         };
+        for a in ended {
+            inner.ended(a);
+        }
         if let Some(b) = &inner.config.tail_budget {
             b.open.fetch_add(1, Ordering::Relaxed);
         }
@@ -613,7 +620,7 @@ impl Log {
         validate: bool,
         config: &LogConfig,
         uploaded_end: i64,
-        producers: &mut ProducerStates,
+        (producers, ended): (&mut ProducerStates, &mut Vec<AbortedTxn>),
         now_ms: i64,
     ) -> io::Result<Segment> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
@@ -670,7 +677,7 @@ impl Log {
                 && let Ok(whole) = read_at(&seg.file, pos, size as u64)
                 && let Some(commit) = batch::control_commits(&whole)
             {
-                producers.end_txn(&h, commit, 0);
+                ended.extend(producers.end_txn(&h, commit, 0));
             }
             pos += size as u64;
         }
@@ -856,7 +863,7 @@ impl Log {
         g.queue_wal(data);
         let aborted = g.producers.end_txn(&h, commit, coordinator_epoch);
         if let Some(a) = aborted {
-            g.aborted.push(a);
+            g.ended(a);
         }
         if g.config.visible_on_append() {
             g.high_watermark = g.leo;
@@ -1093,6 +1100,24 @@ impl Log {
 
     pub fn aborted(&self) -> Vec<AbortedTxn> {
         self.lock().aborted.clone()
+    }
+
+    /// Once everything the log has is read: no aborted range goes past its end. One whose marker isn't
+    /// in the log ends where the log does, as a branch's do that were open at its cut (the marker
+    /// comes there or later), and one that begins there has nothing. Returns what the catalog has
+    /// that isn't so, and what it lacks: `(gone, new)`. Nothing the second time.
+    pub fn settle_aborted(&self) -> (Vec<AbortedTxn>, Vec<AbortedTxn>) {
+        let mut g = self.lock();
+        let Some(recorded) = g.recorded.take() else { return Default::default() };
+        let end = g.leo;
+        let start = g.log_start;
+        g.aborted.retain(|a| a.first_offset < end && a.last_offset >= start);
+        for a in &mut g.aborted {
+            a.last_offset = a.last_offset.min(end);
+        }
+        let gone = recorded.iter().filter(|a| !g.aborted.contains(a)).copied().collect();
+        let new = g.aborted.iter().filter(|a| !recorded.contains(a)).copied().collect();
+        (gone, new)
     }
 
     /// Where to look for the first record with a timestamp at or after `ts`: data starting at
@@ -1537,11 +1562,20 @@ impl Inner {
         if h.is_control()
             && let Some(commit) = batch::control_commits(data)
             && let Some(a) = self.producers.end_txn(h, commit, 0)
-            && !self.aborted.contains(&a)
         {
-            let i = self.aborted.partition_point(|x| x.first_offset < a.first_offset);
-            self.aborted.insert(i, a);
+            self.ended(a);
         }
+    }
+
+    /// The marker at `a`'s end is in the log: it's what that transaction has, whatever was noted before.
+    /// (A range with the same end is the same one, and may begin before what's been read again.)
+    fn ended(&mut self, a: AbortedTxn) {
+        if self.aborted.iter().any(|x| (x.producer_id, x.last_offset) == (a.producer_id, a.last_offset)) {
+            return;
+        }
+        self.aborted.retain(|x| (x.producer_id, x.first_offset) != (a.producer_id, a.first_offset));
+        let i = self.aborted.partition_point(|x| x.first_offset < a.first_offset);
+        self.aborted.insert(i, a);
     }
 
     /// Local segments from the start of the oldest open transaction on have to stay: transaction

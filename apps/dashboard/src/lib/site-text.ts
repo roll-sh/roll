@@ -1,3 +1,5 @@
+import { apiCatalog, CATALOG_PATH, OPENAPI_PATH, openApi } from "./docs-openapi";
+import { docsList, docText } from "./docs-text";
 import { AGENT_PROMPT, INSTALL, MCP_URL, PRODUCTS, productHref } from "./marketing";
 import { QUESTIONS, WHAT_IS_ROLL } from "./questions";
 import { FAMILIES, hasText, SITE, SITE_PAGES } from "./site-pages";
@@ -11,7 +13,7 @@ import { textHref } from "./site-family";
  */
 
 /** What a page says below its title and description, for each family in `FAMILIES`: nothing for a path that isn't its own. */
-const TEXTS: ((path: string) => string | undefined)[] = [];
+const TEXTS: ((path: string) => string | undefined)[] = [docText];
 
 const START = `## Start
 
@@ -70,6 +72,9 @@ export function prefersText(accept: string | null): boolean {
 /** The answer to a request for one of these, or nothing when it's for something else. */
 export function textAnswer(pathname: string, accept: string | null): Response | undefined {
   if (pathname === "/llms-full.txt") return answer(llmsFull(), "text/plain", "/");
+  if (pathname === "/docs/llms.txt") return answer(docsList(), "text/plain", "/docs");
+  if (pathname === OPENAPI_PATH) return openApi();
+  if (pathname === CATALOG_PATH) return apiCatalog();
   const named = Object.keys(SITE_PAGES).find((path) => textHref(path) === pathname);
   const path = named ?? (prefersText(accept) ? pathname : undefined);
   const text = path && pageText(path);

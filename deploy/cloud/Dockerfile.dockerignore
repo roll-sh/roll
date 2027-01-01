@@ -10,6 +10,8 @@
 !pnpm-workspace.yaml
 !packages
 !apps/dashboard
+# roll.sh/docs serves it (apps/dashboard/src/lib/docs-openapi.ts).
+!docs/apps/openapi.json
 !deploy/cloud/entrypoint.sh
 !deploy/cloud/health.sh
 !deploy/cloud/.prebuilt

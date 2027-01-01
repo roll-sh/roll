@@ -372,16 +372,15 @@ const UPSERT_CHUNK: &str = "INSERT INTO chunks (topic_id, partition, first, last
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
      ON CONFLICT (topic_id, partition, first) DO UPDATE SET last = excluded.last, max_ts = excluded.max_ts,
        bytes = excluded.bytes, key = excluded.key, created_at = excluded.created_at";
-const DELETE_CHUNK: &str = "DELETE FROM chunks WHERE topic_id = ?1 AND partition = ?2 AND first = ?3";
+const DELETE_CHUNK: &str = "DELETE FROM chunks WHERE topic_id = ?1 AND partition = ?2 AND first = ?3 AND key = ?4";
 
-/// Delete a partition's chunk rows starting at `firsts`; returns their keys.
-fn delete_chunk_rows(c: &Conn<'_>, topic: &str, partition: i32, firsts: &[i64]) -> Res<Vec<String>> {
-    let mut keys = Vec::with_capacity(firsts.len());
-    for f in firsts {
-        let key: Option<String> =
-            c.query_row("SELECT key FROM chunks WHERE topic_id = ?1 AND partition = ?2 AND first = ?3", params![topic, partition, f], |r| r.get(0)).optional()?;
-        c.execute(DELETE_CHUNK, params![topic, partition, f])?;
-        keys.extend(key);
+/// Delete the rows of these chunks of a partition; returns the keys of those there were.
+fn delete_chunk_rows(c: &Conn<'_>, topic: &str, partition: i32, chunks: &[Chunk]) -> Res<Vec<String>> {
+    let mut keys = Vec::with_capacity(chunks.len());
+    for ch in chunks {
+        if c.execute(DELETE_CHUNK, params![topic, partition, ch.first, ch.key])? > 0 {
+            keys.push(ch.key.clone());
+        }
     }
     Ok(keys)
 }
@@ -625,11 +624,11 @@ impl Store {
                     )?;
                     c.execute(
                         "INSERT INTO aborted_txns (topic_id, partition, producer_id, first, last)
-                         SELECT ?1, partition, producer_id, first, last FROM aborted_txns
+                         SELECT ?1, partition, producer_id, first, CASE WHEN last > ?4 THEN ?4 ELSE last END FROM aborted_txns
                          WHERE topic_id = ?2 AND partition = ?3 AND first < ?4 AND last >= ?5",
                         params![to, from, p, cut.end, start],
                     )?;
-                    // `last` is where the abort marker would be: the branch's end.
+                    // `last` is where the abort marker would be: the branch's end. (Above, too, if it's after the cut.)
                     for &(producer, first) in &cut.open_txns {
                         if first < cut.end {
                             c.execute(
@@ -783,26 +782,32 @@ impl Store {
         })
     }
 
-    /// Replace the chunks starting at `firsts` with `added`, atomically (compaction, begun under
-    /// `tenure`). Returns the replaced keys no other stream references (the objects to delete).
+    /// Replace `old`, neighbours in order, with `added`, atomically (compaction, begun under `tenure`).
+    /// Returns the replaced keys no other stream references (the objects to delete). `None`, and
+    /// nothing is written, if these aren't the chunks there are from the first of them to the last.
     #[allow(clippy::too_many_arguments)]
-    pub fn replace_chunks(&self, stream: &str, tenure: Option<i64>, topic: &Uuid, partition: i32, firsts: &[i64], added: &[Chunk], now: i64) -> anyhow::Result<Vec<String>> {
+    pub fn replace_chunks(&self, stream: &str, tenure: Option<i64>, topic: &Uuid, partition: i32, old: &[Chunk], added: &[Chunk], now: i64) -> anyhow::Result<Option<Vec<String>>> {
         let id = topic.to_string();
+        let (Some(from), Some(to)) = (old.first(), old.last()) else { return Ok(None) };
         self.fenced_by(stream, tenure, |c| {
-            let keys = delete_chunk_rows(c, &id, partition, firsts)?;
+            let there: Vec<String> =
+                c.query("SELECT key FROM chunks WHERE topic_id = ?1 AND partition = ?2 AND first >= ?3 AND first <= ?4 ORDER BY first", params![id, partition, from.first, to.last], |r| r.get(0))?;
+            if !there.iter().eq(old.iter().map(|ch| &ch.key)) {
+                return Ok(None);
+            }
+            let keys = delete_chunk_rows(c, &id, partition, old)?;
             for ch in added {
                 c.execute(UPSERT_CHUNK, params![id, partition, ch.first, ch.last, ch.max_timestamp, ch.bytes as i64, ch.key, now])?;
             }
-            unreferenced(c, keys)
+            unreferenced(c, keys).map(Some)
         })
     }
 
-    /// Delete the chunks starting at `firsts` (retention). Returns the keys no other stream
-    /// references (the objects to delete).
-    pub fn delete_chunks(&self, stream: &str, tenure: Option<i64>, topic: &Uuid, partition: i32, firsts: &[i64]) -> anyhow::Result<Vec<String>> {
+    /// Delete `chunks` (retention). Returns the keys no other stream references (the objects to delete).
+    pub fn delete_chunks(&self, stream: &str, tenure: Option<i64>, topic: &Uuid, partition: i32, chunks: &[Chunk]) -> anyhow::Result<Vec<String>> {
         let id = topic.to_string();
         self.fenced_by(stream, tenure, |c| {
-            let keys = delete_chunk_rows(c, &id, partition, firsts)?;
+            let keys = delete_chunk_rows(c, &id, partition, chunks)?;
             unreferenced(c, keys)
         })
     }
@@ -863,9 +868,16 @@ impl Store {
         })
     }
 
-    pub fn insert_aborted(&self, stream: &str, tenure: Option<i64>, topic: &Uuid, partition: i32, a: &AbortedTxn) -> anyhow::Result<()> {
+    /// `ended`: its marker was written just now, so no other range that begins there is right.
+    pub fn insert_aborted(&self, stream: &str, tenure: Option<i64>, topic: &Uuid, partition: i32, a: &AbortedTxn, ended: bool) -> anyhow::Result<()> {
         let id = topic.to_string();
         self.fenced_by(stream, tenure, |c| {
+            if ended {
+                c.execute(
+                    "DELETE FROM aborted_txns WHERE topic_id = ?1 AND partition = ?2 AND producer_id = ?3 AND first = ?4 AND last <> ?5",
+                    params![id, partition, a.producer_id, a.first_offset, a.last_offset],
+                )?;
+            }
             let there = "SELECT 1 FROM aborted_txns WHERE topic_id = ?1 AND partition = ?2 AND last = ?3 AND producer_id = ?4";
             if c.query_row(there, params![id, partition, a.last_offset, a.producer_id], |_| Ok(())).optional()?.is_some() {
                 return Ok(());
@@ -873,6 +885,40 @@ impl Store {
             c.execute("INSERT INTO aborted_txns (topic_id, partition, producer_id, first, last) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, partition, a.producer_id, a.first_offset, a.last_offset])
                 .map(drop)
         })
+    }
+
+    /// What a log that was just read has in place of some of its rows ([`stream_log::Log::settle_aborted`]).
+    pub fn change_aborted(&self, stream: &str, tenure: Option<i64>, topic: &Uuid, partition: i32, gone: &[AbortedTxn], new: &[AbortedTxn]) -> anyhow::Result<()> {
+        let id = topic.to_string();
+        self.fenced_by(stream, tenure, |c| {
+            for a in gone {
+                c.execute(
+                    "DELETE FROM aborted_txns WHERE topic_id = ?1 AND partition = ?2 AND producer_id = ?3 AND first = ?4 AND last = ?5",
+                    params![id, partition, a.producer_id, a.first_offset, a.last_offset],
+                )?;
+            }
+            for a in new {
+                c.execute("INSERT INTO aborted_txns (topic_id, partition, producer_id, first, last) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, partition, a.producer_id, a.first_offset, a.last_offset])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The partitions of a stream with an aborted range that goes past what's stored of them
+    /// ([`Store::stored_ends`]).
+    pub fn aborted_past_end(&self, stream: &str) -> anyhow::Result<Vec<(Uuid, i32)>> {
+        let rows: Vec<(Uuid, i32, i64)> = self.read(|c| {
+            c.query(
+                "SELECT a.topic_id, a.partition, MAX(a.last) FROM aborted_txns a JOIN topics t ON t.id = a.topic_id WHERE t.stream_id = ?1 GROUP BY a.topic_id, a.partition",
+                [stream],
+                |r| Ok((uuid_col(r, 0)?, r.get(1)?, r.get(2)?)),
+            )
+        })?;
+        if rows.is_empty() {
+            return Ok(vec![]);
+        }
+        let ends = self.stored_ends(stream)?;
+        Ok(rows.into_iter().filter(|(t, p, last)| ends.get(&(*t, *p)).is_none_or(|end| last > end)).map(|(t, p, _)| (t, p)).collect())
     }
 
     // ── offsets ──
@@ -1323,7 +1369,7 @@ mod tests {
         // The first one has it again: what it began before still doesn't count, what it does now does.
         let again = a.claim("st_a", "a").unwrap();
         assert!(is_fenced(&a.insert_chunk("st_a", Some(ga), &id, 0, &ch(2), 0).unwrap_err()));
-        assert!(is_fenced(&a.replace_chunks("st_a", Some(ga), &id, 0, &[0, 1], &[ch(0)], 0).unwrap_err()));
+        assert!(is_fenced(&a.replace_chunks("st_a", Some(ga), &id, 0, &[ch(0), ch(1)], &[ch(0)], 0).unwrap_err()));
         assert_eq!((a.tenure("st_a"), a.chunks(&id, 0).unwrap().len()), (Some(again), 2));
         a.insert_chunk("st_a", Some(again), &id, 0, &ch(2), 0).unwrap();
     }

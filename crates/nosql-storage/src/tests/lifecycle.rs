@@ -258,13 +258,13 @@ async fn a_copy_dropped_for_its_log_had_every_row_there() {
         let counted = Row::new(ck(1)).with_cell(1, Cell::counter(clock, clock, total));
         db.get_table(T6).unwrap().apply(PartitionUpdate::new(key(1)).with_row(counted)).await.unwrap();
     }
-    // A flush that failed halfway, and writes since.
+    // A flush that failed halfway, and writes since. (A flush asks for the log to be stored.)
+    s.shipper.fail.store(true, Ordering::SeqCst);
     assert!(db.flush().await.is_err());
     fill(&db, T4, 40..41, "last").await;
     let want = all(&db).await;
     assert_eq!(want[0].len(), 3 + 4 + 1);
 
-    s.shipper.fail.store(true, Ordering::SeqCst);
     assert!(s.clear("stuck").await.is_err(), "the log isn't stored");
     assert_eq!(all(&s.get("stuck").expect("thrown away")).await, want);
     s.shipper.fail.store(false, Ordering::SeqCst);

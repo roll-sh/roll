@@ -21,6 +21,8 @@ export interface Family {
   /** Its heading in `llms.txt`. */
   title: string;
   pages: Record<string, SitePage>;
+  /** What `llms.txt` has for it, where a line for each page would be too long. */
+  listing?: () => string;
   /** What schema.org has for one of them. */
   facts?: (path: string) => object | undefined;
 }

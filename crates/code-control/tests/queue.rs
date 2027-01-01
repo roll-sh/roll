@@ -1270,7 +1270,7 @@ async fn a_push_sent_again_finishes_what_the_first_began() {
     let oid = |cs: &code_store::ChangesetId| ObjectId(a.code.store.derive_git(&r.id, cs).unwrap().0.0);
     let push = async |name: &str, old: Option<ObjectId>, new: ObjectId| {
         let updates = vec![RefUpdate { name: name.into(), old: old.unwrap_or(ObjectId([0; 20])), new }];
-        let out = git.receive("acme/api", ReceiveRequest { updates, objects: vec![], atomic: false, options: vec![], pusher: None, credentials: None }).await.unwrap();
+        let out = git.receive("acme/api", ReceiveRequest { updates, objects: vec![], counted: Default::default(), atomic: false, options: vec![], pusher: None, credentials: None }).await.unwrap();
         assert!(out.refs[0].result.is_ok(), "{:?}", out.refs[0].result);
         out.messages.join("\n")
     };
