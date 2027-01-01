@@ -633,6 +633,7 @@ ddl/routines c9288d81 columns
 ddl/routines f196d42b columns
 ddl/routines_prepared 393a96b3 columns
 ddl/routines_prepared e92a3134 columns
+ddl/texts_into_bits 3c274066 columns
 ddl/texts_into_bits 5500fa6a columns
 ddl/texts_into_bits 55ac36f7 columns
 ddl/texts_into_bits 56ac388a answer
@@ -644,9 +645,13 @@ ddl/texts_into_bits 59b15909 columns
 ddl/texts_into_bits 5cb15dc2 answer
 ddl/texts_into_bits 5db15f55 columns
 ddl/texts_into_bits 8458689a columns
+ddl/texts_into_bits a5fb040c columns
+ddl/texts_into_bits a7fb0732 columns
+ddl/texts_into_bits a8fb08c5 columns
 ddl/texts_into_bits bca2a69f answer
 ddl/texts_into_bits e03c759e answer
 ddl/texts_into_bits e33c7a57 answer
+ddl/texts_into_bits f4b74d3d answer
 ddl/triggers 4a61effd columns
 ddl/triggers 65995bfc answer
 ddl/users 3c361d81 answer

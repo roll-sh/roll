@@ -1156,7 +1156,7 @@ DOUBLE(12,3) that goes through a function into a VARCHAR is stored as 19.99, whe
 | a column or a program's variable as it is, or out of a table that MySQL makes on the way: DISTINCT, UNION, most GROUP BY | its number: 1264 for a date, 2020 for 00:00:20 | 20240228000000 for a DATE |
 | handed on by IF, COALESCE, a subquery, a stored function, and MAX without such a table | 1265 | 1265 |
 
-`YEAR(d)` and `DATE(d)` say what is meant, and `d + 0`. Where it is MySQL's plan that decides, it's the first line here: MAX and what groups are made of where an index has their order (MySQL
+`YEAR(d)` and `DATE(d)` say what is meant, and `d + 0`. Where it is MySQL's plan that decides, it's the first line here: MAX and what groups are made of where an index of one of the tables has their order (MySQL
 mostly refuses it, or stores the six zeros), `DATE(d)` of a DATE in GROUP BY, and a choice of constants, `COALESCE(NULL, DATE'2024-02-28')`. ALTER makes 20240228 of a DATE column in both.
 
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): CAST of a

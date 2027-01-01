@@ -29,7 +29,7 @@
 //!
 //! [`Subquery::shown`]: crate::plan::Subquery::shown
 
-use crate::plan::{Aggregate, Compare, Expr, ExprKind, Join, Node, Op, Query, SetOp, Subquery};
+use crate::plan::{Aggregate, Compare, Expr, ExprKind, Join, Node, Op, Query, SetOp, Subquery, Written};
 use crate::bind::depends::slots_of;
 use crate::planner::{self, From, Item, Tree};
 use mysql_types::agg::Kinds;
@@ -133,11 +133,25 @@ fn unless_joined(e: &mut Expr, taken: Taken, about: (&[Subquery], &BTreeSet<usiz
     then(e)
 }
 
-/// Whether WHERE says what each of these is, or it's a constant: there is one group then.
-pub fn are_known(f: &From, keys: &[Expr], subqueries: &[Subquery]) -> bool {
+/// Whether the groups by these are written into a table, where [`in_order`] says that they are: not if WHERE says what each of these is, and nobody knows
+/// where an index of any table begins with them, as MySQL's plan may lead with that one.
+pub fn are_written(f: &From, keys: &[Expr], subqueries: &[Subquery]) -> Written {
     let fixed = fixed(f, subqueries, false);
-    let varies = |e: &Expr| matches!(&e.kind, ExprKind::Call { function, .. } if function.0.volatility() == mysql_types::func::Volatility::Volatile);
-    keys.iter().all(|k| k.slots().iter().all(|s| fixed.contains(s)) && !k.any(&mut { varies }))
+    let has_order = |i: &Item| matches!(i, Item::Table { table, first_slot, .. } if begins_with(table, *first_slot, keys, |_| true));
+    match () {
+        _ if keys.iter().all(|k| is_same(k) || !k.slots().is_empty() && k.slots().iter().all(|s| fixed.contains(s))) => Written::No,
+        _ if joined(f).into_iter().any(has_order) => Written::Unsure,
+        _ => Written::Yes,
+    }
+}
+
+/// It's the same in every row, and reads none.
+fn is_same(e: &Expr) -> bool {
+    !e.any(&mut |e| match &e.kind {
+        ExprKind::Slot(_) | ExprKind::Outer(..) | ExprKind::Scalar(_) | ExprKind::Stored(..) => true,
+        ExprKind::Call { function, .. } => function.0.volatility() == mysql_types::func::Volatility::Volatile,
+        _ => false,
+    })
 }
 
 /// Where a date or a time comes from: a YEAR and a whole number ask, and take another of each ([`Type::stored`], [`Type::dated`]).
@@ -166,11 +180,11 @@ fn origin(e: &Expr, input: &Node) -> Origin {
 fn of_groups_in(n: &Node) -> Option<Origin> {
     match &n.op {
         Op::Filter { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => of_groups_in(input),
-        Op::Aggregate { input, keys, aggregates, rollup, shown, known } => {
+        Op::Aggregate { input, keys, aggregates, rollup, shown, written } => {
             let sorts = aggregates.iter().any(|a| a.distinct || a.func.as_ref().is_some_and(|f| matches!(f.0.kind, Kinds::GroupConcat | Kinds::JsonArray | Kinds::JsonObject)));
             Some(match () {
-                _ if keys.is_empty() || *rollup || *known || input.is_one_row() => Origin::Handed,
-                _ if *shown => Origin::Stored,
+                _ if keys.is_empty() || *rollup || *written == Written::No || input.is_one_row() => Origin::Handed,
+                _ if *shown && *written == Written::Yes => Origin::Stored,
                 _ if sorts => Origin::Handed,
                 // (An index has the order of the groups. MySQL may still write them into a table.)
                 _ => Origin::Made,
@@ -180,21 +194,40 @@ fn of_groups_in(n: &Node) -> Option<Origin> {
     }
 }
 
+/// There is one row, and MySQL knows it before it reads any: it writes that one nowhere.
+fn is_alone(n: &Node) -> bool {
+    match &n.op {
+        Op::Filter { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } | Op::Window { input, .. } => is_alone(input),
+        Op::Aggregate { input, keys, .. } => keys.is_empty() || is_alone(input),
+        _ => n.is_one_row(),
+    }
+}
+
+fn of_column(query: &Query, n: usize) -> Origin {
+    match &query.root.op {
+        Op::Project { input, exprs } => exprs.get(n).map_or(Origin::Made, |e| origin(e, input)),
+        _ => Origin::Made,
+    }
+}
+
 /// `None`: the slot isn't one of these tables'.
 fn of_slot(slot: usize, n: &Node) -> Option<Origin> {
     match &n.op {
         Op::Filter { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => of_slot(slot, input),
         Op::Scan(s) => (s.first_slot..s.first_slot + s.table.columns.len()).contains(&slot).then_some(Origin::Stored),
+        // (A LATERAL is always apart here. In MySQL it's a part of the query around it, where it can be.)
+        Op::Derived { slots, query, lateral: true, .. } if !query.apart => slots.contains(&slot).then(|| of_column(query, slot - slots.start)),
         Op::Rows { slots, .. } | Op::Working { slots, .. } | Op::Derived { slots, shown: true, .. } => slots.contains(&slot).then_some(Origin::Stored),
         // (MySQL has made it a part of the query around it.)
-        Op::Derived { slots, query, shown: false, .. } => slots.contains(&slot).then(|| match &query.root.op {
-            Op::Project { input, exprs } => exprs.get(slot - slots.start).map_or(Origin::Made, |e| origin(e, input)),
-            _ => Origin::Made,
-        }),
+        Op::Derived { slots, query, shown: false, .. } => slots.contains(&slot).then(|| of_column(query, slot - slots.start)),
         Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => crate::walk::deeper(|| of_slot(slot, left).or_else(|| of_slot(slot, right))),
+        // (It's asked for one row, else all that windows look at is in a table.)
+        Op::Window { input, .. } => of_slot(slot, input).or(Some(Origin::Handed)),
         Op::Aggregate { input, keys, aggregates, rollup, .. } => {
             let of_groups = of_groups_in(n)?;
             Some(match keys.get(slot) {
+                // (What is the same in every row is written nowhere on the way.)
+                Some(k) if is_same(k) => origin(k, input),
                 _ if of_groups == Origin::Stored => of_groups,
                 Some(_) if *rollup => Origin::Handed,
                 Some(k) => origin(k, input),
@@ -508,8 +541,13 @@ fn joined(f: &From) -> Vec<&Item> {
 /// that order. (MySQL's plan may lead with another table, or read an index that WHERE asks for.)
 pub fn in_order(f: &From, keys: &[Expr]) -> bool {
     let Some(Item::Table { table, first_slot, hints, .. }) = joined(f).first() else { return false };
+    begins_with(table, *first_slot, keys, |n| planner::usable(table, n, hints))
+}
+
+/// An index of the table, of those that are asked for, begins with these.
+fn begins_with(table: &crate::catalog::Table, first_slot: usize, keys: &[Expr], usable: impl Fn(usize) -> bool) -> bool {
     let is = |id: u32, k: &Expr| table.columns.iter().position(|c| c.id == id).is_some_and(|at| k.kind == ExprKind::Slot(first_slot + at));
-    (0..table.indexes.len()).filter(|n| planner::usable(table, *n, hints)).any(|n| {
+    (0..table.indexes.len()).filter(|n| usable(*n)).any(|n| {
         let parts = table.parts(&table.indexes[n]);
         parts.len() >= keys.len() && parts.iter().zip(keys).all(|(p, k)| p.prefix.is_none() && is(p.column, k))
     })
@@ -696,8 +734,8 @@ impl Query {
                 false => kept && !constant(e),
             };
             if c.ty.is_temporal() {
-                let alone = one || matches!(&input.op, Op::Aggregate { keys, .. } if keys.is_empty());
-                let origin = if shown && !alone { Origin::Stored } else { origin(e, input) };
+                let alone = is_alone(input);
+                let origin = if shown && !alone && !constant(e) { Origin::Stored } else { origin(e, input) };
                 (c.ty.stored, c.ty.dated) = (origin == Origin::Stored, origin == Origin::Handed);
             }
             if !shown {

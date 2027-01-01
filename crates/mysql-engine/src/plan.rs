@@ -437,8 +437,8 @@ pub enum Op {
     /// `right` is read whole, into a table by its keys.
     HashJoin { left: Arc<Node>, right: Arc<Node>, kind: Join, keys: Vec<HashKey>, on: Vec<Expr> },
     /// Out: the keys, then the aggregates. `shown`: they take numbers with the digits those show, as MySQL writes the groups into a table.
-    /// `known`: it doesn't, as WHERE says what they are grouped by. (Asked for dates only: [`crate::digits::origin`].)
-    Aggregate { input: Arc<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool, shown: bool, known: bool },
+    /// `written`: whether that is sure.
+    Aggregate { input: Arc<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool, shown: bool, written: Written },
     /// Adds a slot for each function, after the input's.
     Window { input: Arc<Node>, windows: Vec<Window> },
     Project { input: Arc<Node>, exprs: Vec<Expr> },
@@ -451,6 +451,16 @@ pub enum Op {
     /// `WITH RECURSIVE`: `step` reads what the round before gave through [`Op::Working`].
     Recursive { base: Arc<Query>, step: Arc<Query>, distinct: bool, id: usize },
     Working { slots: Range<usize>, id: usize },
+}
+
+/// Whether MySQL writes groups into a table, by what is known without its plan. (Asked for dates only: [`crate::digits::origin`].)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    Yes,
+    /// WHERE says what they are grouped by.
+    No,
+    /// An index of one of the tables has their order.
+    Unsure,
 }
 
 /// The columns of a query that a row gets when it is written, not when it is read.

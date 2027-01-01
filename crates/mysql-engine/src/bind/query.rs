@@ -563,7 +563,7 @@ impl Binder<'_> {
         if shown {
             digits::of_groups(&mut exprs, &mut having, keys.len(), &aggregates);
         }
-        let known = shown && exprs.iter().any(|e| e.ty.is_temporal()) && digits::are_known(&from, &keys, &b.subqueries);
+        let written = if shown && exprs.iter().any(|e| e.ty.is_temporal()) { digits::are_written(&from, &keys, &b.subqueries) } else { plan::Written::Yes };
         // (MySQL looks for a key in the table that is named, and not in one behind a view or a derived table.)
         let named = groups || from.items.len() == 1 && b.tables.iter().all(|t| t.merged.is_none());
         let differ = !s.rollup && named && digits::never_twice(&from, &exprs[..width], groups.then_some(keys.len()));
@@ -615,7 +615,7 @@ impl Binder<'_> {
             node = planner::sort_and_limit(node, vec![], Some(one));
         }
         if groups {
-            node = planner::aggregate(node, keys, aggregates, s.rollup, (shown, known));
+            node = planner::aggregate(node, keys, aggregates, s.rollup, (shown, written));
         }
         node = planner::filter(node, having);
         if !windows.is_empty() {
