@@ -6160,8 +6160,13 @@ fn bind_simple(
         let Some(v) = rt.val.as_deref() else {
             return Ok(None);
         };
-        if matches!(v.node.as_ref(), Some(NodeEnum::ColumnRef(c)) if c.fields.iter().any(|f| matches!(f.node, Some(NodeEnum::AStar(_)))))
-        {
+        // (`new.*` and `(f(x)).*` are as many columns as the row has.)
+        let star = |n: &Node| matches!(n.node, Some(NodeEnum::AStar(_)));
+        if match v.node.as_ref() {
+            Some(NodeEnum::ColumnRef(c)) => c.fields.iter().any(star),
+            Some(NodeEnum::AIndirection(i)) => i.indirection.iter().any(star),
+            _ => false,
+        } {
             return Ok(None);
         }
         let e = b.bind_scalar(v, crate::sql::binder::Clause::Select)?;
