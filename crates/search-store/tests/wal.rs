@@ -889,3 +889,29 @@ async fn object_storage_that_is_away_fails_no_log() {
     let other = open(&objects, &temp_dir("wal-away-b"), fast_config("n2")).await;
     assert_eq!(replay_only(&other, "c1", &s).await, [(0, payload("c1", 0)), (1, payload("c1", 1))]);
 }
+
+/// A shard whose WAL range couldn't be let go takes the next write all the same, and nothing is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_range_that_couldnt_be_let_go_is_written_on() {
+    for fails in [false, true] {
+        let (objects, refuses) = pg_storage::pages::refusing();
+        let s = shard("idxQUIET", 0);
+        let store = open(&objects, &temp_dir("wal-let-go"), fast_config("n1")).await;
+        let (wal, m, _) = recover(&store, "c1", &s).await;
+        let lsn = wal.append(0, &payload("c1", 0)).unwrap();
+        store.wal().durable_remote(lsn).await.unwrap();
+        let m = store.write_manifest("c1", &s, &ShardManifest { max_seq_no: 0, local_checkpoint: 0, ..m }).await.unwrap();
+        refuses.store(fails, std::sync::atomic::Ordering::SeqCst);
+        let (rec, r) = store.let_go(wal, m).await;
+        assert_eq!(r.is_err(), fails);
+        refuses.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(store.read_manifest("c1", &s).await.unwrap().unwrap().wal.len(), usize::from(fails));
+        let (wal, m) = store.attach_shard(rec).await.unwrap();
+        assert_eq!(m.wal.len(), 1, "{:?}", m.wal);
+        let lsn = wal.append(1, &payload("c1", 1)).unwrap();
+        store.wal().durable_remote(lsn).await.unwrap();
+        store.wal().abandon().await;
+        let other = open(&objects, &temp_dir("wal-let-go-b"), fast_config("n2")).await;
+        assert_eq!(replay_only(&other, "c1", &s).await, [(1, payload("c1", 1))], "fails: {fails}");
+    }
+}

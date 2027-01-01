@@ -89,6 +89,8 @@ pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(10);
 const WAKE_ROOM: u64 = 1 << 20;
 /// How often memory budgets are checked while clusters are loaded.
 const MEMORY_CHECK: Duration = Duration::from_secs(2);
+/// How often loaded clusters are looked through for quiet shards.
+const QUIET_LOOK: Duration = Duration::from_secs(600);
 /// Response header naming the node that owns a cluster this node refused.
 pub const OWNER_HEADER: &str = "X-Roll-Search-Owner";
 /// Why a task stopped when its cluster moved to another node ([`Node::hand_over`]): its
@@ -2776,6 +2778,7 @@ impl Node {
         let guard = TaskGuard::new(&self.tasks);
         tokio::spawn(async move {
             let _guard = guard;
+            let mut looked = Instant::now();
             loop {
                 {
                     let Some(node) = weak.upgrade() else { return };
@@ -2800,6 +2803,16 @@ impl Node {
                     node.unload(&name).await;
                 }
                 node.enforce_memory(0).await;
+                if looked.elapsed() >= QUIET_LOOK {
+                    looked = Instant::now();
+                    let loaded: Vec<_> = node.clusters.read().values().filter_map(|s| s.get()).filter_map(|l| l.data.clone()).collect();
+                    // (Beside this: unloads and budgets don't wait for storage.)
+                    tokio::spawn(async move {
+                        for data in loaded {
+                            data.let_go_quiet(crate::persist::QUIET, crate::persist::QUIET_FILES).await;
+                        }
+                    });
+                }
                 // Stop when nothing is loaded; the next load starts a new reaper. (Write lock: an
                 // opener passes through the map lock after publishing and before checking
                 // `reaper`, so it either is seen here or sees `false`.)

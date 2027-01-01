@@ -916,7 +916,7 @@ impl Wal {
     }
 
     /// The file seq new appends go to.
-    pub(crate) fn current_file(&self) -> u64 {
+    pub fn current_file(&self) -> u64 {
         self.sh.st.lock().cur_file
     }
 
