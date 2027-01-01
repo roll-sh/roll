@@ -186,7 +186,11 @@ async fn aws(State(f): State<Fake>, method: Method, uri: axum::http::Uri, header
         }
         "DescribeTasks" => {
             let a = f.aws.lock();
-            let tasks: Vec<Value> = req["tasks"].as_array().into_iter().flatten().filter_map(|t| a.tasks.get(t.as_str()?).cloned()).collect();
+            let mut tasks: Vec<Value> = req["tasks"].as_array().into_iter().flatten().filter_map(|t| a.tasks.get(t.as_str()?).cloned()).collect();
+            // ECS says a task's tags only to who asks for them.
+            if !req["include"].as_array().is_some_and(|i| i.contains(&json!("TAGS"))) {
+                tasks.iter_mut().for_each(|t| t["tags"] = json!([]));
+            }
             ok(json!({ "tasks": tasks, "failures": [] }))
         }
         "ListTasks" => {
