@@ -466,11 +466,18 @@ impl MetaLog {
                 return Err(StoreError::internal(format!("the metadata log was pruned through entry {} while this copy was at {}", rec.pruned, rec.last)));
             }
         }
-        loop {
-            let seq = rec.last + 1;
-            match get_retry(&**backend, &wal_key(prefix, seq)).await? {
-                Some(bytes) => rec.apply(seq, &bytes)?,
-                None => break,
+        'all: loop {
+            // One after the other, as there are a few at most for who follows closely. Who finds more than that is far
+            // behind, a takeover perhaps: it reads as many at once as it found so far. (Not more: each that isn't there
+            // yet is a request too.)
+            let found = rec.last - from;
+            let at_once = if found < 8 { 1 } else { found.min(32) };
+            let mut next = futures::stream::iter(rec.last + 1..=rec.last + at_once)
+                .map(|seq| async move { Ok::<_, StoreError>((seq, get_retry(&**backend, &wal_key(prefix, seq)).await?)) })
+                .buffered(at_once as usize);
+            while let Some(entry) = next.next().await {
+                let (seq, Some(bytes)) = entry? else { break 'all };
+                rec.apply(seq, &bytes)?;
             }
         }
         if check {
