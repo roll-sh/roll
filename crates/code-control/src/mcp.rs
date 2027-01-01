@@ -485,8 +485,11 @@ async fn process(m: &Mcp, headers: &HeaderMap, conn: &crate::mcp_policy::Conn, m
                 } else if conn.read_only && definition.is_some_and(|t| t["annotations"]["readOnlyHint"] != true) {
                     let text = crate::mcp_policy::read_only_refusal(name);
                     rpc_result(id, json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "error": text, "code": "read_only" }, "isError": true }))
+                } else if let Err(busy) = kept.call(name).await {
+                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": busy.why(), "data": { "code": "busy", "ran": false } } })
                 } else {
-                    let bound = Bound::new(kept.most(&answers));
+                    let most = kept.most(&answers);
+                    let bound = Bound { kept: Some(tokio::sync::Mutex::new(&mut *kept)), ..Bound::new(most) };
                     let result = call_tool(m, headers, name, &args, conn, &bound).await;
                     answers.spent(bound.in_vain());
                     rpc_result(id, result)
@@ -2060,7 +2063,7 @@ fn query(pairs: &[(&str, Option<String>)]) -> String {
     if q.is_empty() { q } else { format!("?{q}") }
 }
 
-struct Call<'a> {
+struct Call<'a, 'k> {
     api: &'a Router,
     headers: &'a HeaderMap,
     /// Put on every request a call makes (roll's MCP server marks its tool calls).
@@ -2072,20 +2075,30 @@ struct Call<'a> {
     reads: &'a crate::mcp_flow::Reads,
     /// The tool called.
     tool: &'a str,
-    bound: &'a Bound,
+    bound: &'a Bound<'k>,
 }
 
 /// How much a call reads for its answer, in all the requests that it sends.
-struct Bound {
+struct Bound<'k> {
     most: usize,
+    /// The room of what's made of that. (None: whoever called counts it.)
+    kept: Option<tokio::sync::Mutex<&'k mut crate::mcp_room::Kept>>,
     read: std::sync::atomic::AtomicUsize,
     /// One of them was too long: why, and whether it was read for nothing.
     passed: std::sync::Mutex<Option<(Value, bool)>>,
 }
 
-impl Bound {
-    fn new(most: usize) -> Bound {
-        Bound { most, read: Default::default(), passed: Default::default() }
+impl Bound<'_> {
+    fn new(most: usize) -> Self {
+        Bound { most, kept: None, read: Default::default(), passed: Default::default() }
+    }
+
+    /// Room for what's made of a file of `n`.
+    async fn file(&self, n: usize) -> Result<(), crate::mcp_room::Busy> {
+        match &self.kept {
+            Some(kept) => kept.lock().await.file(n).await,
+            None => Ok(()),
+        }
     }
 
     fn left(&self) -> usize {
@@ -2114,7 +2127,7 @@ struct Held<'a> {
     agents_ask: bool,
 }
 
-impl Call<'_> {
+impl Call<'_, '_> {
     async fn api(&self, method: Method, path: &str, body: Option<Value>) -> Api {
         let refused = |body: Value| Api { status: StatusCode::FORBIDDEN, body, raw: Default::default(), size: None, content_type: "application/json".into(), outside: false };
         if let Some(h) = self.held {
@@ -2283,7 +2296,7 @@ fn body_of(args: &Value, drop: &[&str]) -> Value {
     b
 }
 
-async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &crate::mcp_policy::Conn, bound: &Bound) -> Value {
+async fn call_tool(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &crate::mcp_policy::Conn, bound: &Bound<'_>) -> Value {
     let result = answer(m, headers, name, args, conn, bound).await;
     audit_call(&m.code, conn, name, &result);
     result
@@ -2393,7 +2406,7 @@ impl Code {
 }
 
 /// The answer of one tool call on `/v1/code/mcp`.
-async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &crate::mcp_policy::Conn, bound: &Bound) -> Value {
+async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &crate::mcp_policy::Conn, bound: &Bound<'_>) -> Value {
     // A credential headed where people and agents read it isn't sent (roll_auth::credentials, as
     // roll's own `/v1/mcp` does before it fronts these tools): a write's arguments only.
     let definition = definition(name);
@@ -2532,7 +2545,7 @@ pub async fn call(code: &Code, api: &Router, headers: &HeaderMap, extensions: Op
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, held: Option<&Held<'_>>, reads: &crate::mcp_flow::Reads, web: &str, bound: &Bound, name: &str, args: &Value) -> Value {
+async fn guarded(api: &Router, headers: &HeaderMap, extensions: Option<&axum::http::Extensions>, held: Option<&Held<'_>>, reads: &crate::mcp_flow::Reads, web: &str, bound: &Bound<'_>, name: &str, args: &Value) -> Value {
     let c = Call { api, headers, extensions, held, reads, tool: name, bound };
     // An argument the tool doesn't take is refused, not dropped, and a value of the wrong type says
     // so, rather than "is required" (roll_auth::mcp, as roll's own /v1/mcp does).
@@ -2624,7 +2637,7 @@ fn pass(r: Api) -> Outcome {
     ok(body)
 }
 
-async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outcome, Outcome> {
+async fn run(c: &Call<'_, '_>, name: &str, args: &Value) -> std::result::Result<Outcome, Outcome> {
     Ok(match name {
         "file_owners" => {
             let base = c.repo(args)?;
@@ -2659,13 +2672,23 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
             // Its size first, where that may be too much: a long file isn't read to say so.
             if c.bound.most < crate::mcp_room::ANSWER {
                 let is = c.api(Method::HEAD, &file, None).await;
-                if let Some(size) = is.size.filter(|n| is.ok() && *n > c.bound.left()) {
-                    return Err(c.too_long(Some(size)).error());
+                if is.ok() {
+                    if let Some(size) = is.size.filter(|n| *n > c.bound.left()) {
+                        return Err(c.too_long(Some(size)).error());
+                    }
+                    // (Of no known size, it may be as long as any.)
+                    if let Err(busy) = c.bound.file(is.size.unwrap_or(usize::MAX)).await {
+                        return Err(Outcome { ok: false, text: Some(busy.why().into()), data: json!({ "error": busy.why(), "code": "busy", "ran": false }) });
+                    }
                 }
             }
             let r = c.get(&file).await;
             if !r.ok() {
                 return Err(r.error());
+            }
+            // (With a token it's counted now, and waits for nobody.)
+            if c.bound.most >= crate::mcp_room::ANSWER {
+                _ = c.bound.file(r.raw.len()).await;
             }
             read_file_outcome(&r, path, &rev, args)
         }
