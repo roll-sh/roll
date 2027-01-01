@@ -806,6 +806,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_sandboxes", "disk_max_gb", "INTEGER"),
     ("agent_sandboxes", "public_ports", "TEXT"),
     ("agent_sandboxes", "idle_minutes", "INTEGER"),
+    ("agent_sandboxes", "being_made_until", "INTEGER"),
     ("agent_sandbox_usage", "stopped_ms", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_sandbox_usage", "cost_nanos", "INTEGER"),
     ("agent_sandbox_usage", "price_nanos", "INTEGER NOT NULL DEFAULT 0"),
