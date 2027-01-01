@@ -777,18 +777,21 @@ impl Session {
     /// the one that numbers the rows of a table without a key, which keep their numbers in a copy.
     /// Before the commit, which stores them.
     pub(crate) async fn go_on_counting(&self, old: &Table, x: &Altered) -> Result<()> {
+        let counter = self.engine.db.counter(x.table.id as u64).await.map_err(from_store)?;
+        let gone_by = counter.next();
         if x.copy {
             self.count_on(&[old], &[&x.table]).await?;
         }
-        if let Some(n) = x.auto_increment {
-            let counter = self.engine.db.counter(x.table.id as u64).await.map_err(from_store)?;
-            // (It goes back too, to right behind the largest that a row has. A column that only now counts has just numbered them.)
-            let least = match self.largest_number(old).await? {
-                Some(n) => n.saturating_add(1),
-                None if old.auto_increment().is_some() => 1,
-                None => counter.next(),
-            };
-            counter.set(n.max(least));
+        let counted = x.table.auto_increment().and_then(|c| crate::alter::source(x, old, c)).is_some_and(|c| c.auto_increment);
+        match x.auto_increment {
+            // (It goes back too, to right behind the largest that a row has.)
+            Some(n) if counted => {
+                let least = self.largest_number(old).await?.map_or(1, |n| n.saturating_add(1));
+                counter.set(n.max(least));
+            }
+            // Another column counts from now on. The copy has just gone by all numbers that are in it, and the old one's say nothing.
+            n if !counted => counter.set(n.unwrap_or(1).max(gone_by)),
+            _ => {}
         }
         Ok(())
     }

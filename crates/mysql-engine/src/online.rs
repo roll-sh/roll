@@ -350,6 +350,19 @@ struct Copy<'a> {
     hidden: Counter,
 }
 
+/// A number whose column becomes one of texts, of an ENUM or of a SET, where that isn't what INSERT … SELECT stores: it is the text that it
+/// shows. (There an ENUM takes an integer for a member's place, a text has all digits of a FLOAT, and bits are bytes.)
+fn as_shown(v: &Value, from: &Type, to: &Type, env: &Env) -> Option<Value> {
+    let is_member = matches!(to.kind, Kind::Enum | Kind::Set);
+    match from.kind {
+        // (In a TEXT they are bytes here too.)
+        Kind::Bit if matches!(to.kind, Kind::Char | Kind::VarChar) => cast::to_i64(v, from, &mut env.clone()).ok().filter(|_| !v.is_null()).map(|n| Value::Bytes((n as u64).to_string().into())),
+        Kind::Bit => None,
+        _ if from.is_real() && to.is_string() || (from.is_numeric() || from.kind == Kind::Year) && is_member => mysql_types::value::text(v, from, &env.zone).map(Value::Bytes),
+        _ => None,
+    }
+}
+
 impl<'a> Maker<'a> {
     /// `zeros`: NO_AUTO_VALUE_ON_ZERO
     pub async fn new(engine: &Engine, old: &Table, x: &Altered, rules: &'a Rules, zeros: bool) -> Result<Maker<'a>> {
@@ -447,8 +460,12 @@ impl<'a> Maker<'a> {
                     if from.types[*s] == *ty {
                         v.clone()
                     } else {
-                        cast::store(v, &from.types[*s], ty, &column.name, cx.env).map_err(|e| match e.code {
-                            1406 => Error::new(1265, format!("Data truncated for column '{}' at row {}", column.name, cx.env.row)),
+                        let (its, text) = (&from.types[*s], Type::varchar(0, mysql_types::Collation::DEFAULT));
+                        let shown = as_shown(v, its, ty, cx.env);
+                        let (v, from) = shown.as_ref().map_or((v, its), |shown| (shown, &text));
+                        let only_shorter = its.kind == ty.kind && its.charset() == ty.charset();
+                        cast::store(v, from, ty, &column.name, cx.env).map_err(|e| match e.code {
+                            1406 if only_shorter => Error::new(1265, format!("Data truncated for column '{}' at row {}", column.name, cx.env.row)),
                             _ => e,
                         })?
                     }
