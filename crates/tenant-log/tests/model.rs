@@ -53,6 +53,10 @@ struct Db {
     tenant: Tenant,
     /// Every frame, from the first.
     content: RefCell<Vec<String>>,
+    /// Objects of large commits whose frames aren't appended yet: every state names them.
+    pending: RefCell<Vec<String>>,
+    /// Held while a state is stored: what it names is what is so then.
+    storing: tokio::sync::Mutex<()>,
     /// Those who wait for commits hear of them one after the other: tokio's `watch` wakes them in an order that no
     /// seed decides.
     hearing: tokio::sync::Mutex<()>,
@@ -108,6 +112,9 @@ thread_local! {
 /// What a message about lost data begins with, and one of an error that nothing explains.
 const LOST: &str = "LOST DATA";
 const MAYBE: &str = "MAYBE LOST DATA";
+
+/// What a frame begins with that only names an object.
+const LARGE: &str = "LARGE ";
 
 fn true_ms() -> i64 {
     1_800_000_000_000 + BEGAN.get().map_or(0, |b| b.elapsed().as_millis() as i64)
@@ -232,7 +239,7 @@ impl World {
             return None;
         };
         let mut content: Vec<String> = Vec::new();
-        for key in &o.state.refs {
+        for key in o.state.refs.iter().filter(|k| k.contains("/content-")) {
             let raw = loop {
                 match node.log.objects().get(key).await {
                     Ok(raw) => break raw,
@@ -259,6 +266,9 @@ impl World {
                 }
             }
         }
+        if !self.has_large(&node, &id, &content[o.state.covered as usize..]).await {
+            return None;
+        }
         for (lsn, what) in &before {
             assert_eq!(content.get(*lsn as usize - 1), Some(what), "{LOST}: {id}: opened without frame {lsn}, which was acknowledged; has {}", content.len());
         }
@@ -266,10 +276,28 @@ impl World {
             self.truth.borrow_mut().get_mut(&id).unwrap().store(&id, i as u64 + 1, what);
         }
         self.count(if claim { "claim" } else { "open" });
-        let db = Rc::new(Db { id: id.clone(), tenant: o.tenant, content: RefCell::new(content), hearing: Default::default() });
+        let db = Rc::new(Db { id: id.clone(), tenant: o.tenant, content: RefCell::new(content), pending: Default::default(), storing: Default::default(), hearing: Default::default() });
         node.open.borrow_mut().insert(id.clone(), db.clone());
         self.are_refused(&id, had, "a claim").await;
         Some(db)
+    }
+
+    /// Whether what these frames name is there. False: the tenant is deleted, and so may that be.
+    async fn has_large(&self, node: &Node, id: &str, frames: &[String]) -> bool {
+        for what in frames {
+            let Some(key) = what.strip_prefix(LARGE) else { continue };
+            let raw = loop {
+                match node.log.objects().get(key).await {
+                    Ok(raw) => break raw,
+                    Err(_) => sleep(Duration::from_millis(100)).await,
+                }
+            };
+            if raw.is_none() && self.truth.borrow().get(id).is_none_or(|t| t.deleted) {
+                return false;
+            }
+            assert!(raw.is_some_and(|r| r == key), "{LOST}: {id}: a frame names {key}, which is gone");
+        }
+        true
     }
 
     async fn append(&self, db: Rc<Db>) {
@@ -277,16 +305,28 @@ impl World {
         for _ in 0..1 + self.below(4) {
             let n = if self.chance(0.1) { 3000 } else { self.below(60) };
             let what: String = (0..12 + n).map(|_| self.rng.borrow_mut().gen_range('a'..='z')).collect();
-            // Recorded first: the frame is on its way as soon as it's appended.
-            let lsn = db.content.borrow().len() as u64 + 1;
-            self.truth.borrow_mut().get_mut(&db.id).unwrap().tried.entry(lsn).or_default().insert(what.clone());
-            match db.tenant.append(&[&what.as_bytes()[..5], &what.as_bytes()[5..]]) {
-                Ok(got) => assert_eq!(got, lsn),
-                Err(e) => return expected("append", &e),
-            }
-            db.content.borrow_mut().push(what);
+            let Some(lsn) = self.append_one(&db, what) else { return };
             last = lsn;
         }
+        self.hear(&db, last).await;
+    }
+
+    fn append_one(&self, db: &Db, what: String) -> Option<Lsn> {
+        // Recorded first: the frame is on its way as soon as it's appended.
+        let lsn = db.content.borrow().len() as u64 + 1;
+        self.truth.borrow_mut().get_mut(&db.id).unwrap().tried.entry(lsn).or_default().insert(what.clone());
+        match db.tenant.append(&[&what.as_bytes()[..5], &what.as_bytes()[5..]]) {
+            Ok(got) => assert_eq!(got, lsn),
+            Err(e) => {
+                expected("append", &e);
+                return None;
+            }
+        }
+        db.content.borrow_mut().push(what);
+        Some(lsn)
+    }
+
+    async fn hear(&self, db: &Db, last: Lsn) {
         match db.durable(last).await {
             Ok(()) => {
                 self.count("commit");
@@ -309,19 +349,89 @@ impl World {
         }
     }
 
-    async fn advance(&self, node: Rc<Node>, db: Rc<Db>) {
+    /// A new state. `large`: for a commit that comes right after it, and whose frame only names an object.
+    async fn advance(&self, node: Rc<Node>, db: Rc<Db>, large: bool) {
         let covered = { self.rng.borrow_mut().gen_range(0..=db.content.borrow().len()) };
         let content = serde_json::to_vec(&db.content.borrow()[..covered]).unwrap();
         let key = db.tenant.new_key("content");
         if node.log.objects().put(&key, content.into()).await.is_err() {
             return;
         }
-        let _ = db.durable(covered as u64).await;
-        match db.tenant.advance(state(covered as u64, &[&key])).await {
-            Ok(()) => self.count("advance"),
-            Err(Error::Storage(e)) if format!("{e}").contains("a state up to") => {}
-            Err(e) => expected("advance", &e),
+        let object = db.tenant.new_key("large");
+        if large && node.log.objects().put(&object, object.clone().into()).await.is_err() {
+            return;
         }
+        let _ = db.durable(covered as u64).await;
+        let storing = db.storing.lock().await;
+        if large {
+            db.pending.borrow_mut().push(object.clone());
+        }
+        let mut ahead = db.pending.borrow().clone();
+        ahead.extend(db.content.borrow()[covered..].iter().filter_map(|what| what.strip_prefix(LARGE)).map(String::from));
+        let refs: Vec<&str> = [&key].into_iter().chain(&ahead).map(String::as_str).collect();
+        // A node of a release before `advance_ahead` has it in between: what it stores says that it stays whole.
+        let older = large && self.chance(0.2);
+        match db.tenant.advance_ahead(state(covered as u64, &refs), if older { Vec::new() } else { ahead.clone() }).await {
+            Ok(()) => self.count("advance"),
+            Err(Error::Storage(e)) if format!("{e}").contains("a state up to") => return,
+            Err(e) => return expected("advance", &e),
+        }
+        if older && !self.stays(&node, &db.id).await {
+            return;
+        }
+        if large && let Some(lsn) = self.append_one(&db, format!("{LARGE}{object}")) {
+            db.pending.borrow_mut().retain(|k| *k != object);
+            drop(storing);
+            self.count(if older { "large, by an older release" } else { "large" });
+            self.hear(&db, lsn).await;
+        }
+    }
+
+    async fn stays(&self, node: &Node, id: &str) -> bool {
+        let key = format!("dblog/t/{id}/manifest.json");
+        let Ok(Some((raw, version))) = node.log.objects().get_versioned(&key).await else { return false };
+        let mut m: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        (m["keep"], m["made"]) = (true.into(), random().into());
+        matches!(node.log.objects().put_if(&key, m.to_string().into(), Some(&version)).await, Ok(Some(_)))
+    }
+
+    /// `id` as it was at each of `moments`, and at some also by the time of the last frame then.
+    async fn goes_back(&self, node: &Node, id: &str, moments: impl IntoIterator<Item = Lsn>) {
+        for at in moments {
+            let (n, last) = self.as_it_was(node, id, At::Lsn(at)).await;
+            assert_eq!(n, at, "{LOST}: {id} at {at}");
+            // (A state says the time of all frames that came into the log with its last one. So by time a history begins a little later than
+            // by number, and says so.)
+            let from = node.log.oldest_ms(id).await.unwrap();
+            if let Some(ms) = last.filter(|ms| *ms >= from && self.chance(0.3)) {
+                // (Others may have the same time.)
+                let (n, _) = self.as_it_was(node, id, At::Ms(ms)).await;
+                assert!(n >= at, "{LOST}: {id} at the time of {at} has {n}");
+                *self.counts.borrow_mut().entry("moments, by time").or_default() += 1;
+            }
+            *self.counts.borrow_mut().entry("moments").or_default() += 1;
+        }
+    }
+
+    /// How many frames it has then, each as it was stored, and when the last was written if it had to be replayed.
+    async fn as_it_was(&self, node: &Node, id: &str, at: At) -> (Lsn, Option<i64>) {
+        let to = format!("kv/m{}", self.made.replace(self.made.get() + 1));
+        node.log.branch(id, &to, at, Duration::ZERO).await.unwrap_or_else(|e| panic!("{LOST}: {id}: no moment {at:?}: {e:?}"));
+        let mut o = node.log.open(&to).await.unwrap();
+        let mut content: Vec<String> = Vec::new();
+        for key in o.state.refs.iter().filter(|k| k.contains("/content-")) {
+            let raw = node.log.objects().get(key).await.unwrap().unwrap_or_else(|| panic!("{LOST}: {id} at {at:?} needs {key}, which is gone"));
+            content.extend(serde_json::from_slice::<Vec<String>>(&raw).unwrap());
+        }
+        let covered = content.len();
+        let replayed = frames(&mut o).await;
+        content.extend(replayed.iter().map(|f| String::from_utf8(f.payload.to_vec()).unwrap()));
+        let n = content.len() as u64;
+        assert!(content.iter().eq(self.truth.borrow()[id].stored.range(..=n).map(|f| f.1)), "{LOST}: {id} at {at:?}");
+        self.has_large(node, id, &content[covered..]).await;
+        o.tenant.close().await.unwrap();
+        node.log.delete(&to).await.unwrap();
+        (n, replayed.last().map(|f| f.at_ms))
     }
 
     async fn close(&self, node: Rc<Node>, id: String) {
@@ -490,7 +600,8 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
                     }
                     if w.chance(0.7) {
                         let w2 = w.clone();
-                        busy.push(spawn_local(async move { w2.advance(node, db).await }));
+                        let large = w.chance(0.3);
+                        busy.push(spawn_local(async move { w2.advance(node, db, large).await }));
                     }
                 }
             }
@@ -526,7 +637,10 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
             72..=81 => {
                 let db = { let open = node.open.borrow(); let mut ids: Vec<_> = open.keys().filter(|id| !w.held.borrow().contains(*id)).cloned().collect(); ids.sort(); ids.first().map(|i| open[i].clone()) };
                 match db {
-                    Some(db) => spawn_local(async move { w2.advance(node, db).await }),
+                    Some(db) => {
+                        let large = w.chance(0.3);
+                        spawn_local(async move { w2.advance(node, db, large).await })
+                    }
                     None => continue,
                 }
             }
@@ -600,6 +714,19 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
         }
         assert!(last.log.stored_bytes(id).await.unwrap().1 > 0);
     }
+    // (Where a branch begins that couldn't be opened then isn't known.) Each can go back to any moment it keeps, also after passes that had time to delete. (To all of one's, and in some seeds of everyone's.)
+    let back: Vec<(String, Lsn, Lsn)> = w.truth.borrow().iter().filter(|(_, t)| !t.deleted && t.keeps_history).map(|(id, t)| (id.clone(), t.floor, t.stored.len() as u64)).filter(|(_, floor, end)| floor <= end).collect();
+    for _ in 0..3 {
+        sleep(QUARANTINE).await;
+        w.heard(&last.log.collect_garbage().await.unwrap());
+    }
+    let whole = w.below(back.len().max(1));
+    for (i, (id, floor, end)) in back.into_iter().enumerate() {
+        let moments: Vec<Lsn> = if i == whole || seed % 16 == 5 { (floor..=end).collect() } else { (0..8).map(|_| floor + w.below((end - floor + 1) as usize) as u64).collect() };
+        w.goes_back(&last, &id, moments).await;
+    }
+    // (The branches of those moments are deleted one shortly after the other: let them all be due.)
+    sleep(QUARANTINE * 2).await;
     // Half of them sleep on with hardly any history: a pass takes it, but for what branches need.
     for id in ids.iter().step_by(2) {
         last.log.set_retention(id, Duration::from_secs(1)).await.unwrap();
@@ -690,7 +817,7 @@ async fn run(seed: u64) -> BTreeMap<&'static str, usize> {
 
 /// Runs a seed: all that happened, and what was wrong. A panic in a task is wrong too, if nobody waits for it.
 fn play(seed: u64) -> (BTreeMap<&'static str, usize>, String, Vec<String>) {
-    Tuning { clock: skewed_ms, random, window: 4, patience: Duration::from_millis(60), answer: Duration::from_secs(5), block: 8, inline: 200, object: 2000, inline_state: 60, base_gap: 1500, reach: 3, book: 30_000, fold: 6, swaps: 2, burst: (30.0, 15.0), quiet: Duration::from_millis(200) }.set();
+    Tuning { clock: skewed_ms, random, window: 4, patience: Duration::from_millis(60), answer: Duration::from_secs(5), block: 8, inline: 200, object: 2000, inline_state: 60, base_gap: 1500, replay: 20_000, reach: 3, book: 30_000, fold: 6, swaps: 2, burst: (30.0, 15.0), quiet: Duration::from_millis(200) }.set();
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
         let usual = std::panic::take_hook();

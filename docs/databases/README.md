@@ -228,6 +228,18 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
   order by the first open, which the control plane does itself in the background (`tenant-control/src/restoring.rs`): the catalog has a
   mark for it, written with the swap or the branch, that any open takes away and every node looks for every ten seconds. History is kept for the
   tenant's retention.
+- **History costs about what was written, not what merges rewrote.** It has the whole log, and states to begin from. Each state keeps the
+  objects it's made of, up to all of them, as a product may have made them all anew since. So a state only stays once the log since the last
+  one takes half as much as the state does, and is at least 32 MB (unpacked) or a 64th of all: then all but the oldest hold at most twice what was
+  written. What a large commit wrote beside the log counts like log, and stays with the last state for whoever replays that commit
+  (`Tenant::advance_ahead`). So it does if the commit then never came, as a client went away or a node died in the middle of it: these objects are
+  history for as long as that state is, and no leak. At the latest a state stays
+  - after 512 MB of log (roll mysql) or 128 MB (roll sqlite, `Tenant::replays_at_most`): that is the most that going back to a moment replays,
+    about half a minute and, for small changes all over a large database, three quarters of one;
+  - once the last one is older than the history goes back. So what was deleted is gone for good after twice that at most.
+
+  Going back replays that log when the branch is first opened, and writes tables or layers as it goes: only a few times what a flush takes is
+  in memory. A takeover begins at the newest state and replays little, as ever.
 
 ### What a node gives away
 
@@ -636,7 +648,7 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   being taken over, so the first row takes three round trips (up to 64 tables, about 2 GB stored; one
   more beyond).
 - **A transaction over 8 MiB** spills to sorted files on the node. At commit they are merged into
-  tables and uploaded, the manifest refers to them (`Tenant::advance_kept`), and then a small frame
+  tables and uploaded, the manifest refers to them (`Tenant::advance_ahead`), and then a small frame
   names them. What takes as long as there are rows (packing those files, letting go of locks, the commit or rollback of more
   than 500) is done on a thread beside the statements', and the locks 500 at a time: a large `UPDATE` holds nobody else up
   for it, and its owner's share of the cores has that time counted. Its values from 32 KB on are in files beside those, packed as object storage gets them: merging leaves them

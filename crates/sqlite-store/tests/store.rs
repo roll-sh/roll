@@ -445,7 +445,8 @@ async fn a_state_that_isnt_stored_ends_the_open_database_and_costs_no_commit() {
 }
 
 /// A large commit names its layers in the manifest before it's in the log. If its client goes away then, at whatever moment, or its
-/// node dies, the database rests afterwards as if nobody had come: nothing names them, and a close or a wake-up has nothing to write.
+/// node dies, the database rests afterwards as if nobody had come: its state names them no longer, and a close or a wake-up has nothing to write.
+/// (Only the last state in its history does, for as long as that goes back: nobody knows there that the commit never came.)
 #[tokio::test(start_paused = true)]
 async fn a_large_commit_that_never_came_leaves_nothing() {
     let s3 = S3::new(TRIP);
@@ -487,7 +488,9 @@ async fn a_large_commit_that_never_came_leaves_nothing() {
             assert_eq!(db.snapshot().unwrap().pages(), 30);
             db.close().await.unwrap();
             assert!(died || s3.take()[2] == 0, "step {step}: it didn't rest");
-            let named = text().await;
+            let mut named: serde_json::Value = serde_json::from_str(&text().await).unwrap();
+            assert!(named.as_object_mut().unwrap().remove("bases").is_some(), "it has a history");
+            let named = named.to_string();
             assert!(layers().await.iter().all(|k| !named.contains(k.as_str())), "died: {died}, step {step}: layers that nobody needs are named");
             // (What wakes up next writes nothing.)
             db = store.open("sqlite/a").await.unwrap();

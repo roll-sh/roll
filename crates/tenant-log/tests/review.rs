@@ -61,13 +61,11 @@ async fn a_frame_stored_behind_one_on_its_way_again_is_not_told_as_refused() {
 async fn a_pass_that_can_never_end_says_that_it_stopped() {
     let b = Bucket::new(2, Faults::default());
     let log = Log::start("n", b.objects(), LogConfig { quarantine: Duration::ZERO, ..quick() }).await.unwrap();
-    log.create("kv/a", state(0, &[]), LONG).await.unwrap();
-    let t = log.open("kv/a").await.unwrap().tenant;
-    say(&t, "1").await;
     // Too large for the manifest once it's history.
     let noise: Vec<u64> = (0..2000).map(|_| rand::random()).collect();
-    t.advance_kept(State { state: serde_json::json!(noise), covered: 1, refs: Vec::new() }).await.unwrap();
-    for covered in 2..=4 {
+    log.create("kv/a", State { state: serde_json::json!(noise), covered: 0, refs: Vec::new() }, LONG).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    for covered in 1..=3 {
         say(&t, "x").await;
         let key = t.new_key("layer");
         log.objects().put(&key, bytes("x")).await.unwrap();

@@ -38,9 +38,11 @@ pub struct Tuning {
     pub object: usize,
     /// A state up to this size stays in the manifest when it becomes history.
     pub inline_state: usize,
-    /// A state stays in the history once this many bytes of frames lie between it and the one
-    /// before: the most a restore replays, up to a 64th of a long history.
+    /// A state stays in the history once at least this many bytes of frames lie between it and the one before, and a 64th of a long
+    /// history, and they take half as much as the state ...
     pub base_gap: u64,
+    /// ... or are this many: about the most a restore replays, unless the product says less ([`crate::Tenant::replays_at_most`]).
+    pub replay: u64,
     /// A manifest that names the log from more than so many indexes back is written anew: the most that
     /// taking the tenant over has to read of it. (Of many tenants a 25th, if that's more, so that
     /// this stays a tenth of what the log itself writes.)
@@ -88,6 +90,7 @@ impl Tuning {
         object: 4 << 20,
         inline_state: 2 << 10,
         base_gap: 32 << 20,
+        replay: 512 << 20,
         reach: 16,
         book: 256 << 20,
         fold: 256,

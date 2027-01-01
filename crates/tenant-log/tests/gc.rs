@@ -486,7 +486,7 @@ async fn what_a_tenant_needs_is_known_without_asking_for_it() {
             refs.remove(0);
         }
         let s = state(i, &refs.iter().map(String::as_str).collect::<Vec<_>>());
-        if i % 5 == 0 { t.advance_kept(s).await.unwrap() } else { t.advance(s).await.unwrap() }
+        if i % 5 == 0 { t.advance_ahead(s, refs.clone()).await.unwrap() } else { t.advance(s).await.unwrap() }
         if i % 4 == 0 {
             // What isn't needed any more goes, so what is there is what is needed.
             let told = t.close().await.unwrap();
@@ -723,10 +723,10 @@ async fn asleep_with_history(log: &Arc<Log>) {
     log.create("kv/a", state(0, &[]), Duration::from_secs(3600)).await.unwrap();
     let t = log.open("kv/a").await.unwrap().tenant;
     say(&t, "one").await;
-    // (So close to the one before, it's only kept if that is asked for.)
+    // (So close to the one before, it isn't kept. What a frame after it names is.)
     let key = t.new_key("layer");
     log.objects().put(&key, bytes(&"x".repeat(1000))).await.unwrap();
-    t.advance_kept(state(1, &[&key])).await.unwrap();
+    t.advance_ahead(state(1, &[&key]), vec![key]).await.unwrap();
     say(&t, "two").await;
     layer(log, &t, 2).await;
     t.close().await.unwrap();
