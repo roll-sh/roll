@@ -6139,6 +6139,7 @@ dependencies = [
  "mq-amqp",
  "mq-core",
  "parking_lot",
+ "roll-net",
  "rumqttc",
  "serde_json",
  "tempfile",
