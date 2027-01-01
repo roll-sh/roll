@@ -561,6 +561,51 @@ mod tests {
         assert_eq!(*router.0.lock().unwrap(), [0, PASSED_ON, 50]);
     }
 
+    /// A compute that says why it ends the session.
+    struct Ends(SocketAddr);
+
+    impl Router for Ends {
+        async fn wake(&self, _: &str, _: Path) -> Result<SocketAddr, RouteError> {
+            Ok(self.0)
+        }
+        fn connection_opened(&self, _: &str) {}
+        fn connection_closed(&self, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn a_client_that_sends_on_hears_why_its_session_ends() {
+        let (compute, proxies) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let proxy = Proxy::new(Arc::new(Ends(compute.local_addr().unwrap())), ProxyConfig { listen: proxies.local_addr().unwrap(), default_endpoint: Some("ep".into()) });
+        let mut client = TcpStream::connect(proxies.local_addr().unwrap()).await.unwrap();
+        tokio::spawn(Arc::new(proxy).serve_listener(proxies));
+        write_all(&mut client, &protocol::encode_startup(196608, &[("user".into(), "u".into())])).await.unwrap();
+        let (mut session, _) = compute.accept().await.unwrap();
+        read_startup(&mut session).await.unwrap();
+        write_all(&mut session, b"Z\0\0\0\x05I").await.unwrap();
+        client.read_exact(&mut [0; 6]).await.unwrap();
+        // (More than is on its way at a time, either way.)
+        let ((mut from, mut to), last) = (client.into_split(), error_response("57P01", &"why ".repeat(5_000_000)));
+        let sends = tokio::spawn(async move { while to.write_all(&[b'Q'; 10_000]).await.is_ok() {} });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let n = last.len();
+        tokio::spawn(async move {
+            write_all(&mut session, &last).await.unwrap();
+            session.shutdown().await.unwrap();
+            while session.read(&mut [0; 10_000]).await.is_ok_and(|n| n > 0) {}
+        });
+        let (mut heard, mut b) = (0, vec![0; 512 << 10]);
+        loop {
+            match from.read(&mut b).await {
+                Ok(0) => break,
+                Ok(n) => heard += n,
+                Err(e) => panic!("after {heard} of {n} bytes: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(heard, n);
+        sends.abort();
+    }
+
     impl Router for Fake {
         async fn wake(&self, endpoint: &str, path: Path) -> Result<SocketAddr, RouteError> {
             self.woken.lock().unwrap().push((endpoint.to_string(), path));
