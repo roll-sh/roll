@@ -125,7 +125,21 @@ impl Named {
             }
             let before = std::mem::take(&mut last);
             match b[at] {
-                b'\'' | b'"' => at = quoted(at) + 1,
+                b'\'' | b'"' => {
+                    let end = quoted(at) + 1;
+                    // (With ANSI_QUOTES it may be a name.)
+                    if b[at] == b'"' {
+                        let name = || (None, text(at + 1, end - 1));
+                        if changes && !matches!(&*before, "as" | NAME) {
+                            named.changed.insert(name());
+                        }
+                        if b.get(spaces(end)) == Some(&b'(') {
+                            named.functions.insert(name());
+                        }
+                        last = NAME.to_string();
+                    }
+                    at = end;
+                }
                 b'-' if b[at..].starts_with(b"-- ") => (last, at) = (before, at + b[at..].iter().position(|c| *c == b'\n').unwrap_or(b.len() - at)),
                 b'#' => (last, at) = (before, at + b[at..].iter().position(|c| *c == b'\n').unwrap_or(b.len() - at)),
                 b'/' if b[at..].starts_with(b"/*") && b.get(at + 2) != Some(&b'!') => (last, at) = (before, at + b[at..].windows(2).position(|w| w == b"*/").map_or(b.len() - at, |n| n + 2)),

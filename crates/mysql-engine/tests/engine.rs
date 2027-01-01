@@ -197,6 +197,7 @@ async fn what_programs_do_with_a_variable_counts_too() {
     a.run("CREATE TRIGGER g BEFORE INSERT ON tr FOR EACH ROW SET @n = @n + 1").await;
     a.run("CREATE PROCEDURE one_more() SET @n = @n + 1; CREATE TABLE tc LIKE tr; CREATE TRIGGER c BEFORE INSERT ON tc FOR EACH ROW CALL /* not seen in the trigger */ `test`.one_more").await;
     a.run("CREATE VIEW numbered AS SELECT up(1) r, id, x FROM t; CREATE VIEW vtr AS SELECT * FROM tr; CREATE TABLE td LIKE tr; CREATE TRIGGER d AFTER INSERT ON td FOR EACH ROW INSERT INTO tr VALUES (NEW.id, 0); CREATE TABLE tv LIKE tr; CREATE TRIGGER e AFTER INSERT ON tv FOR EACH ROW INSERT INTO `vtr` (id, a) VALUES (NEW.id, 0)").await;
+    a.run("SET sql_mode = 'ANSI_QUOTES'; CREATE TABLE ta LIKE tr; CREATE TRIGGER h AFTER INSERT ON ta FOR EACH ROW INSERT INTO \"tr\" VALUES (NEW.id, 0); SET sql_mode = DEFAULT").await;
     for q in [
         "DELETE FROM t WHERE up(1) > 2", "DELETE FROM t WHERE far(1) > 2 ORDER BY id DESC", "DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE up(1) > 2) q)", "UPDATE t SET x = @n WHERE up(1) > 1", "UPDATE t SET x = up(1) WHERE @n < 2",
         "INSERT INTO w SELECT id, @n, up(1) FROM t WHERE up(0) < 20", "INSERT INTO w SELECT t.id, far(1), 0 FROM t JOIN t u ON u.x >= t.x", "INSERT INTO tr SELECT id, x FROM t WHERE @n < 2", "INSERT INTO tc SELECT id, x FROM t WHERE @n < 2", "INSERT INTO tr SELECT id, @n := @n + 1 FROM t WHERE @n < 9",
@@ -204,7 +205,7 @@ async fn what_programs_do_with_a_variable_counts_too() {
         "INSERT INTO w SELECT id, r, 0 FROM numbered WHERE x > 5", "INSERT INTO w SELECT id, r, 0 FROM (SELECT up(1) r, id, x FROM t ORDER BY x DESC) q WHERE x > 5", "INSERT INTO w WITH q AS (SELECT up(1) r, id FROM t) SELECT id, r, r FROM q",
         "DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id, r FROM numbered) q WHERE r > 1)",
         // A trigger that sets off another one, also through a view; and a table that is filled from itself.
-        "INSERT INTO td SELECT id, a FROM (SELECT id, @n a FROM t ORDER BY id) q", "INSERT INTO tv SELECT id, MAX(@n) FROM t GROUP BY id", "INSERT INTO tr SELECT id + 9, @n := @n + 1 FROM tr ORDER BY id",
+        "INSERT INTO td SELECT id, a FROM (SELECT id, @n a FROM t ORDER BY id) q", "INSERT INTO tv SELECT id, MAX(@n) FROM t GROUP BY id", "INSERT INTO ta SELECT id, MAX(@n) FROM t GROUP BY id", "INSERT INTO tr SELECT id + 9, @n := @n + 1 FROM tr ORDER BY id",
     ] {
         assert!(a.run(q).await.starts_with("1235 @n given") || a.run(q).await.contains("@n given a value and read"), "{q}");
     }
@@ -2236,8 +2237,6 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
         ("u", "SELECT id, c() FROM t ORDER BY n", "5/0/1 4/1/11 3/2/21 2/3/31 1/4/41|51"),
         ("u", "SELECT id, @a := id FROM t ORDER BY id", "1/1/1 2/2/2 3/3/3 4/4/4 5/5/5|15"),
         ("u", "SELECT id, @a := @a + 1 FROM t ORDER BY n", "5/2/2 4/13/13 3/24/24 2/35/35 1/46/46|56"),
-        ("u", "SELECT k + 5, @a FROM u ORDER BY k", "7/0 8/10 6/1/1 7/11/11|21"),
-        ("u", "SELECT k, @a FROM u ORDER BY a", "7/0 8/10 1/1/1 2/11/11|21"),
         ("u", "SELECT id, IF(@a > 20, 1, 0) FROM t ORDER BY id", "1/0/1 2/0/11 3/1/21 4/1/31 5/1/41|51"),
         ("u", "SELECT id, CONCAT(@a, '') FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
         ("u", "SELECT SQL_BUFFER_RESULT id, @a FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
@@ -2248,9 +2247,6 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
         ("plain", "SELECT id, @a := @a + 1 FROM t ORDER BY n", "5/2 4/3 3/4 2/5 1/6|6"),
     ] {
         c.run("TRUNCATE u; TRUNCATE plain; SET @a = 0").await;
-        if q.contains("FROM u") {
-            c.run("INSERT INTO u (a) VALUES (7), (8)").await;
-        }
         c.run("SET @a = 1").await;
         let said = c.run(&format!("INSERT INTO {into} (a, b) {q}")).await;
         let is = c.run(&format!("SELECT GROUP_CONCAT(CONCAT_WS('/', a, b, seen) ORDER BY k SEPARATOR ' '), @a FROM {into}")).await;
@@ -2270,8 +2266,10 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
-    // What the trigger changes is read in a condition, an order, beside groups or over a join: that hangs on the plan, and isn't stored.
+    // What the trigger changes is read in a condition, an order, beside groups or over a join, or the table is filled from itself: that hangs on the plan, and isn't stored.
     for q in [
+        "SELECT k + 5, @a FROM u ORDER BY k",
+        "SELECT k, @a FROM u ORDER BY a",
         "SELECT id, @a FROM t WHERE id < 3 UNION ALL SELECT id, @a FROM t WHERE id > 3",
         "SELECT id, @a FROM t WHERE id < 3 UNION SELECT id, @a FROM t WHERE id > 3",
         "SELECT g, @a FROM t GROUP BY g",
