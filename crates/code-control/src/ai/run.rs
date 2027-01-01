@@ -79,7 +79,6 @@ impl Code {
                             let by = me_id.clone();
                             let task = tokio::spawn(async move {
                                 let id = j.id.clone();
-                                let repo = j.repo_id.clone();
                                 // The claim is renewed while the job runs; a job whose claim was
                                 // taken from it (it lapsed and another node runs it) stops.
                                 let renew = async {
@@ -101,9 +100,12 @@ impl Code {
                                 match &guard {
                                     // Stopped (and left `running`, for the repo's next owner to
                                     // run again) if the repo moves away mid-review.
-                                    Some(g) => {
-                                        me.while_owner_guarded(&repo, g, run).await;
-                                    }
+                                    Some(g) => match me.cluster() {
+                                        Some(c) => {
+                                            c.while_guarded_briefly(g, run).await;
+                                        }
+                                        None => run.await,
+                                    },
                                     None => run.await,
                                 }
                                 drop(guard);

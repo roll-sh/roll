@@ -13,6 +13,7 @@ use super::store::{self, Observed, SandboxRow};
 use super::{BackendError, BackendState, Desired, EnvChange, PlanLimit, Reconciler, SandboxBackend, SandboxSpec, Seen};
 use crate::Code;
 use agent_proto::{MachineId, SandboxStatus, StreamEvent};
+use roll_cluster::Guard;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -296,7 +297,14 @@ impl Code {
         let key = format!("{}{owner_id}", crate::cluster::AGENTS_KEY);
         let id = id.to_string();
         tokio::spawn(async move {
-            me.while_owner(&key, me.reconcile_locked(&*backend, &id)).await;
+            match me.cluster() {
+                None => me.reconcile_locked(&*backend, &id, None).await,
+                Some(c) => {
+                    if let Some(g) = c.guard(&key) {
+                        c.while_guarded(&g, me.reconcile_locked(&*backend, &id, Some(&g))).await;
+                    }
+                }
+            }
         });
     }
 
@@ -323,9 +331,9 @@ impl Code {
         loop {
             rc.kicked.store(false, Ordering::SeqCst);
             let live = match self.cluster() {
-                None => Some(self.reconcile_owner(&owner_id, || false).await),
+                None => Some(self.reconcile_owner(&owner_id, None).await),
                 Some(c) => match c.guard(&key) {
-                    Some(g) => c.while_guarded(&g, self.reconcile_owner(&owner_id, || g.is_ending())).await,
+                    Some(g) => c.while_guarded(&g, self.reconcile_owner(&owner_id, Some(&g))).await,
                     None => None,
                 },
             };
@@ -358,10 +366,10 @@ impl Code {
     }
 
     /// One look at every sandbox of the owner: how many aren't deleted yet. It ends between two
-    /// looks once `ending` says the owner is being handed off: the next holder starts a round of
+    /// looks once `guard` says the owner is being handed off: the next holder starts a round of
     /// its own, and a whole round (a backend that's slow or refuses) can outlast the handoff,
     /// which undoes a deploy. Never in the middle of a look, which may be creating or starting one.
-    async fn reconcile_owner(&self, owner_id: &str, ending: impl Fn() -> bool) -> usize {
+    async fn reconcile_owner(&self, owner_id: &str, guard: Option<&Guard>) -> usize {
         let Some(backend) = self.sandboxes.backend.clone() else { return 0 };
         let mut rows = match store::live(self.db.sql(), owner_id) {
             Ok(r) => r,
@@ -372,10 +380,10 @@ impl Code {
         };
         rows.sort_by_key(|s| !matches!(s.status, SandboxStatus::Creating | SandboxStatus::Starting));
         for row in rows {
-            if ending() {
+            if guard.is_some_and(|g| g.is_ending()) {
                 break;
             }
-            self.reconcile_locked(&*backend, &row.id).await;
+            self.reconcile_locked(&*backend, &row.id, guard).await;
         }
         store::live_count(self.db.sql(), owner_id).map_or(1, |n| n.max(0) as usize)
     }
@@ -383,21 +391,34 @@ impl Code {
     /// Look at one sandbox now (a request's start, stop or delete): it, after.
     pub(crate) async fn reconcile_now(&self, owner_id: &str, id: &str) -> crate::Result<Option<SandboxRow>> {
         if let Some(backend) = self.sandboxes.backend.clone() {
-            self.reconcile_locked(&*backend, id).await;
+            self.reconcile_locked(&*backend, id, None).await;
         }
         self.kick_sandboxes(owner_id);
         Ok(store::sandbox(self.db.sql(), id)?)
     }
 
     /// One look at a sandbox at a time (the reconciler's or a request's), on its latest record: a
-    /// slow create holds up only its own sandbox.
-    async fn reconcile_locked(&self, b: &dyn SandboxBackend, id: &str) {
-        let ready = self.sandboxes.namespaces_ready.notified();
-        if self.config.sandboxes.wait_for_namespaces && self.sandboxes.namespaces.get().is_none() {
-            ready.await;
-        }
-        let lock = self.sandboxes.lock(id);
-        let _one = lock.lock().await;
+    /// slow create holds up only its own sandbox. Its turn may be a while away: one that hasn't begun when the owner (`guard`) is
+    /// handed off doesn't, as the next holder starts with a round.
+    async fn reconcile_locked(&self, b: &dyn SandboxBackend, id: &str, guard: Option<&Guard>) {
+        let turn = async {
+            let ready = self.sandboxes.namespaces_ready.notified();
+            if self.config.sandboxes.wait_for_namespaces && self.sandboxes.namespaces.get().is_none() {
+                ready.await;
+            }
+            self.sandboxes.lock(id).lock_owned().await
+        };
+        let ending = async {
+            match guard {
+                Some(g) => g.ending().await,
+                None => std::future::pending().await,
+            }
+        };
+        let _one = tokio::select! {
+            biased;
+            () = ending => return,
+            one = turn => one,
+        };
         match store::sandbox(self.db.sql(), id) {
             Ok(Some(s)) if s.deleted_at.is_none() => self.reconcile_sandbox(b, s).await,
             Ok(_) => {}

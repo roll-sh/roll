@@ -393,6 +393,7 @@ impl Cluster {
                             Body2::Spent => return unavailable(self.inner.cfg.sweep_every),
                         };
                         let (Some(mut p), Some(f)) = (parts.take(), local.take()) else { return unavailable(self.inner.cfg.sweep_every) };
+                        guard.of_request(p.method.clone(), p.extensions.get().cloned());
                         // (What this node asks on its behalf from here on has bodies of its own.)
                         p.extensions.remove::<Counted>();
                         return f(Request::from_parts(p, b), guard).await;

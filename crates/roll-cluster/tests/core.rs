@@ -243,6 +243,34 @@ fn yielding_work_stops_at_a_handoff_and_fails_none() {
     assert_eq!((s.handoffs, s.handoff_failures), (1, 0), "{s:?}");
 }
 
+/// Work that usually takes a moment gets a part of a handoff's time to end, and is dropped then: that handoff didn't fail.
+#[test]
+fn work_that_takes_too_long_is_dropped_within_a_handoff() {
+    let env = Env::new(Kind::Memory, "brief").unwrap();
+    let a = env.join_with({
+        let mut c = env.config("a");
+        c.handoff_timeout = Duration::from_secs(9);
+        c
+    });
+    let rt = rt();
+    for (takes, ends) in [(Duration::from_millis(500), true), (Duration::from_secs(600), false)] {
+        let key = format!("brief:{ends}");
+        assert!(matches!(a.route(&key).unwrap(), Route::Local(_)));
+        let (c, k) = (a.clone(), key.clone());
+        let (tx, began) = std::sync::mpsc::channel();
+        let work = rt.spawn(async move {
+            let g = c.guard(&k).unwrap();
+            tx.send(()).unwrap();
+            c.while_guarded_briefly(&g, tokio::time::sleep(takes)).await
+        });
+        began.recv().unwrap();
+        assert!(a.handoff(&key));
+        assert_eq!(rt.block_on(work).unwrap().is_some(), ends);
+    }
+    assert!(eventually(Duration::from_secs(10), || a.stats().handoffs == 2));
+    assert_eq!(a.stats().handoff_failures, 0);
+}
+
 /// A singleton has one holder at a time, the preferred node, and moves when it dies.
 #[test]
 fn a_singleton_has_one_holder_and_moves_when_it_dies() {
