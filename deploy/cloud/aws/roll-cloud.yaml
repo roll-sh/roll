@@ -93,7 +93,7 @@ Parameters:
     AllowedValues: ["true", "false"]
     Description: >-
       roll sqlite on every node (docs/databases/sqlite-on.md has the steps, and the way back). It
-      needs instances with 8 GB: rolld doesn't start with it on less, and the rule below refuses it.
+      needs instances with 8 GB until what its workers hold is counted, and the rule below refuses less.
   SqliteTrial:
     Type: String
     Default: "true"
@@ -352,7 +352,7 @@ Parameters:
     Default: /aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id
 
 Rules:
-  # A node that is too small doesn't start with roll sqlite, and then no node does.
+  # A worker of roll sqlite can take more than is counted for it: too much for a small node (docs/databases/README.md).
   SqliteNeedsLargeNodes:
     RuleCondition: !Equals [!Ref Sqlite, "true"]
     Assertions:

@@ -256,13 +256,11 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
 
   | Memory of the node | A request of 16 MiB | then 1 MiB | then 64 KiB | Answers up to 128 KiB | up to 4 MiB | larger, up to |
   | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-  | 4 GB (too little) | 1 | 6 | 120 | 86 | 6 | 6, 13 MiB |
+  | 4 GB | 1 | 6 | 120 | 86 | 6 | 6, 13 MiB |
   | 8 GB | 2 | 17 | 251 | 180 | 8 | 6, 27 MiB |
   | 16 GB | 2 | 19 | 279 | 274 | 11 | 7, 32 MiB |
 
-  **A node needs 8 GB for roll sqlite and roll mysql.** With less a BLOB of the largest size (16 MiB) fits no answer, and
-  one owner can keep the others from sending 16 MiB at once. rolld refuses to start them there, unless it's told to
-  (`ROLL_DATABASES_ON_SMALL_NODES=true`, for trying them out), and says so in its log then.
+  **On a node of 4 GB** a BLOB of the largest size (16 MiB) fits no answer of roll sqlite yet, and one owner can keep the others from sending 16 MiB at once.
 - **Who computes, when several want to** (`sqlite-worker/src/turns.rs`, places from `budget::cores`). A worker is a
   process with a thread for each statement, and the kernel shares the cores by threads: an owner with many statements at
   work would have nearly all of it. So rolld looks at a worker every 5 ms while it has statements for longer than that.
@@ -393,9 +391,20 @@ are on what the two databases take, not on what others do. When it gets tight, i
 
 The caches don't shrink: they are bounded, not elastic.
 
-A worker counts as 8 MB there, what one of a small database takes; it may take up to its `Limits`. If all that is on a
-4 GB node is in use at once, that is 1.3 GB beside the other products': **rolld doesn't start either product on a node
-with less than 8 GB** unless `ROLL_DATABASES_ON_SMALL_NODES=true` says so, and then warns. Of roll mysql's memory a plan's
+**What others leave free can be less than these bounds** (`budget::free`, `rolld/src/databases.rs`, `free`). On a node of 4 GB with everything in use they would take
+1.3 GB beside the other products', and while a release swaps rolld for the next one there are two of these. So before roll mysql's memory is given away, rolld looks at how much of the node is
+free, and keeps back
+
+- **room for a second rolld**: 1 GB, or what this one holds if that's more. The supervisor asks for just that before it starts a release beside this one, so the databases are never in its way.
+  While a second one runs, and where no supervisor is, it's 256 MB;
+- **what never asks**: the caches, and what writes tables, up to their bounds. That is work that frees memory, so it mustn't wait for any.
+
+It goes by the instance's memory or the container's limit, whichever leaves less. The files' cache counts as free, but for what isn't on disk yet. It's read when somebody asks for memory, ten times a second at most, and never
+otherwise. What is left then is the node's bound for everybody: statements go to disk earlier, who waits hears within 50 ms of memory that others gave back, and who fits goes past one who doesn't.
+Small statements get in all the same, and 64 MB are never taken away. (roll sqlite doesn't go by it yet.)
+
+A worker counts as 8 MB in the table, what one of a small database takes; it may take up to its `Limits`. **Until what they really hold is counted, roll sqlite needs nodes with 8 GB**
+([sqlite-on.md](sqlite-on.md)). Of roll mysql's memory a plan's
 part counts for one database too, down to 32 MB: with 8 GB a `free` account has 32 MB in all, `pro` 62, the whole 125. The
 disk caches are 2 GB each (`ROLL_SQLITE_CACHE_MB`, `ROLL_MYSQL_CACHE_MB`)
 of a node's 30 GB; `ROLL_MYSQL_SCRATCH_MB` (4 GB) bounds large transactions, the same again sorts and temporary

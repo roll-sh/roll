@@ -506,9 +506,10 @@ compares what is kept with what is counted, for every way to keep a row.
 | Disk for cursors | 8 GiB | 1 GiB | 1 GiB | `cursors` |
 | Disk for statements | 64 GiB | 24 GiB | 24 GiB | `mysql_engine::WorkOptions::disk` |
 
-rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 8 GB, the least it starts on, the memory is 500 MB
-for the node, 125 MB for an account and 96 MB for one of its databases. A plan's part (`free` a quarter, `pro` half)
-counts for both, down to 32 MB, which any database has.
+rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 4 GB the memory is 237 MB for the node and 96 MB for an account, which one of its
+databases may have alone; with 8 GB 500, 125 and 96 MB. A plan's part (`free` a quarter, `pro` half)
+counts for both, down to 32 MB, which any database has. And there's never more than others leave free of the node
+([docs/databases](../databases/README.md#what-a-node-gives-away)).
 
 - **A small statement has room beside large ones of the same owner.** Whoever holds much can fill half of the node; what takes at most half a
   megabyte goes on up to seven eighths of it, 7.8 MB for all such of an owner together. The last eighth is for owners who hold next to nothing.

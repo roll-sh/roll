@@ -31,7 +31,8 @@ products are named. (Taking a product off `ROLL_PRODUCTS` again is safe: its car
   `deploy/cloud/aws/roll-cloud.yaml`, its security groups, and the container's port mappings.
 - It joins the listeners that two processes of a node share while one takes over from the other
   (`rolld supervise`): try a swap with MySQL clients connected.
-- Nodes need 8 GB, **and rolld doesn't start on less** (the template's have 4), and the room of README.md, "What a node needs".
+- Nodes need the room of README.md, "What a node needs". roll mysql runs on the template's, with 4 GB; roll sqlite needs 8 GB
+  until what its workers hold is counted.
   None of it was tried on an instance of the fleet.
 
 ## The bucket's rule for unfinished uploads
@@ -109,5 +110,4 @@ at `/sqlite` or `/mysql` needs that name free: look for such an owner first.
 - Take both out of `UNRELEASED` in the Add menu (`components/workspace/add/items.ts`): it then says of one
   that is off that it isn't available yet, as it does of Postgres.
 - Take both out of `Product::UNRELEASED`, and their note out of docs/cloud/README.md, "Products". A rolld whose `ROLL_PRODUCTS` isn't set
-  runs them from then on, but on a node with less than 8 GB it leaves them out and says so in its log. Where they're named it still
-  refuses to start there.
+  runs them from then on.
