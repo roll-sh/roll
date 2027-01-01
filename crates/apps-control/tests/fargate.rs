@@ -580,7 +580,7 @@ async fn world() -> World {
     };
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     let project = ws.create("", "acme", "", None).unwrap().id;
-    let db = code_sql::Db::open_sqlite(&dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
     let apps = apps_on(&cfg, &db, &ws, dir.path()).await;
     World { api: apps_control::api::router(apps.clone()), public: apps_control::public::router(apps.clone()), apps, fake, project, cfg, db, ws, _dir: dir }
 }

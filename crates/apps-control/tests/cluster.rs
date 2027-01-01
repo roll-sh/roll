@@ -2,6 +2,7 @@
 //! random port (rolld's internal API as it mounts it: apps' API, `public::with_forwarded` and
 //! `accept_forwarded`), sharing one SQLite store, one workspace and one `roll_cluster` Memory
 //! store. Each node has a fake runtime of its own; a service's instances run on its owner.
+//! (On Postgres with `ROLL_CODE_TEST_DATABASE`, as are `api.rs`, `fargate.rs` and the store's own.)
 //!
 //! Covered: a visitor's request that reaches a node not owning the service is served by the
 //! owner (the forward lands on the owner's internal API, which hands it to the public router),
@@ -67,7 +68,7 @@ async fn fleet_on(n: usize, shared: Option<Arc<Fake>>) -> Fleet {
     let dir = tempfile::tempdir().unwrap();
     let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
     let project = ws.create("", "acme", "", None).unwrap().id;
-    let db = code_sql::Db::open_sqlite(&dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
     let members = roll_cluster::MemoryStore::new();
     let mut f = Fleet { nodes: Vec::new(), project, ws, db, members, shared, resources: None, handoff: None, sources: None, _dir: dir };
     for i in 0..n {
@@ -1453,6 +1454,21 @@ impl Resources for DrainKeys {
     }
 }
 
+/// No `what` of a drain from now on, until what this gives is called.
+fn refuse(db: &code_sql::Db, what: &str) -> impl FnOnce() {
+    let (made, gone) = match db.backend() {
+        code_sql::Backend::Sqlite => (format!("CREATE TRIGGER refused BEFORE {what} ON log_drains BEGIN SELECT RAISE(ABORT, 'not now'); END"), "DROP TRIGGER refused"),
+        code_sql::Backend::Postgres => (
+            format!("CREATE FUNCTION refused() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''not now''; END'; CREATE TRIGGER refused BEFORE {what} ON log_drains FOR EACH ROW EXECUTE FUNCTION refused()"),
+            "DROP TRIGGER refused ON log_drains; DROP FUNCTION refused()",
+        ),
+    };
+    let ddl = |sql: &str| db.write(|c| c.execute_batch(sql)).unwrap();
+    ddl(&made);
+    let db = db.clone();
+    move || db.write(|c| c.execute_batch(gone)).unwrap()
+}
+
 /// A drain that can't be kept, while its bucket's product is away: the key made for it ends once that is back. A drain's own
 /// key stays for as long as the drain is there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1466,8 +1482,7 @@ async fn a_key_no_drain_got_ends_and_a_drains_own_stays() {
     let n = &f.nodes[0];
     let alive = || keys.alive.lock().iter().cloned().collect::<Vec<_>>();
     let drains = format!("/v1/apps/projects/{}/drains", f.project);
-    let ddl = |sql: &str| f.db.write(|c| c.execute_batch(sql)).unwrap();
-    ddl("CREATE TRIGGER none_kept BEFORE INSERT ON log_drains BEGIN SELECT RAISE(ABORT, 'not now'); END");
+    let none_kept = refuse(&f.db, "INSERT");
     keys.away.store(true, std::sync::atomic::Ordering::SeqCst);
     let (st, e) = call(&n.api, "POST", &drains, Some(json!({ "bucket": "logs" }))).await;
     assert!(st.is_server_error() && alive() == ["key-0"], "{st} {e}");
@@ -1476,7 +1491,7 @@ async fn a_key_no_drain_got_ends_and_a_drains_own_stays() {
     n.apps.retired_drain_keys_pass(now + HOUR).await;
     assert!(alive().is_empty(), "{:?}", alive());
 
-    ddl("DROP TRIGGER none_kept");
+    none_kept();
     let (st, d) = call(&n.api, "POST", &drains, Some(json!({ "bucket": "logs" }))).await;
     assert!(st.is_success(), "{d}");
     n.apps.retired_drain_keys_pass(now + 2 * HOUR).await;
@@ -1499,31 +1514,30 @@ async fn a_search_drains_keys_end_when_no_drain_has_them() {
     let alive = || keys.alive.lock().iter().cloned().collect::<Vec<_>>();
     let away = |on: bool| keys.away.store(on, std::sync::atomic::Ordering::SeqCst);
     let drains = format!("/v1/apps/projects/{}/drains", f.project);
-    let ddl = |sql: &str| f.db.write(|c| c.execute_batch(sql)).unwrap();
     let now = code_sql::now_ms();
 
     // A drain that can't be kept.
-    ddl("CREATE TRIGGER none_kept BEFORE INSERT ON log_drains BEGIN SELECT RAISE(ABORT, 'not now'); END");
+    let none_kept = refuse(&f.db, "INSERT");
     away(true);
     let (st, e) = call(&n.api, "POST", &drains, Some(json!({ "search": "logs", "metrics": false }))).await;
     assert!(st.is_server_error() && alive() == ["key-0"], "{st} {e}");
     away(false);
     n.apps.retired_drain_keys_pass(now + HOUR).await;
     assert!(alive().is_empty(), "{:?}", alive());
-    ddl("DROP TRIGGER none_kept");
+    none_kept();
     let (st, d) = call(&n.api, "POST", &drains, Some(json!({ "search": "logs", "metrics": false }))).await;
     assert!(st.is_success(), "{d}");
     let drain = format!("{drains}/{}", d["id"].as_str().unwrap());
 
     // One that can't be given its new key keeps the one it has.
-    ddl("CREATE TRIGGER none_changed BEFORE UPDATE OF metrics_stream ON log_drains BEGIN SELECT RAISE(ABORT, 'not now'); END");
+    let none_changed = refuse(&f.db, "UPDATE OF metrics_stream");
     away(true);
     let (st, e) = call(&n.api, "PATCH", &drain, Some(json!({ "metrics": true }))).await;
     assert!(st.is_server_error() && alive() == ["key-1", "key-2"], "{st} {e} {:?}", alive());
     away(false);
     n.apps.retired_drain_keys_pass(now + 2 * HOUR).await;
     assert_eq!(alive(), ["key-1"], "the drain has it still");
-    ddl("DROP TRIGGER none_changed");
+    none_changed();
     let (st, e) = call(&n.api, "PATCH", &drain, Some(json!({ "metrics": true }))).await;
     assert!(st.is_success(), "{e}");
     n.apps.retired_drain_keys_pass(now + 3 * HOUR).await;

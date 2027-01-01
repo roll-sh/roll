@@ -673,7 +673,7 @@ async fn world_full(setup: impl FnOnce(&mut AppsConfig), objects: bool, deps_set
 /// An `Apps` on the store in `dir`, started.
 #[allow(clippy::too_many_arguments)]
 fn open_apps(dir: &std::path::Path, cfg: AppsConfig, objects: bool, fake: Arc<Fake>, code: Arc<FakeCode>, dns: Arc<StaticDns>, tls: Arc<FakeTls>, ws: Arc<roll_workspace::Workspace>, deps_setup: impl FnOnce(&mut Deps), before: impl FnOnce(&Arc<Apps>)) -> Arc<Apps> {
-    let db = code_sql::Db::open_sqlite(&dir.join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("apps.db")), "apps").unwrap();
     let store = Store::new(db, Sealer::new("0123456789abcdef0123456789abcdef").unwrap()).unwrap();
     let cluster = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::solo()), roll_cluster::ClusterConfig::new("n1", "http://127.0.0.1:1", b"0123456789abcdef".to_vec())).unwrap();
     let mut deps = Deps {
@@ -3933,7 +3933,7 @@ async fn a_table_is_browsed_sorted_filtered_and_paged_on_each_source() {
 /// maker may still make it, until it's revoked, leaked or expires.
 /// One statement on the world's store, as another process would write it.
 fn sqlite_write(w: &World, sql: &str) {
-    let sqlite = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
+    let sqlite = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(w._dir.path().join("apps.db")), "apps").unwrap();
     sqlite.write(|c| -> code_sql::Result<()> { c.execute(sql, ())?; Ok(()) }).unwrap();
 }
 
@@ -4114,7 +4114,7 @@ async fn a_saved_query_runs_as_the_reader_downloads_as_csv_and_shares_by_link() 
     assert_eq!(call(&w.api, "DELETE", &format!("{base}/queries/{sq}"), None).await.0, StatusCode::NO_CONTENT);
     let (_, list) = call(&w.api, "GET", &format!("{base}/queries"), None).await;
     assert_eq!(list, json!([]));
-    let sqlite = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
+    let sqlite = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(w._dir.path().join("apps.db")), "apps").unwrap();
     assert_eq!(sqlite.query_row("SELECT COUNT(*) FROM saved_query_versions", (), |r| r.get::<_, i64>(0)).unwrap(), 0, "its versions went with it");
     assert_eq!(call(&w.api, "POST", &format!("{base}/query"), Some(json!({ "saved": sq }))).await.0, StatusCode::NOT_FOUND);
     assert_eq!(w.fake.commands_env.lock().len(), ran, "nothing ran after the link's read");
@@ -4481,7 +4481,7 @@ async fn a_service_that_cant_be_read_is_neither_gone_nor_unprotected() {
     let id = svc["id"].as_str().unwrap();
     assert_eq!((w.apps.read_env_protected(id, "staging"), w.apps.read_service_protected(id)), (Ok(Some(false)), Ok(Some(true))));
     assert_eq!((w.apps.read_env_protected("svc_none", "staging"), w.apps.read_service_protected("svc_none")), (Ok(None), Ok(None)));
-    let db = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 1024 }).unwrap();
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(w._dir.path().join("apps.db")), "apps").unwrap();
     db.write(|c| -> code_sql::Result<()> { c.execute("ALTER TABLE environments RENAME TO away", ())?; Ok(()) }).unwrap();
     let away = (w.apps.read_env_protected(id, "staging"), w.apps.read_service_protected(id), apps_control::known(w.apps.store.environment(id, "staging")).is_err());
     db.write(|c| -> code_sql::Result<()> { c.execute("ALTER TABLE away RENAME TO environments", ())?; Ok(()) }).unwrap();
@@ -6043,7 +6043,7 @@ async fn an_environment_the_store_cant_read_keeps_its_instances_and_volume() {
     w.fake.put_volume(&volume, b"production's rows");
     let running = w.fake.instances(&id);
     assert!(!running.is_empty());
-    let raw = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
+    let raw = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(w._dir.path().join("apps.db")), "apps").unwrap();
     let sql = |q: &'static str| raw.write(|c| -> code_sql::Result<()> { c.execute(q, ())?; Ok(()) }).unwrap();
     sql("ALTER TABLE environments RENAME TO environments_away");
     let (st, e) = call(&w.api, "PUT", &format!("/v1/apps/services/{id}/environments/production"), Some(json!({}))).await;
@@ -6073,7 +6073,7 @@ async fn a_rotated_key_reseals_what_apps_keeps_so_the_previous_key_can_go() {
     assert_eq!(h["resealed"], "all", "one key: nothing to reseal: {h}");
     let (old, new) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
     let open = |keys: DeploymentKeys| {
-        let db = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(w._dir.path().join("apps.db")), "apps").unwrap();
         Store::new(db, Sealer::with_keys(&keys).unwrap()).unwrap()
     };
     // A node a fleet hasn't moved yet (the new key only as its next): it reseals nothing, but its
@@ -7396,11 +7396,17 @@ async fn a_deployment_keeps_its_upload_when_its_client_is_gone() {
     let mut bundle = Vec::new();
     roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
     // It takes a while to write one.
-    let db = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
-    db.ensure_schema(
-        "CREATE TABLE slow AS WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) SELECT i FROM n;
-         CREATE TRIGGER slowly BEFORE INSERT ON deployments BEGIN SELECT count(*) FROM slow a, slow b WHERE a.i <> b.i; END;",
-    )
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(w._dir.path().join("apps.db")), "apps").unwrap();
+    db.ensure_schema(match db.backend() {
+        code_sql::Backend::Sqlite => {
+            "CREATE TABLE slow AS WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) SELECT i FROM n;
+             CREATE TRIGGER slowly BEFORE INSERT ON deployments BEGIN SELECT count(*) FROM slow a, slow b WHERE a.i <> b.i; END;"
+        }
+        code_sql::Backend::Postgres => {
+            "CREATE TABLE slow (i INTEGER); CREATE FUNCTION slowly() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(0.5); RETURN NEW; END';
+             CREATE TRIGGER slowly BEFORE INSERT ON deployments FOR EACH ROW EXECUTE FUNCTION slowly();"
+        }
+    })
     .unwrap();
     // Until one goes just then: before it nothing is written, and after it there's nothing to see.
     for wait in (0..40).map(|n| n * 25) {
