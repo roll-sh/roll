@@ -7328,8 +7328,9 @@ AWS access keys, GitHub, Slack, Stripe live, Google, Anthropic and OpenAI keys, 
 - **What is checked.** Each run of lines the change adds since its merge base (O(change), with the
   limits above: no binary files, files over 1 MiB or lines over 4 KiB). A match counts when roll
   secrets doesn't hold it (it's matched by fingerprint with the candidates; one roll holds is a
-  `secret_leak`), it isn't obviously a placeholder, and the repo's allow-list doesn't keep it. At
-  most 200 are kept per change; the first 20 are shown and one more line counts the rest. Without
+  `secret_leak`), it isn't obviously a placeholder, and the repo's allow-list doesn't keep it
+  (`.roll/secrets-allow` is read up to 1 MiB; a longer one keeps nothing, and the server's log says
+  so). At most 200 are kept per change; the first 20 are shown and one more line counts the rest. Without
   roll secrets on the server it still runs, and nothing counts as stored.
 - **What it says.** A `secret_unstored` notice on the change ("Worth knowing"), naming the kind,
   file and line, never the value: `adds what looks like an AWS access key at deploy.py:2, which roll
