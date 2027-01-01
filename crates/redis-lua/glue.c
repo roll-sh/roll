@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "lauxlib.h"
+#include "lstate.h"
 #include "lua.h"
 #include "lualib.h"
 
@@ -56,6 +57,14 @@ lua_State *roll_newstate(void) {
     lua_State *L = lua_newstate(roll_alloc, NULL);
     if (L != NULL) lua_atpanic(L, roll_panic);
     return L;
+}
+
+/* The most bytes the state had since this was last asked. */
+size_t roll_take_most(lua_State *L) {
+    global_State *g = G(L);
+    size_t most = g->mostbytes;
+    g->mostbytes = g->totalbytes;
+    return most;
 }
 
 /* ---- Rust callbacks ---- */
