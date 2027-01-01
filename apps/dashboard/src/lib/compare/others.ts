@@ -1,7 +1,7 @@
 import type { MarkName } from "@/components/marketing/compare/marks";
 import { OTHER_SANDBOXES } from "@/components/marketing/other-sandboxes";
 import { APPS_FREE_USD, SANDBOX_RATE } from "../marketing";
-import { formatMonthly } from "../sandbox-sizes";
+import { formatMonthly, HOURS_A_MONTH } from "../sandbox-sizes";
 
 /**
  * What the alternatives pages say: what else there is in place of a company, roll among them, and
@@ -32,7 +32,10 @@ export interface Alternatives {
 }
 
 const sandbox = formatMonthly(SANDBOX_RATE.running.price_usd);
-const hour = (name: string) => `$${OTHER_SANDBOXES.find((o) => o.name === name)!.hourly.toFixed(3)}`;
+const aMonth = (hourly: number) => `$${Math.round(hourly * HOURS_A_MONTH)} a month`;
+const month = (name: string) => aMonth(OTHER_SANDBOXES.find((o) => o.name === name)!.hourly);
+/** 2 vCPUs and 4 GB at Vercel's $0.128 an hour of processor time and $0.0212 a GB an hour. */
+const VERCEL_SANDBOX = aMonth(2 * 0.128 + 4 * 0.0212);
 const ROLL_APPS = { name: "roll", price: `$${APPS_FREE_USD} of apps a month at no charge, then they pause until the next`, has: ["idle", "open"] };
 
 const render: Other = { name: "Render", mark: "render", compared: "render", suits: "An app and its database, looked after by one company.", price: "$0 with sleep, $7 a month without", has: ["idle", "postgres", "europe", "awake", "disk"], source: "https://render.com/pricing" };
@@ -160,10 +163,10 @@ export const OTHERS: Record<string, Alternatives> = {
       { key: "open", label: "Open source" },
     ],
     others: [
-      { name: "Daytona", mark: "daytona", compared: "daytona", suits: "Products that start many sandboxes, on Linux or Windows, with or without a GPU.", price: `About ${hour("Daytona")} an hour for 2 vCPUs and 4 GB`, has: ["sdk", "gpu"], source: "https://www.daytona.com/pricing" },
-      { name: "Modal", mark: "modal", compared: "modal", suits: "Python, GPUs and sandboxes in one place.", price: `Up to ${hour("Modal")} an hour for the same, by what’s used`, has: ["sdk", "gpu", "quiet"], source: "https://modal.com/pricing" },
-      { name: "Vercel Sandbox", mark: "vercel", suits: "An app on Vercel that has to run code it doesn’t trust.", price: "$0.128 for an hour of processor time, $0.0212 a GB an hour", has: ["sdk", "quiet"], source: "https://vercel.com/pricing" },
-      { name: "roll", compared: "e2b", suits: "Coding agents like Claude Code that keep their computer for days.", price: `$${SANDBOX_RATE.running.price_usd.toFixed(4)} an hour for the same, with shared processors`, has: ["cheap", "open"] },
+      { name: "Daytona", mark: "daytona", compared: "daytona", suits: "Products that start many sandboxes, on Linux or Windows, with or without a GPU.", price: `About ${month("Daytona")} for 2 vCPUs and 4 GB, never asleep`, has: ["sdk", "gpu"], source: "https://www.daytona.com/pricing" },
+      { name: "Modal", mark: "modal", compared: "modal", suits: "Python, GPUs and sandboxes in one place.", price: `Up to ${month("Modal")} for the same in full use, less when it’s quiet`, has: ["sdk", "gpu", "quiet"], source: "https://modal.com/pricing" },
+      { name: "Vercel Sandbox", mark: "vercel", suits: "An app on Vercel that has to run code it doesn’t trust.", price: `Up to ${VERCEL_SANDBOX} for the same in full use, less when it’s quiet`, has: ["sdk", "quiet"], source: "https://vercel.com/pricing" },
+      { name: "roll", compared: "e2b", suits: "Coding agents like Claude Code that keep their computer for days.", price: `${sandbox} a month for the same, never asleep, with shared processors`, has: ["cheap", "open"] },
     ],
     stay: "Your product already starts its sandboxes with E2B’s SDK, or they run in your own cloud.",
     questions: [

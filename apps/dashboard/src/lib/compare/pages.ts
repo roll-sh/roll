@@ -46,7 +46,7 @@ export const ALTERNATIVES: { slug: string; title: string; description: string }[
   { slug: "railway", title: "Railway alternatives, with prices", description: "Render, Fly.io, Heroku, DigitalOcean and roll in place of Railway: which have databases and disks, which sleep, and what a small app costs a month." },
   { slug: "upstash", title: "Upstash alternatives for serverless Redis", description: "Redis Cloud, a Redis of your own on Railway or Render, and roll in place of Upstash: prices, regions and who each one suits." },
   { slug: "algolia", title: "Algolia alternatives for site search", description: "Typesense, Meilisearch, Elastic Cloud and roll in place of Algolia: open source or not, what they count, and what the smallest one costs." },
-  { slug: "e2b", title: "E2B alternatives for agent sandboxes", description: "Daytona, Modal, Vercel Sandbox and roll in place of E2B: what the same sandbox costs an hour, which have SDKs or GPUs, and how long one may run." },
+  { slug: "e2b", title: "E2B alternatives for agent sandboxes", description: "Daytona, Modal, Vercel Sandbox and roll in place of E2B: what the same sandbox costs a month, which have SDKs or GPUs, and how long one may run." },
   { slug: "doppler", title: "Doppler alternatives for app secrets", description: "Infisical, AWS Secrets Manager and roll in place of Doppler: what they charge for, which are open source and who each one suits." },
 ];
 
