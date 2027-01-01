@@ -130,7 +130,7 @@ function Counted() {
         <p>
           Free sleep covers this much disk: {ASLEEP_FREE_GB.map(({ plan, gb }) => `${gb.toLocaleString("en-US")} GB on ${plan}`).join(", ")}. Past that, a sleeping disk costs {diskGb} per GB a month.
         </p>
-        <p>Running 24/7 requires Pro at $20 a month with $20 of usage included. There’s no bill for apps yet: every account has ${APPS_FREE_USD} of them a month for free. Databases and models are separate.</p>
+        <p>Running 24/7 requires Pro at $20 a month with $20 of usage included. Free has ${APPS_FREE_USD} of apps a month. Databases and models are separate.</p>
       </div>
     </details>
   );

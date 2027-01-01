@@ -16,7 +16,7 @@ Every page below but the legal ones is there as plain text too: add .md to its a
 
 ### What does roll cost?
 
-You can start for free, with 20 hours of a sandbox and $10 of apps every month. Pro is $20 a month, and you get that $20 back as usage. On Pro, a sandbox with 2 vCPUs and 4 GB of memory costs $4.82 a month if it never sleeps. While roll is in beta nobody is charged. Every price is at roll.sh/pricing.
+You can start for free, with 20 hours of a sandbox and $10 of apps every month. Pro is $20 a month, and you get that $20 back as usage. On Pro, a sandbox with 2 vCPUs and 4 GB of memory costs $4.82 a month if it never sleeps. Every price is at roll.sh/pricing.
 
 ### What happens when nobody uses it?
 

@@ -62,7 +62,7 @@ const FLY_HOUR = 3.69 / HOURS_A_MONTH;
 /** roll's side of every table, by what it's for, and the order of the rows. */
 export const ROWS: Record<Need, { label: string; key: string; roll: string }[]> = {
   apps: [
-    { key: "price", label: "What a small app costs", roll: `Up to $${APPS_FREE_USD} of apps a month at no charge: about ${Math.floor(APPS_FREE_USD / APP_HOUR)} hours of half a processor and 512 MB. Past it they pause until next month, since paid plans can’t be bought yet.` },
+    { key: "price", label: "What a small app costs", roll: `Up to $${APPS_FREE_USD} of apps a month at no charge: about ${Math.floor(APPS_FREE_USD / APP_HOUR)} hours of half a processor and 512 MB. Past it they pause until next month, or go on with a paid plan.` },
     { key: "idle", label: "When nobody visits", roll: "It sleeps ten minutes after the last request and costs nothing." },
     { key: "wake", label: "The first visit after that", roll: "Waits about 25 seconds." },
     { key: "where", label: "Where it runs", roll: "The United States, one place." },
