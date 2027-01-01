@@ -503,7 +503,16 @@ impl Cursor {
             }
             Op::Aggregate { input, keys, aggregates, rollup, shown } => {
                 let mut groups = Grouping::new(keys, aggregates, *rollup, &cx.budget);
+                let scan = if let Op::Scan(s) = &input.op { Some(s) } else { None };
                 let mut input = self.input(input);
+                if let Some(s) = scan && keys.is_empty() && aggregates.iter().all(aggregate::counts) {
+                    let mut scan = ScanCursor::open(s.clone(), &self.base, cx, block).await?;
+                    if scan.is_counted(cx) {
+                        groups.add_rows(scan.count(cx).await?);
+                        return Ok(State::Groups(Box::new(groups)));
+                    }
+                    input.state = State::Scan(Box::new(scan));
+                }
                 while let Some(rows) = input.next(cx, block).await? {
                     cx.killer.check()?;
                     for r in rows {
