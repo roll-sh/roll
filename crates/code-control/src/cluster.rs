@@ -433,13 +433,6 @@ impl Code {
         }
     }
 
-    /// [`Code::while_owner`] under a guard already held.
-    pub(crate) async fn while_owner_guarded<T>(&self, repo_id: &str, g: &Guard, fut: impl Future<Output = T>) -> Option<T> {
-        let Some(c) = self.cluster() else { return Some(fut.await) };
-        debug_assert_eq!(g.key(), repo_id);
-        c.while_guarded(g, fut).await
-    }
-
     /// Reviewer jobs that may run now, of the repos this node owns.
     pub(crate) fn due_ai_jobs_here(&self, n: usize) -> Result<Vec<crate::ai::store::Job>> {
         let Some(c) = self.cluster() else { return Ok(self.db.due_ai_jobs(n)?) };

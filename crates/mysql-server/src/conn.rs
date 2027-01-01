@@ -33,8 +33,9 @@ use tokio_util::sync::CancellationToken;
 /// How a connection's stay on this node ended.
 pub enum End {
     Closed,
-    /// Its database is on `node` now: send `resume` there, then the connection's bytes both ways.
-    Elsewhere { node: String, io: Io, resume: Box<Resume> },
+    /// Its database is on `node` now: send `resume` there, then the connection's bytes both ways. It has a place among this node's
+    /// connections as before: to be kept for as long as it passes through.
+    Elsewhere { node: String, io: Io, resume: Box<Resume>, place: budget::Hold },
 }
 
 /// What a statement ends with whose connection somebody killed. No client gets to see it.
@@ -334,7 +335,8 @@ impl<E: Engine> Conn<E> {
                 if !self.long.is_empty() {
                     return End::Closed;
                 }
-                let me = *self;
+                let mut me = *self;
+                let place = me.entry.take_place();
                 let session = match me.life {
                     Life::New { charset, schema, attributes } => Rest::New { charset, schema, attributes },
                     Life::Asleep(asleep) => Rest::Asleep {
@@ -370,7 +372,7 @@ impl<E: Engine> Conn<E> {
                     plain: unread.plain,
                     raw: unread.raw,
                 };
-                End::Elsewhere { node, io, resume: Box::new(resume) }
+                End::Elsewhere { node, io, resume: Box::new(resume), place }
             }
         }
     }

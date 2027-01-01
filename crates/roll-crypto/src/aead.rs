@@ -1,5 +1,6 @@
-//! AES-256-GCM: RustCrypto's `aes-gcm` in an ordinary build, the module's in a FIPS build. Same
-//! layout either way, so either build opens the other's.
+//! AES-256-GCM: ring's in an ordinary build (it uses the processor's AES on arm64 too, which
+//! RustCrypto's `aes-gcm` 0.10 doesn't), the module's in a FIPS build. Same layout either way, so
+//! either build opens the other's.
 //!
 //! [`Aes256Gcm::seal`] makes the nonce itself (randomly; inside the module in a FIPS build, as
 //! FIPS 140-3's IG C.H asks of an approved GCM) and returns `nonce ‖ ciphertext ‖ tag`.
@@ -8,6 +9,8 @@
 //! in the module too, but outside the module's approved services (docs/secrets.md, "A FIPS
 //! build": left).
 
+use crate::ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// The nonce's length.
@@ -17,16 +20,12 @@ pub const TAG: usize = 16;
 
 /// An AES-256-GCM key. `Debug` names nothing.
 #[derive(Clone)]
-pub struct Aes256Gcm(Inner);
+pub struct Aes256Gcm(Arc<Inner>);
 
-#[cfg(not(feature = "fips"))]
-type Inner = aes_gcm::Aes256Gcm;
-
-#[cfg(feature = "fips")]
-#[derive(Clone)]
 struct Inner {
-    random: std::sync::Arc<aws_lc_rs::aead::RandomizedNonceKey>,
-    fixed: std::sync::Arc<aws_lc_rs::aead::LessSafeKey>,
+    key: LessSafeKey,
+    #[cfg(feature = "fips")]
+    random: aws_lc_rs::aead::RandomizedNonceKey,
 }
 
 impl std::fmt::Debug for Aes256Gcm {
@@ -45,18 +44,11 @@ impl Aes256Gcm {
         if key.len() != 32 {
             return None;
         }
-        #[cfg(not(feature = "fips"))]
-        {
-            use aes_gcm::KeyInit as _;
-            aes_gcm::Aes256Gcm::new_from_slice(key).ok().map(Aes256Gcm)
-        }
-        #[cfg(feature = "fips")]
-        {
-            use aws_lc_rs::aead::{AES_256_GCM, LessSafeKey, RandomizedNonceKey, UnboundKey};
-            let random = RandomizedNonceKey::new(&AES_256_GCM, key).ok()?;
-            let fixed = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).ok()?);
-            Some(Aes256Gcm(Inner { random: std::sync::Arc::new(random), fixed: std::sync::Arc::new(fixed) }))
-        }
+        Some(Aes256Gcm(Arc::new(Inner {
+            key: LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).ok()?),
+            #[cfg(feature = "fips")]
+            random: aws_lc_rs::aead::RandomizedNonceKey::new(&aws_lc_rs::aead::AES_256_GCM, key).ok()?,
+        })))
     }
 
     /// `nonce ‖ ciphertext ‖ tag`, with a fresh random nonce.
@@ -89,32 +81,17 @@ impl Aes256Gcm {
 
     /// `ciphertext ‖ tag` under a nonce the caller chose (see the module's doc).
     pub fn seal_with_nonce(&self, nonce: &[u8; NONCE], aad: &[u8], msg: &[u8]) -> Vec<u8> {
-        #[cfg(not(feature = "fips"))]
-        {
-            use aes_gcm::aead::{Aead as _, Payload};
-            self.0.encrypt(aes_gcm::Nonce::from_slice(nonce), Payload { msg, aad }).expect("AES-GCM sealing doesn't fail")
-        }
-        #[cfg(feature = "fips")]
-        {
-            let mut ct = msg.to_vec();
-            self.0.fixed.seal_in_place_append_tag(aws_lc_rs::aead::Nonce::assume_unique_for_key(*nonce), aws_lc_rs::aead::Aad::from(aad), &mut ct).expect("AES-GCM sealing doesn't fail");
-            ct
-        }
+        let mut out = Vec::with_capacity(msg.len() + TAG);
+        out.extend_from_slice(msg);
+        self.0.key.seal_in_place_append_tag(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), &mut out).expect("AES-GCM sealing doesn't fail");
+        out
     }
 
     /// `ciphertext ‖ tag` under `nonce`.
     pub fn open_with_nonce(&self, nonce: &[u8; NONCE], aad: &[u8], ct: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-        #[cfg(not(feature = "fips"))]
-        {
-            use aes_gcm::aead::{Aead as _, Payload};
-            self.0.decrypt(aes_gcm::Nonce::from_slice(nonce), Payload { msg: ct, aad }).ok().map(Zeroizing::new)
-        }
-        #[cfg(feature = "fips")]
-        {
-            let mut buf = Zeroizing::new(ct.to_vec());
-            let len = self.0.fixed.open_in_place(aws_lc_rs::aead::Nonce::assume_unique_for_key(*nonce), aws_lc_rs::aead::Aad::from(aad), buf.as_mut_slice()).ok()?.len();
-            buf.truncate(len);
-            Some(buf)
-        }
+        let mut buf = Zeroizing::new(ct.to_vec());
+        let len = self.0.key.open_in_place(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), buf.as_mut_slice()).ok()?.len();
+        buf.truncate(len);
+        Some(buf)
     }
 }

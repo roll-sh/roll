@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+budget = { path = "../budget" }
 sqlite-worker = { path = "../sqlite-worker" }
 async-trait.workspace = true
 axum.workspace = true

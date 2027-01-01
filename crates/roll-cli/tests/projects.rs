@@ -88,6 +88,13 @@ fn an_org_is_made_joined_and_changed_from_the_cli() {
     assert!(set.contains("repos:write") && set.contains("projects:developer"), "{set}");
     assert!(s.roll(&["org", "share", "shop", "acme", "--role", "viewer"]).contains("shop is shared with acme (viewer)"));
     assert!(s.roll(&["org", "unshare", "shop", "acme"]).contains("shop isn't shared with acme any more"));
+    // One thing of it with another project.
+    let (shop, team) = (s.ws.list(roll_workspace::Scope::All).unwrap()[0].id.clone(), s.ws.create("", "team", "", None).unwrap().id);
+    s.ws.place(roll_workspace::Scope::All, &shop, roll_workspace::Kind::Redis, "cache", 0.0, 0.0).unwrap();
+    s.ws.set_home(&roll_workspace::Actor::operator(), &shop, roll_workspace::Kind::Redis, "cache", false).unwrap();
+    assert!(s.roll(&["projects", "share", "redis", "cache", "--with", "team", "--access", "use"]).contains("redis cache is shared with team (use)"));
+    assert_eq!(s.ws.shared_to(roll_workspace::Kind::Redis, "cache").unwrap(), [team]);
+    assert!(s.roll(&["projects", "unshare", "redis", "cache", "--with", "team"]).contains("isn't shared with team any more"));
     assert!(s.roll(&["org", "transfer-project", "shop", "acme"]).contains("shop is acme's now"));
     s.roll(&["org", "remove", "acme", "bob"]);
     assert!(!s.roll(&["org", "members", "acme"]).contains("bob"));

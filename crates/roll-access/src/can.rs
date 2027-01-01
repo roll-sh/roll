@@ -328,6 +328,14 @@ impl Access {
             let product = product_of(r.kind.as_str()).filter(|p| !(asker.person && self.tried_out(p)))?;
             Some((format!("{}:{}", r.kind.as_str(), r.r#ref), product, crate::reach::kind(product).unwrap_or(""), r.r#ref.clone()))
         }));
+        // And what's shared with it on its own, which is on its canvas too.
+        let seen = if asker.person { roll_workspace::Scope::Member("") } else { roll_workspace::Scope::All };
+        let shared = ws.things_shared_with(seen, project).map_err(|e| Error::Internal(format!("reading what's shared with the project: {e}")))?;
+        cards.extend(shared.iter().filter_map(|(kind, r)| {
+            let product = product_of(kind.as_str())?;
+            Some((format!("{}:{r}", kind.as_str()), product, crate::reach::kind(product).unwrap_or(""), r.clone()))
+        }));
+        let shared: Vec<String> = shared.into_iter().map(|(kind, r)| format!("{}:{r}", kind.as_str())).collect();
         // One that isn't on this canvas is missing, as one that doesn't exist is.
         cards.retain(|(key, ..)| (only.is_empty() || only.contains(key)) && after.is_none_or(|a| key.as_str() > a));
         cards.sort();
@@ -350,7 +358,7 @@ impl Access {
         }
         let resolved: Vec<(String, Option<Card>)> = std::thread::scope(|s| {
             let each = cards.len().div_ceil(WORKERS).max(1);
-            let envs = &envs;
+            let (envs, shared) = (&envs, &shared);
             let workers: Vec<_> = cards
                 .chunks(each)
                 .map(|part| {
@@ -359,7 +367,12 @@ impl Access {
                         part.iter()
                             .map(|(key, product, kind, id)| {
                                 let e = self.resolvers.environments_of.contains_key(product).then(|| envs.get(&(*product, id.clone())).map_or(Ok(&[][..]), |e| e.as_ref().map(Vec::as_slice)));
-                                (key.clone(), self.card(asker, project, (product, kind, id), e, &mut memo))
+                                let mut card = self.card(asker, project, (product, kind, id), e, &mut memo);
+                                // Its people reach it by their role here, as one of their own.
+                                if let Some(card) = card.as_mut().filter(|_| shared.contains(key)) {
+                                    card.members = true;
+                                }
+                                (key.clone(), card)
                             })
                             .collect::<Vec<_>>()
                     })

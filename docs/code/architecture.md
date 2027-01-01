@@ -793,7 +793,11 @@ computes, not while it waits for its client, the database, storage or memory, an
 first after 5 ms, whoever computed least so far. Git's pack-objects takes up to two seconds and
 is only used when a place is free at once. Each pack has a thread of its own with a lower
 priority than the rest of the process. Planning mostly waits for the database, so at most four
-plan at once instead, two for one caller. However many packs are under way, they ask Postgres
+plan at once instead, two for one caller. Callers without a token have three of the four together, and one of the
+four is never for what is known to take long. Who plans for 20 seconds while somebody has waited for ten gives the place up, and hears that
+the server is busy and what to ask for instead. A known limit: when four people without a login clone very large repositories at the same moment,
+small clones that begin in the first ten seconds or so can be refused as busy after 30 seconds, as the fourth large one is ahead of them in line.
+Those that begin later get through. However many packs are under way, they ask Postgres
 one after the other (`code_sql::in_turn`), so landings and pages find a connection. A client
 that takes less than 8 KiB a second for two minutes, or nothing for as long, gives its place to
 whoever waits for it. While nobody does it keeps it, unless it takes nothing for half an hour. (The

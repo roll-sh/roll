@@ -1318,10 +1318,13 @@ pub fn find(method: &str, route: &str, path: &str) -> Option<Found> {
     by_path(method, path)
 }
 
+/// Makes a project the home of a resource.
+pub const HOME_ROUTE: &str = "/v1/workspace/projects/{id}/homes/{kind}/{ref}";
+
 /// A workspace membership change (`PUT`/`DELETE …/projects/{id}/resources/{kind}/{ref}`): the
 /// product and id of the resource being moved, which the evaluator also checks.
 pub fn placement(row: &Row, params: &[(String, String)]) -> Option<(&'static str, String)> {
-    if !matches!(row.route, "/v1/workspace/projects/{id}/resources/{kind}/{ref}" | "/v1/workspace/projects/{id}/homes/{kind}/{ref}") {
+    if !matches!(row.route, "/v1/workspace/projects/{id}/resources/{kind}/{ref}" | HOME_ROUTE) {
         return None;
     }
     let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
@@ -2511,6 +2514,10 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/workspace/projects/{id}", "workspace", D, one(&["id"], "project")).takes_out(TakesOut::Project),
     row("PUT", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")).takes_out(TakesOut::Card),
     row("DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")).takes_out(TakesOut::Card),
+    // One thing shared with another project: its own project's admins decide; the workspace asks
+    // what the other project takes.
+    row("PUT", "/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}", "workspace", ADMIN, one(&["id"], "project")),
+    row("DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}", "workspace", ADMIN, one(&["id"], "project")),
     // Only where cards already here stand: a developer's too, by their rule for this one part.
     row("PATCH", "/v1/workspace/projects/{id}/canvas", "workspace", W, one(&["id"], "project")).part(roll_auth::scope::CANVAS),
     // What the caller may do on each card, for a page to know which buttons to show

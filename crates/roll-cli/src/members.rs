@@ -26,6 +26,33 @@ pub enum Projects {
     /// A project's time-boxed elevation policy: shown, or changed with any flag (an admin's).
     ///   roll projects elevation-policy -p shop --enable --approvals 1 --approver role:admin --max 8h
     ElevationPolicy(Box<ElevationPolicy>),
+    /// Share one thing of a project (a database, a search cluster, an app) with another project,
+    /// without the rest. It stays where it is, and you go on paying for it.
+    ///   roll projects share postgres prj_orders --with analytics --access use
+    Share {
+        /// postgres, redis, sqlite, mysql, search, mcp_upstream or service (an app).
+        kind: String,
+        /// Its id.
+        id: String,
+        /// The other project (id or name): one you're an admin of.
+        #[arg(long)]
+        with: String,
+        /// view: its people see it. use: they read and write it too, by their role in their project.
+        #[arg(long, default_value = "view", value_parser = ["view", "use"])]
+        access: String,
+        /// The project it belongs to (id or name); default: the one it's in.
+        #[arg(long, short)]
+        project: Option<String>,
+    },
+    /// Stop sharing one thing with a project.
+    Unshare {
+        kind: String,
+        id: String,
+        #[arg(long)]
+        with: String,
+        #[arg(long, short)]
+        project: Option<String>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -238,6 +265,19 @@ async fn project_id(api: &Api, p: Option<&str>) -> anyhow::Result<String> {
     }
 }
 
+/// The project (id or name) that `kind id` is shared from: `p`, or the one whose canvas it's on as its own.
+async fn source_of(api: &Api, p: Option<&str>, kind: &str, id: &str) -> anyhow::Result<String> {
+    if p.is_some() {
+        return project_id(api, p).await;
+    }
+    let all = api.get("/v1/workspace/projects").await?;
+    let own = |c: &Value| c["kind"] == kind && c["ref"] == id && c["shared_from"].is_null();
+    match all.as_array().into_iter().flatten().find(|x| x["resources"].as_array().into_iter().flatten().any(own)) {
+        Some(x) => Ok(s(&x["id"])),
+        None => bail!("no project of yours has {kind} {id}: say which with --project"),
+    }
+}
+
 /// A member by `usr_…` id or handle.
 async fn user_id(api: &Api, project: &str, user: &str) -> anyhow::Result<String> {
     if user.starts_with("usr_") {
@@ -338,6 +378,26 @@ pub async fn projects(api: &Api, as_json: bool, cmd: Projects) -> anyhow::Result
                 return Ok(());
             }
             json!({ "revoked": id })
+        }
+        Projects::Share { kind, id, with, access, project } => {
+            let p = source_of(api, project.as_deref(), &kind, &id).await?;
+            let to = project_id(api, Some(&with)).await?;
+            let v = api.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{p}/resources/{kind}/{}/shares/{to}", crate::apps::enc(&id)), Some(json!({ "access": access }))).await?;
+            if !as_json {
+                println!("{kind} {id} is shared with {} ({})", s(&v["name"]), s(&v["access"]));
+                return Ok(());
+            }
+            v
+        }
+        Projects::Unshare { kind, id, with, project } => {
+            let p = source_of(api, project.as_deref(), &kind, &id).await?;
+            let to = project_id(api, Some(&with)).await?;
+            api.call(reqwest::Method::DELETE, &format!("/v1/workspace/projects/{p}/resources/{kind}/{}/shares/{to}", crate::apps::enc(&id)), None).await?;
+            if !as_json {
+                println!("{kind} {id} isn't shared with {with} any more: change its password if somebody there copied it");
+                return Ok(());
+            }
+            json!({ "kind": kind, "ref": id, "with": to })
         }
         Projects::ElevationPolicy(e) => {
             let p = project_id(api, e.project.as_deref()).await?;

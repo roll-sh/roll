@@ -990,6 +990,17 @@ static TOOLS: &[Tool] = &[
     )
     .destructive(),
     t("workspace_unshare_project", "Stop sharing a project with an org", "Take a project away from an org it's shared with: the org's people are out at once, except those who are in the project another way.", "workspace", "DELETE", "/v1/workspace/projects/{id}/orgs/{org}", &[WS, ORG]).destructive(),
+    t(
+        "workspace_share_resource",
+        "Share one thing with another project",
+        "Put one thing of a project (a database, a search cluster, an app) on another project's canvas too, and let that project's people work with it, without the rest of the project it belongs to; or change what it's shared for. It stays where it is and its owner goes on paying for it. access view: they see it and read what a viewer may. access use: each works with it by their role in their project (reading, writing and its password), never deleting it or changing its settings; an app is shared to view only. Needs an admin of the project it belongs to, who is an admin or owner of the other project too.",
+        "workspace",
+        "PUT",
+        "/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}",
+        &[WS, req_choice("kind", &["postgres", "redis", "sqlite", "mysql", "search", "mcp_upstream", "service"], "What it is"), req("ref", "Its id"), req("with", "The other project (prj_…)"), breq("access", Ty::Choice(&["view", "use"]), "What the other project's people may do with it"), b("at", Ty::Obj, "Where it stands on the other canvas, {x, y} (default: beside what's there)")],
+    )
+    .destructive(),
+    t("workspace_unshare_resource", "Stop sharing one thing with a project", "Stop sharing one thing of a project with another project: its people are out at once. Whoever copied its password still has it, so change the password where that matters.", "workspace", "DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}", &[WS, req_choice("kind", &["postgres", "redis", "sqlite", "mysql", "search", "mcp_upstream", "service"], "What it is"), req("ref", "Its id"), req("with", "The other project (prj_…)")]).destructive(),
     // Orgs (docs/orgs.md): reading them is a tool; making, inviting, changing roles and moving
     // things are a person's calls in the dashboard or `roll org`.
     t("workspace_list_orgs", "List orgs", "The orgs the caller is in: name, display name, their role (member, admin, owner), the base repo permission and base project role members get, and the member count.", "workspace", "GET", "/v1/orgs", &[]),
@@ -2747,6 +2758,7 @@ mod tests {
             };
             let roles: Vec<String> = roll_auth::roles::Role::ALL.iter().map(|r| r.as_str().to_string()).collect();
             let below_owner: Vec<String> = roles.iter().filter(|r| *r != "owner").cloned().collect();
+            let shared: Vec<String> = roll_workspace::thing_shares::KINDS.iter().map(|k| k.as_str().to_string()).collect();
             let actions: Vec<String> = roll_auth::scope::Action::ALL.iter().map(|a| a.as_str().to_string()).collect();
             let sets: Vec<(&str, &str, Vec<String>)> = vec![
                 ("workspace_place_resource", "kind", workspace.clone()),
@@ -2769,6 +2781,9 @@ mod tests {
                 ("workspace_set_member_role", "role", roles),
                 ("workspace_set_group_role", "role", below_owner.clone()),
                 ("workspace_share_project", "role", below_owner),
+                ("workspace_share_resource", "kind", shared.clone()),
+                ("workspace_unshare_resource", "kind", shared),
+                ("workspace_share_resource", "access", roll_auth::roles::Access::ALL.iter().map(|a| a.as_str().to_string()).collect()),
                 ("access_request_access", "action", actions.clone()),
                 ("access_who_can", "action", actions),
                 ("access_request", "role", roll_workspace::elevation::ROLES.iter().map(|r| r.as_str().to_string()).collect()),

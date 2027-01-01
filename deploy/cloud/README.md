@@ -803,8 +803,8 @@ mailed (["Alerts"](#alerts)). `supervise` itself only changes when tasks are rep
 A deploy replaces the tasks instead when the new image's base differs from the tasks' (OS
 packages, node, `entrypoint.sh`, `health.sh`, the image's environment), when its swap protocol
 does (`supervise::PROTOCOL`), when a node hasn't the memory for a second process (`ROLL_SWAP_MIN_MEMORY_MB`,
-and at least what the serving one holds, of what's free under the container's limit or on the
-instance), when scaling can't be held, with `SWAP=never`, or on a stack from before swaps. Changes
+and at least what the serving one holds without its program's file, and 64 MB more, of what's free under the
+container's limit or on the instance), when scaling can't be held, with `SWAP=never`, or on a stack from before swaps. Changes
 to the task definition or the stack go through stack updates, as before. `deploy.sh status` shows
 what each node serves and stages, and `GET /v1/info` the commit. `deploy.sh rollback` with nothing
 recorded only puts back a record a deploy left half-done.
@@ -850,8 +850,9 @@ stack update's change reaches the nodes even if a deploy got in its way.
 ## Scaling
 
 - Nodes: service auto scaling keeps between `Nodes` (the floor, one per zone) and `MaxNodes`. It
-  scales out on CPU (60%), memory (75%) and NLB flows per node (`ConnectionsPerNode`). Scale-in
-  waits 10 minutes.
+  scales out on CPU (60%), memory (75%) and NLB flows per node (`ConnectionsPerNode`), and with
+  roll sqlite or roll mysql on for how long they had no memory to give away (docs/databases/README.md,
+  "More than three nodes hold"). Scale-in waits 10 minutes.
 - Instances follow the nodes: the ECS capacity provider adds and removes them. Keep
   `MaxInstances` at least `MaxNodes + 2`: a deploy needs a spare instance, and so does the canary. An
   update after which no node fits today's instances (a larger `NodeMemory`) needs `2 × MaxNodes`: empty

@@ -100,7 +100,7 @@ impl Code {
         } else {
             let main = self
                 .store
-                .clone_plan(repo, &tips[..1], None, true, true)
+                .clone_plan(repo, &tips[..1], code_store::Part::whole(super::MAX_IDS), &())
                 .await?
                 .context("no default branch plan")?;
             list_objects(dir, &tips[..1], &main, false).await?;

@@ -14,10 +14,10 @@ use crate::{Caller, Code, Error, cs_id};
 use async_trait::async_trait;
 use bytes::Bytes;
 use code_git::{
-    Access, Asked, Credentials, FetchPlan, FetchRequest, GitBackend, GitError, GitResult, Object, ObjectId, ReceiveOutcome,
+    Access, Asked, Cost, Credentials, FetchPlan, FetchRequest, GitBackend, GitError, GitResult, Holds, Object, ObjectId, ReceiveOutcome,
     ReceiveRequest, Ref, RefList, RefStatus, RefUpdate, Who,
 };
-use code_store::{Asker, ChangesetId, Expect, Kind, Oid};
+use code_store::{Asker, ChangesetId, Expect, Files, Kind, Oid, Part};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -145,17 +145,23 @@ impl GitAdapter {
         }
     }
 
-    async fn plan(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {
+    async fn plan(&self, repo: &str, req: &FetchRequest, cost: &Cost) -> GitResult<FetchPlan> {
         use code_git::Filter;
         let r = self.repo(repo)?;
         let wants: Vec<Oid> = req.wants.iter().map(to_store).collect();
+        let files = match req.filter {
+            None => Files::All,
+            Some(Filter::BlobNone | Filter::TreeNone) => Files::None,
+            Some(Filter::BlobLimit(n)) => Files::UpTo(n),
+        };
         // A depth-one checkout filling in its history can consume the same pack as
         // a full clone. Re-sending its tip is legal and avoids walking each parent again.
         let unshallow = req.depth == Some(i32::MAX as u32) && req.client_shallow.len() == 1 && req.wants.contains(&req.client_shallow[0]);
+        let part = Part { depth: req.depth.filter(|_| !unshallow), trees: req.filter != Some(Filter::TreeNone), files, most: None, by_pages: code_store::BY_PAGES };
         if (unshallow || (req.haves.is_empty() && req.client_shallow.is_empty())) && !req.deepen_relative
-            && !matches!(req.filter, Some(Filter::BlobLimit(_)))
-            && let Some(p) = self.code.store.clone_plan(&r.id, &wants, if unshallow { None } else { req.depth }, req.filter != Some(Filter::TreeNone), req.filter.is_none()).await.map_err(internal)?
+            && let Some(p) = self.code.store.clone_plan(&r.id, &wants, part, &Watched(cost)).await.map_err(planned)?
         {
+            cost.hold(Holds::Rest(((p.objects.capacity() + p.objects.len()) * size_of::<Oid>()) as u64)).await?;
             return Ok(FetchPlan {
                 objects: p.objects.iter().map(to_git).collect(),
                 shallow: p.shallow.iter().map(to_git).collect(),
@@ -163,14 +169,14 @@ impl GitAdapter {
             });
         }
         if req.depth.is_some() || req.filter.is_some() || !req.client_shallow.is_empty() || req.deepen_relative {
-            return code_git::walk::plan_fetch(self, repo, req).await;
+            return code_git::walk::plan_fetch(self, repo, req, cost).await;
         }
         let haves: Vec<Oid> = req.haves.iter().map(to_store).collect();
-        match self.code.store.objects_for_fetch(&r.id, &wants, &haves).await {
+        match self.code.store.objects_for_fetch(&r.id, &wants, &haves, &Watched(cost)).await {
             Ok(objects) => Ok(FetchPlan { objects: objects.iter().map(|(o, _)| to_git(o)).collect(), ..FetchPlan::default() }),
             // Wants that aren't commits or tags (a partial clone fetching blobs lazily).
-            Err(e) if e.downcast_ref::<code_store::NotFound>().is_some() => code_git::walk::plan_fetch(self, repo, req).await,
-            Err(e) => Err(internal(e)),
+            Err(e) if e.downcast_ref::<code_store::NotFound>().is_some() => code_git::walk::plan_fetch(self, repo, req, cost).await,
+            Err(e) => Err(planned(e)),
         }
     }
 
@@ -187,6 +193,24 @@ fn untold(e: &Error) -> Option<GitError> {
         Error::Internal(e) => Some(internal(format!("{e:#}"))),
         _ => None,
     }
+}
+
+/// A plan of the store's counts for its fetch.
+struct Watched<'a>(&'a Cost);
+
+impl code_store::Watch for Watched<'_> {
+    fn step(&self, rows: usize, holds: usize) -> futures::future::BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async move { Ok(self.0.step(rows as u64, Holds::Rest(holds as u64)).await?) })
+    }
+
+    fn is_long(&self) {
+        self.0.is_long();
+    }
+}
+
+/// Why the store made no plan: what [`Watched`] said, or its own trouble.
+fn planned(e: anyhow::Error) -> GitError {
+    e.downcast::<GitError>().unwrap_or_else(internal)
 }
 
 fn internal(e: impl std::fmt::Display) -> GitError {
@@ -329,6 +353,12 @@ impl GitBackend for GitAdapter {
         line.iter().map(|(id, data)| Ok((to_git(id), code_git::headers(&to_git(id), data)?))).collect()
     }
 
+    async fn trees(&self, repo: &str, oids: &[ObjectId], most: u64) -> GitResult<HashMap<ObjectId, bytes::Bytes>> {
+        let ids: Vec<Oid> = oids.iter().map(to_store).collect();
+        let trees = code_sql::in_turn(&self.packs, async { self.code.store.trees(&self.repo(repo)?.id, &ids, most).map_err(internal) }).await?;
+        Ok(trees.into_iter().map(|(id, data)| (to_git(&id), data)).collect())
+    }
+
     async fn kinds(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashMap<ObjectId, code_git::Kind>> {
         let ids: Vec<Oid> = oids.iter().map(to_store).collect();
         let kinds = code_sql::in_turn(&self.packs, async { self.code.store.object_kinds(&self.repo(repo)?.id, &ids).map_err(internal) }).await?;
@@ -341,8 +371,8 @@ impl GitBackend for GitAdapter {
         Ok(sizes.iter().map(|(id, n)| (to_git(id), *n)).collect())
     }
 
-    async fn plan_fetch(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {
-        code_sql::in_turn(&self.packs, self.plan(repo, req)).await
+    async fn plan_fetch(&self, repo: &str, req: &FetchRequest, cost: &Cost) -> GitResult<FetchPlan> {
+        code_sql::in_turn(&self.packs.counted(cost.waited()), self.plan(repo, req, cost)).await
     }
 
     async fn stored_entries(

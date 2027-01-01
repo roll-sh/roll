@@ -13,7 +13,7 @@ export const places: readonly Place[] = [
   { id: "branches", name: "Branches", icon: GitBranch, more: true, href: (ref) => `/${ref}/branches`, also: "tags compare" },
   { id: "releases", name: "Releases", icon: Tag, more: true, href: (ref) => `/${ref}/releases`, also: "tags versions downloads" },
   { id: "public", name: "View on roll", icon: ExternalLink, more: true, href: (ref) => `/${ref}`, also: "public page what everybody sees share" },
-  { id: "settings", name: "Settings", icon: Settings2, more: true, also: "name visibility landing reviews webhooks collaborators delete" },
+  { id: "settings", name: "Settings", icon: Settings2, more: true, also: "name visibility landing reviews webhooks collaborators share delete" },
 ];
 
 /** Which place one of the repository's own pages belongs to, by what stands after its name (`changes/12`, `tree/main/src`). */

@@ -5,9 +5,12 @@
 //! `ROLL_IDLE_CLUSTER=1`: on a node of a cluster, which holds leases (they go after 30 to 40 s).
 //! `ROLL_IDLE_WHO=1` says who allocated what is still held.
 
+#[path = "../../tenant-log/tests/common/mod.rs"]
+mod bucket;
 mod common;
 #[path = "../../tenant-control/tests/idle/mod.rs"]
 mod idle;
+mod world;
 
 use common::Shared;
 use futures::StreamExt;
@@ -77,6 +80,9 @@ impl Clients {
     }
 }
 
+/// What is held is counted for the whole process: one test at a time.
+static ONE: Mutex<()> = Mutex::const_new(());
+
 /// Not a test: [`Clients`]. A line each, with tabs between: `url <url>` names the next database;
 /// `open <n> <SQL|SQL>` connects to the `n`th and stays; `ask <n> <SQL>` asks over that connection, `new <n>
 /// <SQL>` over one of its own; `close` closes all. Each but the first is answered `@ <ms>`, or why it failed.
@@ -127,6 +133,7 @@ async fn the_clients_process() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn databases_and_connections_nobody_uses_cost_nothing() {
+    let _one = ONE.lock().await;
     let (databases, seconds) = (asked("ROLL_IDLE_DATABASES", 1_000), asked("ROLL_IDLE_SECONDS", 5));
     let connections = asked("ROLL_IDLE_CONNECTIONS", databases / 10);
     let forgetful = asked("ROLL_IDLE_FORGETFUL", 100.min(databases / 10));
@@ -245,4 +252,55 @@ async fn databases_and_connections_nobody_uses_cost_nothing() {
     println!("all connections closed: {held} bytes held");
     who::print();
     assert!(held < bound || !strict, "{held} bytes held once {connections} connections were closed");
+}
+
+/// A connection whose database is another node's is open at both. Together they hold little more for it than one node alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_that_pass_through_a_node_cost_little_there() {
+    let _one = ONE.lock().await;
+    let (_w, all, id, url) = world::patient_pair("mysql_idle_passing").await;
+    let (has, connections) = (world::owner(&all, &id).await, 300);
+    let port = |m: &world::Machine| format!(":{}/", m.node.port);
+    let made_on = port(&all[0]);
+    assert!(url.contains(&made_on), "its address has the port of the node that made it");
+    let mut clients = Clients::start();
+    // Each with an answer that isn't small, as a buffer would have grown by it.
+    let ask = "SET @a = 1|SELECT REPEAT('a', 50000)";
+    let mut at = 0;
+    let mut each = async |m: &world::Machine, count: usize| {
+        let asleep = async || {
+            while all.iter().any(|m| m.node.engine.node.loaded() > 0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        asleep().await;
+        let before = live();
+        let says_who = asked("ROLL_IDLE_WHO", 0) > 0 && count > 20;
+        if says_who {
+            who::start();
+        }
+        for _ in 0..count {
+            clients.say(&format!("url\t{}", url.replace(&made_on, &port(m)))).await;
+            clients.say(&format!("open\t{at}\t{ask}")).await;
+            at += 1;
+        }
+        clients.answers(count).await;
+        asleep().await;
+        let held = (live() - before) / count as i64;
+        if says_who {
+            println!("{count} connections, {held} bytes each:");
+            who::print();
+        }
+        clients.say("close").await;
+        clients.answers(1).await;
+        held
+    };
+    // (What is made once isn't the connections'.)
+    for m in &all {
+        each(m, 20).await;
+    }
+    let (direct, both) = (each(&all[has], connections).await, each(&all[1 - has], connections).await);
+    println!("{connections} connections at rest: {direct} bytes each at their database's node, {} more at both nodes where they pass through the other", both - direct);
+    assert!(both - direct < 8 << 10, "{direct} bytes, and {both} at both nodes");
 }

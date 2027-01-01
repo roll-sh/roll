@@ -552,14 +552,17 @@ compares what is kept with what is counted, for every way to keep a row.
 | --- | ---: | ---: | ---: | --- |
 | Memory | 2 GiB | 256 MiB | 192 MiB | `mysql_server::Config::memory` |
 | Sleeping sessions, about 1 KB each | 512 MiB | 64 MiB | 32 MiB | `asleep` |
-| Connections, awake or asleep | 50,000 | 5,000 | 5,000 | `connections` |
+| Connections, awake or asleep, and those that only pass through to the node that has their database | 50,000 | 5,000 | 5,000 | `connections`; on a smaller node fewer (`budget::counts::connections`): about 10,000 with 4 GB and 2,500 of them for an owner, 20,800 with 8 |
 | Disk for cursors | 8 GiB | 1 GiB | 1 GiB | `cursors` |
 | Disk for statements | 64 GiB | 24 GiB | 24 GiB | `mysql_engine::WorkOptions::disk` |
 
-rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 8 GB, the least it starts on, the memory is 500 MB
-for the node, 125 MB for an account and 96 MB for one of its databases. A plan's part (`free` a quarter, `pro` half)
-counts for both, down to 32 MB, which any database has.
+rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 4 GB the memory is 237 MB for the node and 96 MB for an account, which one of its
+databases may have alone; with 8 GB 500, 125 and 96 MB. A plan's part (`free` a quarter, `pro` half)
+counts for both, down to 32 MB, which any database has. And there's never more than others leave free of the node
+([docs/databases](../databases/README.md#what-a-node-gives-away)).
 
+- **A connection counts at two nodes** when it comes in by one and its database is on another. So three nodes of 4 GB have room for about
+  18,000 clients together, and for 13,500 while one of the three is gone. Past that a client hears 1040.
 - **A small statement has room beside large ones of the same owner.** Whoever holds much can fill half of the node; what takes at most half a
   megabyte goes on up to seven eighths of it, 7.8 MB for all such of an owner together. The last eighth is for owners who hold next to nothing.
 - **`SHOW PROCESSLIST` and `KILL` get in always**, whoever's memory is full, on a connection that is there. Of lists that is so for 16 at a time of a
@@ -749,20 +752,28 @@ serve connections. One call of a function isn't divided. `max_execution_time` an
 
 **Many at once** (`budget::cores`). A statement that has run for 5 ms needs a place to go on, and a node has as many as
 processors. It has it until it gives its thread back; then the next goes in: of the owner whose databases had the least
-(for their plan) since anybody waits, of that owner's database that had the least, and there who has waited longest. So
-a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
+(for their plan) since anybody waits, of that owner's database that had the least, and there who began first, though a command stands behind
+those that began while it computed, and four times as long: so many small ones are over one after the other, and a long one doesn't keep them waiting. So
+a thousand statements of one customer have the time of one customer, and one customer alone has all of it. An account's own statements
+share its turns: twelve that wait don't have twelve shares, or whoever opens the most connections would have the most of a node.
 
 The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
 else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
 in use for 2 ms stays empty until its thread has done whatever else was ready, so a point read waits for the statements
-that compute, not for those that want to. If that thread is in a long call meanwhile, another one that sleeps is asked after
+that compute, not for those that want to. Where the node is full, all that was ready takes long, and then the places have as long
+in a row, up to 50 ms, one slice of 5 ms after the other: what needs a place has up to about half of a full node's
+time, and less the longer everything else takes (about a quarter where that is 40 ms), but not only what is left of it. If that thread is in a long call meanwhile, another one that sleeps is asked after
 20 ms, and after 200 ms the next has the place whatever the threads do. (A thread of its own sees to that. It begins with the
 first place that somebody waits for, stays, and sleeps without a timer while none is on its way.) (That is for a place on its way. Whoever has one keeps it for as
 long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not
 only statements.
 
+All of this goes by what a command's thread computed, not by what passed meanwhile (`budget::computed`): where the processors are short others are
+on them in between, or a container's limit stops everybody, and a command of one millisecond would count as thirty.
+
 These first 5 ms count for that quarter, and not for where the owner stands in the line: everybody has them, and with them counted
-somebody whose other connections do small commands all the time would wait for a place without end.
+somebody whose other connections do small commands all the time would wait for a place without end. A command that waits though it computed less
+is let go within 50 ms once its owner had less than that quarter again, or those that come then would pass it.
 
 **Nobody waits without end** (`budget::cores::PATIENCE`). However much an owner had, they have a turn once six rounds have passed them
 by, a round being as many turns as owners wait, and so has each of an owner's databases among these. With 100 owners who all want to

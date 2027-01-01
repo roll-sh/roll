@@ -277,7 +277,7 @@ pub(crate) async fn push(code: &Code, git: &code_git::Client, ep: &Endpoint, rep
     let new = ObjectId::from_hex(to.as_bytes()).ok_or_else(|| PushError::Transient(format!("bad commit {to}")))?;
     let old = from.and_then(|f| ObjectId::from_hex(f.as_bytes()));
     let haves: Vec<Oid> = old.iter().map(|o| Oid(o.0)).filter(|o| code.store.changeset_of_git(repo, o).ok().flatten().is_some()).collect();
-    let list = code.store.objects_for_fetch(repo, &[Oid(new.0)], &haves).await.map_err(|e| t(&e))?;
+    let list = code.store.objects_for_fetch(repo, &[Oid(new.0)], &haves, &()).await.map_err(|e| t(&e))?;
     let reads = futures::stream::iter(list.into_iter().map(|(oid, _)| async move {
         let obj = code.store.git_object(repo, &oid).await?;
         let (kind, data) = obj.ok_or_else(|| anyhow::anyhow!("object {oid} is missing"))?;

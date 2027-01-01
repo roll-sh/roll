@@ -287,6 +287,9 @@ function flushSpend() {
   set({ spend, forecast });
 }
 
+/** What's on the canvases, but for what another project shares: that's on its owner's bill. */
+const owned = () => state.projects.flatMap((p) => p.resources.filter((r) => !r.shared_from).map((r) => ({ ...r, project: p.id })));
+
 let askingDays: Promise<void> | undefined;
 /** What everything cost in one answer. Null on a server without it, which isn't asked again. */
 function loadDays(): Promise<void> {
@@ -300,7 +303,7 @@ function loadDays(): Promise<void> {
         const alone = askedAlone(days);
         const month = (r: PlacedResource) => cost.get(`${KIND_PRODUCT[r.kind]}:${r.ref}`) ?? (days.unread.includes(KIND_PRODUCT[r.kind]) ? null : 0);
         // What it's without and is asked for alone keeps what was read of it until that's here.
-        const placed = state.projects.flatMap((p) => p.resources).filter((r) => !alone(r.kind) || state.spend.has(resourceKey(r)));
+        const placed = owned().filter((r) => !alone(r.kind) || state.spend.has(resourceKey(r)));
         set({ days, daysFailed: false, spend: new Map(placed.map((r) => [resourceKey(r), alone(r.kind) ? state.spend.get(resourceKey(r))! : month(r)])) });
       },
       (e) => {
@@ -315,13 +318,13 @@ function loadDays(): Promise<void> {
 /** `again`: every placed resource's, not only those not read yet (the month goes on). */
 export async function loadSpend(again = false) {
   if (state.days !== null) {
-    if (!again && state.days && state.projects.every((p) => p.resources.every((r) => state.spend.has(resourceKey(r))))) return;
+    if (!again && state.days && owned().every((r) => state.spend.has(resourceKey(r)))) return;
     await loadDays();
     if (state.days === undefined) return;
   }
   const month = monthOf(new Date());
   const alone = askedAlone(state.days);
-  const placed = state.projects.flatMap((p) => p.resources.map((r) => ({ ...r, project: p.id }))).filter((r) => alone(r.kind) && !state.coming?.has(r.kind) && !state.off?.has(r.kind) && !state.refused?.has(r.kind) && (again || (!state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r)))));
+  const placed = owned().filter((r) => alone(r.kind) && !state.coming?.has(r.kind) && !state.off?.has(r.kind) && !state.refused?.has(r.kind) && (again || (!state.spend.has(resourceKey(r)) && !arrivedSpend.has(resourceKey(r)))));
   await Promise.all(
     placed.map(async (r) => {
       const v = await inTime(() => spentThisMonth(r.kind, r.ref, month, r.project, !state.days), true).catch(() => null);
@@ -697,6 +700,12 @@ export const workspace = {
     withProject(id, () => p);
   },
   /** `confirm` is the project's name, typed by the person deleting it. */
+  /** What the server says of one project now. */
+  async reread(id: string) {
+    const p = await workspaceApi.project(id);
+    withProject(id, () => p);
+  },
+
   async removeProject(id: string, confirm?: string) {
     await writing(() => workspaceApi.remove(id, confirm));
     const { [id]: _, ...staged } = state.staged;
@@ -910,11 +919,12 @@ export function useWorkspace(): WorkspaceState {
 
 /** This month's spend for a set of resources: the sum, whether every figure is in yet, and
  *  whether one couldn't be read (`null`: the sum is then a floor, never said as the whole). */
-export function spendOf(s: WorkspaceState, resources: { kind: ResourceKind; ref: string }[]) {
+export function spendOf(s: WorkspaceState, resources: Pick<PlacedResource, "kind" | "ref" | "shared_from">[]) {
   let usd = 0;
   let pending = false;
   let unread = false;
   for (const r of resources) {
+    if (r.shared_from) continue;
     const v = s.spend.get(resourceKey(r));
     if (v === undefined) pending = true;
     else if (v === null) unread = true;

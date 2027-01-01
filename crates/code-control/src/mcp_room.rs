@@ -286,9 +286,34 @@ mod tests {
         assert!(of.read(None, from("192.0.2.1", text(STRANGERS))).await.is_ok());
         let began = Instant::now();
         assert_eq!((read(None, stops(100)).await, began.elapsed()), (Unread::Late, STRANGERS_BY));
-        // What doesn't fit beside the answers of its own request isn't waited for.
-        let (_, mut own) = of.read(None, from("192.0.2.1", text(100))).await.unwrap();
+        // Many of one address who stop in the middle hold up nobody there.
+        let (began, slow) = (Instant::now(), futures::future::join_all((0..50).map(|_| read(None, stops(100)))));
+        tokio::select! {
+            _ = slow => panic!("they never end"),
+            r = async { tokio::time::sleep(Duration::from_millis(100)).await; of.read(None, from("192.0.2.1", text(100))).await.map(|_| began.elapsed()) } => assert!(r.unwrap() < Duration::from_secs(1)),
+        }
+        // A stranger's call takes some before it runs, and what's too much for the address waits, and is refused then. It goes back for
+        // what the answer takes.
+        let one = async || of.read(None, from("192.0.2.1", text(100))).await.unwrap().1;
+        let (mut a, mut b, mut c) = (one().await, one().await, one().await);
+        let had = of.strangers.held();
+        assert!(a.call("compare").await.is_ok() && b.call("compare").await.is_ok());
         let began = Instant::now();
+        // All its calls together wait no longer than one.
+        for _ in 0..30 {
+            assert_eq!(c.call("compare").await, Err(Busy::Others));
+        }
+        assert_eq!(began.elapsed(), WAITS);
+        a.answer(100);
+        assert!(c.call("read_file").await.is_ok() && c.file(MB).await.is_ok());
+        b.answer(100);
+        c.answer(100);
+        assert!(a.call("read_file").await.is_ok() && a.file(STRANGERS_ANSWERS).await.is_ok(), "the longest that one may have");
+        a.answer(100);
+        assert_eq!(of.strangers.held(), had + 400);
+        drop((a, b, c));
+        // What doesn't fit beside the answers of its own request isn't waited for.
+        let (mut own, began) = (one().await, Instant::now());
         own.answer(3 * MB);
         assert!(own.call("read_file").await.is_ok());
         assert_eq!((own.file(3 * MB).await, began.elapsed()), (Err(Busy::Own), Duration::ZERO));
@@ -304,6 +329,14 @@ mod tests {
         assert_eq!(room.held(), had + COPIES * ANSWER);
         kept.answer(100);
         assert_eq!(room.held(), had + 100);
+        drop(kept);
+        // A stranger's answers are of the strangers' part, and once that has no more, the next of them waits.
+        let (_, mut kept) = of.read(None, from("192.0.2.1", text(100))).await.unwrap();
+        let had = room.held();
+        kept.answer(LEAST);
+        assert_eq!((room.held(), of.strangers.held() >= LEAST), (had, true));
+        assert_eq!(read(None, text(100)).await, Unread::Busy);
+        assert!(of.read(ann(), from("192.0.2.1", text(100))).await.is_ok());
         drop(kept);
         assert_eq!((room.held(), of.strangers.held()), (0, 0));
     }

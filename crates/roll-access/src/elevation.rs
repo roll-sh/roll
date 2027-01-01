@@ -138,7 +138,9 @@ impl Access {
             Some(ws) => ws.memberships_of(user).map_err(|e| Error::Internal(format!("reading memberships: {e}")))?,
             None => Vec::new(),
         };
-        let standing = Arc::new(roles::session_scope(&memberships));
+        let mut standing = roles::session_scope(&memberships);
+        standing.0.extend(self.shared_with(user, &memberships)?.iter().flat_map(roles::shared_rules));
+        let standing = Arc::new(standing);
         let mut elevations = Vec::new();
         for e in self.store.live_elevations(user, now)? {
             if !memberships.iter().any(|m| m.project == e.project_id) {
@@ -152,6 +154,12 @@ impl Access {
         let id = session.map_or_else(|| session_of(user), str::to_string);
         let grant = roll_auth::Grant { id: id.into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope, user: Some(user.into()), ask_otherwise: false, consented: false };
         Ok(Session { grant, standing, elevations })
+    }
+
+    /// What's shared one by one with the projects `user` is in (docs/workspace.md, "Sharing one thing").
+    pub(crate) fn shared_with(&self, user: &str, memberships: &[roles::Membership]) -> Result<Vec<roles::SharedThing>> {
+        let Some(ws) = self.workspace.get() else { return Ok(Vec::new()) };
+        ws.shared_with_person(user, memberships).map_err(|e| Error::Internal(format!("reading what's shared with them: {e}")))
     }
 
     /// `user`'s session grant with their standing rules only: what decides for others reads this.

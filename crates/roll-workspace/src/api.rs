@@ -95,6 +95,7 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/workspace/projects/{id}/members/{user}", patch(set_role).delete(remove_member))
         .route("/v1/workspace/projects/{id}/invites", get(invites).post(invite))
         .route("/v1/workspace/projects/{id}/invites/{invite}", delete(revoke_invite))
+        .route("/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}", put(share_thing).delete(unshare_thing))
         .route("/v1/workspace/projects/{id}/homes", get(homes))
         .route("/v1/workspace/projects/{id}/homes/{kind}/{ref}", put(set_home))
         .route("/v1/workspace/projects/{id}/groups", get(project_groups))
@@ -207,7 +208,7 @@ struct InviteBody {
 }
 
 async fn list(State(ws): S, me: Caller) -> crate::Result<Response> {
-    Ok(Json(blocking(ws, move |ws| Ok(told(ws, &me, ws.list(me.scope())?))).await?).into_response())
+    Ok(Json(blocking(ws, move |ws| told(ws, &me, ws.list(me.scope())?)).await?).into_response())
 }
 
 async fn create(State(ws): S, me: Caller, b: Bytes) -> crate::Result<Response> {
@@ -247,13 +248,14 @@ async fn transfer(State(ws): S, me: Caller, Path(id): Path<String>, b: Bytes) ->
 }
 
 async fn get_one(State(ws): S, me: Caller, Path(id): Path<String>) -> crate::Result<Response> {
-    Ok(Json(blocking(ws, move |ws| Ok(told(ws, &me, vec![ws.get(me.scope(), &id)?]).remove(0))).await?).into_response())
+    Ok(Json(blocking(ws, move |ws| Ok(told(ws, &me, vec![ws.get(me.scope(), &id)?])?.remove(0))).await?).into_response())
 }
 
 /// `projects` as they're answered: each card with what this caller may know of where its resource
-/// belongs ([`crate::belongs`]).
-fn told(ws: &Workspace, me: &Caller, projects: Vec<crate::Project>) -> Vec<Value> {
+/// belongs ([`crate::belongs`]), and what's shared with them one by one ([`crate::thing_shares`]).
+fn told(ws: &Workspace, me: &Caller, projects: Vec<crate::Project>) -> crate::Result<Vec<Value>> {
     let belongs = ws.belongs(&me.actor(), &projects);
+    let shares = ws.shares_of(&me.actor(), &projects)?;
     let with = |(project, belongs): (crate::Project, Vec<crate::belongs::Belongs>)| {
         let mut project = json!(project);
         for (card, b) in project["resources"].as_array_mut().into_iter().flatten().zip(belongs) {
@@ -263,7 +265,36 @@ fn told(ws: &Workspace, me: &Caller, projects: Vec<crate::Project>) -> Vec<Value
         }
         project
     };
-    projects.into_iter().zip(belongs).map(with).collect()
+    let all = projects.into_iter().zip(belongs).map(with).zip(shares.here.into_iter().zip(shares.out));
+    Ok(all
+        .map(|(mut project, (here, out))| {
+            crate::thing_shares::told(&mut project, here, out);
+            project
+        })
+        .collect())
+}
+
+/// What one thing is shared for, and where its card goes on the other canvas (left out: a free place).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareBody {
+    access: String,
+    #[serde(default)]
+    at: Option<crate::Spot>,
+}
+
+async fn share_thing(State(ws): S, me: Caller, Path((id, kind, r#ref, with)): Path<(String, String, String, String)>, b: Bytes) -> crate::Result<Response> {
+    let kind = Kind::parse(&kind)?;
+    let ShareBody { access, at } = body(&b)?;
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.share_thing(&actor, &id, (kind, &r#ref), &with, &access, at)).await?).into_response())
+}
+
+async fn unshare_thing(State(ws): S, me: Caller, Path((id, kind, r#ref, with)): Path<(String, String, String, String)>) -> crate::Result<StatusCode> {
+    let kind = Kind::parse(&kind)?;
+    let actor = me.actor();
+    blocking(ws, move |ws| ws.unshare_thing(&actor, &id, kind, &r#ref, &with)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn text(o: &mut Map<String, Value>, k: &str) -> crate::Result<Option<String>> {
@@ -285,7 +316,7 @@ async fn update(State(ws): S, me: Caller, Path(id): Path<String>, b: Bytes) -> c
     if let Some(k) = o.keys().next() {
         return Err(Error::BadRequest(format!("unknown field {k}")));
     }
-    Ok(Json(blocking(ws, move |ws| Ok(told(ws, &me, vec![ws.update(me.scope(), &id, &change)?]).remove(0))).await?).into_response())
+    Ok(Json(blocking(ws, move |ws| Ok(told(ws, &me, vec![ws.update(me.scope(), &id, &change)?])?.remove(0))).await?).into_response())
 }
 
 /// A product may refuse (roll secrets: `409 project_holds_secrets` until a secrets admin passes

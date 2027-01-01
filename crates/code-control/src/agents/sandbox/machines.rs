@@ -275,6 +275,27 @@ fn check_id(id: &str) -> Result<&str, BackendError> {
     }
 }
 
+/// A call to machines, which a log line names if it took long, also when nobody waits for it any more.
+struct Slow {
+    call: String,
+    began: std::time::Instant,
+}
+
+impl Drop for Slow {
+    fn drop(&mut self) {
+        let took = self.began.elapsed();
+        if took > Duration::from_secs(5) {
+            tracing::info!(call = %self.call, ms = took.as_millis() as u64, "a call to machines took long");
+        }
+    }
+}
+
+/// `/v1/machines/{id}/sleep`, whichever machine it is.
+fn without_id(path: &str) -> String {
+    let of_one = path.starts_with("/v1/machines/");
+    path.split('/').enumerate().map(|(i, part)| if of_one && i == 3 { "{id}" } else { part }).collect::<Vec<_>>().join("/")
+}
+
 /// A machine as roll sees it. While its `desired` and `state` disagree (asked to run but still
 /// stopped or asleep, asked to stop or sleep but still running) it's on its way: `Busy`; or
 /// `Waiting`, when machines says no host could take it (it may leave it at that until it's asked again).
@@ -347,6 +368,7 @@ impl Machines {
     }
 
     async fn call_once(&self, method: Method, path: &str, query: &[(&str, &str)], body: Option<&Value>, cap: usize) -> Result<Answer, BackendError> {
+        let _slow = Slow { call: format!("{method} {}", without_id(path)), began: std::time::Instant::now() };
         let mut url = format!("{}{path}", self.config.url.trim_end_matches('/'));
         if !query.is_empty() {
             url.push('?');
@@ -704,6 +726,13 @@ mod tests {
         for bad in ["", "../x", "M_1", "a/b", "a?b"] {
             assert!(check_id(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_slow_call_is_named_without_its_machine() {
+        assert_eq!(without_id("/v1/machines/mch_1/sleep"), "/v1/machines/{id}/sleep");
+        assert_eq!(without_id("/v1/machines"), "/v1/machines");
+        assert_eq!(without_id("/v1/images/warm"), "/v1/images/warm");
     }
 
     /// The published image wins over ROLL_MACHINES_IMAGE; nothing published is the configured

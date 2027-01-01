@@ -132,6 +132,9 @@ impl Kind {
     }
 }
 
+/// The projects whose canvas `kind ref` (`?1`, `?2`) is on, those it's shared with too.
+const CANVASES: &str = "SELECT project_id FROM resources WHERE kind = ?1 AND ref = ?2 UNION SELECT project_id FROM thing_shares WHERE kind = ?1 AND ref = ?2 ORDER BY project_id";
+
 /// The head row `head` moved on by `n`, under its row lock: its new position.
 pub(crate) fn take(c: &Conn<'_>, head: &str, n: i64) -> Result<i64> {
     let up = |c: &Conn<'_>| -> Result<Option<i64>> { Ok(c.query("UPDATE project_event_heads SET seq = seq + ? WHERE project_id = ? RETURNING seq", params![n, head], |r| r.get(0))?.pop()) };
@@ -332,7 +335,7 @@ impl Workspace {
     pub fn resource_changed(&self, kind: crate::Kind, r#ref: &str, data: Value) -> Result<()> {
         let Value::Object(mut data) = data else { return Err(Error::Internal("a change's data is an object".into())) };
         let k = kind.as_str();
-        let on = |c: &Conn<'_>| -> Result<Vec<String>> { Ok(c.query("SELECT DISTINCT project_id FROM resources WHERE kind = ? AND ref = ? ORDER BY project_id", [k, r#ref], |r| r.get(0))?) };
+        let on = |c: &Conn<'_>| -> Result<Vec<String>> { Ok(c.query(CANVASES, [k, r#ref], |r| r.get(0))?) };
         // Most resources are on no canvas: nothing to write.
         if self.db.read(|c| on(c))?.is_empty() {
             return Ok(());
@@ -385,7 +388,7 @@ impl Workspace {
                     )?;
                 }
             }
-            let projects: Vec<String> = c.query("SELECT DISTINCT project_id FROM resources WHERE kind = ? AND ref = ? ORDER BY project_id", [k, r#ref], |r| r.get(0))?;
+            let projects: Vec<String> = c.query(CANVASES, [k, r#ref], |r| r.get(0))?;
             for p in projects {
                 let data = serde_json::json!({ "kind": k, "ref": r#ref, "state": state.as_str(), "error": error });
                 emit(c, &p, now, Kind::ResourceState, &format!("{k}:{ref}"), "roll", data)?;
