@@ -57,7 +57,23 @@ pub(crate) fn asked(repo: &str, req: &FetchRequest) -> u64 {
     hasher.finish()
 }
 
+/// What a plan is shared by. `None`: nobody else asks for the same. (What a client has already is hardly ever what another has.)
+fn key(repo: &str, req: &FetchRequest) -> Option<Asked> {
+    if !req.haves.is_empty() || !req.client_shallow.is_empty() || req.wants.len() > WANTS {
+        return None;
+    }
+    let mut req = req.clone();
+    req.wants.sort_unstable();
+    Some((repo.to_string(), req))
+}
+
 impl Planning {
+    /// Whether the same is being planned.
+    pub fn is_under_way(&self, repo: &str, req: &FetchRequest) -> bool {
+        let Some(key) = key(repo, req) else { return false };
+        self.under_way.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|(making, _)| making.strong_count() > 0)
+    }
+
     /// Whether it took long the last time.
     pub fn takes_long(&self, asked: u64) -> bool {
         self.long.lock().unwrap_or_else(|e| e.into_inner()).contains(&asked)
@@ -81,12 +97,7 @@ impl Planning {
     where
         E: Future<Output = Option<Place>>,
     {
-        // (What a client has already is hardly ever what another has.)
-        if !req.haves.is_empty() || !req.client_shallow.is_empty() || req.wants.len() > WANTS {
-            return make(enter().await.ok_or(Unplanned::Busy)?).await;
-        }
-        let mut key = (repo.to_string(), req.clone());
-        key.1.wants.sort_unstable();
+        let Some(key) = key(repo, req) else { return make(enter().await.ok_or(Unplanned::Busy)?).await };
         loop {
             // (Out of the line before it waits for a plan: a place that comes then would be nobody's.)
             let mut waits = {

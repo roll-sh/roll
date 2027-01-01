@@ -146,19 +146,9 @@ impl GitAdapter {
     }
 
     async fn plan(&self, repo: &str, req: &FetchRequest, cost: &Cost) -> GitResult<FetchPlan> {
-        use code_git::Filter;
         let r = self.repo(repo)?;
         let wants: Vec<Oid> = req.wants.iter().map(to_store).collect();
-        let files = match req.filter {
-            None => Files::All,
-            Some(Filter::BlobNone | Filter::TreeNone) => Files::None,
-            Some(Filter::BlobLimit(n)) => Files::UpTo(n),
-        };
-        // A depth-one checkout filling in its history can consume the same pack as
-        // a full clone. Re-sending its tip is legal and avoids walking each parent again.
-        let unshallow = req.depth == Some(i32::MAX as u32) && req.client_shallow.len() == 1 && req.wants.contains(&req.client_shallow[0]);
-        let part = Part { depth: req.depth.filter(|_| !unshallow), trees: req.filter != Some(Filter::TreeNone), files, most: None, by_pages: code_store::BY_PAGES };
-        if (unshallow || (req.haves.is_empty() && req.client_shallow.is_empty())) && !req.deepen_relative
+        if let Some(part) = part_of(req)
             && let Some(p) = self.code.store.clone_plan(&r.id, &wants, part, &Watched(cost)).await.map_err(planned)?
         {
             cost.hold(Holds::Rest(((p.objects.capacity() + p.objects.len()) * size_of::<Oid>()) as u64)).await?;
@@ -184,6 +174,21 @@ impl GitAdapter {
     fn moved(&self, path: &str) -> bool {
         path.split_once('/').is_some_and(|(owner, name)| matches!(self.code.find_repo(owner, name), Err(Error::Moved(_))))
     }
+}
+
+/// What `req` is for a client that has nothing of it yet. `None`: it has some.
+fn part_of(req: &FetchRequest) -> Option<Part> {
+    use code_git::Filter;
+    let files = match req.filter {
+        None => Files::All,
+        Some(Filter::BlobNone | Filter::TreeNone) => Files::None,
+        Some(Filter::BlobLimit(n)) => Files::UpTo(n),
+    };
+    // A depth-one checkout filling in its history can consume the same pack as
+    // a full clone. Re-sending its tip is legal and avoids walking each parent again.
+    let unshallow = req.depth == Some(i32::MAX as u32) && req.client_shallow.len() == 1 && req.wants.contains(&req.client_shallow[0]);
+    let part = Part { depth: req.depth.filter(|_| !unshallow), trees: req.filter != Some(Filter::TreeNone), files, most: None, by_pages: code_store::BY_PAGES };
+    ((unshallow || (req.haves.is_empty() && req.client_shallow.is_empty())) && !req.deepen_relative).then_some(part)
 }
 
 /// `None`: `e` refuses whoever asked. Else that couldn't be told, which must never read as a refusal.
@@ -373,6 +378,12 @@ impl GitBackend for GitAdapter {
 
     async fn plan_fetch(&self, repo: &str, req: &FetchRequest, cost: &Cost) -> GitResult<FetchPlan> {
         code_sql::in_turn(&self.packs.counted(cost.waited()), self.plan(repo, req, cost)).await
+    }
+
+    async fn takes_long(&self, repo: &str, req: &FetchRequest) -> GitResult<bool> {
+        let Some(part) = part_of(req) else { return Ok(false) };
+        let wants: Vec<Oid> = req.wants.iter().map(to_store).collect();
+        code_sql::in_turn(&self.packs, async { self.code.store.takes_long(&self.repo(repo)?.id, &wants, part).map_err(internal) }).await
     }
 
     async fn stored_entries(

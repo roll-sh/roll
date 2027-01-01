@@ -651,6 +651,37 @@ async fn a_small_clone_gets_through_beside_long_ones() {
     }
 }
 
+/// Of whole clones that are known to take long before they're planned, strangers have two places together, and the others wait for those: a
+/// small clone that comes after them all has a place at once. Those that find none in time hear what to ask for instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_small_clone_goes_past_large_ones_in_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (mem, tip) = history(20_000, |i| i.checked_sub(1).into_iter().collect());
+    mem.known_long.store(true, Relaxed);
+    // (Of a large one that's some twenty seconds.)
+    mem.read_ms.store(250, Relaxed);
+    let asks = |what: String| whole(&tip).replace(&pkt("done\n"), &(pkt(&what) + &pkt("done\n")));
+    let budget = ServerConfig::default().budget();
+    let plans = &budget.gate().plans;
+    let url = serve_whom(mem.clone(), ServerConfig { memory_budget: Some(budget.clone()), memory_wait: std::time::Duration::from_secs(5), ..ServerConfig::default() }).await;
+    let mut long = Vec::new();
+    for (i, (who, places)) in [("1", (1, 0)), ("2", (2, 0)), ("3", (2, 1)), ("4", (2, 2))].into_iter().enumerate() {
+        long.push(fetch_as(&url, who, asks(format!("filter blob:limit={i}\n"))));
+        until("planned or in line", || plans.count() == places).await;
+    }
+    let got = fetch_as(&url, "5", asks("deepen 1\n".into())).await.unwrap();
+    assert!(got.ends_with(b"0000"), "{}", String::from_utf8_lossy(&got));
+    assert_eq!(plans.count(), (2, 2), "the large ones are where they were");
+    for late in long.split_off(2) {
+        let said = late.await.unwrap();
+        assert!(String::from_utf8_lossy(&said).contains("or ask for less (git clone --filter"), "{}", String::from_utf8_lossy(&said));
+    }
+    mem.read_ms.store(0, Relaxed);
+    for all in long {
+        assert!(all.await.unwrap().ends_with(b"0000"));
+    }
+}
+
 /// A clone that waits for a place to plan holds up nobody who asks for the same: whoever has a place begins, and it's the plan of both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_has_a_place_plans_for_all() {

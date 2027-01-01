@@ -40,8 +40,8 @@ pub struct Cost {
     long: AtomicBool,
     /// It takes long wherever it's made ([`Cost::is_long`]).
     large: Arc<AtomicBool>,
-    /// What to ask for instead.
-    less: &'static str,
+    /// The client has nothing yet.
+    whole: bool,
     began: Instant,
     waited: Arc<AtomicU64>,
     rows: AtomicU64,
@@ -67,17 +67,26 @@ pub enum Holds {
     Rest(u64),
 }
 
+/// What to ask for instead of a fetch that takes long. `whole`: the client has nothing yet.
+fn less(whole: bool) -> &'static str {
+    if whole { "ask for less (git clone --filter=blob:none, or --depth=<n>)" } else { "ask for less (git fetch --depth=<n>)" }
+}
+
+/// A fetch that takes long has to come again: others need its place, or it found none.
+pub(crate) fn come_again(whole: bool) -> GitError {
+    GitError::Unavailable(format!("the git server is busy, and planning this fetch takes long: try again later, or {}", less(whole)))
+}
+
 impl Cost {
     /// `whole`: the client has nothing yet.
     pub(crate) fn new(most: Most, lease: Lease, place: Place, whole: bool) -> Cost {
-        let less = if whole { "ask for less (git clone --filter=blob:none, or --depth=<n>)" } else { "ask for less (git fetch --depth=<n>)" };
-        Cost { most, lease: Some(lease), place: Some(place), less, ..Cost::unlimited() }
+        Cost { most, lease: Some(lease), place: Some(place), whole, ..Cost::unlimited() }
     }
 
     /// For a plan that isn't made for a client.
     pub fn unlimited() -> Cost {
         let most = Most { rows: u64::MAX, time: Duration::MAX, long: Duration::MAX, contended: Duration::MAX, patience: Duration::MAX };
-        Cost { most, lease: None, place: None, long: AtomicBool::new(false), large: Arc::default(), less: "", began: Instant::now(), waited: Arc::default(), rows: AtomicU64::new(0), holds: Default::default(), charged: AtomicU64::new(0), peak: AtomicU64::new(0) }
+        Cost { most, lease: None, place: None, long: AtomicBool::new(false), large: Arc::default(), whole: true, began: Instant::now(), waited: Arc::default(), rows: AtomicU64::new(0), holds: Default::default(), charged: AtomicU64::new(0), peak: AtomicU64::new(0) }
     }
 
     pub fn took(&self) -> Took {
@@ -114,12 +123,12 @@ impl Cost {
     pub async fn step(&self, rows: u64, holds: Holds) -> GitResult<()> {
         let looked = self.rows.fetch_add(rows, Relaxed) + rows;
         if looked > self.most.rows {
-            return Err(GitError::Invalid(format!("planning this fetch looks at more than {} commits, folders and files: {}", self.most.rows, self.less)));
+            return Err(GitError::Invalid(format!("planning this fetch looks at more than {} commits, folders and files: {}", self.most.rows, less(self.whole))));
         }
         self.hold(holds).await?;
         let own = self.took().time;
         if own > self.most.time {
-            return Err(GitError::Invalid(format!("planning this fetch takes too long: {}", self.less)));
+            return Err(GitError::Invalid(format!("planning this fetch takes too long: {}", less(self.whole))));
         }
         // (However much of that it waited for the database: its place is taken for as long.)
         if self.began.elapsed() > self.most.long {
@@ -130,7 +139,7 @@ impl Cost {
         }
         let gives_way = || self.place.as_ref().is_some_and(|p| p.gives_way(self.most.patience)) || self.lease.as_ref().is_some_and(Lease::is_cancelled);
         if self.long.load(Relaxed) && gives_way() {
-            return Err(GitError::Unavailable(format!("the git server is busy, and planning this fetch takes long: try again later, or {}", self.less)));
+            return Err(come_again(self.whole));
         }
         tokio::task::yield_now().await;
         Ok(())
@@ -152,7 +161,7 @@ impl Cost {
             let room = lease.charge(all - charged).await;
             self.waited.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
             room.map_err(|e| match e {
-                BudgetError::TooLarge(n) => GitError::Invalid(format!("planning this fetch needs more than {n} bytes of the server's memory: {}", self.less)),
+                BudgetError::TooLarge(n) => GitError::Invalid(format!("planning this fetch needs more than {n} bytes of the server's memory: {}", less(self.whole))),
                 BudgetError::Busy => GitError::Unavailable(e.to_string()),
             })?;
         } else {

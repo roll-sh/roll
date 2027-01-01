@@ -87,6 +87,12 @@ pub struct Part {
     pub by_pages: usize,
 }
 
+/// A history of more commits than this, one after the other, takes long to plan: four to eight seconds where each question takes some four
+/// milliseconds and nobody else needs the database, and more beside others. Without folders, one of four times as many does.
+pub const LONG_HISTORY: u64 = 50_000;
+/// So many of a clone's tips are looked at for that. (The branches come first, and a repo that has one this long has it early on.)
+const TIPS: usize = 2 * PAGE;
+
 /// [`Part::by_pages`], unless it's set.
 pub const BY_PAGES: usize = 250_000;
 
@@ -143,6 +149,12 @@ fn lines_of_commits(n: usize) -> String {
          )
          SELECT oid, (SELECT k.data FROM git_commits k WHERE k.repo = ? AND k.oid = named.oid) FROM named WHERE oid IS NOT NULL"
     )
+}
+
+/// [`Store::takes_long`]'s question, of `n` commits.
+fn histories(n: usize) -> String {
+    let marks = vec!["?"; n].join(",");
+    format!("SELECT (SELECT c.generation FROM changesets c WHERE c.repo = ? AND c.id = k.cs) FROM git_commits k WHERE k.repo = ? AND k.oid IN ({marks})")
 }
 
 /// [`Store::read_line`]'s question.
@@ -325,6 +337,34 @@ impl Store {
         }).buffered(2).boxed()
     }
 
+    /// What a plan is kept by. Git may repeat HEAD and enumerate branch tips in a different order from the owner that warmed this plan. Both
+    /// walks have the same closure.
+    fn clone_key(repo: &str, wants: &[Oid], part: Part) -> CloneKey {
+        let mut tips = wants.to_vec();
+        if tips.len() <= 4096 {
+            tips.sort_unstable();
+            tips.dedup();
+        }
+        (repo.to_owned(), tips, part.depth, part.trees, part.files)
+    }
+
+    /// Whether [`Store::clone_plan`] is known to take long, before it's made: one of the first tips has a long history behind it, all of
+    /// which is asked for, and the plan isn't at hand. A question or two. (`false` doesn't say that it's quick.)
+    pub fn takes_long(&self, repo: &str, wants: &[Oid], part: Part) -> anyhow::Result<bool> {
+        if part.depth.is_some() {
+            return Ok(false);
+        }
+        let most = if part.trees { LONG_HISTORY } else { 4 * LONG_HISTORY };
+        for page in wants[..wants.len().min(TIPS)].chunks(PAGE) {
+            let args = [Text(repo), Text(repo)].into_iter().chain(page.iter().map(|o| Blob(&o.0))).collect::<Vec<_>>();
+            let found = self.db.query(&histories(page.len()), args, |r| r.get::<_, Option<i64>>(0))?;
+            if found.into_iter().flatten().any(|n| n as u64 > most) {
+                return Ok(self.clone_cache.get(&Self::clone_key(repo, wants, part)).is_none());
+            }
+        }
+        Ok(false)
+    }
+
     /// Returns None for a mixed or unusual want that needs the general walk, and as soon as it has more objects than it may ([`Part::most`]).
     pub async fn clone_plan(
         &self,
@@ -337,14 +377,7 @@ impl Store {
         let too_many = |n: usize| most.is_some_and(|most| n > most);
         // The graph rooted at an oid is immutable. Ref-dependent include-tag decisions
         // stay outside the cache, as does authorization.
-        // Git may repeat HEAD and enumerate branch tips in a different order
-        // from the owner that warmed this plan. Both walks have the same closure.
-        let mut tips = wants.to_vec();
-        if tips.len() <= 4096 {
-            tips.sort_unstable();
-            tips.dedup();
-        }
-        let key = (repo.to_owned(), tips, depth, trees, blobs);
+        let key = Self::clone_key(repo, wants, part);
         if most.is_some() && depth.is_none() && self.commits_up_to(repo, by_pages + 1)? > by_pages {
             return Ok(None);
         }
@@ -604,13 +637,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = code_sql::Db::open_sqlite(&dir.path().join("code.db"), code_sql::SqliteOptions::default()).unwrap();
         db.ensure_schema(crate::db::SCHEMA).unwrap();
-        for (sql, looks) in [(lines_of_commits(1), 5), (lines_of_commits(9), 5), (line_of_changesets(), 7)] {
+        for (sql, looks) in [(lines_of_commits(1), 5), (lines_of_commits(9), 5), (line_of_changesets(), 7), (histories(9), 2)] {
             let args = vec![Text("r"); sql.matches('?').count()];
             let steps = db.query(&format!("EXPLAIN QUERY PLAN {sql}"), args, |r| r.get::<_, String>(3)).unwrap();
             let (scans, searches): (Vec<&String>, Vec<&String>) = steps.iter().filter(|s| s.starts_with("SCAN") || s.starts_with("SEARCH")).partition(|s| s.starts_with("SCAN"));
             assert!(searches.len() == looks && searches.iter().all(|s| s.contains("PRIMARY KEY (repo=? AND ")), "{steps:#?}");
             assert!(scans.iter().all(|s| ["SCAN line", "SCAN named"].contains(&s.as_str())), "{steps:#?}");
         }
+    }
+
+    /// A whole clone of a long history takes long, whichever of its tips has it, and without its files too. Not one of so many commits, one
+    /// without folders, a short history's, what isn't a commit, or another repo's.
+    #[tokio::test]
+    async fn a_long_history_is_known_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap()).unwrap();
+        let oid = |n: u16| { let mut o = [0; 20]; o[..2].copy_from_slice(&n.to_be_bytes()); Oid(o) };
+        for (n, generation) in [(1, LONG_HISTORY), (2, LONG_HISTORY + 1)] {
+            store
+                .db
+                .write(|c| {
+                    c.execute("INSERT INTO changesets (repo, id, generation, depth, skip, data, created_at) VALUES ('r', ?, ?, 0, NULL, ?, 0)", params![&[n as u8; 32][..], generation as i64, &[][..]])?;
+                    c.execute("INSERT INTO git_commits (repo, oid, cs, data) VALUES ('r', ?, ?, ?)", params![&oid(n).0[..], &[n as u8; 32][..], &[][..]])
+                })
+                .unwrap();
+        }
+        let whole = Part { most: None, ..Part::whole(0) };
+        let long = |repo: &str, tips: &[u16], part: Part| store.takes_long(repo, &tips.iter().map(|n| oid(*n)).collect::<Vec<_>>(), part).unwrap();
+        assert!(long("r", &[1, 2], whole) && long("r", &[2], Part { files: Files::None, ..whole }));
+        assert!(!long("r", &[1, 99], whole) && !long("r", &[2], Part { depth: Some(1), ..whole }) && !long("r", &[2], Part { trees: false, files: Files::None, ..whole }) && !long("other", &[2], whole));
+        let many = |at: usize| { let mut tips: Vec<u16> = (100..1100).collect(); tips[at] = 2; tips };
+        assert!(long("r", &many(TIPS - 1), whole) && !long("r", &many(TIPS), whole), "the first of them are looked at");
+        // Once its plan is at hand it's quick.
+        store.clone_cache.insert(Store::clone_key("r", &[oid(2), oid(1)], whole), Arc::new(ClonePlan::default()), 1);
+        assert!(!long("r", &[1, 2, 1], whole) && long("r", &[2], whole));
     }
 
     /// A line has the commit that was asked for, also when its changeset has another one too; it ends at the first commit, before one that
