@@ -310,6 +310,11 @@ impl Budget {
         Arc::new(b)
     }
 
+    /// To be called before the lock is taken: [`free::Free::look`].
+    fn see(&self) {
+        self.free.iter().for_each(|f| f.look());
+    }
+
     /// How much may be held of the node now, with so much `held`: what all go by who decide or wait.
     fn node(&self, held: usize) -> usize {
         match &self.free {
@@ -331,6 +336,7 @@ impl Budget {
 
     /// Now or not at all, once what can go has gone if it must. How much of it is [`Budget::little`].
     fn get(&self, who: &Who, n: usize, all: usize, spare: bool) -> Result<usize, Full> {
+        self.see();
         loop {
             let full = {
                 let mut h = self.held.lock();
@@ -349,6 +355,7 @@ impl Budget {
     /// `None` when there wouldn't be even without all that nobody is using.
     #[cold]
     fn room(&self, who: &Who, n: usize) -> Option<(usize, Vec<Arc<dyn Spares>>)> {
+        self.see();
         let sum = |held: usize| held.saturating_add(n);
         let (its, owners) = self.bounds(who);
         // What somebody holds of the owner's, the database's and the node's.
@@ -412,6 +419,7 @@ impl Budget {
 
     /// Have made room for those who wait, by whichever of them is the first to ask again: for the first of each database.
     fn look(self: &Arc<Self>) {
+        self.see();
         let waiting: Vec<(Who, usize)> = {
             let mut h = self.held.lock();
             let now = Instant::now();
@@ -501,6 +509,7 @@ impl Budget {
 
     /// How much more there is for them now, with what can go.
     pub fn left(&self, who: &Who) -> usize {
+        self.see();
         let h = self.held.lock();
         let (owner, database) = h.without_spare(who);
         let node = self.part(self.node(h.all.node), owner.saturating_add(self.small)).saturating_sub(h.all.node - h.spare.node);
@@ -623,7 +632,8 @@ impl Budget {
                     continue;
                 }
                 let most = self.node(h.all.node);
-                let part = self.part(most, h.all.of(&w.who).0.saturating_add(w.n));
+                let theirs = h.all.of(&w.who).0.saturating_add(w.n);
+                let part = self.part(most, theirs);
                 if w.n <= self.small || !(owners.contains(&w.who.owner) || databases.contains(&w.who.database) || node.is_some_and(|before| before >= part)) {
                     match self.add(&mut h, &w.who, w.n, w.all, false) {
                         Ok(little) => {
@@ -632,8 +642,9 @@ impl Budget {
                         }
                         Err(Full::Database) => _ = databases.insert(w.who.database.clone()),
                         Err(Full::Owner) => _ = owners.insert(w.who.owner.clone()),
-                        // (Where it's others who leave so little, nobody knows when there is more: who fits goes past.)
-                        Err(Full::Node) if most < self.share.node => {}
+                        // (Not even once all have given back what they hold: others leave too little of the node, and nobody knows for how long. Who fits
+                        // goes past.)
+                        Err(Full::Node) if theirs > part => {}
                         Err(Full::Node) => node = node.max(Some(part)),
                     }
                 }
@@ -700,6 +711,7 @@ impl Stays {
     /// spare ([`Hold::spare_in_use`]): that can't go before those who wait do. It is to be asked again and again: those who
     /// could help may begin to wait themselves.
     pub fn may(&mut self, has: usize, lacks: usize, in_use: usize) -> bool {
+        self.budget.see();
         // One lock for both, or two who ask at one moment wouldn't see each other.
         let mut h = self.budget.held.lock();
         if let Some(has) = self.has.take() {
@@ -806,6 +818,7 @@ impl Hold {
     pub fn could_have(&self, goes: usize, in_use: InUse) -> usize {
         let b = &self.budget;
         let (its, owners) = b.bounds(&self.who);
+        b.see();
         let h = b.held.lock();
         let (owner, database) = h.without_spare(&self.who);
         let most = b.node(h.all.node);
