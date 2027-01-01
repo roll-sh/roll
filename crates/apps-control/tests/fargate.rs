@@ -892,6 +892,12 @@ async fn a_task_kept_again_at_once_is_followed_on() {
     };
     fargate.create(&spec).await.unwrap();
     fargate.start(&spec.name, log()).await.unwrap();
+    // (Just after a look of who follows it now, whose next one is then the later one. ECS is asked last in it.)
+    let looks = || w.fake.calls("DescribeTasks").len();
+    let before = looks();
+    while looks() == before {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     fargate.release(&spec.name).await;
     assert_eq!(fargate.list(Some("svc_back")).await, std::slice::from_ref(&spec.name));
     assert!(fargate.adopt(&spec, log()).await.is_some(), "it runs: kept");
