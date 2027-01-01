@@ -2182,7 +2182,7 @@ where
             let (waited_s, unanswered) = (began.elapsed().as_secs(), asked.count());
             match unanswered {
                 0 => info!(waited_s, "only streams and reads are left; closing them"),
-                _ => tracing::warn!(waited_s, unanswered, "requests still in flight after the grace period; closing them"),
+                _ => tracing::warn!(waited_s, unanswered, requests = asked.longest(), "requests still in flight after the grace period; closing them"),
             }
             Ok(())
         }
@@ -2415,10 +2415,11 @@ async fn serve_api(listener: tokio::net::TcpListener, router: axum::Router, aske
     let drain = roll_edge::Drain::new();
     let listener = axum::serve::ListenerExt::tap_io(listen::Api::new(listener, drain.clone()), |_| {});
     let stopping = drain.clone();
-    let router = router.layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+    let router = router.layer(axum::middleware::from_fn(move |mut req: axum::extract::Request, next: axum::middleware::Next| {
         let (stopping, asked) = (stopping.clone(), asked.clone());
         async move {
             let held = asked.request(req.method());
+            req.extensions_mut().insert(held.route());
             let mut resp = next.run(req).await;
             roll_edge::http::close_with_answer(&stopping, &mut resp);
             let held = asked.answer(held, resp.status(), resp.headers());

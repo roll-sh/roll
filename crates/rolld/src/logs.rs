@@ -361,6 +361,9 @@ const UNMATCHED: &str = "unmatched";
 pub async fn access(req: Request, next: Next) -> Response<Body> {
     let started = Instant::now();
     let route = req.extensions().get::<MatchedPath>().map_or(UNMATCHED, |m| m.as_str()).to_string();
+    if let Some(asked) = req.extensions().get::<roll_edge::drain::Route>().filter(|_| route != UNMATCHED) {
+        asked.is(&route);
+    }
     let via_edge = req.extensions().get::<roll_edge::http::ViaEdge>().is_some();
     let forwarded = req.extensions().get::<roll_cluster::Forwarded>().is_some();
     let method = req.method().clone();
@@ -374,29 +377,39 @@ pub async fn access(req: Request, next: Next) -> Response<Body> {
     Access { listener: "api", method, route, product, forwarded, indexing, status: resp.status().as_u16(), started, ttfb: started.elapsed(), step }.wrap(resp)
 }
 
+/// The product whose host it is.
+fn by_host(host: &roll_edge::Host) -> Option<&'static str> {
+    use roll_edge::Host;
+    match host {
+        Host::Redis(_) => Some("redis"),
+        Host::Kafka(_) => Some("streams"),
+        Host::Tasks => Some("tasks"),
+        Host::S3 { .. } => Some("storage"),
+        Host::Nosql(_) => Some("nosql"),
+        Host::Sqlite(_) => Some("sqlite"),
+        Host::Mq(_) => Some("queues"),
+        Host::Search(_) => Some("search"),
+        Host::Preview(_) => Some("preview"),
+        Host::App(_) => Some("apps"),
+        Host::Oci => Some("packages"),
+        // A model gateway's public address: the host names the owner, so only this is logged.
+        Host::Gateway(_) => Some("gateway"),
+        Host::Dashboard | Host::Api | Host::Git | Host::Pg(_) | Host::Mysql(_) | Host::Site(_) | Host::Origin | Host::Unknown => None,
+    }
+}
+
 /// The edge HTTPS listener's access lines.
 pub struct EdgeAccess;
 
 impl roll_edge::http::Observe for EdgeAccess {
+    fn name(&self, host: &roll_edge::Host) -> &'static str {
+        by_host(host).unwrap_or(if matches!(host, roll_edge::Host::Dashboard) { "dashboard" } else { UNMATCHED })
+    }
+
     fn observe(&self, host: &roll_edge::Host, method: &Method, started: Instant, resp: Response<Body>) -> Response<Body> {
         use roll_edge::Host;
         let (routed, step) = resp.extensions().get::<Routed>().map(|r| (r.0.clone(), r.1)).unzip();
-        let by_host = match host {
-            Host::Redis(_) => Some("redis"),
-            Host::Kafka(_) => Some("streams"),
-            Host::Tasks => Some("tasks"),
-            Host::S3 { .. } => Some("storage"),
-            Host::Nosql(_) => Some("nosql"),
-            Host::Sqlite(_) => Some("sqlite"),
-            Host::Mq(_) => Some("queues"),
-            Host::Search(_) => Some("search"),
-            Host::Preview(_) => Some("preview"),
-            Host::App(_) => Some("apps"),
-            Host::Oci => Some("packages"),
-            // A model gateway's public address: the host names the owner, so only this is logged.
-            Host::Gateway(_) => Some("gateway"),
-            Host::Dashboard | Host::Api | Host::Git | Host::Pg(_) | Host::Mysql(_) | Host::Site(_) | Host::Origin | Host::Unknown => None,
-        };
+        let by_host = by_host(host);
         let (route, product) = match (routed, by_host) {
             (Some(r), Some(p)) => (r, p),
             (Some(r), None) => {
