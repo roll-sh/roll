@@ -5124,6 +5124,42 @@ impl TxnState {
         self.db.locks.set_key_holder(key, self.id, kh);
     }
 
+    /// A speculative insertion is over: unique key lock `key` stands for this (sub)transaction's index entry from now on, as
+    /// `hold_unique_key` has it. Past the first few thousand it goes into the compact set, unless others need the row (`row`) or the
+    /// key was taken before this subtransaction.
+    pub fn settle_unique_key(&mut self, key: &[u8], row: Option<Arc<Vec<crate::types::Value>>>, row_key: Option<&[u8]>) -> Result<()> {
+        let held = HeldKey(key, LockMode::Exclusive);
+        if row.is_none() && self.unique_keys_taken >= bulklocks::compact_after() && self.locks_held.get(&held) == Some(&self.savepoints.len()) {
+            let (holder, xid, proc) = (self.holder(), self.cur_xid(), self.lock_proc());
+            let settle = |may_grow| self.db.locks.settle_compact_unique_key(key, self.id, proc, holder, xid, row_key, may_grow);
+            let moved = match settle(false) {
+                Ok(m) => m,
+                Err(n) => {
+                    crate::lastnet::ask(n)?;
+                    settle(true).unwrap_or(false)
+                }
+            };
+            if moved {
+                self.table_used = true;
+                // (As `lock_unique_key_as` has it for a key that went in at once.)
+                if !self.xact_locks.contains(&self.id) {
+                    self.db.locks.hold_xact_lock(self.id, self.id, proc, self.xid);
+                    self.xact_locks.push(self.id);
+                }
+                if !self.xact_locks.contains(&holder) {
+                    self.xact_locks.push(holder);
+                }
+                self.locks_held.remove(&held);
+                if let Some(i) = self.lock_journal.iter().rposition(|j| j.0.as_slice() == key && j.1 == LockMode::Exclusive) {
+                    self.lock_journal.remove(i);
+                }
+                return Ok(());
+            }
+        }
+        self.hold_unique_key(key, None, row, row_key);
+        Ok(())
+    }
+
     /// Row `row_key` (values `row`) enters exclusion constraint `con`: others' checks see
     /// the entry and wait for the running (sub)transaction (a dirty snapshot's in-progress
     /// index tuple), until it ends. (Its lock goes with the subtransaction if that aborts.)

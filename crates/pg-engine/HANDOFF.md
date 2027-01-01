@@ -51880,3 +51880,13 @@ into a table with a primary key, or of 3 million with two more unique indexes, g
 - At 256 MB: INSERT .. SELECT, COPY, UPDATE of the key with 3 and 10 million rows finish or fail, peak 255 MB; sixteen sessions that load and update 80,000 rows each: some fail, the others go on, peak 251 MB (`~/.cache/a375/uq/uq.py`, `wr/writers.py`). Test
   `compute_memory::a_statement_too_large_fails_alone` (not on gVisor, which counts a file's pages as the process's own).
 - Not covered: many small blocks (a hash table of small entries grows by its slots, which count; a tree of nodes doesn't), helpers of a parallel scan (their statement's own thread is asked), and memory that isn't any statement's.
+
+## The keys an INSERT .. ON CONFLICT entered go into the compact set (agent 375, 2027-01-01)
+
+A speculative insertion's unique-key lock has to be the lock manager's own entry (others wait for its token). It stayed that for the whole transaction: some 820 bytes a row, so an upsert of 300,000 rows took 262 MB. Once the row is in, the token is over, and the lock
+stands for the entry as a plain INSERT's does: `TxnState::settle_unique_key` moves it into the transaction's compact set, past its first 2,048 (`LockManager::settle_compact_unique_key`): **42 to 45 bytes a row.**
+
+- Asked and done under one hold of the mutex: only if nobody is queued for the key, nobody else holds it, and the transaction took it once, in the same subtransaction. Else it stays where it is.
+- Not for an index on expressions: others evaluate them on the row, which the set doesn't keep.
+- Who waits for whom is as before. Tests `compact_locks::compact_keys_of_on_conflict`, `upserts_of_the_same_keys_at_once`; `pg_isolation` runs the specs with ON CONFLICT with every lock compact, too.
+- Bytes a row by kind: `~/.cache/a375/uq/kinds.py`. SELECT .. FOR UPDATE's 600 aren't its lock (45) but what `estlocks` keeps of each row's xmax in a table past the model.

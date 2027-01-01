@@ -180,10 +180,10 @@ fn pg_isolation() {
     }
 }
 
-/// Whether a spec's steps take row locks: a DELETE, UPDATE or MERGE, or a row lock clause.
+/// Whether a spec's steps take row locks: a DELETE, UPDATE or MERGE, or a row lock clause; or keys by ON CONFLICT, which go compact, too.
 fn takes_row_locks(src: &str) -> bool {
     let s = src.to_ascii_lowercase();
-    ["delete ", "update ", "merge ", "for update", "for no key update", "for share", "for key share"].iter().any(|w| s.contains(w))
+    ["delete ", "update ", "merge ", "for update", "for no key update", "for share", "for key share", "on conflict"].iter().any(|w| s.contains(w))
 }
 
 /// The compact row locks' pass (see the module's doc): the specs of `schedule` that take row

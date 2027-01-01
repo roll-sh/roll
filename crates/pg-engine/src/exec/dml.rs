@@ -4931,13 +4931,11 @@ pub fn insert_prepared(
                 false => {
                     // The speculative insertion is complete: its entries stand for the
                     // transaction from now on.
-                    for k in &vals.entered {
-                        ctx.txn.borrow_mut().hold_unique_key(k, None, shared.clone(), Some(&p.dkey));
-                    }
+                    let settled = vals.entered.iter().try_for_each(|k| ctx.txn.borrow_mut().settle_unique_key(k, shared.clone(), Some(&p.dkey)));
                     for &con in &vals.excl {
                         ctx.txn.borrow().settle_exclusion_entry(con, &p.dkey);
                     }
-                    Some(store_inserted(rules, p.clone(), &vals, after, ctx))
+                    Some(settled.and_then(|_| store_inserted(rules, p.clone(), &vals, after, ctx)))
                 }
             },
             Err(e) => Some(Err(e)),
