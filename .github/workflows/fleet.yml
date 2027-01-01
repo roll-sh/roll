@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, ubuntu-24.04]
-        part: ["-p roll-crypto -p roll-seal -p s3-proto -p oci-proto", "-p code-git", "-p roll-crypto --features roll-crypto/fips"]
+        part: ["-p roll-crypto -p roll-seal -p roll-tls --features roll-tls/fips"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
