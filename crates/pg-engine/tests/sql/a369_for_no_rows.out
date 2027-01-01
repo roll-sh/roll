@@ -1,0 +1,95 @@
+> create table nr_t(i int, b text)
+-- CREATE TABLE
+
+> create type nr_c as (i int, b text)
+-- CREATE TYPE
+
+> create domain nr_d as int not null
+-- CREATE DOMAIN
+
+> create function nr(how int) returns text language plpgsql as $$
+> declare v nr_c; w nr_t%rowtype; r record; n int := 5; x text := 'x'; m int := 7; c refcursor;
+> begin
+>   if how = 1 then for v in select * from nr_t where false loop null; end loop;
+>   elsif how = 2 then for v in execute 'select * from nr_t where false' loop null; end loop;
+>   elsif how = 3 then v.i := 5; for v in select * from nr_t where false loop null; end loop;
+>   elsif how = 4 then for w in select * from nr_t where false loop null; end loop;
+>   elsif how = 5 then for r in select * from nr_t where false loop null; end loop; return coalesce(r::text, 'NULL') || ' ' || (r is null) || ' ' || coalesce(r.b, '-');
+>   elsif how = 6 then for n in select i from nr_t where false loop null; end loop;
+>   elsif how = 7 then for n, x in execute 'select * from nr_t where false' loop null; end loop;
+>   elsif how = 8 then for m in select 1 loop null; end loop;
+>   elsif how = 9 then for m in select g from generate_series(1, 3) g loop exit when m = 2; end loop;
+>   end if;
+>   return concat_ws(' | ', coalesce(v::text, 'NULL'), v is null, v is not distinct from null, coalesce(w::text, 'NULL'), coalesce(n::text, 'NULL'), coalesce(x, 'NULL'), m, found);
+> end $$
+-- CREATE FUNCTION
+
+> select g, nr(g) from generate_series(0, 9) g
+g:int4 | nr:text
+0 | NULL | t | t | NULL | 5 | x | 7 | f
+1 | (,) | t | f | NULL | 5 | x | 7 | f
+2 | (,) | t | f | NULL | 5 | x | 7 | f
+3 | (,) | t | f | NULL | 5 | x | 7 | f
+4 | NULL | t | t | (,) | 5 | x | 7 | f
+5 | (,) true -
+6 | NULL | t | t | NULL | NULL | x | 7 | f
+7 | NULL | t | t | NULL | NULL | NULL | 7 | f
+8 | NULL | t | t | NULL | 5 | x | 1 | t
+9 | NULL | t | t | NULL | 5 | x | 2 | t
+-- SELECT 10
+
+> do $$ declare d nr_d := 1; begin for d in select i from nr_t where false loop null; end loop; raise notice '%', d; end $$
+ERROR 23502: domain nr_d does not allow null values
+CONTEXT: PL/pgSQL function inline_code_block line 1 at FOR over SELECT rows
+OBJECTS: schema=public datatype=nr_d
+
+> create table nr_n(i nr_d, b text)
+-- CREATE TABLE
+
+> create type nr_cn as (i nr_d, b text)
+-- CREATE TYPE
+
+> create domain nr_dc as nr_c check ((value).b is not null)
+-- CREATE DOMAIN
+
+> do $$ declare v nr_n; begin for v in select * from nr_n loop null; end loop; raise notice '%', v; end $$
+NOTICE 00000: (,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare v nr_cn; begin for v in execute 'select * from nr_n' loop null; end loop; raise notice '%', v; end $$
+NOTICE 00000: (,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare v nr_dc := row(1, 'x'); begin for v in select * from nr_t loop null; end loop; raise notice '%', v; end $$
+NOTICE 00000: (,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare v nr_cn; c cursor for select * from nr_n; begin for r in c loop null; end loop; raise notice '%', v; end $$
+NOTICE 00000: <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> drop function nr
+-- DROP FUNCTION
+
+> drop domain nr_dc
+-- DROP DOMAIN
+
+> drop type nr_cn
+-- DROP TYPE
+
+> drop table nr_n
+-- DROP TABLE
+
+> drop table nr_t
+-- DROP TABLE
+
+> drop type nr_c
+-- DROP TYPE
+
+> drop domain nr_d
+-- DROP DOMAIN
+

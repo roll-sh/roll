@@ -5087,6 +5087,10 @@ pub static CLUSTERS_SORTED: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 pub static REWRITES_STREAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static REWRITES_SWITCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Rows of ANALYZE's samples read again by their keys, and passes over a sample after the first, for tests.
+#[doc(hidden)]
+pub static SAMPLED_AGAIN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// INSERT … SELECT statements whose unique checks `FreshUnique` answered (tests).
 #[doc(hidden)]
 pub static SELECT_FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

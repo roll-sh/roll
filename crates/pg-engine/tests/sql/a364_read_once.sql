@@ -60,6 +60,27 @@ INSERT INTO a364_t1 VALUES (NULL), (NULL);
 SELECT 't1' AS t, d FROM a364_t1 UNION ALL SELECT 't2', d FROM a364_t2;
 DROP TABLE a364_t1, a364_t2;
 DROP FUNCTION a364_fire();
+-- Another path of the same schemas isn't another path.
+SET DateStyle = 'ISO, MDY';
+SELECT a364_say();
+PREPARE a364_path(int) AS SELECT '2/1/2026'::date - date '2026-01-01' + $1;
+EXECUTE a364_path(0);
+SET DateStyle = 'ISO, DMY';
+SET search_path = public;
+SELECT a364_say();
+EXECUTE a364_path(0);
+SET search_path = public, public, a364_nosuch;
+SELECT a364_say();
+EXECUTE a364_path(0);
+SET search_path = pg_catalog, public;
+SELECT public.a364_say();
+EXECUTE a364_path(0);
+SET DateStyle = 'ISO, MDY';
+SET search_path = a364_a, public;
+SELECT a364_say();
+EXECUTE a364_path(0);
+RESET ALL;
+DEALLOCATE a364_path;
 -- RESET keeps what was read, DISCARD reads it again.
 SET DateStyle = 'ISO, DMY';
 RESET ALL;

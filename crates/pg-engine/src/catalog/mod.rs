@@ -3460,6 +3460,18 @@ impl Catalog {
         out
     }
 
+    /// What makes one search path another (SearchPathMatchesCurrentEnvironment): its schemas, each where it comes first, and the one new
+    /// objects go to, which `pg_catalog, public` and `public` don't share.
+    pub fn path_identity(&self, search_path: &[String]) -> (Option<u32>, Vec<u32>) {
+        let mut schemas = Vec::new();
+        for s in self.effective_path(search_path) {
+            if !schemas.contains(&s) {
+                schemas.push(s);
+            }
+        }
+        (search_path.iter().find_map(|s| self.schema_unchecked(s)).map(|s| s.oid), schemas)
+    }
+
     /// The owner of user-defined type `oid`.
     pub fn type_owner(&self, oid: u32) -> Option<u32> {
         let range = || self.ranges.values().find(|r| r.oid == oid || r.multi_oid == oid).map(|r| r.owner);

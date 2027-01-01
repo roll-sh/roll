@@ -3078,6 +3078,13 @@ impl Binder<'_, '_> {
             ))
         };
         if let Some(f) = self.cat.functions.get(&o.func).cloned() {
+            // (enforce_generic_type_consistency: what it gives of a polymorphic type is of its operands'.)
+            let params: Vec<(Option<String>, DataType, Option<crate::catalog::Def>)> =
+                f.args.iter().map(|(n, t)| (n.clone(), t.clone(), None)).collect();
+            let written: Vec<DataType> = args.iter().map(Expr::ty).collect();
+            let declared = f.clone();
+            let f = resolve_polymorphic(f, &params, &args, &written).map_err(|e| with_pos(e, loc))?;
+            let f = self.with_poly_domains(&declared, f, &args, &written);
             if self.deparse {
                 return Ok(Expr::Call(
                     Arc::new(FuncDef {
