@@ -185,6 +185,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | 1062 23000 Duplicate entry '…' for key '…' | basic/keys: `UPDATE k SET a = a + 1` |
 | 0 | 1 | 1 | 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '…' at line 1 | basic/prepared: `PREPARE two FROM 'SELECT 1; SELECT 2'` |
 | 0 | 1 | 1 | 1099 HY000 Table '…' was locked with a READ lock and can'… | session/locked_programs: `INSERT INTO t VALUES (2)` |
+| 0 | 1 | 1 | 1138 42000 Invalid use of NULL value | ddl/primary_key_and_its_column: `ALTER TABLE a DROP id, DROP x, ADD PRIMARY KEY (u)` |
 | 0 | 1 | 1 | 1140 42000 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column '…'; this is incompatible with sql_mode=only_full_group_by | query/calculated_digits: `SELECT s.id FROM vm s HAVING MAX(s.x) = 0` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'CAST-ing data to array of values' | types/json: `CREATE TABLE jm (id INT PRIMARY KEY, d JSON, KEY z ((CAST(d->'$.z' AS UNSIGNED ARRAY))))` |
 | 0 | 1 | 1 | 1235 42000 This version of MySQL doesn'…'JSON_STORAGE_SIZE()' | types/json: `SELECT JSON_PRETTY('{"a":[1,{"b":[]}],"c":{}}'), JSON_STORAGE_SIZE('{"a":1}')` |
@@ -248,7 +249,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 41558 of 44982 answers right (2934 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 41611 of 45036 answers right (2934 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -490,10 +491,11 @@ Known, and left as they are (whoever finds them again needn't report them):
 | ddl/fulltext | 27 | 30 | 1 |
 | ddl/handlers | 81 | 81 | 5 |
 | ddl/numbers_become_texts | 66 | 74 | 4 |
-| ddl/numbers_go_back | 264 | 268 | 4 |
+| ddl/numbers_go_back | 273 | 277 | 4 |
 | ddl/partitions | 214 | 214 | 12 |
 | ddl/partitions_by | 427 | 432 | 0 |
 | ddl/partitions_fulltext | 18 | 18 | 0 |
+| ddl/primary_key_and_its_column | 44 | 45 | 0 |
 | ddl/programs | 32 | 34 | 4 |
 | ddl/programs_more | 87 | 90 | 15 |
 | ddl/routines | 143 | 144 | 10 |

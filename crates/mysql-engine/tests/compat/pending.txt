@@ -549,6 +549,7 @@ ddl/partitions_by 042d717b answer
 ddl/partitions_by 7a8d3c5b answer
 ddl/partitions_by e4cb01dd answer
 ddl/partitions_by f9a1dde6 answer
+ddl/primary_key_and_its_column 97242c7c answer
 ddl/programs 854e81aa columns
 ddl/programs bdd12eb5 columns
 ddl/programs d480377e columns
