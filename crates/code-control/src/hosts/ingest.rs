@@ -134,10 +134,10 @@ async fn store_objects(code: &Code, r: &RepoRow, objects: Vec<code_git::Object>)
             k => rest.push((kind(k), o.data)),
         }
     }
-    code.store.import_git(&r.id, rest).await?;
+    crate::git::import(&code.store, &r.id, rest, Default::default()).await?;
     let mut made = Vec::new();
     for chunk in topo_order(commits).chunks(IMPORT_CHUNK) {
-        let report = code.store.import_git(&r.id, chunk.iter().map(|d| (Kind::Commit, d.clone())).collect()).await?;
+        let report = crate::git::import(&code.store, &r.id, chunk.iter().map(|d| (Kind::Commit, d.clone())).collect(), Default::default()).await?;
         made.extend(report.commits.iter().map(|(_, cs)| cs_id(cs)));
     }
     Ok(made)

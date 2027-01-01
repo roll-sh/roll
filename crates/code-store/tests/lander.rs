@@ -525,3 +525,35 @@ async fn a_lost_commit_reply_is_resolved_before_answering() {
     let d = commit(&store, REPO, Some(root), "d", vec![write("d.txt", "d\n")]).await;
     assert_eq!(store.land(REPO, "main", d).await.unwrap().previous, Some(c));
 }
+
+/// More refs at once than there are threads for what blocks: a batch has one and needs a second, so they can't all have one.
+#[test]
+fn however_many_refs_land_at_once_each_is_answered() {
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(72).enable_all().build().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let all = runtime.block_on(async {
+        let store = store(dir.path());
+        store.create_repo(REPO).unwrap();
+        let cs = commit(&store, REPO, None, "first", vec![write("a.txt", "a\n")]).await;
+        // No thread is free until all of them stand in line for one.
+        let all_there = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for _ in 0..72 {
+            let all_there = all_there.clone();
+            tokio::task::spawn_blocking(move || {
+                while !all_there.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+        }
+        let landings: Vec<_> = (0..100).map(|i| {
+            let store = store.clone();
+            tokio::spawn(async move { store.land(REPO, &format!("branch-{i}"), cs).await.unwrap() })
+        }).collect();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        all_there.store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::timeout(std::time::Duration::from_secs(20), futures::future::join_all(landings)).await
+    });
+    // (Threads that wait for each other never end.)
+    runtime.shutdown_background();
+    assert_eq!(all.expect("they wait for each other").len(), 100);
+}

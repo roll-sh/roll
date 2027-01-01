@@ -560,6 +560,10 @@ impl Store {
     }
 }
 
+/// So many batches are under way at once, whatever their refs. Each has one of the threads tokio keeps for what blocks (512), and waits for
+/// another of them to write, compress or merge: if all of them were batches, none would ever end.
+static BATCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+
 async fn run(store: Arc<Store>, repo: String, name: String, mut rx: mpsc::Receiver<Cmd>, weak: mpsc::WeakSender<Cmd>) {
     let mut lander = Lander { store, repo, name, state: None };
     loop {
@@ -588,7 +592,24 @@ async fn run(store: Arc<Store>, repo: String, name: String, mut rx: mpsc::Receiv
                 Err(_) => break,
             }
         }
-        lander.process(cmds).await;
+        // A batch computes for as long as its commits and folders are large: on a thread of its own, which goes on at once, as whoever lands
+        // on the same ref waits for it. (`block_in_place` would do only if another thread is quick to take this one's work.) One that runs
+        // as the process ends is waited for.
+        let Ok(place) = BATCHES.acquire().await else { return };
+        let runtime = tokio::runtime::Handle::current();
+        let batch = tokio::task::spawn_blocking(move || {
+            let _place = place;
+            runtime.block_on(lander.process(cmds));
+            lander
+        });
+        lander = match batch.await {
+            Ok(lander) => lander,
+            Err(e) => {
+                // Whoever waited hears that it stopped, and the next landing starts another.
+                tracing::error!(error = %e, "a lander's batch ended");
+                return;
+            }
+        };
     }
 }
 

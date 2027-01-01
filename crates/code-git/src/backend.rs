@@ -4,6 +4,7 @@
 use crate::object::{CommitInfo, Kind, Object, ObjectId, parse_commit};
 use async_trait::async_trait;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// Credentials from HTTP auth. `Authorization: Basic` gives a username and password;
 /// `Authorization: Bearer <token>` gives an empty username and the token as password.
@@ -145,6 +146,22 @@ impl RefUpdate {
     }
 }
 
+/// What a push's objects are counted in of the server's memory, for as long as somebody has this.
+#[derive(Clone, Default)]
+pub struct Counted(#[allow(dead_code)] Option<Arc<Mutex<Box<dyn crate::pack::Meter>>>>);
+
+impl Counted {
+    pub(crate) fn by(meter: Box<dyn crate::pack::Meter>) -> Counted {
+        Counted(Some(Arc::new(Mutex::new(meter))))
+    }
+}
+
+impl std::fmt::Debug for Counted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Counted")
+    }
+}
+
 /// A push.
 #[derive(Clone, Debug)]
 pub struct ReceiveRequest {
@@ -153,6 +170,8 @@ pub struct ReceiveRequest {
     /// backend checks connectivity: that each new tip's history is complete with what it
     /// already has.
     pub objects: Vec<Object>,
+    /// Kept with the objects, wherever they go.
+    pub counted: Counted,
     /// All updates succeed or none do (`git push --atomic`).
     pub atomic: bool,
     /// `git push -o <option>`.
