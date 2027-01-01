@@ -1,6 +1,7 @@
 //! The routes both products have, with the same answers (docs/sqlite/http-api.md,
 //! docs/mysql/http-api.md), and what their own routes share.
 
+pub use crate::error::ChangedNothing;
 use crate::{Control, Database, Error, Page, Result, Settings, run_on_owner};
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;

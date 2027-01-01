@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tenant_control::api::{Body, Params, on_owner, project_of, routes, view, whole, with};
+use tenant_control::api::{Body, ChangedNothing, Params, on_owner, project_of, routes, view, whole, with};
 use tenant_control::sql::MAX_STATEMENTS;
 use tenant_control::{Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, PRICES, RECOVER_DAYS, Result, Settings};
 
@@ -210,7 +210,12 @@ async fn query(State(s): Me, Path(id): Path<String>, ext: axum::http::Extensions
     q.accounts = roll_auth::Grant::on(&ext).is_none() || ext.get::<roll_auth::Capable>().is_some_and(|c| c.has(roll_auth::scope::Action::Admin));
     q.schema.get_or_insert_with(|| SCHEMA.to_string());
     let (answer, room) = s.engine.run_in(&d, q, room).await?;
-    Ok(room.answer(answer))
+    let changed_nothing = answer.changed_nothing;
+    let mut r = room.answer(answer);
+    if changed_nothing {
+        r.extensions_mut().insert(ChangedNothing);
+    }
+    Ok(r)
 }
 
 #[derive(Deserialize)]

@@ -470,12 +470,12 @@ impl mysql_server::Session for Counted {
 }
 
 fn unopened(e: OpenError) -> Error {
-    use console::MOVING;
     match e {
-        OpenError::Elsewhere(_) | OpenError::Moving => Error::Busy(MOVING.into()),
+        OpenError::Elsewhere(_) => Error::Elsewhere,
+        OpenError::Moving => Error::Moving,
         // The catalog's answers (it was deleted just now) are the caller's; the rest is ours.
         OpenError::Failed(e) => e.downcast().unwrap_or_else(|e| match e.downcast_ref::<mysql_types::Error>() {
-            Some(e) if e.code == 1053 => Error::Busy(MOVING.into()),
+            Some(e) if e.code == 1053 => Error::Moving,
             // (Storage failed: the engine's log says how.)
             Some(e) if e.code == 1030 => Error::Busy(tenant_control::UNOPENED.into()),
             _ => Error::Internal(e),
@@ -528,10 +528,7 @@ impl tenant_control::Engine for Engine {
 
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {
         Box::pin(async move {
-            self.node.open(&d.id).await.map(drop).map_err(|e| match unopened(e) {
-                Error::Busy(why) if why == console::MOVING => Error::Elsewhere,
-                e => e,
-            })
+            self.node.open(&d.id).await.map(drop).map_err(unopened)
         })
     }
 
