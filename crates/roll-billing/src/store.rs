@@ -77,12 +77,33 @@ CREATE TABLE IF NOT EXISTS billing_settled (
     overage_nanos INTEGER NOT NULL,
     due_cents INTEGER NOT NULL,
     state TEXT NOT NULL,
-    stripe_item TEXT,
     at INTEGER NOT NULL,
     ci_free_nanos INTEGER,
     asleep_free_gb INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account, period)
 );
+CREATE TABLE IF NOT EXISTS billing_invoices (
+    id TEXT PRIMARY KEY,
+    account TEXT NOT NULL,
+    period TEXT NOT NULL,
+    plan TEXT,
+    plan_nanos INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS billing_invoices_account ON billing_invoices (account, period);
+CREATE TABLE IF NOT EXISTS billing_charges (
+    account TEXT NOT NULL,
+    period TEXT NOT NULL,
+    n INTEGER NOT NULL,
+    cents INTEGER NOT NULL,
+    payment_method TEXT,
+    state TEXT NOT NULL,
+    invoice TEXT,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (account, period, n)
+);
+CREATE INDEX IF NOT EXISTS billing_charges_state ON billing_charges (state);
 "#;
 
 #[derive(Clone, Debug, Default)]
@@ -108,14 +129,19 @@ pub struct AccountRow {
     pub created_at: i64,
     /// The subscription that ended last: an event of it that comes late changes nothing.
     pub ended_subscription: Option<String>,
-    /// The plan it was, and the month it ended in, until what's owed from it is invoiced.
-    pub ended_plan: Option<String>,
-    pub ended_period: Option<String>,
-    /// Stripe's id of what it was paid with (`pm_…`).
-    pub ended_payment_method: Option<String>,
+    /// Stripe's id of what the subscription is (or was) paid with (`pm_…`): usage is charged to it.
+    /// None once the customer chose another in Stripe's portal: that one is the customer's default.
+    pub payment_method: Option<String>,
 }
 
-const ACCOUNT_COLS: &str = "id, plan, price_nanos, included_nanos, quotas, cap_nanos, big_vms, stripe_customer, stripe_subscription, past_due_since, fell_back, suspended, pushed, created_at, internal, ci_vcpus, ended_subscription, ended_plan, ended_period, ended_payment_method";
+impl AccountRow {
+    /// Whether there's something to charge for what it uses past its plan.
+    pub fn pays(&self) -> bool {
+        self.stripe_customer.is_some() && (self.stripe_subscription.is_some() || self.ended_subscription.is_some())
+    }
+}
+
+const ACCOUNT_COLS: &str = "id, plan, price_nanos, included_nanos, quotas, cap_nanos, big_vms, stripe_customer, stripe_subscription, past_due_since, fell_back, suspended, pushed, created_at, internal, ci_vcpus, ended_subscription, payment_method";
 
 fn account_row(r: &code_sql::Row<'_>) -> code_sql::Result<AccountRow> {
     Ok(AccountRow {
@@ -136,9 +162,7 @@ fn account_row(r: &code_sql::Row<'_>) -> code_sql::Result<AccountRow> {
         internal: r.get::<_, Option<i64>>(14)?.map(|i| i != 0),
         ci_vcpus: r.get(15)?,
         ended_subscription: r.get(16)?,
-        ended_plan: r.get(17)?,
-        ended_period: r.get(18)?,
-        ended_payment_method: r.get(19)?,
+        payment_method: r.get(17)?,
     })
 }
 
@@ -182,11 +206,11 @@ pub struct Free {
 
 pub fn settled(c: &Conn<'_>, account: &str, period: &str) -> code_sql::Result<Option<Settled>> {
     c.query_row(
-        "SELECT plan, price_nanos, included_nanos, cap_nanos, overage_nanos, due_cents, state, stripe_item, asleep_free_gb, ci_free_nanos FROM billing_settled WHERE account = ? AND period = ?",
+        "SELECT plan, price_nanos, included_nanos, cap_nanos, overage_nanos, due_cents, state, asleep_free_gb, ci_free_nanos FROM billing_settled WHERE account = ? AND period = ?",
         params![account, period],
         |r| {
-            let free = Free { asleep_gb: r.get::<_, i64>(8)? as u32, ci: r.get::<_, Option<Nanos>>(9)?.unwrap_or(0) };
-            Ok(Settled { plan: r.get(0)?, price_nanos: r.get(1)?, included_nanos: r.get(2)?, cap_nanos: r.get(3)?, overage_nanos: r.get(4)?, due_cents: r.get(5)?, state: r.get(6)?, stripe_item: r.get(7)?, free })
+            let free = Free { asleep_gb: r.get::<_, i64>(7)? as u32, ci: r.get::<_, Option<Nanos>>(8)?.unwrap_or(0) };
+            Ok(Settled { plan: r.get(0)?, price_nanos: r.get(1)?, included_nanos: r.get(2)?, cap_nanos: r.get(3)?, overage_nanos: r.get(4)?, due_cents: r.get(5)?, state: r.get(6)?, free })
         },
     )
     .optional()
@@ -200,9 +224,8 @@ pub struct Settled {
     pub cap_nanos: Option<Nanos>,
     pub overage_nanos: Nanos,
     pub due_cents: i64,
-    /// `none` (nothing to charge), `manual` (no Stripe customer), `pending` or `sent`.
+    /// `none` (nothing to charge), `manual` (no Stripe customer) or `charged` (`billing_charges`).
     pub state: String,
-    pub stripe_item: Option<String>,
     /// What its plan gave free.
     pub free: Free,
 }
@@ -217,8 +240,9 @@ pub struct Item<'a> {
 }
 
 /// Records line items, each once (by key): usage for a period already settled goes on `open`,
-/// the period in progress, marked late. The accounts it made rows for.
-pub fn record(c: &Conn<'_>, items: &[Item<'_>], open: &str, now: i64) -> Result<Vec<String>, Error> {
+/// the period in progress, marked late. With `adds`, an item adds to what its key already has: a
+/// feed's whose cursor counts each once. The accounts it made rows for.
+pub fn record(c: &Conn<'_>, items: &[Item<'_>], adds: bool, open: &str, now: i64) -> Result<Vec<String>, Error> {
     let mut made = Vec::new();
     for Item { usage: u, account, org } in items {
         u.check()?;
@@ -234,14 +258,27 @@ pub fn record(c: &Conn<'_>, items: &[Item<'_>], open: &str, now: i64) -> Result<
             }
         }
         let mut period = crate::period_of(u.at_ms);
-        let mut description = u.description.clone();
+        let (mut key, mut description) = (u.key.clone(), u.description.clone());
+        if adds && !org.is_empty() {
+            // (Who pays may change within the day.)
+            key = format!("{key}:{account}");
+        }
         if period.as_str() < open && settled(c, account, &period)?.is_some() {
             period = open.to_string();
             description.push_str(" (late)");
+            if adds {
+                // (Never onto a row of the month that's settled.)
+                key.push_str(":late");
+            }
         }
+        let again = if adds {
+            "DO UPDATE SET quantity = billing_usage.quantity + excluded.quantity, amount_nanos = billing_usage.amount_nanos + excluded.amount_nanos, asleep_gb_ms = billing_usage.asleep_gb_ms + excluded.asleep_gb_ms"
+        } else {
+            "DO NOTHING"
+        };
         let n = c.execute(
-            "INSERT INTO billing_usage (key, account, period, product, resource, description, quantity, unit, amount_nanos, at_ms, asleep_gb_ms, org) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
-            params![u.key, account, period, u.product, u.resource, description, u.quantity, u.unit, u.amount_nanos, u.at_ms, u.asleep_gb_ms, org],
+            &format!("INSERT INTO billing_usage (key, account, period, product, resource, description, quantity, unit, amount_nanos, at_ms, asleep_gb_ms, org) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key) {again}"),
+            params![key, account, period, u.product, u.resource, description, u.quantity, u.unit, u.amount_nanos, u.at_ms, u.asleep_gb_ms, org],
         )?;
         if let (1, Some(f)) = (n, &u.floor) {
             // A minimum already settled stays as it was charged.
@@ -463,15 +500,93 @@ pub fn unsettled(c: &Conn<'_>, before: &str) -> code_sql::Result<Vec<(String, St
     )
 }
 
-/// Accounts whose subscription ended in a month before `before`, and that hold no other.
-pub fn ended(c: &Conn<'_>, before: &str) -> code_sql::Result<Vec<AccountRow>> {
+/// An invoice of Stripe's (or a disputed payment, `dp_…`), as roll last heard of it.
+pub struct Invoice<'a> {
+    pub id: &'a str,
+    pub account: &'a str,
+    /// The month it's for.
+    pub period: &'a str,
+    /// The plan it pays for, and how much of it that is, without tax: what the month includes.
+    pub plan: Option<&'a str>,
+    pub plan_nanos: Nanos,
+    /// `paid`, `failed` or `void`.
+    pub state: &'a str,
+}
+
+/// Keeps an invoice, and whether the account owes one. Stripe's events come in any order: one that
+/// was paid or voided stays so.
+pub fn invoice(c: &Conn<'_>, i: &Invoice<'_>, now: i64) -> code_sql::Result<()> {
+    c.execute(
+        "INSERT INTO billing_invoices (id, account, period, plan, plan_nanos, state, at) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET state = excluded.state, plan = COALESCE(excluded.plan, billing_invoices.plan), plan_nanos = excluded.plan_nanos
+         WHERE excluded.state <> 'failed' OR billing_invoices.state = 'failed'",
+        params![i.id, i.account, i.period, i.plan, i.plan_nanos, i.state, now],
+    )?;
+    owes(c, i.account, now)
+}
+
+/// Brings `past_due_since` in line with the invoices that failed: since the first of them, and not
+/// at all without one.
+fn owes(c: &Conn<'_>, account: &str, now: i64) -> code_sql::Result<()> {
+    let since: Option<i64> = c.query_row("SELECT MIN(at) FROM billing_invoices WHERE account = ? AND state = 'failed'", params![account], |r| r.get(0))?;
+    c.execute("UPDATE billing_accounts SET past_due_since = ?, updated_at = ? WHERE id = ?", params![since, now, account])?;
+    if since.is_none() {
+        c.execute("UPDATE billing_accounts SET fell_back = 0 WHERE id = ?", params![account])?;
+    }
+    Ok(())
+}
+
+/// The operator lets an account off what it owes.
+pub fn forgive(c: &Conn<'_>, account: &str, now: i64) -> code_sql::Result<()> {
+    c.execute("UPDATE billing_invoices SET state = 'void' WHERE account = ? AND state = 'failed'", params![account])?;
+    owes(c, account, now)
+}
+
+/// What an account paid for plans in a month, by plan.
+pub fn paid(c: &Conn<'_>, account: &str, period: &str) -> code_sql::Result<Vec<(Option<String>, Nanos)>> {
     c.query(
-        &format!("SELECT {ACCOUNT_COLS} FROM billing_accounts WHERE ended_period < ? AND stripe_subscription IS NULL ORDER BY id"),
-        params![before],
-        account_row,
+        "SELECT plan, SUM(plan_nanos) FROM billing_invoices WHERE account = ? AND period = ? AND state = 'paid' AND plan_nanos <> 0 GROUP BY plan",
+        params![account, period],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )
 }
 
-pub fn pending_invoices(c: &Conn<'_>) -> code_sql::Result<Vec<(String, String, i64)>> {
-    c.query("SELECT account, period, due_cents FROM billing_settled WHERE state = 'pending' ORDER BY period, account", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+/// Usage past what a month includes that was charged to the account's payment method, in cents:
+/// all of it, and what Stripe hasn't taken yet.
+pub fn charged(c: &Conn<'_>, account: &str, period: &str) -> code_sql::Result<(i64, i64)> {
+    c.query_row(
+        "SELECT COALESCE(SUM(cents), 0), COALESCE(SUM(CASE WHEN state = 'pending' THEN cents ELSE 0 END), 0) FROM billing_charges WHERE account = ? AND period = ?",
+        params![account, period],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
+/// One charge for usage: `n` counts a month's.
+#[derive(Clone, Debug)]
+pub struct Charge {
+    pub account: String,
+    pub period: String,
+    pub n: i64,
+    pub cents: i64,
+    /// What the account paid with when it was made: a retry is the same request.
+    pub payment_method: Option<String>,
+}
+
+/// Adds a month's next charge.
+pub fn add_charge(c: &Conn<'_>, a: &AccountRow, period: &str, cents: i64, now: i64) -> code_sql::Result<()> {
+    let n: i64 = c.query_row("SELECT COALESCE(MAX(n), 0) + 1 FROM billing_charges WHERE account = ? AND period = ?", params![a.id, period], |r| r.get(0))?;
+    c.execute("INSERT INTO billing_charges (account, period, n, cents, payment_method, state, at) VALUES (?, ?, ?, ?, ?, 'pending', ?)", params![a.id, period, n, cents, a.payment_method, now])?;
+    Ok(())
+}
+
+/// The charges Stripe hasn't been given yet, in order.
+pub fn pending_charges(c: &Conn<'_>) -> code_sql::Result<Vec<Charge>> {
+    c.query("SELECT account, period, n, cents, payment_method FROM billing_charges WHERE state = 'pending' ORDER BY period, account, n", (), |r| {
+        Ok(Charge { account: r.get(0)?, period: r.get(1)?, n: r.get(2)?, cents: r.get(3)?, payment_method: r.get(4)? })
+    })
+}
+
+pub fn sent_charge(c: &Conn<'_>, ch: &Charge, invoice: &str) -> code_sql::Result<()> {
+    c.execute("UPDATE billing_charges SET state = 'sent', invoice = ? WHERE account = ? AND period = ? AND n = ?", params![invoice, ch.account, ch.period, ch.n])?;
+    Ok(())
 }

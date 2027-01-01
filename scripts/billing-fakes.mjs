@@ -5,7 +5,7 @@
 //   node scripts/billing-fakes.mjs
 //
 // Stripe (ROLL_STRIPE_API_URL=http://127.0.0.1:12111) answers what roll-billing calls: customers,
-// Checkout sessions, portal sessions and invoice items. Its Checkout and portal are pages here:
+// Checkout sessions, portal sessions and invoices for usage. Its Checkout and portal are pages here:
 // paying, switching plan, cancelling or failing a payment sends rolld the signed webhook Stripe
 // would (ROLL_STRIPE_WEBHOOK_SECRET), then goes back to roll.
 //
@@ -68,7 +68,7 @@ const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
 // ---------------------------------------------------------------- Stripe
 
-const stripe = { n: 0, customers: new Map(), sessions: new Map(), portals: new Map(), subscriptions: new Map(), invoiceItems: [], events: [] };
+const stripe = { n: 0, customers: new Map(), sessions: new Map(), portals: new Map(), subscriptions: new Map(), invoices: new Map(), events: [] };
 const id = (prefix) => `${prefix}_local${String(++stripe.n).padStart(4, "0")}`;
 
 /** Stripe's form encoding, flattened: `metadata[roll_account]` stays a key. */
@@ -103,15 +103,30 @@ const subscriptionObject = (s) => ({
   items: { data: [{ price: { id: s.price } }] },
   metadata: { roll_account: s.account },
 });
-const invoice = (s, paid) => ({
-  id: id("in"),
-  object: "invoice",
-  customer: s.customer,
-  subscription: s.id,
-  amount_paid: paid ? (PRICES[s.price]?.cents ?? 0) : 0,
-  amount_due: PRICES[s.price]?.cents ?? 0,
-  metadata: { roll_account: s.account },
-});
+/** A plan's invoice: what `cents` buy of this month. The one that failed last is the one paid next. */
+const invoice = (s, paid, cents = PRICES[s.price]?.cents ?? 0, billing_reason = "subscription_cycle") => {
+  const inv = {
+    id: s.unpaid ?? id("in"),
+    object: "invoice",
+    customer: s.customer,
+    billing_reason,
+    created: Math.floor(Date.now() / 1000),
+    amount_paid: paid ? cents : 0,
+    amount_due: cents,
+    total: cents,
+    total_excluding_tax: cents,
+    lines: { data: [{ amount: cents, pricing: { price_details: { price: s.price } } }] },
+    metadata: { roll_account: s.account },
+  };
+  s.unpaid = paid ? null : inv.id;
+  return inv;
+};
+/** What's left of this month, of a price: Stripe charges that first. */
+const prorated = (cents) => {
+  const now = new Date();
+  const [began, ends] = [0, 1].map((n) => Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + n, 1));
+  return Math.round((cents * (ends - now.getTime())) / (ends - began));
+};
 const subscriptionOf = (customer) => [...stripe.subscriptions.values()].find((s) => s.customer === customer && s.status !== "canceled");
 
 const PAGE = (title, body) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -173,7 +188,7 @@ async function stripeApi(req, res, url) {
     return json(res, 200, {
       customers: [...stripe.customers.values()],
       subscriptions: [...stripe.subscriptions.values()],
-      invoice_items: stripe.invoiceItems,
+      invoices: [...stripe.invoices.values()],
       events: stripe.events,
     });
 
@@ -199,24 +214,31 @@ async function stripeApi(req, res, url) {
       stripe.portals.set(p.id, p);
       return json(res, 200, { id: p.id, object: "billing_portal.session", url: `${STRIPE_URL}/portal/${p.id}` });
     }
-    if (req.method === "POST" && path === "/v1/invoiceitems") {
-      const key = req.headers["idempotency-key"];
-      const before = key && stripe.invoiceItems.find((i) => i.idempotency_key === key);
-      if (before) return json(res, 200, before);
-      const item = { id: id("ii"), object: "invoiceitem", customer: f.customer, amount: Number(f.amount), currency: f.currency, description: f.description, metadata: { roll_account: f["metadata[roll_account]"], roll_period: f["metadata[roll_period]"] }, idempotency_key: key ?? null };
-      stripe.invoiceItems.push(item);
-      log(`stripe: invoice item ${item.id} $${(item.amount / 100).toFixed(2)} for ${item.metadata.roll_account} ${item.metadata.roll_period}`);
-      return json(res, 200, item);
-    }
-    if (req.method === "GET" && path === "/v1/invoiceitems") {
-      const waiting = stripe.invoiceItems.filter((i) => i.customer === url.searchParams.get("customer") && !i.invoice);
-      return json(res, 200, { object: "list", data: waiting.slice(0, Number(url.searchParams.get("limit") ?? 10)) });
-    }
+    // Usage: an invoice, its one item, then paid at once (refused while the customer's last payment failed).
     if (req.method === "POST" && path === "/v1/invoices") {
-      const inv = { id: id("in"), object: "invoice", customer: f.customer, metadata: { roll_account: f["metadata[roll_account]"] } };
-      for (const i of stripe.invoiceItems) if (i.customer === f.customer) i.invoice ??= inv.id;
-      log(`stripe: final invoice ${inv.id} for ${inv.metadata.roll_account}`);
+      const key = req.headers["idempotency-key"];
+      const before = [...stripe.invoices.values()].find((i) => key && i.idempotency_key === key);
+      if (before) return json(res, 200, before);
+      const inv = { id: id("in"), object: "invoice", customer: f.customer, status: "draft", total: 0, attempt_count: 0, metadata: { roll_account: f["metadata[roll_account]"], roll_period: f["metadata[roll_period]"] }, idempotency_key: key ?? null };
+      stripe.invoices.set(inv.id, inv);
       return json(res, 200, inv);
+    }
+    if (req.method === "POST" && path === "/v1/invoiceitems") {
+      const inv = stripe.invoices.get(f.invoice);
+      if (!inv) return json(res, 400, { error: { message: `no such invoice: ${f.invoice}` } });
+      inv.total = Number(f.amount);
+      inv.description = f.description;
+      return json(res, 200, { id: id("ii"), object: "invoiceitem", invoice: inv.id, amount: inv.total });
+    }
+    const one = path.match(/^\/v1\/invoices\/(\w+)(\/pay)?$/);
+    if (one && stripe.invoices.has(one[1])) {
+      const inv = stripe.invoices.get(one[1]);
+      if (!one[2]) return json(res, 200, inv);
+      inv.attempt_count += 1;
+      const refused = subscriptionOf(inv.customer)?.status === "past_due";
+      inv.status = refused ? "open" : "paid";
+      log(`stripe: $${(inv.total / 100).toFixed(2)} of usage ${refused ? "refused" : "paid"} (${inv.metadata.roll_account}, ${inv.metadata.roll_period})`);
+      return refused ? json(res, 402, { error: { type: "card_error", message: "Your card was declined." } }) : json(res, 200, inv);
     }
     return json(res, 404, { error: { message: `the local Stripe has no ${req.method} ${path}` } });
   }
@@ -232,7 +254,7 @@ async function stripeApi(req, res, url) {
     stripe.subscriptions.set(sub.id, sub);
     stripe.sessions.delete(s.id);
     await webhook("customer.subscription.created", subscriptionObject(sub));
-    await webhook("invoice.paid", invoice(sub, true));
+    await webhook("invoice.paid", invoice(sub, true, prorated(PRICES[sub.price]?.cents ?? 0), "subscription_create"));
     return see(res, s.success_url);
   }
 
@@ -248,9 +270,11 @@ async function stripeApi(req, res, url) {
     if (m[2] === "switch") {
       const price = url.searchParams.get("price");
       if (PRICES[price]) {
+        const more = prorated(PRICES[price].cents) - prorated(PRICES[sub.price]?.cents ?? 0);
         sub.price = price;
         sub.status = "active";
         await webhook("customer.subscription.updated", subscriptionObject(sub));
+        await webhook("invoice.paid", invoice(sub, true, more, "subscription_update"));
       }
     } else if (m[2] === "cancel") {
       sub.status = "canceled";
