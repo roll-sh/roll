@@ -1,0 +1,72 @@
+-- A bitmap's conditions are checked on the index entries: the rows, their order and the counts are what reading each row gave.
+CREATE TABLE a368_be (id int PRIMARY KEY, i int, d date, n int, s text) WITH (autovacuum_enabled = off);
+INSERT INTO a368_be SELECT g, g % 500, date '2024-01-01' + g % 90, CASE WHEN g % 7 > 0 THEN g % 40 END, 'row ' || g FROM generate_series(1, 6000) g;
+CREATE INDEX a368_be_i ON a368_be (i);
+CREATE INDEX a368_be_dn ON a368_be (d, n DESC);
+UPDATE a368_be SET s = s || '!' WHERE id % 5 = 0;
+VACUUM ANALYZE a368_be;
+SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off;
+EXPLAIN (COSTS OFF) SELECT sum(i) FROM a368_be WHERE id BETWEEN 100 AND 4000;
+SELECT count(*), sum(i), sum(id), min(s), max(s) FROM a368_be WHERE id BETWEEN 100 AND 4000;
+SELECT sum(i) FROM a368_be WHERE id BETWEEN 100 AND 4000;
+SELECT id, s FROM a368_be WHERE i IN (3, 77) AND id < 2000;
+SELECT count(*), sum(id) FROM a368_be WHERE d >= date '2024-02-01' AND d < timestamp '2024-02-10 12:00' AND n > 30;
+SELECT count(*), sum(id) FROM a368_be WHERE d = date '2024-02-05' AND n IS NULL;
+SELECT count(*), sum(id) FROM a368_be WHERE i = 5 OR id BETWEEN 40 AND 60 OR d = date '2024-01-03';
+SELECT md5(string_agg(id::text, ',')) FROM a368_be WHERE id BETWEEN 100 AND 4000;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM a368_be WHERE id BETWEEN 100 AND 4000 AND i > 250;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM a368_be WHERE i < 50;
+SELECT pg_stat_force_next_flush();
+SELECT indexrelname, idx_scan > 0, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a368_be' ORDER BY 1;
+-- The transaction's own changes, as each command sees them: a cursor from before them, one from after, and what a savepoint takes back.
+BEGIN;
+DECLARE before CURSOR FOR SELECT id, i FROM a368_be WHERE i BETWEEN 100 AND 101;
+UPDATE a368_be SET i = 100 WHERE id IN (1, 2, 3);
+UPDATE a368_be SET i = 900 WHERE i = 101 AND id < 1700;
+DECLARE after CURSOR FOR SELECT id, i FROM a368_be WHERE i BETWEEN 100 AND 101;
+SAVEPOINT a;
+UPDATE a368_be SET i = 101 WHERE id IN (4, 5);
+DELETE FROM a368_be WHERE i = 100;
+SELECT id, i FROM a368_be WHERE i BETWEEN 100 AND 101;
+ROLLBACK TO a;
+SELECT id, i FROM a368_be WHERE i BETWEEN 100 AND 101;
+FETCH ALL FROM before;
+FETCH ALL FROM after;
+-- A row whose own key moves.
+UPDATE a368_be SET id = id + 100000 WHERE id BETWEEN 200 AND 203;
+SELECT id, i FROM a368_be WHERE id BETWEEN 198 AND 205;
+SELECT id, i FROM a368_be WHERE id > 100000;
+COMMIT;
+SELECT id, i FROM a368_be WHERE id BETWEEN 198 AND 205 OR id > 100000;
+-- Entries of rows deleted and not vacuumed, and a condition that can fail on a row.
+DELETE FROM a368_be WHERE id % 3 = 0;
+SELECT count(*), sum(id) FROM a368_be WHERE id BETWEEN 100 AND 4000;
+SELECT count(*), sum(i), max(s) FROM a368_be WHERE id BETWEEN 100 AND 400;
+SELECT count(*) FROM a368_be WHERE id BETWEEN 10 AND 20 AND 10 / (i - 11) > 0;
+DROP TABLE a368_be;
+-- Many entries at a time: all those between two that pass, on one column and more, in either direction, with NULLs, dates beside timestamps, and a prepared statement's values.
+CREATE TABLE a368_bf (id int, a int, b bigint, d date, ts timestamp, z timestamptz, u uuid) WITH (autovacuum_enabled = off);
+INSERT INTO a368_bf SELECT g, g / 5000, CASE WHEN g % 11 > 0 THEN g % 5000 END, date '2024-01-01' + g / 40, timestamp '2024-01-01' + g * interval '1 minute', timestamptz '2024-01-01 00:00+00' + g * interval '1 minute', md5(g::text)::uuid FROM generate_series(1, 20000) g;
+CREATE INDEX a368_bf_ab ON a368_bf (a, b); CREATE INDEX a368_bf_ba ON a368_bf (b DESC, a); CREATE INDEX a368_bf_d ON a368_bf (d); CREATE INDEX a368_bf_ts ON a368_bf (ts DESC NULLS LAST); CREATE INDEX a368_bf_z ON a368_bf (z); CREATE INDEX a368_bf_u ON a368_bf (u);
+VACUUM ANALYZE a368_bf;
+SELECT count(*), sum(id) FROM a368_bf WHERE a = 1 AND b > 100;
+SELECT count(*), sum(id) FROM a368_bf WHERE a >= 1 AND b > 2500;
+SELECT count(*), sum(id) FROM a368_bf WHERE a BETWEEN 0 AND 2 AND b < 2500 AND b >= 7;
+SELECT count(*), sum(id) FROM a368_bf WHERE b > 1000 AND a < 2;
+SELECT count(*), sum(id) FROM a368_bf WHERE b <= 3000.5 AND b > 12.25;
+SELECT count(*), sum(id) FROM a368_bf WHERE d > timestamp '2024-02-01 12:00' AND d <= date '2025-02-01';
+SELECT count(*), sum(id) FROM a368_bf WHERE ts >= date '2024-01-03' AND ts < timestamp '2024-01-09 03:04';
+SELECT count(*), sum(id) FROM a368_bf WHERE z > timestamptz '2024-01-02 01:00+00' AND z <= timestamptz '2024-01-11 05:00+00';
+SELECT count(*), sum(id) FROM a368_bf WHERE u > '20000000-0000-0000-0000-000000000000' AND u < 'd0000000-0000-0000-0000-000000000000';
+PREPARE a368_p(int, bigint) AS SELECT count(*), sum(id) FROM a368_bf WHERE a = $1 AND b BETWEEN $2 AND 4000;
+SET plan_cache_mode = force_generic_plan;
+EXECUTE a368_p(1, 200); EXECUTE a368_p(2, 3999); EXECUTE a368_p(3, NULL); EXECUTE a368_p(NULL, 5);
+-- Between two entries that pass, one this transaction changed, and rows deleted before.
+DELETE FROM a368_bf WHERE id % 7 = 0;
+BEGIN;
+UPDATE a368_bf SET b = 9000 WHERE id BETWEEN 6000 AND 6100;
+SELECT count(*), sum(id) FROM a368_bf WHERE a = 1 AND b BETWEEN 100 AND 4900;
+SELECT count(*), sum(id) FROM a368_bf WHERE a = 1 AND b > 100;
+ROLLBACK;
+SELECT count(*), sum(id) FROM a368_bf WHERE a = 1 AND b BETWEEN 100 AND 4900;
+DROP TABLE a368_bf;

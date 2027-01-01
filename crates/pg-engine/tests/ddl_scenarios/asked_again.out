@@ -9853,3 +9853,55 @@ s3: COMMIT
   s2 <- 1 ; 2 ; 4 ; 5 ; 6
   s3 <- ok
 F101
+== DELETE, an IN over a function that takes the row's own column, which changed: worked out for the row as it is now, where 18.6 goes by the function's earlier rows
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, v int); INSERT INTO t SELECT i, i % 7, i % 5 FROM generate_series(1, 20) i; ANALYZE t
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 6 WHERE id = 2
+  s1 <- ok
+s2: DELETE FROM t WHERE id = 2 AND v IN (SELECT a FROM generate_series(t.k, t.k) a) RETURNING id, k, v
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 2|6|2
+F220= ERR 42703 column "amount" does not exist
+== the same as an EXISTS: 18.6 leaves the row too
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, v int); INSERT INTO t SELECT i, i % 7, i % 5 FROM generate_series(1, 20) i; ANALYZE t
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 6 WHERE id = 2
+  s1 <- ok
+s2: DELETE FROM t WHERE id = 2 AND EXISTS (SELECT 1 FROM generate_series(t.k, t.k) a WHERE a = t.v) RETURNING id, k, v
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F220
+== FOR UPDATE over a function in FROM, a LIMIT above
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, v int); INSERT INTO t SELECT i, i % 7, i % 5 FROM generate_series(1, 20) i; ANALYZE t; CREATE FUNCTION rs(n int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT generate_series(1, n); END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM t WHERE id IN (2, 4)
+  s1 <- ok
+s2: SELECT t.id, t.v, f.a FROM t JOIN rs(6) AS f(a) ON t.id = f.a ORDER BY t.id LIMIT 3 FOR UPDATE OF t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1 ; 3|3|3 ; 5|0|5
+F220
+== FOR UPDATE beside a function of the row in a LATERAL, a LIMIT in it
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, v int); INSERT INTO t SELECT i, i % 7, i % 5 FROM generate_series(1, 20) i; ANALYZE t; CREATE FUNCTION rs(n int) RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT generate_series(1, n); END'
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: DELETE FROM t WHERE id IN (2, 4)
+  s1 <- ok
+s2: SELECT t.id, t.k, z.a FROM t, LATERAL (SELECT a FROM rs(t.k) AS f(a) LIMIT 1) z WHERE t.id < 8 ORDER BY t.id FOR UPDATE OF t
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- 1|1|1 ; 3|3|1 ; 5|5|1 ; 6|6|1
+F220

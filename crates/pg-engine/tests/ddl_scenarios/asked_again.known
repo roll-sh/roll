@@ -83,3 +83,16 @@ s3: COMMIT
   s2 <- 1 ; 2 ; 3 ; 4 ; 5 ; 6
   s3 <- ok
 F ERR 42P01 relation "t" does not exist
+== DELETE, an IN over a function that takes the row's own column, which changed: worked out for the row as it is now, where 18.6 goes by the function's earlier rows
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, v int); INSERT INTO t SELECT i, i % 7, i % 5 FROM generate_series(1, 20) i; ANALYZE t
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE t SET k = 6 WHERE id = 2
+  s1 <- ok
+s2: DELETE FROM t WHERE id = 2 AND v IN (SELECT a FROM generate_series(t.k, t.k) a) RETURNING id, k, v
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F ERR 42703 column "amount" does not exist
