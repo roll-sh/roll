@@ -175,7 +175,7 @@ impl Databases {
         let home = home.join("databases");
         std::fs::create_dir_all(&home)?;
         let node = if clustered { cluster.node_id().to_string() } else { args.node.clone() };
-        let log = Log::start(&node, pg_storage::Objects::new(storage)?, LogConfig::default()).await?;
+        let log = Log::start(&node, pg_storage::Objects::new_durable(storage)?, LogConfig::default()).await?;
         let room = Room::of(memory_mb.unwrap_or(16 << 10));
         // One for both: an owner who is busy in the one has had as much less in the other.
         let cores = budget::cores::Cores::of_machine();
