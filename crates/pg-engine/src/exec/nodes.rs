@@ -1464,6 +1464,25 @@ fn call_rows(plan: &Plan, ctx: &ExecCtx) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
+/// What the plan of a scalar call gives that only calls its function (`Binder::scalar_fn_body`: one row of it, and maybe a projection of
+/// that), as its nodes would: most of what a short function's call cost was opening them. None: another plan.
+pub(super) fn called(plan: &Plan, ctx: &ExecCtx) -> Result<Option<Vec<Row>>> {
+    let (exprs, p) = match plan {
+        Plan::Project { input, exprs } => (Some(exprs), &**input),
+        p => (None, p),
+    };
+    let Plan::Limit { input, limit: Some(Expr::Const(Value::Int8(1), _)), offset: None, with_ties: None, .. } = p else { return Ok(None) };
+    if !matches!(**input, Plan::PlCall { .. }) {
+        return Ok(None);
+    }
+    let mut rows = call_rows(input, ctx)?;
+    rows.truncate(1);
+    if let (Some(exprs), Some(r)) = (exprs, rows.first_mut()) {
+        *r = eval_all(exprs, r, ctx)?;
+    }
+    Ok(Some(rows))
+}
+
 /// `Plan::PlCall`: the function called at the first row (ExecFunctionScan, ExecResult).
 struct CallNode {
     plan: Arc<Plan>,

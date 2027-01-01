@@ -75,6 +75,8 @@ fn plans_where(s: &mut Session, queries: &[&str], node: &str, shown: bool) -> Ve
 }
 
 fn open_sized(dir: &std::path::Path, cache_bytes: usize, memtable_bytes: usize) -> std::sync::Arc<Engine> {
+    // (What the threads give is compared here, not which statements have them: tests/helpers.rs.)
+    pg_engine::exec::parallel_part::always_help(true);
     Engine::open(EngineOptions {
         data_dir: dir.to_path_buf(),
         cache_bytes,

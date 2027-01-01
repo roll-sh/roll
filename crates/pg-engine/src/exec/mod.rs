@@ -911,6 +911,8 @@ pub struct ExecCtx<'a> {
     pub instr: RefCell<Option<Rc<Instr>>>,
     /// Gather parts' startup work and worker-only lock ownership for this execution.
     pub worker_parts: RefCell<Vec<parallel_part::Part>>,
+    /// Whether its scans may start threads (`parallel_part::helpers`).
+    pub help: Cell<parallel_part::Help>,
     /// The Parallel Hash Joins of the Gather parts (`parallel_part::prepare`).
     pub parallel_hashes: RefCell<Vec<crate::sql::explain::ParallelHash>>,
     /// The Gather parts' Merge Joins run as their Parallel Hash Joins (`parallel_part`).
@@ -1627,6 +1629,7 @@ impl<'a> ExecCtx<'a> {
             enrs: RefCell::new(Vec::new()),
             instr: RefCell::new(None),
             worker_parts: RefCell::new(Vec::new()),
+            help: Cell::default(),
             parallel_hashes: RefCell::new(Vec::new()),
             merge_hashes: RefCell::new(Vec::new()),
             explained: RefCell::new(None),
@@ -1991,6 +1994,7 @@ impl<'a> ExecCtx<'a> {
             enrs: RefCell::new(self.enrs.borrow().clone()),
             instr: RefCell::new(None),
             worker_parts: RefCell::new(Vec::new()),
+            help: Cell::default(),
             parallel_hashes: RefCell::new(Vec::new()),
             merge_hashes: RefCell::new(Vec::new()),
             explained: RefCell::new(None),
@@ -2743,6 +2747,9 @@ impl<'a> ExecCtx<'a> {
         }) else {
             return collect(&s.plan, self, limit);
         };
+        if let Some(rows) = nodes::called(&s.plan, self)? {
+            return Ok(rows);
+        }
         let kept = self.subplans().trees.remove(&s.id);
         let rescanned = match kept {
             Some(mut k) if Arc::ptr_eq(&k.plan, &s.plan) && Rc::ptr_eq(&k.snap, &snap) => k.node.rescan(self)?.then_some(k.node),

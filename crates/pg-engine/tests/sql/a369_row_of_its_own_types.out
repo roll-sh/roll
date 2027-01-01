@@ -1,0 +1,125 @@
+> create domain jr_n as text not null
+-- CREATE DOMAIN
+
+> create domain jr_c as int check (value is not null and value > 0)
+-- CREATE DOMAIN
+
+> create domain jr_m as jr_n
+-- CREATE DOMAIN
+
+> create type jr_t as (id int, v jr_n, w jr_c)
+-- CREATE TYPE
+
+> create table jr(id int, v jr_n, w jr_c)
+-- CREATE TABLE
+
+> create table jr_p(id int, v text, w int)
+-- CREATE TABLE
+
+> create table jr_l(id int, x int, v jr_n, w jr_c)
+-- CREATE TABLE
+
+> alter table jr_l drop column x
+-- ALTER TABLE
+
+> insert into jr values (1, 'a', 1)
+-- INSERT 0 1
+
+> insert into jr_p values (1, 'a', 1), (2, null, null)
+-- INSERT 0 2
+
+> insert into jr_l values (1, 'l', 2)
+-- INSERT 0 1
+
+> do $$ declare v jr; begin select d.* into v from (select 1) o left join jr d on d.id = 99; raise notice '%', v; v := row(5, 'e', 5); raise notice '%', v; end $$
+NOTICE 00000: (,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (5,e,5)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare v jr%rowtype; begin for v in select d.* from (values (1), (99)) o(i) left join jr d on d.id = o.i order by i loop raise notice '%', v; end loop; end $$
+NOTICE 00000: (1,a,1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare v jr_l%rowtype; begin select d.* into v from (select 1) o left join jr_l d on d.id = 99; raise notice '%', v; execute 'select d.* from (select 1) o left join jr_l d on d.id = 99' into v; raise notice '%', v; end $$
+NOTICE 00000: (,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare v jr_t; begin select d.* into v from (select 1) o left join jr d on d.id = 99; raise notice '%', v; end $$
+NOTICE 00000: (,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare c cursor for select d.* from (values (1), (99)) o(i) left join jr d on d.id = o.i order by i; v jr; begin open c; fetch c into v; raise notice '%', v; fetch c into v; raise notice '%', v; fetch c into v; raise notice '% %', v, found; end $$
+NOTICE 00000: (1,a,1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,,)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: (,,) f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> do $$ declare v jr; begin select * into v from jr_p where id = 1; raise notice '%', v; select * into v from jr_p where id = 2; raise notice '%', v; end $$
+NOTICE 00000: (1,a,1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 23502: domain jr_n does not allow null values
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+OBJECTS: schema=public datatype=jr_n
+
+> do $$ declare v jr; begin select 3, null::jr_m, 1 into v; raise notice '%', v; end $$
+ERROR 23502: domain jr_m does not allow null values
+CONTEXT: SQL statement "select 3, null::jr_m, 1"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+OBJECTS: schema=public datatype=jr_m
+
+> do $$ declare v jr; begin select 3, 'x', -1 into v; raise notice '%', v; end $$
+ERROR 23514: value for domain jr_c violates check constraint "jr_c_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+OBJECTS: schema=public datatype=jr_c constraint=jr_c_check
+
+> do $$ declare v jr; begin select 3 into v; raise notice '%', v; end $$
+ERROR 23502: domain jr_n does not allow null values
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+OBJECTS: schema=public datatype=jr_n
+
+> do $$ declare v jr; begin select d.id, d.v, 7 into v from (select 1) o left join jr d on d.id = 99; raise notice '%', v; select d.id, d.v, null::int into v from (select 1) o left join jr d on d.id = 99; raise notice '%', v; end $$
+NOTICE 00000: (,,7)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 23514: value for domain jr_c violates check constraint "jr_c_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+OBJECTS: schema=public datatype=jr_c constraint=jr_c_check
+
+> create domain jr_d as jr_t check ((value).id is distinct from 2)
+-- CREATE DOMAIN
+
+> do $$ declare v jr_d; begin select 1, 'b'::jr_n, 1::jr_c into v; raise notice '%', v; select 2, 'b'::jr_n, 1::jr_c into v; raise notice '%', v; end $$
+NOTICE 00000: (1,b,1)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 23514: value for domain jr_d violates check constraint "jr_d_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+OBJECTS: schema=public datatype=jr_d constraint=jr_d_check
+
+> do $$ declare v jr_d; begin select 2, 'b', 1 into v; raise notice '%', v; end $$
+ERROR 23514: value for domain jr_d violates check constraint "jr_d_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+OBJECTS: schema=public datatype=jr_d constraint=jr_d_check
+
+> drop domain jr_d
+-- DROP DOMAIN
+
+> drop table jr, jr_p, jr_l
+-- DROP TABLE
+
+> drop type jr_t
+-- DROP TYPE
+
+> drop domain jr_m, jr_n, jr_c
+-- DROP DOMAIN
+

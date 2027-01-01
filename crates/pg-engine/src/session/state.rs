@@ -164,6 +164,10 @@ pub trait Cluster: Send + Sync {
     fn has_backend(&self, _pid: i32) -> bool {
         false
     }
+    /// How many clients' statements run now, the caller's with them.
+    fn statements_running(&self) -> usize {
+        1
+    }
     /// What the cluster's sessions share, by pg_shmem_allocations' names: (name, bytes).
     fn shared_memory(&self) -> Vec<(&'static str, i64)> {
         Vec::new()

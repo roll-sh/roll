@@ -1,0 +1,105 @@
+> CREATE DOMAIN a108_n AS int NOT NULL
+-- CREATE DOMAIN
+
+> CREATE DOMAIN a108_c AS int CHECK (value IS NOT NULL)
+-- CREATE DOMAIN
+
+> CREATE TYPE a108_t AS (h a108_n, g text)
+-- CREATE TYPE
+
+> CREATE DOMAIN a108_o AS a108_t CHECK ((value).g IS DISTINCT FROM 'q')
+-- CREATE DOMAIN
+
+> CREATE DOMAIN a108_on AS a108_t NOT NULL
+-- CREATE DOMAIN
+
+> CREATE TABLE a108_a(a a108_n, b int, c a108_c)
+-- CREATE TABLE
+
+> INSERT INTO a108_a VALUES (1, 2, 3)
+-- INSERT 0 1
+
+> DO $$DECLARE r a108_a; BEGIN r.b := 5; SELECT * INTO r FROM a108_a WHERE false; RAISE NOTICE '% found %', r IS NULL, found; END$$
+NOTICE 00000: t found f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE r a108_a%ROWTYPE; BEGIN EXECUTE 'SELECT * FROM a108_a WHERE false' INTO r; RAISE NOTICE '%', r IS NULL; END$$
+NOTICE 00000: t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE r a108_t; BEGIN SELECT 1, 'x' INTO r WHERE false; RAISE NOTICE '%', r IS NULL; END$$
+NOTICE 00000: t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE r a108_o; BEGIN SELECT 1, 'x' INTO r WHERE false; RAISE NOTICE '%', r IS NULL; END$$
+NOTICE 00000: t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE r a108_on := ROW(1, 'x'); BEGIN SELECT 1, 'x' INTO r WHERE false; RAISE NOTICE '%', r IS NULL; END$$
+NOTICE 00000: t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE r a108_a; c CURSOR FOR SELECT * FROM a108_a WHERE false; BEGIN OPEN c; FETCH c INTO r; RAISE NOTICE '%', r IS NULL; END$$
+NOTICE 00000: t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE r a108_a; BEGIN UPDATE a108_a SET b = 3 WHERE false RETURNING * INTO r; RAISE NOTICE '%', r IS NULL; END$$
+NOTICE 00000: t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> DO $$DECLARE r a108_a; BEGIN SELECT * INTO r FROM a108_a WHERE false; SELECT * INTO r FROM a108_a; RAISE NOTICE '%', r; SELECT NULL::int, 5, 6 INTO r; END$$
+NOTICE 00000: (1,2,3)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+ERROR 23502: domain a108_n does not allow null values
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+OBJECTS: schema=public datatype=a108_n
+
+> DO $$DECLARE r a108_a; BEGIN SELECT * INTO r FROM a108_a WHERE false; r.b := 7; r.a := NULL; END$$
+ERROR 23502: domain a108_n does not allow null values
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=public datatype=a108_n
+
+> DO $$DECLARE r a108_a; BEGIN SELECT * INTO STRICT r FROM a108_a WHERE false; END$$
+ERROR P0002: query returned no rows
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> DO $$DECLARE v a108_n := 1; BEGIN SELECT 1 INTO v WHERE false; END$$
+ERROR 23502: domain a108_n does not allow null values
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+OBJECTS: schema=public datatype=a108_n
+
+> DO $$DECLARE v a108_n := 1; w int; BEGIN SELECT 1, 2 INTO v, w WHERE false; END$$
+ERROR 23502: domain a108_n does not allow null values
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+OBJECTS: schema=public datatype=a108_n
+
+> CREATE FUNCTION a108_f() RETURNS trigger LANGUAGE plpgsql AS $$DECLARE r a108_a; BEGIN SELECT * INTO r FROM a108_a WHERE a = new.a; IF NOT found THEN new.b := 0; END IF; RETURN new; END$$
+-- CREATE FUNCTION
+
+> CREATE TABLE a108_b(a int, b int)
+-- CREATE TABLE
+
+> CREATE TRIGGER t BEFORE INSERT ON a108_b FOR EACH ROW EXECUTE FUNCTION a108_f()
+-- CREATE TRIGGER
+
+> INSERT INTO a108_b VALUES (1, 5), (9, 5)
+-- INSERT 0 2
+
+> SELECT * FROM a108_b ORDER BY a
+a:int4 | b:int4
+1 | 5
+9 | 0
+-- SELECT 2
+
+> SELECT count(*) FROM a108_a
+count:int8
+1
+-- SELECT 1
+

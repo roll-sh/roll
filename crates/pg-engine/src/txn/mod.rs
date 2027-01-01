@@ -4790,6 +4790,12 @@ impl TxnState {
         self.savepoints.len()
     }
 
+    /// Whether another backend holds a lock on relation `rel` that a change of its rows, or of
+    /// their locks, is made under (ROW SHARE up; a reader's doesn't count).
+    pub(crate) fn others_change(&self, rel: u32) -> bool {
+        !self.db.locks.conflicting_owners(&locks::relation_key(self.db.oid, rel), LockMode::Exclusive, self.lock_proc()).is_empty()
+    }
+
     /// The backend this transaction's locks belong to.
     pub fn lock_proc(&self) -> u64 {
         locks::proc_of(self.id, self.lock_peer)
