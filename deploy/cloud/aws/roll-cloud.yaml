@@ -13,7 +13,7 @@ Metadata:
       - Label: { default: Fleet }
         Parameters: [Nodes, MaxNodes, InstanceType, InstanceType2, InstanceType3, OnDemandInstances, OnDemandAbovePercent, MinInstances, MaxInstances, DesiredInstances, NodeCpu, NodeMemory, DiskGiB]
       - Label: { default: Products }
-        Parameters: [Sqlite, SqliteTrial, Apps, AppsTrial, AppsAccountUsd, AppsServiceVcpus]
+        Parameters: [Sqlite, SqliteTrial, Apps, AppsTrial, AppsAccountUsd, AppsServiceVcpus, AppsCustomDomains]
       - Label: { default: Edge }
         Parameters: [Domain, SiteDomain, AcmeEmail, UseElasticIps]
       - Label: { default: Alarms and scaling }
@@ -131,6 +131,14 @@ Parameters:
     Default: 4
     MinValue: 0.25
     Description: "With Apps: the most vCPUs one service's instances may take together (cpu x max_instances)."
+  AppsCustomDomains:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      With Apps: customers' own domains answer over HTTPS, as Cloudflare for SaaS custom hostnames
+      on SiteDomain's zone (ROLL_APPS_TLS=cloudflare). Before "true": cloudflare/apply.mjs has run
+      (it sets the fallback origin), and the Cloudflare token has SSL and Certificates Write there.
   DiskGiB:
     Type: Number
     Default: 30
@@ -401,6 +409,7 @@ Conditions:
   TriesSqlite: !And [!Condition HasSqlite, !Equals [!Ref SqliteTrial, "true"]]
   HasApps: !Equals [!Ref Apps, "true"]
   TriesApps: !And [!Condition HasApps, !Equals [!Ref AppsTrial, "true"]]
+  HasCustomDomains: !And [!Condition HasApps, !Equals [!Ref AppsCustomDomains, "true"]]
   Bootstrapped: !Not [!Equals [!Ref ImageTag, none]]
   HasType2: !Not [!Equals [!Ref InstanceType2, ""]]
   HasType3: !Not [!Equals [!Ref InstanceType3, ""]]
@@ -1277,7 +1286,7 @@ Resources:
     Type: AWS::SecretsManager::Secret
     Properties:
       Name: !Sub ${AWS::StackName}/cloudflare-api-token
-      Description: ROLL_CLOUDFLARE_API_TOKEN, DNS edit on both zones (ACME DNS-01). Put the real value before the first deploy.
+      Description: ROLL_CLOUDFLARE_API_TOKEN, DNS edit on both zones (ACME DNS-01), and SSL and Certificates edit on SiteDomain's (customers' own domains). Put the real value before the first deploy.
       KmsKeyId: !Ref Key
       SecretString: unset
   SystemDatabase:
@@ -2312,6 +2321,7 @@ Resources:
             - !If [HasApps, { Name: ROLL_APPS_CODEBUILD_PUSH_ROLE, Value: !GetAtt AppsPushRole.Arn }, !Ref AWS::NoValue]
             - !If [HasApps, { Name: ROLL_APPS_ACCOUNT_USD, Value: !Ref AppsAccountUsd }, !Ref AWS::NoValue]
             - !If [HasApps, { Name: ROLL_APPS_SERVICE_VCPUS, Value: !Ref AppsServiceVcpus }, !Ref AWS::NoValue]
+            - !If [HasCustomDomains, { Name: ROLL_APPS_TLS, Value: cloudflare }, !Ref AWS::NoValue]
             # Postgres runs on roll's own engine, the build crates/rolld/src/pg-engine.json names
             # (docs/cloud/README.md, "Postgres on the fleet"), at most 512 MB a database (2 CU).
             # For roll's admins alone until the engine is ready for customers.

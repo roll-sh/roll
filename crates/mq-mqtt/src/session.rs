@@ -246,6 +246,9 @@ async fn writer_loop<W: AsyncWrite + Unpin>(mut wr: W, mut rx: mpsc::UnboundedRe
     let _ = wr.shutdown().await;
 }
 
+/// So long a client has for the last that is said to it, and then for ending its side.
+const LAST_WORDS: Duration = Duration::from_secs(5);
+
 // ── connect ──
 
 async fn write_raw<W: AsyncWrite + Unpin>(wr: &mut W, p: &Packet, version: u8) {
@@ -512,10 +515,14 @@ pub(crate) async fn run<S: Stream>(broker: Arc<Broker>, stream: S, peer: SocketA
         }
     };
     let _ = s.out.send(Out::Close);
-    let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
+    let said = tokio::time::timeout(LAST_WORDS, writer).await.is_ok();
     s.state.unregister(&vhost_name, &s.client_id, id);
     broker.connection_closed(id).await;
     ctl.finished();
+    // (A client whose connection this ended may still be sending. What was said to it reaches it all the same.)
+    let Reader { rd, buf, counted, .. } = reader;
+    drop((s, buf, counted));
+    roll_net::ends::in_order(async { said }, rd, LAST_WORDS).await;
     result
 }
 

@@ -298,7 +298,8 @@ work through any node, and the cursor order the streams rely on is kept by one w
   the owner's other requests away: past that the node the client reached sends it to the new holder
   with the same id (a daemon runs an id once), where a command waits up to 10 s after the move for
   its machine to reconnect. One whose machine has answered is finished where it is, and one with a
-  body over 4 MiB, which that node doesn't keep, isn't sent again: the handoff waits for both.
+  body over 4 MiB, which that node doesn't keep, isn't sent again: the handoff waits for both, for
+  10 s at most (`Cluster::patience`, a third of `handoff_timeout`), then they go on without the key.
 - Whatever else waits for a machine has the same 2 s (`cluster::hold_briefly`): a sandbox's `runs`
   and `files`, its previews, and calls to a model through the gateway's public address. A run is
   asked of the new holder, unless the sandbox was told to start it already; a folder being sent, a

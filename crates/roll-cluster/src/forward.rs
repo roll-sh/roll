@@ -393,6 +393,7 @@ impl Cluster {
                             Body2::Spent => return unavailable(self.inner.cfg.sweep_every),
                         };
                         let (Some(mut p), Some(f)) = (parts.take(), local.take()) else { return unavailable(self.inner.cfg.sweep_every) };
+                        guard.of_request(p.method.clone(), p.extensions.get().cloned());
                         // (What this node asks on its behalf from here on has bodies of its own.)
                         p.extensions.remove::<Counted>();
                         return f(Request::from_parts(p, b), guard).await;
@@ -762,7 +763,7 @@ impl Cluster {
                     let (mut c, mut n) = (hyper_util::rt::TokioIo::new(c), inner.attach(&to_url, hyper_util::rt::TokioIo::new(n)));
                     // (The cluster is left when nobody has it any more, not when the last of these ends.)
                     drop(inner);
-                    if let Err(e) = tokio::io::copy_bidirectional(&mut c, &mut n).await {
+                    if let Err(e) = roll_net::both_ways::both_ways(&mut c, &mut n).await {
                         tracing::debug!(to = %to_id, error = %e, "forwarded upgrade ended");
                     }
                 }

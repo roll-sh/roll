@@ -1,15 +1,16 @@
 import { useNavigate } from "@tanstack/react-router";
-import { ArrowUpToLine, ListRestart, Settings } from "lucide-react";
+import { ArrowRightLeft, ArrowUpToLine, ListRestart, Settings, Users } from "lucide-react";
 import { useState } from "react";
 import { Menu, MenuItem, MenuPopup } from "@/components/agents/ui/menu";
 import { useOpening } from "@/components/agents/ui/opening";
-import { scopeOfProject } from "@/lib/desks";
+import { scopesOfProject } from "@/lib/desks";
 import { useOrgs } from "@/lib/org-scope";
 import type { WorkspaceProject } from "@/lib/workspace-api";
+import { manages } from "@/lib/workspace-members";
 import { OnDesks } from "../desks/on-desks";
 
 /**
- * A project row's menu (a right-click, or its "…"): its settings, the spaces it's in, and its place in the list.
+ * A project row's menu (a right-click, or its "…"): its settings, who it's shared with, moving it, the spaces it's in, and its place in the list.
  */
 export function ProjectRowMenu({ project: p, at, onTop, onReset, onClose }: { project: WorkspaceProject; at: Element | { x: number; y: number } | null; onTop?: () => void; onReset?: () => void; onClose: () => void }) {
   const navigate = useNavigate();
@@ -29,7 +30,21 @@ export function ProjectRowMenu({ project: p, at, onTop, onReset, onClose }: { pr
           <Settings className="size-3.5" />
           Settings
         </MenuItem>
-        <OnDesks kind="projects" id={p.id} scope={scopeOfProject(p, orgs)} />
+        {manages(p.role) && (
+          <>
+            <MenuItem onClick={() => void navigate({ href: `/dashboard/projects/${p.id}?team=people` })}>
+              <Users className="size-3.5" />
+              Share…
+            </MenuItem>
+            {(orgs.orgs.length > 0 || p.org) && (
+              <MenuItem onClick={() => void navigate({ href: `/dashboard/projects/${p.id}?place=settings` })}>
+                <ArrowRightLeft className="size-3.5" />
+                {p.org ? "Move out…" : "Move…"}
+              </MenuItem>
+            )}
+          </>
+        )}
+        <OnDesks kind="projects" id={p.id} scope={scopesOfProject(p, orgs)} />
         {onTop && (
           <MenuItem onClick={onTop}>
             <ArrowUpToLine className="size-3.5" />

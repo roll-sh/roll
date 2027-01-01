@@ -1,0 +1,113 @@
+>>> e47c5f56 s1 CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), v VARBINARY(20), n INT, d DATE, f DOUBLE, j JSON)
+  ok 0
+>>> 198cd4e4 s1 INSERT INTO t VALUES (1, 'b', 'xy', 12, '2024-01-01', 1.5, '[1]'), (2, NULL, 'x', 3, NULL, NULL, NUL
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 34cf93c2 s1 SELECT id, HEX(CAST(s AS BINARY(3))), HEX(CAST(v AS BINARY(4))), HEX(CAST(n AS BINARY(4))), HEX(CAST
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# HEX(CAST(s AS BINARY(3))) var_string(24,31) charset 255
+# HEX(CAST(v AS BINARY(4))) var_string(32,31) charset 255
+# HEX(CAST(n AS BINARY(4))) var_string(32,31) charset 255
+# HEX(CAST(d AS BINARY(12))) var_string(96,31) charset 255
+# HEX(CAST(f AS BINARY(5))) var_string(40,31) charset 255
+# HEX(CAST(j AS BINARY(5))) var_string(40,31) charset 255
+  = id | HEX(CAST(s AS BINARY(3))) | HEX(CAST(v AS BINARY(4))) | HEX(CAST(n AS BINARY(4))) | HEX(CAST(d AS BINARY(12))) | HEX(CAST(f AS BINARY(5))) | HEX(CAST(j AS BINARY(5)))
+  1 | 620000 | 78790000 | 31320000 | 323032342D30312D30310000 | 312E350000 | 5B315D0000
+  2 | \N | 78000000 | 33000000 | \N | \N | \N
+  3 | 68656C | 00000000 | 2D340000 | \N | \N | \N
+  rows 3
+  warning 1292 Truncated incorrect BINARY(3) value: 'hello'
+>>> 41a7a828 s1 SELECT HEX(CAST('a' AS BINARY(3))), HEX(CONVERT('a', BINARY(3))), HEX(CAST('abcd' AS BINARY(3))), HE
+# HEX(CAST('a' AS BINARY(3))) var_string(24,31) charset 255
+# HEX(CONVERT('a', BINARY(3))) var_string(24,31) charset 255
+# HEX(CAST('abcd' AS BINARY(3))) var_string(24,31) charset 255
+# HEX(CAST('a' AS BINARY(0))) var_string(0,31) charset 255
+# HEX(CAST('a' AS BINARY)) var_string(32,31) charset 255
+# LENGTH(CAST('a' AS BINARY(300))) longlong(10) charset 63 binary
+# LENGTH(CAST('a' AS BINARY(70000))) longlong(10) charset 63 binary
+  = HEX(CAST('a' AS BINARY(3))) | HEX(CONVERT('a', BINARY(3))) | HEX(CAST('abcd' AS BINARY(3))) | HEX(CAST('a' AS BINARY(0))) | HEX(CAST('a' AS BINARY)) | LENGTH(CAST('a' AS BINARY(300))) | LENGTH(CAST('a' AS BINARY(70000)))
+  610000 | 610000 | 616263 |  | 61 | 300 | 70000
+  rows 1
+  warning 1292 Truncated incorrect BINARY(3) value: 'abcd'
+  warning 1292 Truncated incorrect BINARY(0) value: 'a'
+>>> 8484303d s1 SELECT id FROM t WHERE CAST(s AS BINARY(3)) = 'b'
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+  warning 1292 Truncated incorrect BINARY(3) value: 'hello'
+>>> 2bb86949 s1 SELECT id FROM t WHERE CAST(s AS BINARY(3)) = X'620000'
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+  warning 1292 Truncated incorrect BINARY(3) value: 'hello'
+>>> 021187b8 s1 SELECT id FROM t WHERE v = CAST('x' AS BINARY(1))
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  2
+  rows 1
+>>> a12afb99 s1 SELECT id FROM t WHERE v = CAST('x' AS BINARY(2))
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8d9ad234 s1 SELECT HEX(CAST(CAST('a' AS BINARY(3)) AS CHAR)), HEX(CONCAT(CAST('a' AS BINARY(3)), 'z')), CAST('12
+# HEX(CAST(CAST('a' AS BINARY(3)) AS CHAR)) var_string(96,31) charset 255
+# HEX(CONCAT(CAST('a' AS BINARY(3)), 'z')) var_string(56,31) charset 255
+# CAST('12' AS BINARY(4)) + 1 double(23,31) charset 63 binary
+  = HEX(CAST(CAST('a' AS BINARY(3)) AS CHAR)) | HEX(CONCAT(CAST('a' AS BINARY(3)), 'z')) | CAST('12' AS BINARY(4)) + 1
+  610000 | 6100007A | 13
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '12\\x00\\x00'
+>>> ef7f8f06 s1 CREATE TABLE c SELECT id, CAST(s AS BINARY(9)) a, CAST(s AS BINARY(300)) b, CAST(s AS BINARY(70000))
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 756d7d44 s1 SELECT id, HEX(a), LENGTH(b), LENGTH(c) FROM c
+# id long(11) charset 63 not_null no_default_value from test.c
+# HEX(a) var_string(72,31) charset 255
+# LENGTH(b) longlong(10) charset 63 binary
+# LENGTH(c) longlong(10) charset 63 binary
+  = id | HEX(a) | LENGTH(b) | LENGTH(c)
+  1 | 620000000000000000 | 300 | 70000
+  2 | \N | \N | \N
+  3 | 68656C6C6F00000000 | 300 | 70000
+  rows 3
+>>> 2b409062 s1 SHOW CREATE TABLE c
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  c | CREATE TABLE `c` (\n  `id` int NOT NULL,\n  `a` varbinary(9) DEFAULT NULL,\n  `b` varbinary(300) DEFAULT NULL,\n  `c` longblob\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 460c13d4 s1 INSERT INTO c (id, a) VALUES (9, CAST('q' AS BINARY(2)))
+  ok 1
+>>> e6efb211 s1 INSERT INTO c (id, a) SELECT 10, CAST(s AS BINARY(2)) FROM t WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 699d17f1 s1 SELECT id, HEX(a) FROM c WHERE id > 8
+# id long(11) charset 63 not_null no_default_value from test.c
+# HEX(a) var_string(72,31) charset 255
+  = id | HEX(a)
+  10 | 6200
+  9 | 7100
+  rows 2
+>>> 69942890 s1 CREATE TABLE g (s VARCHAR(20), b BINARY(5) AS (CAST(s AS BINARY(5))) STORED, w VARBINARY(5) AS (CAST
+  ok 0
+>>> 1de338e4 s1 INSERT INTO g (s) VALUES ('a'), ('ab')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e0f7b931 s1 SELECT s, HEX(b), HEX(w) FROM g
+# s var_string(80) charset 255 from test.g
+# HEX(b) var_string(40,31) charset 255
+# HEX(w) var_string(40,31) charset 255
+  = s | HEX(b) | HEX(w)
+  a | 6100000000 | 6100000000
+  ab | 6162000000 | 6162000000
+  rows 2
+>>> 9566cb52 s1 SELECT s FROM g WHERE w = X'6100000000'
+# s var_string(80) charset 255 from test.g
+  = s
+  a
+  rows 1
+>>> e85723a2 s1 SELECT HEX(CAST(x AS BINARY(3))) FROM (SELECT 'é' x UNION SELECT 'z') q
+# HEX(CAST(x AS BINARY(3))) var_string(24,31) charset 255
+  = HEX(CAST(x AS BINARY(3)))
+  7A0000
+  C3A900
+  rows 2
+>>> 21f62393 s1 DROP TABLE t, c, g
+  ok 0

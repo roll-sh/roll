@@ -89,6 +89,7 @@ export function OwnDomain({ kept, path, api, may, takes, name, hint, example, wi
     );
   const { records, rest } = recordsOf(d);
   const active = d.status === "active";
+  const unseen = active && records.some((r) => r.state !== "found");
   const remove = async () => {
     if (!(await confirmAction(`Remove ${d.hostname}? ${active ? loses : "roll stops looking for it, and added again it has other records."}`, { action: "Remove", danger: true }))) return;
     type(false);
@@ -103,7 +104,7 @@ export function OwnDomain({ kept, path, api, may, takes, name, hint, example, wi
   return (
     <Setting
       name={name}
-      hint={!active ? `${waitsFor(records)}.` : d.tls === "pending" ? "Found. Its certificate takes a minute or two." : d.tls === "failed" ? sentence(d.tls_error ?? "It couldn't get a certificate.") : works}
+      hint={!active || unseen ? `${waitsFor(records)}.` : d.tls === "pending" ? "Found. Its certificate takes a minute or two." : d.tls === "failed" ? sentence(d.tls_error ?? "It couldn't get a certificate.") : works}
       control={
         <>
           <CopyText text={d.hostname} />
@@ -121,7 +122,7 @@ export function OwnDomain({ kept, path, api, may, takes, name, hint, example, wi
         </>
       }
     >
-      {!active && (
+      {(!active || unseen) && (
         <div className="ps-dns">
           <p>
             Where {zoneOf(d.hostname)}'s DNS is, {toDo(records)}.

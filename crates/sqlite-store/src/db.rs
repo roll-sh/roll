@@ -6,6 +6,7 @@ use crate::layer::{Index, Layer, children, is_inner, unpack};
 use crate::merge;
 use crate::stack::{Found, Mem, Run, Stack, State, Warm, replay};
 use crate::{Error, MAX_PAGES, PAGE, Pages, Result, Store, Version};
+use budget::{Hold, Who};
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -61,6 +62,9 @@ pub(crate) struct Core {
     uid: u64,
     /// What the manifest covered when it was opened.
     found: Version,
+    /// What its commits in memory take, and for whom that's counted.
+    pub room: Mutex<Hold>,
+    pub who: Mutex<Who>,
     /// `None` once closed.
     tenant: tokio::sync::RwLock<Option<Tenant>>,
     pub inner: Mutex<Inner>,
@@ -148,10 +152,14 @@ impl Db {
 
         let head = stack.covered();
         let count = stack.runs.first().and_then(Run::layer).map_or(stack.base_count, |l| l.meta.ceil);
+        // (Until whoever opens it says whose it is.)
+        let who = Who::new(id, id);
         let core = Arc::new(Core {
             id: id.into(),
             uid: store.next.fetch_add(1, Relaxed),
             found: opened.state.covered,
+            room: Mutex::new(store.unflushed.nothing(&who)),
+            who: Mutex::new(who),
             tenant: tokio::sync::RwLock::new(Some(opened.tenant)),
             inner: Mutex::new(Inner {
                 stack: Arc::new(stack),
@@ -189,8 +197,16 @@ impl Db {
         let watched = core.clone();
         core.spawn(async move { watched.watch().await });
         core.replay(&mut opened.replay, &opened.state.refs).await?;
+        // Not before: who needs room writes out any of these, and a state from the middle of a replay would let go of layers that only
+        // the rest of the log names.
+        core.store.open.lock().insert(core.uid, Arc::downgrade(&core));
         let _ = ready.send(core);
         Ok(db)
+    }
+
+    /// For whom what it takes of the node's memory is counted from now on.
+    pub fn counts_for(&self, who: Who) {
+        self.0.core.counts_for(who);
     }
 
     pub fn id(&self) -> &str {
@@ -232,13 +248,14 @@ impl Db {
             merge::tend(core);
             timeout_at(deadline, relief).await.map_err(|_| Error::Busy)?;
         }
+        let room = core.a_little(deadline).await?;
         let i = core.inner.lock();
         if base.is_some_and(|b| b != i.head) {
             return Err(Error::Stale);
         }
         let snapshot = Snapshot::new(core, &i.stack, i.head, i.count);
         drop(i);
-        Ok(Writer { snapshot, pages: HashMap::new(), spilled: Stack::default(), spill_at: core.store.cfg.spill_bytes, _turn: turn, db: self.clone() })
+        Ok(Writer { snapshot, pages: HashMap::new(), spilled: Stack::default(), spill_at: core.store.cfg.spill_bytes, room: Some(room), wait, _turn: turn, db: self.clone() })
     }
 
     /// Returns once `version` and all before it are in object storage: the acknowledgement.
@@ -431,7 +448,7 @@ impl Block {
 }
 
 impl Core {
-    fn usable(&self) -> Result<()> {
+    pub fn usable(&self) -> Result<()> {
         if let Some(e) = &*self.lost.borrow() {
             return Err(e.clone());
         }
@@ -478,6 +495,7 @@ impl Core {
                 }
                 let count = replay(Arc::make_mut(&mut i.stack), f.lsn, i.count, frame)?;
                 (i.head, i.count, i.durable, i.durable_count) = (f.lsn, count, f.lsn, count);
+                self.count(i.stack.in_memory(), None);
             }
             // (Each time only what lies below the next large commit's layers.)
             while self.in_memory() > merge::LEFT * self.store.cfg.flush_bytes {
@@ -521,6 +539,7 @@ impl Core {
         }
         self.relief.notify_waiters();
         self.store.pages.truncate(self.uid, 0);
+        self.store.open.lock().remove(&self.uid);
     }
 
     pub async fn durable(&self, version: Version) -> Result<()> {
@@ -588,6 +607,7 @@ impl Core {
         let mut i = self.inner.lock();
         i.stack = Arc::new(edit(&i.stack));
         (i.published, i.named) = (covered, named);
+        self.count(i.stack.in_memory(), None);
         drop(i);
         self.relief.notify_waiters();
         Ok(())
@@ -1020,6 +1040,9 @@ pub struct Writer {
     pages: HashMap<u32, Bytes>,
     spilled: Stack,
     spill_at: usize,
+    /// What it waited for, of what commits in memory may take (`room.rs`), and how long it waits for more.
+    room: Option<Hold>,
+    wait: Duration,
     _turn: OwnedSemaphorePermit,
     db: Db,
 }
@@ -1119,6 +1142,10 @@ impl Writer {
             frame::encode_layers(&Spilled { count, layers })
         };
         let decoded = frame::decode(&frame)?;
+        let mut room = self.room.take();
+        if let (frame::Frame::Pages { pages, .. }, Some(has)) = (&decoded, room.take()) {
+            room = Some(core.enough(has, Mem::takes(pages), Instant::now() + self.wait).await?);
+        }
         let tenant = core.tenant.read().await;
         let tenant = tenant.as_ref().ok_or(Error::Closed)?;
         tenant.ready().await.map_err(|e| core.fail(e.into()))?;
@@ -1163,7 +1190,9 @@ impl Writer {
         }
         (i.head, i.count) = (version, count);
         i.waiting.push_back((version, count));
+        core.count(i.stack.in_memory(), room);
         drop(i);
+        core.filled();
         merge::tend(&self.db.0.core);
         Ok(Commit { version, bytes: frame.len() })
     }

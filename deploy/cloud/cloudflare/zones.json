@@ -9,6 +9,8 @@
     "s3.{region}.roll.site and *.s3.{region}.roll.site are DNS only, so the Worker never runs there (a more specific record wins over the wildcard).",
     "*.up.roll.site (roll apps' addresses, docs/apps/README.md) is DNS only: Cloudflare's own certificate for the zone covers one label, so proxying it takes a paid one (Advanced Certificate Manager). The edge has the wildcard's certificate, and like s3.{region} the record wins over *.roll.site, so the Worker never runs there.",
     "gateway.roll.sh and *.gateway.roll.sh (owners' model gateways' public addresses, docs/code/gateway.md 'The public address') are DNS only, so streams and 32 MiB bodies reach the edge as they are.",
+    "up.roll.site is the fallback origin of customers' own domains (Cloudflare for SaaS custom hostnames on roll.site's zone, docs/apps/README.md 'Networking'): they point a CNAME at it, and Cloudflare reaches the edge through it, so it's proxied. fallbackOrigin sets it.",
+    "configRules and roll.site's cacheRules: a customer's own domain goes through this zone's settings. Without them Cloudflare kept an app's .js and .css for 4 hours over a deploy and rewrote the email addresses in its pages (seen 2027-01-01); they never match a name under roll.site.",
     "cacheRules: Cloudflare caches by file extension when the origin sends no Cache-Control, and its cache key ignores cookies: a private repo's file under roll.sh was served from the edge to anyone (2026-12-13). In roll.sh's zone nothing is cached at the edge but roll.sh's hashed /assets/ (immutable, the same for everyone): the dashboard's pages and every API answer come from the origin."
   ],
   "region": "us-east-1",
@@ -71,10 +73,35 @@
         { "name": "s3.{region}.roll.site", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false },
         { "name": "*.s3.{region}.roll.site", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false },
         { "name": "*.up.roll.site", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": false },
+        { "name": "up.roll.site", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": true },
         { "name": "*.roll.site", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": true },
         { "name": "roll.site", "type": "CNAME", "content": "origin.{region}.roll.sh", "proxied": true }
       ],
-      "workerRoutes": [{ "pattern": "*.roll.site/*", "script": "roll-cdn" }, { "pattern": "roll.site/*", "script": "roll-cdn" }]
+      "workerRoutes": [{ "pattern": "*.roll.site/*", "script": "roll-cdn" }, { "pattern": "roll.site/*", "script": "roll-cdn" }],
+      "fallbackOrigin": "up.roll.site",
+      "cacheRules": [
+        {
+          "description": "no edge cache on customers' own domains",
+          "expression": "not (http.host eq \"roll.site\" or ends_with(http.host, \".roll.site\"))",
+          "action": "set_cache_settings",
+          "action_parameters": { "cache": false, "browser_ttl": { "mode": "respect_origin" } }
+        }
+      ],
+      "configRules": [
+        {
+          "description": "customers' own domains pass as they are",
+          "expression": "not (http.host eq \"roll.site\" or ends_with(http.host, \".roll.site\"))",
+          "action": "set_config",
+          "action_parameters": {
+            "email_obfuscation": false,
+            "server_side_excludes": false,
+            "automatic_https_rewrites": false,
+            "rocket_loader": false,
+            "bic": false,
+            "security_level": "essentially_off"
+          }
+        }
+      ]
     }
   }
 }

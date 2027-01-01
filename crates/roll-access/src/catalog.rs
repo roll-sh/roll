@@ -2548,6 +2548,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/workspace/projects/{id}/groups", "workspace", R, one(&["id"], "project")),
     row("PUT", "/v1/workspace/projects/{id}/groups/{group}", "workspace", ADMIN, one(&["id"], "project")),
     row("DELETE", "/v1/workspace/projects/{id}/groups/{group}", "workspace", ADMIN, one(&["id"], "project")),
+    // Sharing a project with an org (docs/orgs.md, "Sharing a project"): a group's role, for the
+    // org's people; the workspace also asks that the caller is in the org.
+    row("PUT", "/v1/workspace/projects/{id}/orgs/{org}", "workspace", ADMIN, one(&["id"], "project")),
+    row("DELETE", "/v1/workspace/projects/{id}/orgs/{org}", "workspace", ADMIN, one(&["id"], "project")),
     // The built-in roles and their rules: any grant.
     row("GET", "/v1/workspace/roles", "workspace", R, Tgt::AnyGrant),
     // Moving a project into an org (docs/orgs.md, "Transfer"): admin on the project; the workspace
@@ -2580,6 +2584,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/orgs/{org}/groups", "workspace", ADMIN, one(&["org"], "org")),
     row("PUT", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
+    // A project shared with the org goes out of it: who manages its people decides what reaches them.
+    row("DELETE", "/v1/orgs/{org}/shared/{project}", "workspace", ADMIN, one(&["org"], "org")),
     // Affiliated orgs (docs/orgs.md, "Affiliated organisations"): a member reads which; linking,
     // changing and ending are the org's `admin` here, and the workspace asks an owner's rules, on
     // the other org too wherever it does something at once rather than asking its owners.

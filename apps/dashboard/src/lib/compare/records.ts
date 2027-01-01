@@ -62,12 +62,12 @@ const FLY_HOUR = 3.69 / HOURS_A_MONTH;
 /** roll's side of every table, by what it's for, and the order of the rows. */
 export const ROWS: Record<Need, { label: string; key: string; roll: string }[]> = {
   apps: [
-    { key: "price", label: "What a small app costs", roll: `Up to $${APPS_FREE_USD} of apps a month at no charge: about ${Math.floor(APPS_FREE_USD / APP_HOUR)} hours of half a processor and 512 MB. Past it they pause until next month, since paid plans can’t be bought yet.` },
+    { key: "price", label: "What a small app costs", roll: `Up to $${APPS_FREE_USD} of apps a month at no charge: about ${Math.floor(APPS_FREE_USD / APP_HOUR)} hours of half a processor and 512 MB. Past it they pause until next month, or go on with a paid plan.` },
     { key: "idle", label: "When nobody visits", roll: "It sleeps ten minutes after the last request and costs nothing." },
     { key: "wake", label: "The first visit after that", roll: "Waits about 25 seconds." },
     { key: "where", label: "Where it runs", roll: "The United States, one place." },
     { key: "data", label: "Databases and disks", roll: "Redis and search. No Postgres and no disks yet, so files and tables live somewhere else." },
-    { key: "domain", label: "Your own domain", roll: "Not with HTTPS yet. An app answers at a name of its own under up.roll.site." },
+    { key: "domain", label: "Your own domain", roll: "Yes, with a certificate that renews itself. Up to 50 for an app, at no charge. Every app also has a name under up.roll.site." },
     { key: "takes", label: "What you can put there", roll: "A folder, a repository, a Dockerfile or an image. Websites, APIs, workers and cron jobs." },
     { key: "undo", label: "Going back a version", roll: "Any of the last ten, without building again." },
     { key: "promise", label: "Uptime promise", roll: "None. roll is in beta." },
@@ -148,9 +148,10 @@ const appMove = (name: string, token: string, from: string, mind: string): Compa
     { title: `Look at what ${name} has`, body: "Run it in your app’s folder. Nothing is written yet, and it says what it can’t carry over.", run: `${token}\nroll apps import ${from}` },
     { title: "Write it down and put it online", body: "Your app is now in roll.toml and its settings are in old.env. Take any database out of roll.toml first.", run: `roll apps import ${from} --write --vars-out old.env\nroll up --all --dry-run\nroll up --all` },
     { title: "Bring the settings", body: "Set them on the app, then delete the file.", run: "roll apps vars --from-file old.env -s web\nrm old.env" },
-    { title: "Open it at its new address", body: `It answers under up.roll.site, and you can change the name. Leave your own domain with ${name}: roll has no HTTPS for it yet.`, run: "roll domains list" },
+    { title: "Open it at its new address", body: "It answers under up.roll.site. Look whether everything works there.", run: "roll domains list" },
+    { title: "Move your domain last", body: `Add the DNS records it prints. The address waits a minute or two for its certificate, so pick a quiet moment. Once it opens from roll, take it off ${name}.`, run: "roll domains add www.example.com -s web" },
   ],
-  mind: `Your own domain can’t come along yet: roll has no HTTPS for it, so an app that has to answer there should stay with ${name}. ${mind}`,
+  mind,
 });
 const KEEP_DATABASE = (where: string) => `Your database stays where it is, because roll has no Postgres yet: keep DATABASE_URL as it was${where}. An app that keeps files on a disk can’t move today.`;
 
@@ -184,7 +185,7 @@ export const RECORDS: Record<string, Compared> = {
       undo: "An earlier release, from the app’s history.",
       papers: "SOC 1, 2 and 3, ISO 27001, PCI and HIPAA.",
     },
-    has: ["Your own domain, with HTTPS", "Postgres", "Add-ons", "Europe", "Private networks", "SOC 2"],
+    has: ["Postgres", "Add-ons", "Europe", "Private networks", "SOC 2"],
     theirs: [
       { title: "Your app has a database", body: "Heroku Postgres is a command away, from $5 a month. roll has none yet." },
       { title: "People come all day", body: "A Basic dyno is $7 whatever happens. On roll an app that never sleeps uses up its free share in about two weeks." },
@@ -226,7 +227,7 @@ export const RECORDS: Record<string, Compared> = {
       undo: "The version before on Hobby, any version on Pro.",
       promise: "99.99% on Enterprise.",
     },
-    has: ["Your own domain, with HTTPS", "126 places", "19 regions", "An uptime promise", "Postgres partners"],
+    has: ["126 places", "19 regions", "An uptime promise", "Postgres partners"],
     theirs: [
       { title: "It’s a website", body: "Pages come from a place near each visitor, and nobody waits for it to wake up. On roll the first visitor can wait 25 seconds." },
       { title: "It’s made with Next.js", body: "Vercel makes Next.js." },
@@ -270,7 +271,7 @@ export const RECORDS: Record<string, Compared> = {
       promise: "A target of 99.99% on Pro.",
       papers: "SOC 2.",
     },
-    has: ["Your own domain, with HTTPS", "Postgres", "MySQL", "MongoDB", "Disks", "Private networks", "Four regions"],
+    has: ["Postgres", "MySQL", "MongoDB", "Disks", "Private networks", "Four regions"],
     theirs: [
       { title: "It’s more than one piece", body: "An app, its database and a worker in one project, with a private network between them. roll has neither the network nor the database yet." },
       { title: "It keeps files", body: "Railway has disks. An app on roll starts empty after every sleep." },
@@ -312,7 +313,7 @@ export const RECORDS: Record<string, Compared> = {
       domain: "Yes, with a certificate that renews itself. Two on Hobby, 15 on Pro, then $0.25 a month for each.",
       papers: "SOC 2 Type II and ISO 27001.",
     },
-    has: ["Your own domain, with HTTPS", "Postgres", "Disks", "Private networks", "Five regions", "SOC 2", "ISO 27001"],
+    has: ["Postgres", "Disks", "Private networks", "Five regions", "SOC 2", "ISO 27001"],
     theirs: [
       { title: "Your app has a database", body: "Postgres is $6 a month, and there’s a free one that ends after 30 days." },
       { title: "It has to stay awake", body: `$7 a month does it. The same size comes to ${awakeApp} on roll.` },
@@ -352,7 +353,7 @@ export const RECORDS: Record<string, Compared> = {
       domain: "Yes, with a certificate from Let’s Encrypt.",
       takes: "Your source code, which it builds, or a Docker image.",
     },
-    has: ["Your own domain, with HTTPS", "Wakes in 2 seconds", "Six regions", "Postgres", "Disks", "Private networks"],
+    has: ["Wakes in 2 seconds", "Six regions", "Postgres", "Disks", "Private networks"],
     theirs: [
       { title: "People can’t wait", body: "Two seconds to start against roll’s 25." },
       { title: "They’re all over the world", body: "You can run the same app in London, Tokyo and San Jose." },

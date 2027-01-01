@@ -105,7 +105,7 @@ fn xff(h: &HeaderMap) -> String {
 
 #[tokio::test]
 async fn https_routes_by_host_and_tells_handlers_the_client() {
-    let hosts = hosts();
+    let hosts = hosts().with_custom();
     let cert = roll_edge::tls::self_signed(&hosts.all_cert_names(true)).unwrap();
     let store = CertStore::new();
     store.install(&cert.parse().unwrap());
@@ -134,6 +134,7 @@ async fn https_routes_by_host_and_tells_handlers_the_client() {
         Host::Dashboard if roll_edge::hosts::is_git_path(uri.path()) => Target::Prefixed("/git", api.clone()),
         Host::Dashboard => Target::Proxy(upstream.clone()),
         Host::Tasks => Target::Router(tasks.clone()),
+        Host::Custom => Target::Router(api.clone()),
         _ => Target::NotFound,
     };
     let (pull_ca, pull_client) = origin_pull_ca();
@@ -183,6 +184,23 @@ async fn https_routes_by_host_and_tells_handlers_the_client() {
     assert_eq!(body, "git /git/o/r.git/info/refs 198.51.100.7", "nor on a DNS-only hostname");
     let (s, _) = request(addr, "203.0.113.7:1", "ep1.pg.r1.roll.test", "/", &[], &c).await;
     assert_eq!(s, 404);
+    // A customer's own domain comes through Cloudflare too: its visitor is who Cloudflare names,
+    // and nobody reaches it around Cloudflare.
+    let asks = |from: &'static str, c: TlsConnector| async move {
+        let mut tls = tls_connect(addr, from.parse().unwrap(), "api.roll.test", &c).await;
+        tls.write_all(b"GET /whoami HTTP/1.1\r\nHost: shop.example.com\r\nCF-Connecting-IP: 192.0.2.44\r\nConnection: close\r\n\r\n").await.unwrap();
+        tls.flush().await.unwrap();
+        let mut out = String::new();
+        let _ = tls.read_to_string(&mut out).await;
+        out
+    };
+    assert!(asks("198.51.100.7:1", c.clone()).await.ends_with("api 192.0.2.44:0 192.0.2.44"));
+    let mut tls = tls_connect(addr, "198.51.100.7:1".parse().unwrap(), "git.roll.test", &direct).await;
+    tls.write_all(b"GET /whoami HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n").await.unwrap();
+    tls.flush().await.unwrap();
+    let mut out = String::new();
+    let _ = tls.read_to_string(&mut out).await;
+    assert!(out.starts_with("HTTP/1.1 403"), "{out}");
 
     // WebSockets pass through the dashboard's proxy.
     let tls = tls_connect(addr, "203.0.113.7:1".parse().unwrap(), "roll.test", &c).await;
@@ -453,6 +471,27 @@ async fn a_stop_closes_a_silent_connection_without_a_reset() {
     kept.shutdown().await.expect("no reset");
     tokio::time::timeout(Duration::from_millis(500), stop).await.expect("over once the client closed").unwrap();
     assert!(kept.get_ref().0.take_error().unwrap().is_none(), "no reset");
+}
+
+/// At the end of a stop each connection is read before it's closed: what had arrived is answered.
+#[tokio::test]
+async fn a_stop_answers_what_arrived_before_it_closed() {
+    let (addr, c, drain) = serving(axum::Router::new().route("/", get(|| async { "answer" }))).await;
+    let mut kept = Vec::new();
+    for _ in 0..40 {
+        kept.push(kept_open(addr, &c).await);
+    }
+    for io in &mut kept {
+        io.write_all(ASK).await.unwrap();
+    }
+    // (One thread runs the client and the node: this keeps the node from reading.)
+    std::thread::sleep(Duration::from_millis(20));
+    drain.close();
+    let mut unanswered = 0;
+    for io in &mut kept {
+        unanswered += usize::from(!rest(io).await.ends_with("answer"));
+    }
+    assert_eq!(unanswered, 0, "of {}", kept.len());
 }
 
 /// The clients of a protocol with several requests on one connection, on a node that leaves: whatever was read is answered, and then the

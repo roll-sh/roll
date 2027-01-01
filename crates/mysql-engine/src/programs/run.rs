@@ -206,7 +206,7 @@ impl Session {
                 Target::Local(base, name) => self.assign(base, name, &value, &ty)?,
                 Target::Param(n) => match using.as_ref().map(|u| u.get(n as usize)) {
                     Some(v) => self.give(&IntoVar::User(v.ok_or_else(broken)?.clone()), value, ty)?,
-                    None => for_client.push((Output { name, strength: Coercibility::Implicit, ty, nullable: true, source: None, origin: Origin::Computed }, value)),
+                    None => for_client.push((Output { name, strength: Coercibility::Implicit, ty, nullable: true, source: None, origin: Origin::Computed, handed: None }, value)),
                 },
             }
         }
@@ -407,6 +407,11 @@ impl Session {
                 let row = cursor.rows.next().ok_or_else(|| Error::new(1329, NO_DATA))?;
                 let types = cursor.types.clone();
                 for ((name, v), ty) in into.iter().zip(row).zip(types) {
+                    // (A cursor keeps its rows, and a number in them has the digits of its column.)
+                    let v = match v {
+                        Value::Decimal(d) if ty.scale <= 30 => Value::Decimal(d.round(ty.scale).unwrap_or(d)),
+                        v => v,
+                    };
                     self.assign(None, name, &v, &ty)?;
                 }
             }

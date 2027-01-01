@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, OnceLock};
 use xxhash_rust::xxh3::xxh3_64;
 
 const FILTER_BLOCKS: usize = 64;
@@ -140,6 +140,8 @@ pub struct Table {
     /// The files its large values are in, while its transaction hasn't committed.
     pub local: Vec<Arc<Local>>,
     cache: Arc<Cache>,
+    /// How many deletions are in it, if that is known: what it says of itself doesn't tell.
+    deletions: OnceLock<u64>,
 }
 
 impl Drop for Table {
@@ -175,15 +177,83 @@ impl Table {
             None if meta.object.is_empty() => Place::Inline(meta.inline.clone()),
             None => Place::Object(meta.object.as_str().into(), meta.size),
         };
-        Arc::new(Self { id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), meta, place, local, cache: cache.clone() })
+        Arc::new(Self { id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), meta, place, local, cache: cache.clone(), deletions: OnceLock::new() })
+    }
+
+    /// It was just written, with so many deletions in it.
+    pub fn has_deletions(&self, n: u64) {
+        let _ = self.deletions.set(n);
+        if let Place::Object(key, _) = &self.place {
+            self.cache.has_deletions(key, n);
+        }
+    }
+
+    /// `None`: nobody has counted them.
+    pub fn deletions(&self) -> Option<u64> {
+        let known = || if let Place::Object(key, _) = &self.place { self.cache.deletions_of(key) } else { None };
+        self.deletions.get().copied().or_else(known)
+    }
+
+    /// Reads all of it, `window` blocks at a time, unless it's known.
+    pub async fn count_deletions(&self, window: usize) -> Result<()> {
+        if self.deletions().is_some() {
+            return Ok(());
+        }
+        let index = self.index().await?;
+        let (mut n, mut at) = (0, 0);
+        while at < index.blocks.len() {
+            let to = (at + window.max(1)).min(index.blocks.len());
+            n += self.blocks(&index, at, to, false).await?.iter().map(|b| b.deletions()).sum::<u64>();
+            at = to;
+        }
+        self.has_deletions(n);
+        Ok(())
+    }
+
+    /// The bytes that are stored for it, with its large values.
+    pub fn bytes(&self) -> u64 {
+        self.meta.size + self.meta.large.values().map(|l| l.used).sum::<u64>()
     }
 
     pub fn is_inline(&self) -> bool {
         matches!(self.place, Place::Inline(_))
     }
 
+    /// It's the database's own, by `ours`, which knows an object's name; or in the manifest itself.
+    pub fn is_of(&self, ours: &dyn Fn(&str) -> bool) -> bool {
+        self.is_inline() || ours(&self.meta.object)
+    }
+
     pub fn overlaps(&self, from: &[u8], to: &[u8]) -> bool {
         self.meta.first < to && &self.meta.last[..] >= from
+    }
+
+    /// Which of `others` have a key of this one between their first and their last. Certain: where the index doesn't tell, the block is read.
+    pub async fn falls_into(&self, others: &[Arc<Table>]) -> Result<Vec<u64>> {
+        let mut ids = Vec::new();
+        for t in others {
+            let (first, last) = (&t.meta.first, &t.meta.last);
+            if self.meta.last < *first || self.meta.first > *last {
+                continue;
+            }
+            let falls = self.meta.first >= *first || self.meta.last <= *last || {
+                let index = self.index().await?;
+                match index.block_of(first) {
+                    None => false,
+                    Some(i) if index.last_key(i) <= &last[..] => true,
+                    // It begins before the first or has nothing of it: the index only has the last key of each.
+                    Some(i) => {
+                        let b = self.block(&index, i).await?;
+                        let at = b.lower_bound(first);
+                        at < b.len() && b.key(at) <= &last[..]
+                    }
+                }
+            };
+            if falls {
+                ids.push(t.id);
+            }
+        }
+        Ok(ids)
     }
 
     /// It may have rows that `from..to`, dropped at `version`, hides.
@@ -480,6 +550,10 @@ impl Block {
         Value::from_parts(e.kind, self.raw.slice(e.value as usize..(e.value + e.value_len) as usize))
     }
 
+    fn deletions(&self) -> u64 {
+        self.entries.iter().filter(|e| e.kind == Value::Delete.kind()).count() as u64
+    }
+
     pub fn lower_bound(&self, key: &[u8]) -> usize {
         partition(self.len(), |i| self.key(i).cmp(key) == Ordering::Less)
     }
@@ -567,6 +641,7 @@ pub struct TableWriter {
     filters: Vec<Vec<u8>>,
     index: Index,
     total: u64,
+    pub deletions: u64,
     versions: Option<(u64, u64)>,
     large: BTreeMap<String, LargeUse>,
 }
@@ -586,6 +661,7 @@ impl TableWriter {
             filters: Vec::new(),
             index: Index::default(),
             total: 0,
+            deletions: 0,
             versions: None,
             large: BTreeMap::new(),
         }
@@ -629,6 +705,7 @@ impl TableWriter {
         self.versions = Some((lo.min(version), hi.max(version)));
         self.rows += 1;
         self.total += 1;
+        self.deletions += u64::from(*value == Value::Delete);
         Ok(())
     }
 

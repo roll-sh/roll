@@ -6,7 +6,7 @@ description: A sandbox costs money while it's awake and almost nothing asleep. T
 
 A sandbox with 2 vCPU and 4 GB costs {{sandbox.hour}} an hour while it's awake. Asleep it costs nothing up to your plan's free amount. Left awake for a whole month, it costs $4.82.
 
-The [table of sizes](/docs/sandboxes/one-command#choose-a-size) has the other prices. roll counts by the millisecond. Nobody is charged during the beta until [paid plans](/docs/start/beta-and-plans) start.
+The [table of sizes](/docs/sandboxes/one-command#choose-a-size) has the other prices. roll counts by the millisecond. What your [plan](/docs/start/beta-and-plans) includes is used up first.
 
 ## When it sleeps
 

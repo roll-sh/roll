@@ -5,13 +5,13 @@
 //! nothing wakes or deploys, and visitors get a 402 page, until the month turns or the limit is
 //! raised. One node (`apps:spend`) decides; every node keeps the capped services in memory.
 
-use crate::integrations::Payer;
+use crate::integrations::{Payer, UsedDay};
 use crate::store::Store;
 use crate::{Apps, AppsConfig, Code, Error, Result};
 use chrono::{Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// `(month, its first millisecond)`: the month as `year * 12 + month - 1`, UTC.
@@ -42,7 +42,13 @@ struct Accounts {
     month: i64,
     projects: BTreeMap<String, String>,
     over: BTreeSet<String>,
+    /// Those whose use goes on their bill: `over` is then what their plan says, not the allowance.
+    #[serde(default)]
+    billed: BTreeSet<String>,
 }
+
+/// How many days before this one are told to who bills: what an hour that just ended adds late.
+const DAYS_TOLD: i64 = 2;
 
 impl Accounts {
     fn read(s: &Store) -> Result<Accounts> {
@@ -134,7 +140,7 @@ impl Apps {
             "hard_usd": l.hard_usd,
             "month_usd": round(self.cfg.prices.cost(&used)),
             "capped": l.capped == Some(month),
-            "account": account.map(|(usd, over)| json!({ "limit_usd": self.cfg.account_usd, "month_usd": round(usd), "capped": over })),
+            "account": account.map(|a| json!({ "limit_usd": self.cfg.account_usd.filter(|_| !a.billed), "month_usd": round(a.usd), "capped": a.over, "billed": a.billed })),
         }))
     }
 
@@ -236,8 +242,8 @@ impl Apps {
     }
 
     pub(crate) fn refuse_capped(&self, service: &str) -> Result<()> {
-        if self.over_allowance.lock().contains(service) {
-            return Err(self.allowance_used());
+        if let Some(billed) = self.over_allowance.lock().get(service) {
+            return Err(self.allowance_used(*billed));
         }
         if self.capped(service) {
             return Err(Error::Refused(Code::SpendLimit, "this project reached its spending limit for the month: raise the limit to go on".into()));
@@ -293,10 +299,18 @@ impl Apps {
         }
     }
 
-    /// Each account's use this month over all its projects, against its allowance: who is over it is
-    /// written once for every node ([`Accounts`]).
+    /// Who pays for the projects, when accounts are held to anything: to the allowance or a plan.
+    fn paid_by(&self) -> Option<Arc<dyn crate::integrations::Payers>> {
+        self.payers.get().filter(|p| self.cfg.account_usd.is_some() || p.bills()).cloned()
+    }
+
+    /// Each account's use this month over all its projects, against its allowance, or for one that's
+    /// billed what its plan says: who is over it is written once for every node ([`Accounts`]). Then
+    /// whoever bills is told what was used.
     async fn judge_accounts(self: &Arc<Self>) {
-        let (Some(limit), Some(payers)) = (self.cfg.account_usd, self.payers.get().cloned()) else { return };
+        let Some(payers) = self.paid_by() else { return };
+        let (limit, today) = (self.cfg.account_usd, code_sql::now_ms().div_euclid(86_400_000));
+        let asked = payers.clone();
         let (month, start) = month_of(code_sql::now_ms());
         let prices = self.cfg.prices;
         let judged = self
@@ -305,7 +319,7 @@ impl Apps {
                 let mut now = Accounts { month, ..Default::default() };
                 let mut spent: BTreeMap<String, f64> = BTreeMap::new();
                 for (project, used) in s.usage_by_project(start / 3_600_000)? {
-                    let account = match payers.payer(&project) {
+                    let account = match asked.payer(&project) {
                         Ok(Payer::Account(a)) => a,
                         Ok(Payer::Roll) => continue,
                         // A deleted project's use stays its account's: deleting it and making another
@@ -318,48 +332,81 @@ impl Apps {
                     *spent.entry(account.clone()).or_default() += prices.cost(&used);
                     now.projects.insert(project, account);
                 }
-                now.over = spent.iter().filter(|(_, usd)| **usd >= limit).map(|(a, _)| a.clone()).collect();
+                for (account, usd) in &spent {
+                    let covers = asked.billed(account).map_err(Error::Internal)?;
+                    if covers.is_some() {
+                        now.billed.insert(account.clone());
+                    }
+                    if !covers.unwrap_or_else(|| limit.is_none_or(|most| *usd < most)) {
+                        now.over.insert(account.clone());
+                    }
+                }
                 if now != before {
                     s.set_state(ACCOUNTS, &serde_json::to_string(&now).map_err(|e| Error::Internal(e.to_string()))?)?;
                 }
-                Ok(now.over.difference(&before.over).cloned().collect::<Vec<_>>())
+                let days = if asked.bills() { s.usage_by_project_day(today - DAYS_TOLD)? } else { Vec::new() };
+                let over = now.over.difference(&before.over).cloned().collect::<Vec<_>>();
+                Ok((over, now, days))
             })
             .await;
-        match judged {
-            Ok(over) => over.iter().for_each(|account| tracing::warn!(%account, limit, "apps: an account used its allowance for the month; its services are stopped")),
-            Err(e) => tracing::warn!(error = %e, "apps: accounts' use couldn't be read"),
+        let (over, accounts, days) = match judged {
+            Ok(judged) => judged,
+            Err(e) => return tracing::warn!(error = %e, "apps: accounts' use couldn't be read"),
+        };
+        for account in over {
+            tracing::warn!(%account, billed = accounts.billed.contains(&account), "apps: an account used its allowance for the month, or its plan covers no more; its services are stopped");
+        }
+        let days: Vec<UsedDay> = days
+            .into_iter()
+            .filter_map(|(project, day, used)| {
+                let account = accounts.projects.get(&project)?.clone();
+                let name = self.project_name(&project).unwrap_or_else(|_| "a deleted project".into());
+                Some(UsedDay { billed: accounts.billed.contains(&account), project, name, day, account, used })
+            })
+            .collect();
+        if !days.is_empty()
+            && let Err(e) = payers.used(days, prices).await
+        {
+            tracing::warn!(error = %e, "apps: what was used couldn't be put on the bill; the next pass says it again");
         }
     }
 
-    fn allowance_used(&self) -> Error {
-        Error::Refused(Code::SpendLimit, format!("this account has used the ${:.2} of apps it may use in a month: they start again when the month turns", self.cfg.account_usd.unwrap_or_default()))
+    fn allowance_used(&self, billed: bool) -> Error {
+        Error::Refused(
+            Code::SpendLimit,
+            match billed {
+                true => "this account's plan covers no more this month: it reached its spend cap, or an invoice isn't paid. Its billing page says which".into(),
+                false => format!("this account has used the ${:.2} of apps it may use in a month, which a person shares with the organisations they made: they start again when the month turns, or with a plan", self.cfg.account_usd.unwrap_or_default()),
+            },
+        )
     }
 
     /// Nothing new in a project whose account used its allowance.
     pub(crate) async fn refuse_over_allowance(self: &Arc<Self>, project: &str) -> Result<()> {
         match self.allowance(project).await? {
-            Some((_, true)) => Err(self.allowance_used()),
+            Some(a) if a.over => Err(self.allowance_used(a.billed)),
             _ => Ok(()),
         }
     }
 
-    /// What `project`'s account used this month over all its projects, and whether that's its
-    /// allowance; `None`: nothing limits it.
-    async fn allowance(self: &Arc<Self>, project: &str) -> Result<Option<(f64, bool)>> {
-        let (Some(_), Some(payers)) = (self.cfg.account_usd, self.payers.get().cloned()) else { return Ok(None) };
+    /// What `project`'s account used this month over all its projects, and whether that's all it
+    /// may; `None`: nothing limits it.
+    async fn allowance(self: &Arc<Self>, project: &str) -> Result<Option<Allowance>> {
+        let Some(payers) = self.paid_by() else { return Ok(None) };
         let (month, start) = month_of(code_sql::now_ms());
         let (project, prices) = (project.to_string(), self.cfg.prices);
         self.db(move |s| {
             let Payer::Account(account) = payers.payer(&project).map_err(Error::Internal)? else { return Ok(None) };
             let a = Accounts::read(s)?;
+            let covers = payers.billed(&account).map_err(Error::Internal)?;
             if a.month != month {
-                return Ok(Some((0.0, false)));
+                return Ok(Some(Allowance { usd: 0.0, over: covers == Some(false), billed: covers.is_some() }));
             }
             let mut usd = 0.0;
             for (p, _) in a.projects.iter().filter(|(_, who)| **who == account) {
                 usd += prices.cost(&s.project_usage(p, start / 3_600_000)?);
             }
-            Ok(Some((usd, a.over.contains(&account))))
+            Ok(Some(Allowance { usd, over: covers.map_or_else(|| a.over.contains(&account), |more| !more), billed: covers.is_some() }))
         })
         .await
     }
@@ -410,19 +457,19 @@ impl Apps {
         let (month, _) = month_of(code_sql::now_ms());
         let Ok(ids) = self.db(move |s| s.capped_services(month)).await else { return };
         let mut ids: HashSet<String> = ids.into_iter().collect();
-        // An account's allowance, as the node that judges it last wrote it. One that can't be read
+        // What an account may use, as the node that judges it last wrote it. One that can't be read
         // leaves what this node knows.
-        if self.cfg.account_usd.is_some() {
+        if self.paid_by().is_some() {
             let over = self.db(move |s| {
                 let a = Accounts::read(s)?;
-                let over: HashSet<&String> = a.projects.iter().filter(|(_, who)| a.month == month && a.over.contains(*who)).map(|(p, _)| p).collect();
+                let over: HashMap<&String, bool> = a.projects.iter().filter(|(_, who)| a.month == month && a.over.contains(*who)).map(|(p, who)| (p, a.billed.contains(who))).collect();
                 Ok(match over.is_empty() {
-                    true => HashSet::new(),
-                    false => s.services_by_project()?.into_iter().filter(|(_, p)| over.contains(p)).map(|(id, _)| id).collect::<HashSet<String>>(),
+                    true => HashMap::new(),
+                    false => s.services_by_project()?.into_iter().filter_map(|(id, p)| Some((id, *over.get(&p)?))).collect::<HashMap<String, bool>>(),
                 })
             });
             let Ok(over) = over.await else { return };
-            ids.extend(over.iter().cloned());
+            ids.extend(over.keys().cloned());
             *self.over_allowance.lock() = over;
         }
         for l in self.lives() {
@@ -434,6 +481,14 @@ impl Apps {
         }
         *self.capped.lock() = ids;
     }
+}
+
+/// What an account used of apps this month, and whether that's all it may.
+struct Allowance {
+    usd: f64,
+    over: bool,
+    /// Its use is on its bill, and `over` its plan's word.
+    billed: bool,
 }
 
 /// A spike is an hour of at least this many dollars,

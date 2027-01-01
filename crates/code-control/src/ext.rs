@@ -75,9 +75,14 @@ pub enum Stage {
 }
 
 impl Tree<'_> {
-    /// A file of the tree (`None` when it isn't one).
+    /// A file of the tree (`None` when it isn't one): a small one, of settings. A longer one is an error, and isn't read.
     pub async fn read(&self, path: &str) -> anyhow::Result<Option<bytes::Bytes>> {
-        Ok(self.code.store.read_file(self.repo, &self.cs, path).await?.map(|f| f.data))
+        const MOST: u64 = 1 << 20;
+        match self.code.store.read_file_within(self.repo, &self.cs, path, MOST).await? {
+            code_store::Within::File(f) => Ok(Some(f.data)),
+            code_store::Within::Longer(size) => anyhow::bail!("{path} is {} MiB, and {} MiB is the most here", size.div_ceil(1 << 20), MOST >> 20),
+            code_store::Within::None => Ok(None),
+        }
     }
 
     /// A leased work tree of it: drop it as soon as its files are copied.

@@ -272,6 +272,77 @@ async fn an_account_has_what_its_plan_gives() {
     tokio::time::timeout(std::time::Duration::from_secs(20), again).await.expect("there is room again");
 }
 
+/// An account that is full and deletes rows can write again in all of its databases that are open, and nobody has to do anything else
+/// for that. Until then it can't on any node. What was deleted is there still for who goes back to before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_makes_room_by_itself() {
+    use tenant_control::{Allowance, Limits, Payer};
+    let shared = Shared::new("mysql_makes_room");
+    let limits = Some(Limits::new(5, 2_000_000, 100));
+    let node = async |name: &str| {
+        let n = shared.node(name, None).await;
+        n.mysql.control.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, capped: false }))));
+        n.mysql.control.paid_by(Box::new(|_| Ok(Some(Payer { account: "usr_a".into(), percent: 100 }))));
+        n.engine.paid_by(|_| Payer { account: "usr_a".into(), percent: 100 });
+        n
+    };
+    let first = node("a").await;
+    let n = &first;
+    let rows = |many: u32| format!("INSERT INTO t (a) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {many}) SELECT RANDOM_BYTES(1000) FROM n");
+    let (mut ids, mut urls, mut clients) = (Vec::new(), Vec::new(), Vec::new());
+    for name in ["a", "b"] {
+        let (id, url) = n.create(name).await;
+        let mut c = n.connect(&url).await.unwrap();
+        c.query_drop("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a VARBINARY(1000))").await.unwrap();
+        c.query_drop(rows(950)).await.unwrap();
+        ids.push(id);
+        urls.push(url);
+        clients.push(c);
+    }
+    clients[1].query_drop(rows(300)).await.unwrap();
+    // (One that goes to sleep just now can't say how large it is. The next time it has said so itself.)
+    let counted = async {
+        while n.mysql.control.catalog.held("usr_a").unwrap().stored_bytes <= 2_000_000 {
+            n.mysql.control.usage.flush().await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), counted).await.expect("what they store is counted");
+    let refused = |e: mysql_async::Error| match e {
+        mysql_async::Error::Server(e) if e.code == 1114 => e.message,
+        e => panic!("{e}"),
+    };
+    for c in &mut clients {
+        let said = refused(c.query_drop(rows(1)).await.unwrap_err());
+        assert!(said.starts_with("The table 't' is full: the account's databases store 1 MB more"), "{said}");
+    }
+    // On another node it's as full as it was.
+    drop(clients);
+    n.closed().await;
+    let n = &node("b").await;
+    let mut clients = Vec::new();
+    for url in &urls {
+        let mut c = n.connect(url).await.unwrap();
+        refused(c.query_drop(rows(1)).await.unwrap_err());
+        clients.push(c);
+    }
+    let before = code_sql::now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    clients[0].query_drop("DELETE FROM t WHERE id > 1").await.unwrap();
+    let began = std::time::Instant::now();
+    for c in &mut clients {
+        while let Err(e) = c.query_drop(rows(1)).await {
+            let said = refused(e);
+            assert!(began.elapsed() < std::time::Duration::from_secs(90), "no room yet: {said}");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    println!("rows got in again after {:?}", began.elapsed());
+    drop(clients);
+    n.ok("POST", &format!("/v1/mysql/databases/{}/restore", ids[0]), json!({ "at_ms": before })).await;
+    assert_eq!(n.console(&ids[0], "SELECT COUNT(*) FROM t").await, json!([[950]]));
+}
+
 /// What is left is said of what was there when it was counted, about once a minute. A database that closes and opens again before the next
 /// time has what it wrote since still taken off.
 #[tokio::test(flavor = "multi_thread")]

@@ -34,6 +34,8 @@ export interface Org {
   member_machines?: boolean;
   created_by: string;
   created_at: number;
+  /** Nothing is in it: when its name comes free (docs/orgs.md, "Names"). */
+  name_free_at?: number;
   /** The caller's role (none: the operator, or one of roll's admins). */
   role?: OrgRole | null;
   members: number;
@@ -201,6 +203,8 @@ export const orgsApi = {
   linkGroup: (o: string, group: string, role: OrgGroupRole) => call<OrgGroup>("PUT", `${org(o)}/groups/${encodeURIComponent(group)}`, { role }),
   /** Its people who aren't members another way leave the org; invited members stay as they were. */
   unlinkGroup: (o: string, group: string) => call<null>("DELETE", `${org(o)}/groups/${encodeURIComponent(group)}`),
+  /** Takes a project that's shared with the org out of it (its owners and admins). */
+  endShare: (o: string, project: string) => call<null>("DELETE", `${org(o)}/shared/${encodeURIComponent(project)}`),
   /** The org it's affiliated with, or the orgs affiliated with it: those the caller may know of. */
   affiliated: (o: string) => call<Affiliated>("GET", `${org(o)}/affiliated`),
   /** A new org affiliated with this one (its owners and admins). Refused as `create` is. */

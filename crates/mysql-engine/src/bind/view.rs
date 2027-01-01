@@ -134,7 +134,7 @@ impl Binder<'_> {
         inside.above = self.above.iter().copied().chain([its]).collect();
         inside.level = self.level + 1;
         inside.naming = if free { Naming::Free } else { Naming::Read };
-        (inside.changing, inside.rereads) = (self.changing, self.rereads);
+        (inside.changing, inside.rereads, inside.hands_defaults) = (self.changing, self.rereads, self.hands_defaults);
         inside.shapes = self.shapes.clone();
 
         // A row can only be changed through one that isn't a table of its own.
@@ -176,10 +176,10 @@ impl Binder<'_> {
         let names: Vec<Ident> = v.columns.iter().map(|c| Ident { name: c.clone(), span: Default::default() }).collect();
         let q = renamed(q, &names)?;
         self.settings.grown.add(size_of::<Query>() + v.query.len() + q.columns.len() * size_of::<(Output, Expr)>())?;
-        let columns = q.columns.iter().map(|o| Column { source: Some(through(v, o)), ..Column::of(o) }).collect();
         let its_name = alias.clone();
-        let slots = self.add(Some(name.schema), alias, columns)?;
         let shown = q.apart || v.algorithm == "TEMPTABLE" || self.is_unmerged(&its_name);
+        let columns = self.columns_of(&q, !shown).into_iter().zip(&q.columns).map(|(c, o)| Column { source: Some(through(v, o)), ..c }).collect();
+        let slots = self.add(Some(name.schema), alias, columns)?;
         Ok(self.item(items, Item::Derived { slots, query: Arc::new(q), lateral: false, shown }))
     }
 
@@ -328,16 +328,19 @@ impl Binder<'_> {
                 self.copied = before;
             }
             sizes.push(size);
-            let mut o = Output { name: name.clone(), ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None, origin: Origin::Computed };
+            let mut o = Output { name: name.clone(), ty: e.ty.clone().given_out(), strength: e.strength, nullable: e.nullable, source: None, origin: Origin::Computed, handed: None };
             if let ast::ExprKind::Column(c) = &i.ast.kind {
                 o.source = self.source(c);
+            }
+            if self.hands_defaults.is_some() {
+                o.handed = self.handed(&i.ast, false, &o);
             }
             // One that is made of others is nobody's.
             let source = match o.source {
                 Some(_) => Some(through(v, &o)),
                 None => matches!(e.kind, ExprKind::Stored(..)).then(|| Source::nobodys(&o)),
             };
-            let column = Column { source, ..Column::of(&o) };
+            let column = Column { source, ..self.column_of(&o, true) };
             columns.push((column, e));
         }
         if !self.missing.is_empty() {

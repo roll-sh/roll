@@ -311,7 +311,7 @@ impl Code {
                     }
                 };
                 // Stopped when the repo moves: the next owner marks it lost.
-                let Some(end) = code.while_owner(&r.id, run).await else { return };
+                let Some(end) = code.while_owner_briefly(&r.id, run).await else { return };
                 let end = end.map_err(|e| {
                     warn!(repo = %r.full_name(), change = c.number, what = what.as_str(), error = %e, "a second look");
                     e.to_string()

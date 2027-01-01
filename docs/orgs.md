@@ -39,6 +39,7 @@ type Org = {
   member_machines: boolean;    // members' own machines work on its repos; default true
   created_by: string;          // usr_… or "operator"
   created_at: number;          // unix ms
+  name_free_at?: number;       // unix ms: nothing is in it, and its name comes free then (Names)
   role?: "owner" | "admin" | "member"; // the caller's, when they're a member
   members: number;
 };
@@ -185,7 +186,19 @@ keep them from others (`crates/roll-workspace/src/names.rs`):
   (409 `kept_for`) until a person shows that the domain is theirs: `POST /v1/org-names/{name}/proof`
   answers a TXT record for `_roll-name.<domain>`, and asked again once it's there, `proved`. The name is
   then that person's to take for 7 days. Whoever had such a name before keeps it. The operator takes any.
-- `GET /v1/code/names/{name}` answers all three for the caller, with the `domain`.
+- **A name nobody uses comes free.** An org with nothing real in it for 30 days has its owners and admins
+  told (`org.name_unused`, [notifications](notifications.md)), and 14 days later it's renamed to one roll
+  makes up (`org-k3v9q2xa`). The org, its members and its settings stay. Real is a repository with code, a
+  package, a resource in a project (one shared with it too, when it has more than one person), a bot, a machine, a plan (its own or that of the org that pays for it),
+  or an affiliated org that has any of these; not being able to tell counts as in use. Something put in it in
+  time keeps the name, and an org emptied later has the 30 days again. The name of one that was in use is
+  then kept for 90 days as after a rename; one that never was is anybody's at once. roll's own orgs are left
+  alone, and so is a roll without billing (`crates/roll-workspace/src/unused.rs`, once a day for each org,
+  on one node; rolld's `OrgUse` says what's in one). `Org.name_free_at` is when, once they were told.
+- `GET /v1/code/names/{name}` answers the first three for the caller, with the `domain`.
+
+Making more orgs gives nothing more for free: a person and the orgs they made without a plan have one
+free month together (docs/billing.md, "A free month is a person's").
 
 `ORGS_MAX` (1,000 a person, and as many under one parent) is only there so that what every request reads
 has an end: at this pace it's years away.
@@ -306,6 +319,31 @@ link to the company's. There's one kind of link, **affiliated**, one level deep,
   can't be paid for (409 `has_plan`): it cancels that first.
 - Deleting either org ends its links.
 
+### Sharing a project
+
+A project, somebody's own or another org's, can be open to everyone in an org while it stays where it is:
+`PUT /v1/workspace/projects/{id}/orgs/{org} {role, environments?}`. It's the same project, not a copy: its databases,
+apps, buckets and secrets, as far as the role goes.
+
+- **Whose it is doesn't change.** Its owner keeps it and pays for it, whoever in the org uses it. Moving it is the
+  transfer below.
+- **Who shares it**: an admin of the project who is in the org, never with more than their own role there; nobody
+  puts a project in front of an org they aren't in. `viewer`, `developer` or `admin`, never `owner`. An org's own
+  project isn't shared with it (409): its people are in by the org's roles.
+- **Its people are the org's people, now.** Whoever joins is in on their next request, whoever leaves is out, as with
+  the org itself. What they hold another way (a membership, a group, another org) stays.
+- **It ends** when an admin of the project takes it back (`DELETE …/orgs/{org}`), when an owner or admin of the org
+  takes it out (`DELETE /v1/orgs/{org}/shared/{project}`), when the project moves into that org, when the org is
+  deleted, and, for a person's own project, when that person leaves the org. Everyone who was only in through it is out
+  at once: their tokens confined to it are revoked, as a group's role being taken away does.
+- **Repositories** on its canvas don't come along: who reads code is roll code's (the repo's owner and
+  collaborators).
+- Everybody in the project sees that it's shared with the org (`GET …/groups`, `source` `org:<id>`), and the org's
+  people see it among its projects, with who shared it (`Project.shared_with`).
+
+Underneath it's a group's role (docs/workspace.md, "Sharing with an org"), so there's no second way to get into a
+project.
+
 ### Transfer
 
 - **A project into an org**: `POST /v1/workspace/projects/{id}/transfer {org}`, by someone who is
@@ -395,6 +433,7 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | `GET /v1/orgs/{org}/groups` | `admin` | `OrgGroup[]` |
 | `PUT /v1/orgs/{org}/groups/{group} {role}` | `admin`, and an owner's rules | `OrgGroup`; 400 `owner` or not a SCIM group; 403 not an owner, or not in the group; 404 no group; 409 `limit` |
 | `DELETE /v1/orgs/{org}/groups/{group}` | `admin`, and an owner's rules | 204; 403 not an owner; 404 not linked |
+| `DELETE /v1/orgs/{org}/shared/{project}` | `admin` | 204: the project isn't shared with the org any more; 404 if it wasn't |
 | `GET /v1/orgs/{org}/affiliated` | `read` | `{parent: Affiliation \| null, orgs: Affiliation[], asks: Ask[]}`: those the caller may know of; `asks` for its owners and admins |
 | `POST /v1/orgs/{org}/affiliated {name, display_name?, public?, pays?, access?}` | `admin` | 201 `Org`; 409 taken or `kept_for`, 429 `too_fast`; unset: `false`, `true`, `everyone` |
 | `PUT /v1/orgs/{org}/affiliated/{other} {as?, public?, pays?, access?}` | `admin`, and an owner's rules | `{affiliation: Affiliation \| null, ask: Ask \| null}`. `as`: what `other` is to this org (`parent`, or `child`, the default) where they aren't linked yet; 403 not an owner; 409 `conflict`, `has_plan`, `last_owner` |
@@ -406,6 +445,8 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | `POST /v1/org-invites/{invite}/accept` | a person's session only | `OrgMember` |
 | `POST /v1/org-invites/{invite}/decline` | a person's session only | 204 |
 | `POST /v1/workspace/projects {name, …, org?}` | a person's own | 201 `Project` in the org's namespace (org admin) |
+| `PUT /v1/workspace/projects/{id}/orgs/{org} {role, environments?}` | workspace `admin` on the project | `GroupRole`; 403 past your role; 404 an org you aren't in; 409 the org's own project |
+| `DELETE /v1/workspace/projects/{id}/orgs/{org}` | workspace `admin` on the project | 204 |
 | `POST /v1/workspace/projects/{id}/transfer {org}` | workspace `admin` on the project | `Project` (org admin too, and who may take it from its owner: "Transfer") |
 | `POST /v1/workspace/projects/{id}/transfer {"to": "me"}` | workspace `admin` on the project | `Project` in the caller's namespace (org admin too; a person only) |
 | `POST /v1/code/repos/{owner}/{repo}/transfer {owner}` | code `admin` on the repo | `Repo` (manages its owner and the target) |
@@ -421,6 +462,7 @@ roll org set ORG [--name NEW] [--base-repo read] [--base-project viewer] [--memb
 roll org delete ORG
 roll org members ORG | invite ORG (HANDLE | EMAIL) [--role member] | set-role ORG USER --role ROLE
 roll org remove ORG USER | leave ORG | invites ORG | revoke-invite ORG INVITE
+roll org share PROJECT ORG [--role developer] [--env dev,staging] | unshare PROJECT ORG
 roll org transfer-project PROJECT ORG | transfer-repo OWNER/REPO ORG
 roll org affiliated ORG | affiliate ORG OTHER [--new | --under] [--public on|off] [--pays on|off] [--access none|admins|everyone]
 roll org accept-affiliation ORG ASK | unaffiliate ORG OTHER
@@ -432,7 +474,7 @@ link for it.
 ### MCP
 
 `workspace_list_orgs`, `workspace_get_org`, `workspace_list_org_members` and
-`workspace_list_affiliated_orgs` (read). The rest are a
+`workspace_list_affiliated_orgs` (read), `workspace_share_project` and `workspace_unshare_project`. The rest are a
 person's calls (`crates/roll-mcp/src/no-tool.txt`).
 
 ## Tables
@@ -446,6 +488,7 @@ orgs(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
 org_names(name TEXT PRIMARY KEY, org_id TEXT NOT NULL);       -- old names, for redirects
 org_name_holds(name TEXT PRIMARY KEY, org_id, person, until); -- names given up, kept for the org or whoever deleted it
 org_name_pace(person TEXT PRIMARY KEY, at INTEGER);           -- when a person's new names are made up for
+org_name_use(org_id TEXT PRIMARY KEY, looked_at, used, empty_since, told_at); -- whether anything is in it, for its name
 org_name_proofs(name, person, value, checked_at, proved_at, PRIMARY KEY (name, person)); -- a well-known name's TXT record
 org_members(org_id, user_id, role, added_by, added_at, public INTEGER NOT NULL DEFAULT 0, direct,
             PRIMARY KEY (org_id, user_id));

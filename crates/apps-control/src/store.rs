@@ -6102,6 +6102,13 @@ impl Store {
         )?)
     }
 
+    /// Domains added while nothing issued certificates wait for one now.
+    pub fn await_certificates(&self) -> Result<()> {
+        self.execute("UPDATE domains SET tls = 'pending' WHERE kind = 'custom' AND tls = 'none'", ())?;
+        self.execute("UPDATE status_domains SET tls = 'pending' WHERE tls = 'none'", ())?;
+        Ok(())
+    }
+
     /// Every active custom domain's hostname (what the edge holds certificates for).
     pub fn active_custom_domains(&self) -> Result<Vec<String>> {
         Ok(self.db.query("SELECT hostname FROM domains WHERE kind = 'custom' AND status = 'active' UNION SELECT hostname FROM status_domains WHERE status = 'active' ORDER BY hostname", (), |r| r.get(0))?)
@@ -9144,6 +9151,24 @@ impl Store {
             }
         }
         Ok(all.into_iter().collect())
+    }
+
+    /// What every project used on each day (days since 1970) from `since_day`.
+    pub fn usage_by_project_day(&self, since_day: i64) -> Result<Vec<(String, i64, UsageAdd)>> {
+        let mut all: std::collections::BTreeMap<(String, i64), UsageAdd> = Default::default();
+        for sql in [
+            "SELECT s.project, u.hour / 24, SUM(u.cpu_seconds), SUM(u.gb_seconds), SUM(u.requests), SUM(u.egress_bytes), SUM(u.build_seconds), SUM(u.stored_gb_hours) FROM usage u JOIN services s ON s.id = u.service WHERE u.hour >= ? GROUP BY s.project, u.hour / 24",
+            "SELECT project, hour / 24, SUM(cpu_seconds), SUM(gb_seconds), SUM(requests), SUM(egress_bytes), SUM(build_seconds), SUM(stored_gb_hours) FROM project_usage WHERE hour >= ? GROUP BY project, hour / 24",
+        ] {
+            let rows = self.db.query(sql, [since_day * 24], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, UsageAdd { cpu_seconds: r.get(2)?, gb_seconds: r.get(3)?, requests: r.get(4)?, egress_bytes: r.get(5)?, build_seconds: r.get(6)?, stored_gb_hours: r.get(7)? }))
+            })?;
+            for (project, day, u) in rows {
+                let sum = all.entry((project, day)).or_default();
+                *sum = sum.plus(&u);
+            }
+        }
+        Ok(all.into_iter().map(|((p, d), u)| (p, d, u)).collect())
     }
 
     /// Every service's id and project.

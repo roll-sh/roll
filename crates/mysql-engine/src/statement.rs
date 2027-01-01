@@ -244,7 +244,7 @@ impl Session {
             S::Execute { name, using } => {
                 let id = self.named(&name.name).ok_or_else(|| unknown_statement(&name.name, "EXECUTE"))?;
                 let params = using.iter().map(|v| {
-                    let (value, ty) = self.user_vars.get(&v.name.to_lowercase()).cloned().unwrap_or((Value::Null, Type::new(Kind::Null)));
+                    let (value, ty) = self.user_vars.get(&v.name.to_lowercase()).cloned().filter(|(v, _)| !v.is_null()).unwrap_or((Value::Null, Type::new(Kind::Null)));
                     crate::api::Param { value, ty }
                 }).collect();
                 self.programs.using = Some(using.clone());
@@ -391,10 +391,15 @@ impl Session {
         let grown = self.grown.mark();
         let lets_go = matches!(self.level_now()?, Isolation::ReadCommitted | Isolation::ReadUncommitted);
         let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_) | What::Values(..)), lets_go)), false);
-        let (mut assigns, mut anew) = (false, false);
+        let (mut assigns, mut anew, mut opens) = (false, false, false);
         let engine = self.engine.clone();
         let (mut waits, mut since) = (engine.turns.line.middle(), None);
+        let writes = !self.loading && (matches!(what, What::Insert(_) | What::Update(_) | What::Delete(_)) || env.writing && matches!(what, What::Query(_)));
+        let mut behind = crate::bind::numbering::Behind::default();
         loop {
+            if writes {
+                self.look_behind(&mut behind, &functions, &relations).await?;
+            }
             for ranges in looks.wanted() {
                 let rows = self.engine.catalog.look(&ranges).await?;
                 looks.found(ranges, rows);
@@ -423,6 +428,8 @@ impl Session {
                     said: self.said || self.programs.locals().is_some(),
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
+                    behind: writes.then_some(&behind),
+                    prepared_vars: self.prepared_vars.as_deref().filter(|_| self.executes != PREPARE),
                     executes: self.executes,
                     // (A function may give one a value, and so may a trigger: of any table that a change names. A
                     // cascade fires none. Whatever is still unknown is bound once more.)
@@ -439,12 +446,19 @@ impl Session {
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
                 b.anew = anew;
+                if opens {
+                    b.open();
+                }
                 // (Whatever becomes of the text: see `bounds`.)
                 let bound = crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || roomy(self.text.0.len(), || what.bind(&mut b)));
                 match bound.unwrap_or_else(|e| Err(Fail::Error(e))) {
                     // The variables it gives a value aren't what they were.
                     Ok(_) if b.assigns && !assigns => {
                         assigns = true;
+                        vec![]
+                    }
+                    Ok(_) if b.opens && !opens => {
+                        opens = true;
                         vec![]
                     }
                     Ok(_) if b.timed && b.unfit && !anew => {
@@ -459,6 +473,7 @@ impl Session {
                     Ok(out) => {
                         if self.executes == PREPARE {
                             self.described = std::mem::take(&mut b.described);
+                            self.described_vars = std::mem::take(&mut b.vars);
                         }
                         let notes = std::mem::take(&mut b.notes);
                         let locks = b.locks;
@@ -477,6 +492,11 @@ impl Session {
                     }
                     Err(Fail::Error(e)) if e.code == 1041 => {
                         no_room = Some(e);
+                        vec![]
+                    }
+                    // (Nor what they are now decides whether it is right.)
+                    Err(Fail::Error(_)) if !assigns && self.text.0.windows(2).any(|w| w == b":=") => {
+                        assigns = true;
                         vec![]
                     }
                     Err(Fail::Error(e)) => return Err(e),
@@ -940,6 +960,7 @@ impl Session {
     /// What PREPARE answers: how many parameters, and the columns.
     pub(crate) async fn describe(&mut self, text: &[u8]) -> Result<(u32, Vec<Column>)> {
         self.described.clear();
+        self.described_vars.clear();
         let mut tree = Kept::of(&self.engine, &self.killer);
         let parsed = self.parsed(text.len(), &mut tree, |mode, tree| crate::kept::parse(text, mode, tree)).await?.map_err(crate::error::from_parser)?;
         let _planned = self.grown.planned(tree.plan());
@@ -1176,7 +1197,7 @@ impl Session {
             Meant::Insert(i) => &i.table.name,
             Meant::Target(t) => t.tables.first().map_or("", |t| &t.table.name),
             _ => "",
-        }));
+        })).map_err(|e| self.engine.still_full(e));
         if let Ok(c) = &out {
             self.transaction.stored |= !temporary && c.affected > 0;
             // Over a join it isn't said whose rows they were: of each as many at most.
@@ -1635,10 +1656,16 @@ pub(crate) enum Meant {
 impl<'a> What<'a> {
     fn bind(self, b: &mut Binder<'a>) -> Bound<Meant> {
         Ok(match self {
-            What::Query(q) => Meant::Query(b.query(q)?),
+            What::Query(what) => {
+                let q = b.query(what)?;
+                Meant::Query(Query { unsure: b.unsure(crate::bind::numbering::Writes::Create(what), &[], false), ..q })
+            }
             What::Values(q, list) => {
                 b.given = Some(list);
-                Meant::Query(b.query(q)?)
+                let mut q = b.keeping(true, |b| b.query(q))?;
+                // (What a variable or a parameter is given keeps its digits, as in a column.)
+                q.goes_into_columns(list.len(), false);
+                Meant::Query(q)
             }
             What::Insert(i) => Meant::Insert(b.insert(i)?),
             What::Update(u) => Meant::Target(b.update(u)?),
@@ -1648,10 +1675,15 @@ impl<'a> What<'a> {
                 Meant::Rules(b.rules(t)?)
             }
             What::Updatable(v) => Meant::Updatable(b.updatable(v)?),
-            What::Alone(e) => Meant::Alone(b.alone(e)?),
+            What::Alone(e) => {
+                let mut e = b.keeping(true, |b| b.alone(e))?;
+                e.iter_mut().for_each(crate::typing::with_its_digits);
+                Meant::Alone(e)
+            }
             What::View(q, naming) => {
                 b.shared = naming == Naming::Free;
                 b.makes_columns = naming == Naming::Read;
+                b.hands_defaults = b.makes_columns.then_some(!b.has_assignments());
                 b.naming = naming;
                 b.resolved = Some(Resolved::default());
                 let columns = b.query(q)?.columns;
@@ -1687,11 +1719,22 @@ fn count(n: u64) -> (Value, Type) {
 }
 
 /// A user variable has one of a few types: integers, a double, a decimal, or text.
-fn kept_type(v: Value, ty: Type, env: &Env) -> (Value, Type) {
+pub(crate) fn kept_type(v: Value, ty: Type, env: &Env) -> (Value, Type) {
     match (&v, ty.kind) {
-        (Value::Null, _) => (Value::Null, Type::new(Kind::Null)),
+        // (Of the type it would have had, if anything says one.)
+        (Value::Null, k) => {
+            let ty = match k {
+                Kind::Null => Type::new(Kind::Null),
+                Kind::Decimal => Type::decimal(65, ty.scale.min(30)),
+                Kind::Bit | Kind::Year => Type::int(Kind::BigInt, true),
+                _ if ty.is_integer() => Type::int(Kind::BigInt, ty.unsigned),
+                _ if ty.is_real() => Type::double(),
+                _ => Type::string(Kind::LongText, u32::MAX, if ty.is_string() || matches!(k, Kind::Enum | Kind::Set) { ty.collation } else { env.collation }),
+            };
+            (Value::Null, ty)
+        }
         (Value::Int(_), _) => (v, Type::int(Kind::BigInt, false)),
-        (Value::UInt(n), k) if !matches!(k, Kind::Enum | Kind::Set | Kind::Bit) => (Value::UInt(*n), Type::int(Kind::BigInt, true)),
+        (Value::UInt(n), k) if !matches!(k, Kind::Enum | Kind::Set) => (Value::UInt(*n), Type::int(Kind::BigInt, true)),
         (Value::Real(_), _) => (v, Type::double()),
         (Value::Decimal(d), _) => {
             let scale = d.scale();
@@ -1754,7 +1797,7 @@ pub(crate) fn column(o: &Output, results: Option<Collation>) -> Column {
         flags.set(ColumnFlags::MULTIPLE_KEY, of(K::Plain).any(first) || of(K::Unique).any(|i| first(i) && t.parts(i).len() > 1));
         flags.set(ColumnFlags::PART_KEY, t.indexes.iter().any(has));
         flags.set(ColumnFlags::AUTO_INCREMENT, c.auto_increment);
-        flags.set(ColumnFlags::NO_DEFAULT_VALUE, c.default.is_none() && !c.nullable && !c.auto_increment);
+        flags.set(ColumnFlags::NO_DEFAULT_VALUE, c.default.is_none() && !c.auto_increment && (!c.nullable || c.generated.is_none()));
         flags.set(ColumnFlags::TIMESTAMP, c.on_update_now.is_some());
         flags.set(ColumnFlags::ON_UPDATE_NOW, c.on_update_now.is_some());
     }
@@ -1791,16 +1834,16 @@ fn width(t: &Type, results: Charset) -> u32 {
 /// A column of a SHOW: text of so many characters.
 pub(crate) fn text_column(name: &str, characters: u32) -> Column {
     let ty = Type::varchar(characters, Collation::DEFAULT);
-    column(&Output { name: name.into(), strength: crate::typing::strength(&ty), ty, nullable: false, source: None, origin: Origin::Computed }, Some(Collation::DEFAULT))
+    column(&Output { name: name.into(), strength: crate::typing::strength(&ty), ty, nullable: false, source: None, origin: Origin::Computed, handed: None }, Some(Collation::DEFAULT))
 }
 
 /// A time as SHOW CREATE TRIGGER has one.
 pub(crate) fn time_column(name: &str) -> Column {
-    let c = column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type { scale: 2, ..Type::new(Kind::Timestamp) }, nullable: false, source: None, origin: Origin::Computed }, None);
+    let c = column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type { scale: 2, ..Type::new(Kind::Timestamp) }, nullable: false, source: None, origin: Origin::Computed, handed: None }, None);
     // It says it has none, and shows its hundredths.
     Column { length: 0, decimals: 0, ..c }
 }
 
 pub(crate) fn int_column(name: &str) -> Column {
-    column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type::int(Kind::BigInt, true), nullable: true, source: None, origin: Origin::Computed }, None)
+    column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type::int(Kind::BigInt, true), nullable: true, source: None, origin: Origin::Computed, handed: None }, None)
 }

@@ -107,7 +107,7 @@ it("shows whoever may only look what's set, without a field", async () => {
 it("says what the account's apps have together, and that it's used up", async () => {
   answers.limits = { alert_usd: null, hard_usd: null, month_usd: 11.82, capped: false, account: { limit_usd: 20, month_usd: 14.5, capped: false } } satisfies SpendLimits;
   const { unmount } = render(<Section />);
-  expect(await screen.findByText(/^This account's apps have \$20 a month together/)).toBeTruthy();
+  expect(await screen.findByText(/^One person's apps, and those of the Free organisations they made, have \$20 a month together/)).toBeTruthy();
   expect(screen.getByText("$14.50")).toBeTruthy();
   unmount();
   forgetKnown();

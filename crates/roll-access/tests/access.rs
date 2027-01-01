@@ -6327,6 +6327,14 @@ async fn a_persons_changes_are_audit_rows_and_a_products_event_is_the_requesters
         ]),
         "{log}"
     );
+
+    // An unusual method is `other`, a person's and a token's.
+    let unusual = || Method::from_bytes(b"UNUSUAL").unwrap();
+    d.as_user("usr_bob", unusual(), "/v1/projects/pa", None).await;
+    d.call(&token, unusual(), "/v1/search/clusters/cl_other", None).await;
+    let others = |l: &Value| l.as_array().into_iter().flatten().filter(|e| e["method"] == "other").count();
+    let log = d.audit_until("/v1/access/audit", |l| others(l) >= 2).await;
+    assert!(others(&log) == 2 && !log.to_string().contains("UNUSUAL"), "{log}");
 }
 
 /// The security review's finding 1: a person's token can claim `admin` on every resource of a

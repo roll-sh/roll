@@ -77,6 +77,11 @@ pub fn is_keyword(word: &str) -> bool {
     keywords::Kw::find(word.as_bytes()).is_some()
 }
 
+/// A word that is a name only in quotes, or after a dot.
+pub fn is_reserved(word: &str) -> bool {
+    keywords::Kw::find(word.as_bytes()).is_some_and(keywords::Kw::is_reserved)
+}
+
 /// One of these before a `(` isn't read as a function of a schema's, unless the schema or quotes say so.
 pub fn is_grammars_call(word: &str) -> bool {
     is_keyword(word) || lexer::is_spaceless(word.as_bytes())

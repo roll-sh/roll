@@ -59,7 +59,7 @@ The app was asleep. [Sleep and waking](/docs/apps/sleep) explains how to keep on
 
 ### Visitors see a page that says the app is paused
 
-The account's apps used their {{apps.free}} for this month. They start again when the next month does. `roll apps usage` shows what used it.
+The account's apps used their {{apps.free}} for this month. A person shares it with the Free organisations they made, so it can be used up in another one. They start again when the next month does. `roll apps usage` shows what used it.
 
 ### A push doesn't go live
 
@@ -71,7 +71,7 @@ A container's disk is empty at each start. Keep files in object storage and data
 
 ### My own domain doesn't open
 
-HTTPS on your own domain isn't available yet. [Addresses and domains](/docs/apps/domains) says what works.
+Run `roll domains verify www.example.com`: it says which DNS record is missing or wrong. A new record can take a few minutes to show, and the certificate comes a minute or two after it. [Your own domain](/docs/apps/domains) has the records.
 
 ## A command is refused
 

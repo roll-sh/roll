@@ -49,12 +49,24 @@ export type WorkspaceIcon = { color?: IdentityColor } & (
   | { kind: "image"; url: string }
 );
 
+/** An org a project is shared with, and what its people may do there. */
+export interface SharedWith {
+  id: string;
+  name: string;
+  display_name: string;
+  role: GroupRoleName;
+  /** Who shared it, by handle. */
+  by?: string;
+}
+
 export interface WorkspaceProject {
   id: string;
   /** Its namespace: the person who made it (`usr_…`), an org (`org_…`), or empty for the operator's. */
   owner?: string;
   /** The org it's in, by name: absent for a person's or the operator's. */
   org?: { id: string; name: string; display_name: string };
+  /** The orgs it's shared with, of those the caller is in (docs/orgs.md, "Sharing a project"); absent when there are none. */
+  shared_with?: SharedWith[];
   name: string;
   description: string;
   icon: WorkspaceIcon | null;
@@ -213,7 +225,7 @@ export interface ElevationPolicy {
   roles: ("developer" | "admin")[];
 }
 
-/** A group's role on one project. */
+/** A group's role on one project, or that of an org it's shared with (`source` is `org:<its id>`, `name` the org's). */
 export interface GroupRole {
   project: string;
   group: string;
@@ -419,6 +431,9 @@ export const workspaceApi = {
   setGroupRole: (id: string, group: string, role: GroupRoleName, environments: string[] | null) =>
     call<GroupRole>("PUT", `${project(id)}/groups/${encodeURIComponent(group)}`, { role, environments }),
   removeGroupRole: (id: string, group: string) => call<null>("DELETE", `${project(id)}/groups/${encodeURIComponent(group)}`),
+  /** Lets everyone in an org the caller is in into the project, or changes what they may do. It stays its owner's. */
+  shareWithOrg: (id: string, org: string, role: GroupRoleName, environments: string[] | null) =>
+    call<GroupRole>("PUT", `${project(id)}/orgs/${encodeURIComponent(org)}`, { role, environments }),
   /** Whether the project's members may ask for time-boxed elevation, who approves, and how long. */
   elevationPolicy: (id: string) => call<ElevationPolicy>("GET", `${project(id)}/elevation-policy`),
   setElevationPolicy: (id: string, policy: ElevationPolicy) => call<ElevationPolicy>("PUT", `${project(id)}/elevation-policy`, policy),

@@ -10,7 +10,7 @@
 import type { AnyRouter } from "@tanstack/react-router";
 import { useState, useSyncExternalStore } from "react";
 import { closeTeammate, openTeammate, teammatePanel } from "./bots-panel";
-import { changeDesk, deskBefore, deskById, deskName, desksState, isOn, putOn, dropDesk, endDesks, enter, NEW, pagesOf, placeOn, projectOn, putPlace, type Desk } from "./desks";
+import { changeDesk, deskBefore, deskById, deskName, desksState, isOn, putOn, dropDesk, endDesks, enter, NEW, pagesOf, placeOn, projectOn, putPlace, type Desk, type Scopes } from "./desks";
 import { showNotice } from "./notice";
 import { orgsState, type Scope } from "./org-scope";
 import { workspaceState } from "./workspace-store";
@@ -257,7 +257,7 @@ export function endOnTime() {
 }
 
 /** Dropped on a space's mark: it's on that one too. On the mark of a new one, that's made with it. */
-export function dropOn(to: string, kind: "projects" | "bots", id: string, scope: Scope, name: string) {
+export function dropOn(to: string, kind: "projects" | "bots", id: string, scope: Scopes, name: string) {
   if (to === NEW) return newWith(kind, id, scope);
   const desk = deskById(desksState(), to);
   if (!desk) return;
@@ -267,7 +267,7 @@ export function dropOn(to: string, kind: "projects" | "bots", id: string, scope:
   showNotice({ text: `${name} is on ${on} now.`, action: { label: "Undo", run: () => putOn(to, kind, id, scope, false) } });
 }
 
-export function newWith(kind: "projects" | "bots", id: string, scope: Scope) {
+export function newWith(kind: "projects" | "bots", id: string, scope: Scopes) {
   putOn(NEW, kind, id, scope, true);
   goDesk(NEW);
 }

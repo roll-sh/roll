@@ -1,12 +1,15 @@
 import { UserRoundPlus } from "lucide-react";
 import { useSession } from "@/lib/accounts-session";
 import { useRoster } from "@/lib/bots-roster";
-import { scopeOfName, scopeOfProject, useDesk, useDesks } from "@/lib/desks";
+import { scopeOfName, scopesOfProject, useDesk, useDesks } from "@/lib/desks";
 import { useOrgs, type Scope } from "@/lib/org-scope";
 import { managesOrg } from "@/lib/orgs-api";
 import { useProjectList } from "@/lib/project-list";
 import { openOrg } from "../orgs/org-sheet-open";
 import { Portrait } from "../repo/avatar";
+
+/** Whose a project is where the desk doesn't say: one that's shared with the desk's own org needs no saying. */
+const brought = (scopes: Scope[], all: Scope[]) => (scopes.some((s) => all.includes(s)) ? [] : scopes.slice(0, 1));
 
 /**
  * Whose Home this is, over what it says: the person's own or an organisation's, with who else is in
@@ -21,7 +24,7 @@ export function HomeWhose() {
   const bots = useRoster().bots;
   const { projects } = useProjectList();
   const me = session.status === "signed_in" ? session.user.handle : null;
-  const on = new Set<Scope>([...desk.all, ...projects.map((p) => scopeOfProject(p.project, orgs)), ...bots.map((b) => scopeOfName(b.bot.owner, orgs.orgs))]);
+  const on = new Set<Scope>([...desk.all, ...projects.flatMap((p) => brought(scopesOfProject(p.project, orgs), desk.all)), ...bots.map((b) => scopeOfName(b.bot.owner, orgs.orgs))]);
   const its = orgs.orgs.filter((o) => on.has(o.id as Scope));
   // Somebody in no organisation has only their own: before they're read, the desks know.
   const alone = orgs.status === "ready" ? !orgs.orgs.length : !desks.some((d) => d.all.some((s) => s !== "personal"));

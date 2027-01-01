@@ -7,7 +7,7 @@ use crossbeam_skiplist::SkipMap;
 use parking_lot::Mutex;
 use std::cmp::Ordering;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// Keys ascending, a key's versions newest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +36,9 @@ const OVERHEAD: usize = 168;
 pub struct Mem {
     map: SkipMap<MemKey, Value>,
     bytes: AtomicUsize,
+    /// How many deletions are in it, and the last one's version.
+    deletions: AtomicUsize,
+    last_deletion: AtomicU64,
     /// What counts them, until they are written out.
     held: Mutex<Option<Hold>>,
 }
@@ -46,11 +49,30 @@ pub type Row = (Bytes, u64, Value);
 impl Mem {
     pub fn insert(&self, key: Bytes, version: u64, value: Value) {
         self.bytes.fetch_add(key.len() + value.size() + OVERHEAD, Relaxed);
+        if value == Value::Delete {
+            self.last_deletion.fetch_max(version, Relaxed);
+            self.deletions.fetch_add(1, Relaxed);
+        }
         self.map.insert(MemKey { key, version }, value);
     }
 
     pub fn bytes(&self) -> usize {
         self.bytes.load(Relaxed)
+    }
+
+    /// Those that everybody sees who reads at `oldest` or later: all of them, or none.
+    pub fn deletions(&self, oldest: u64) -> u64 {
+        let n = self.deletions.load(Relaxed) as u64;
+        if self.last_deletion.load(Relaxed) <= oldest { n } else { 0 }
+    }
+
+    /// Of all versions.
+    pub fn rows(&self) -> u64 {
+        self.map.len() as u64
+    }
+
+    pub fn first_key(&self) -> Option<Bytes> {
+        self.map.front().map(|e| e.key().key.clone())
     }
 
     /// `room` counts what came last.

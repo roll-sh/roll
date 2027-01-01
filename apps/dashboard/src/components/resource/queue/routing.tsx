@@ -501,7 +501,7 @@ function ExchangeForm({ close }: { close: () => void }) {
         <span>Where a message goes</span>
         <Pick label="Where a message goes" value={type} options={(Object.keys(kinds) as Kind[]).map((k) => [k, kinds[k][1]] as const)} onChange={kind} />
         {type === "x-delayed-message" && <Pick label="After the delay" value={then} options={(["direct", "topic", "fanout", "headers"] as const).map((k) => [k, kinds[k][1]] as const)} onChange={after} />}
-        {type === "x-delayed-message" && <small>How long it waits is in the message, as the header x-delay in milliseconds. Not dependable yet: a message can arrive more than once or not at all.</small>}
+        {type === "x-delayed-message" && <small>How long it waits is in the message, as the header x-delay in milliseconds. After a server failed, one can arrive late, or twice.</small>}
       </div>
       <div className="fl-field">
         <span>What no route takes</span>

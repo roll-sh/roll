@@ -16,7 +16,7 @@ use pg_storage::{Objects, StorageConfig};
 use roll_edge::acme::{Acme, AcmeAccount, AcmeConfig, Cloudflare, Http01, Solver};
 use roll_edge::certs::LocalSingleton;
 use roll_edge::domains::{CertState, CustomDomains, DomainCerts, Limits};
-use roll_edge::saas::{CustomHostnames, HostnameCert};
+use roll_edge::saas::{CustomHostnames, HostnameCert, Pending};
 use roll_edge::seal::Sealer;
 use roll_edge::tls::CertStore;
 use roll_edge::Drain;
@@ -219,13 +219,25 @@ struct FakeCloudflare {
     hostnames: Arc<Mutex<HashMap<String, Entry>>>,
     created: Arc<Mutex<Vec<Value>>>,
     deleted: Arc<Mutex<Vec<String>>>,
+    /// Asked to check again (a PATCH that changes nothing).
+    rechecked: Arc<Mutex<Vec<String>>>,
     /// Answer lists with a body over the client's limit.
     huge: Arc<Mutex<bool>>,
 }
 
 fn record(host: &str, id: &str, status: &str, error: &Option<String>) -> Value {
     let errors: Vec<Value> = error.iter().map(|m| json!({ "message": m })).collect();
-    json!({ "id": id, "hostname": host, "status": "pending", "ssl": { "status": status, "method": "http", "type": "dv", "validation_errors": errors } })
+    // Its certificate can be there before Cloudflare knows whose the name is: `issued_only`.
+    let (status, hostname) = match status {
+        "issued_only" => ("active", "pending"),
+        "active" => ("active", "active"),
+        s => (s, "pending"),
+    };
+    json!({
+        "id": id, "hostname": host, "status": hostname, "ssl": { "status": status, "method": "http", "type": "dv", "validation_errors": errors },
+        "verification_errors": ["custom hostname does not CNAME to this zone."],
+        "ownership_verification": { "type": "txt", "name": format!("_cf-custom-hostname.{host}"), "value": "proof-1" },
+    })
 }
 
 fn authorized(h: &HeaderMap) -> bool {
@@ -261,6 +273,12 @@ async fn create(State(cf): State<FakeCloudflare>, headers: HeaderMap, Path(zone)
     Json(json!({ "success": true, "errors": [], "result": record(&host, &id, "pending_validation", &None) })).into_response()
 }
 
+async fn recheck(State(cf): State<FakeCloudflare>, headers: HeaderMap, Path((zone, id)): Path<(String, String)>, Json(body): Json<Value>) -> Json<Value> {
+    assert!(authorized(&headers) && zone == "zone-site" && body["ssl"]["method"] == "http");
+    cf.rechecked.lock().unwrap().push(id.clone());
+    Json(json!({ "success": true, "errors": [], "result": record("shop.example.com", &id, "pending_validation", &None) }))
+}
+
 async fn remove(State(cf): State<FakeCloudflare>, headers: HeaderMap, Path((zone, id)): Path<(String, String)>) -> Json<Value> {
     assert!(authorized(&headers) && zone == "zone-site");
     cf.hostnames.lock().unwrap().retain(|_, (i, _, _)| *i != id);
@@ -274,7 +292,7 @@ async fn a_custom_domain_is_a_cloudflare_for_saas_custom_hostname() {
     let api = axum::Router::new()
         .route("/zones", get(zones))
         .route("/zones/{zone}/custom_hostnames", get(list).post(create))
-        .route("/zones/{zone}/custom_hostnames/{id}", delete(remove))
+        .route("/zones/{zone}/custom_hostnames/{id}", delete(remove).patch(recheck))
         .with_state(fake.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
@@ -283,12 +301,17 @@ async fn a_custom_domain_is_a_cloudflare_for_saas_custom_hostname() {
     let saas = CustomHostnames::new(cf, "rollsite.test", vec!["roll.test".into(), "rollsite.test".into()]);
 
     // Created once, with HTTP validation and a DV certificate; asked again, it's read.
-    assert_eq!(saas.ensure("shop.example.com").await.unwrap(), HostnameCert::Pending(None));
-    assert_eq!(saas.ensure("shop.example.com").await.unwrap(), HostnameCert::Pending(None));
+    let waits = HostnameCert::Pending(Pending { why: None, proof: Some(("_cf-custom-hostname.shop.example.com".into(), "proof-1".into())) });
+    assert_eq!(saas.ensure("shop.example.com").await.unwrap(), waits);
+    assert_eq!(saas.ensure("shop.example.com").await.unwrap(), waits);
     let created = fake.created.lock().unwrap().clone();
     assert_eq!(created.len(), 1, "{created:?}");
     assert_eq!((created[0]["hostname"].as_str(), created[0]["ssl"]["method"].as_str(), created[0]["ssl"]["type"].as_str()), (Some("shop.example.com"), Some("http"), Some("dv")));
 
+    // A certificate alone isn't enough: Cloudflare answers 403 there until the hostname is active
+    // too (an apex without the TXT record).
+    fake.hostnames.lock().unwrap().get_mut("shop.example.com").unwrap().1 = "issued_only".into();
+    assert_eq!(saas.ensure("shop.example.com").await.unwrap(), waits);
     // Cloudflare's state, mapped: issued, or failed with its reason (cut short).
     fake.hostnames.lock().unwrap().get_mut("shop.example.com").unwrap().1 = "active".into();
     assert_eq!(saas.ensure("shop.example.com").await.unwrap(), HostnameCert::Issued);
@@ -297,6 +320,7 @@ async fn a_custom_domain_is_a_cloudflare_for_saas_custom_hostname() {
         HostnameCert::Failed(why) => assert!(why.starts_with("CAA forbids") && why.chars().count() <= 301, "{why}"),
         other => panic!("{other:?}"),
     }
+    assert_eq!(*fake.rechecked.lock().unwrap(), ["ch1"], "one that timed out starts over");
 
     // roll's own names and malformed ones are never sent.
     assert!(saas.ensure("x.rollsite.test").await.is_err() && saas.ensure("a b.example.com").await.is_err());

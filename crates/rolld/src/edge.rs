@@ -313,7 +313,10 @@ impl Edge {
             return Ok(None);
         }
         roll_edge::install_crypto_provider();
-        let hosts = e.hostnames();
+        let hosts = match args.apps.tls {
+            AppsTls::Cloudflare => e.hostnames().with_custom(),
+            _ => e.hostnames(),
+        };
         let drain = Drain::new();
         // The supervisor's next build: it takes connections once the node switches to it.
         drain.set_held(crate::listen::held());
@@ -799,7 +802,7 @@ impl Routes for HttpRoutes {
             },
             // roll apps: services' hostnames, and any other name (a custom domain, which the apps
             // router knows or answers 404 for).
-            Host::App(_) | Host::Unknown => router(&self.apps),
+            Host::App(_) | Host::Custom | Host::Unknown => router(&self.apps),
             // Public buckets and sites come through the CDN Worker, not straight here.
             Host::Pg(_) | Host::Mysql(_) | Host::Site(_) | Host::Origin => Target::NotFound,
         }

@@ -115,7 +115,7 @@ impl Binder<'_> {
             if !query.1.is_empty() {
                 return Err(Error::unsupported("a common table expression that reads an outer query").into());
             }
-            let query = Query { free: (self.varying, self.varying_ctes) == before, ..renamed(query.0, &t.columns)? };
+            let query = Query { free: self.assigns || (self.varying, self.varying_ctes) == before, ..renamed(query.0, &t.columns)? };
             // Read twice it is made once, and has no reader's condition in it.
             let twice = query.apart && query.columns.iter().any(|c| c.ty.kind == Kind::Decimal) && of.is_some_and(|q| walk::named(q, &t.name.name) > 1);
             let query = Query { takes: query.takes && !twice, ..query };
@@ -274,7 +274,17 @@ impl Binder<'_> {
             out = self.select_in(s, order, limit, locking, true);
             b = self.blocks.pop().unwrap();
         }
-        out.map(|(root, columns, plain)| (Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, otherwise: b.otherwise, rules: b.rules, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
+        out.map(|(mut root, columns, plain)| {
+            // (Most statements give no variable a value, and stay as they are.)
+            if self.assigns {
+                root.row_by_row(&|name| self.given_vars.contains_key(name));
+            }
+            let q = Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, otherwise: b.otherwise, rules: b.rules, ..Query::new(root, b.width, columns, b.subqueries.into()) };
+            if !self.assigns {
+                return (q, b.reads);
+            }
+            (q.evaluated_last(), b.reads)
+        })
     }
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking], grouped: bool) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
@@ -297,6 +307,21 @@ impl Binder<'_> {
         from.filter.append(&mut self.block().filter);
         self.lock_items(locking, &mut from.items)?;
 
+        // (MySQL binds the select list before WHERE.)
+        let given = self.given_vars.clone();
+        if s.filter.is_some() && self.opened {
+            let mut listed = |e: &ast::Expr| {
+                if let ast::ExprKind::AssignUserVar { name, .. } = &e.kind {
+                    self.given_vars.entry(name.name.to_lowercase()).or_insert(self.types.env.collation);
+                }
+                false
+            };
+            for i in &s.items {
+                if let SelectItem::Expr { expr, .. } = i {
+                    walk::any(expr, &mut listed);
+                }
+            }
+        }
         if let Some(f) = &s.filter {
             let e = self.during("where clause", Phase::Input, |b| {
                 b.stands = Stands::Itself;
@@ -319,6 +344,7 @@ impl Binder<'_> {
             self.block().aliases = items.iter().map(|i| (i.name.clone(), i.ast.clone().into_owned())).collect();
         }
 
+        let given = std::mem::replace(&mut self.given_vars, given);
         self.block().window_names = s.windows.clone();
         let groups = grouped || !s.group_by.is_empty()
             || items.iter().any(|i| self.groups(&i.ast))
@@ -384,6 +410,7 @@ impl Binder<'_> {
             exprs.push(e);
         }
         self.hands_out = false;
+        self.given_vars.extend(given);
         let mut columns = Vec::with_capacity(items.len());
         for (i, e) in items.iter().zip(&exprs) {
             let mut o = Output { origin: origin(&i.ast), ..Output::plain(i.name.clone(), e) };
@@ -397,6 +424,9 @@ impl Binder<'_> {
                 if let Some(s) = o.source.as_ref().filter(|s| !i.aliased && s.view.is_none() && s.table.schema == INFORMATION) {
                     o.name = s.table.columns[s.column].name.clone();
                 }
+            }
+            if self.hands_defaults.is_some() {
+                o.handed = self.handed(&i.ast, s.rollup, &o);
             }
             columns.push(o);
         }
@@ -696,6 +726,25 @@ impl Binder<'_> {
         Some(Source { alias: b.tables[t].alias.clone(), ..s })
     }
 
+    /// What an item of a select list has for a default. MIN and MAX of a column have none either, if that has none.
+    pub(super) fn handed(&self, e: &ast::Expr, rollup: bool, o: &Output) -> Option<Box<plan::Handed>> {
+        let of = |name: &ast::ColumnName| {
+            let (b, (t, c)) = self.blocks.iter().rev().find_map(|b| Some((b, find(b, name, "").ok()??)))?;
+            let c = &b.tables[t].columns[c];
+            Output { source: c.source.clone(), handed: c.handed.clone(), ..o.clone() }.handed()
+        };
+        let handed = match &e.kind {
+            ast::ExprKind::Column(_) if rollup => plan::Handed { default: Some(crate::catalog::DefaultValue::Null), merged: false },
+            ast::ExprKind::Column(name) => of(name)?,
+            ast::ExprKind::Aggregate(a) if o.origin == Origin::Found && a.over.is_none() => match &a.args[..] {
+                [ast::Expr { kind: ast::ExprKind::Column(name), .. }] => of(name).filter(|h| h.default.is_none() && !h.merged)?,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(Box::new(handed))
+    }
+
     pub(super) fn limit(&mut self, l: &ast::Limit) -> Bound<Limit> {
         let mut one = |e: &ast::Expr| -> Bound<Expr> {
             match &e.kind {
@@ -897,14 +946,34 @@ impl Binder<'_> {
 
     /// A query as a table of the block, and which blocks it reads.
     pub(super) fn derived_item(&mut self, q: Query, reads: BTreeSet<usize>, alias: String, items: &mut Vec<Item>) -> Bound<(Tree, Vec<(usize, usize)>)> {
-        let columns = q.columns.iter().map(Column::of).collect();
         let its_name = alias.clone();
-        let slots = self.add(None, alias, columns)?;
         let me = self.blocks.len() - 1;
-        let lateral = reads.contains(&me);
+        let (lateral, outer) = (reads.contains(&me), !reads.is_empty());
+        let alone = q.apart || self.keeps_tables() || self.is_unmerged(&its_name);
+        let shown = alone || lateral;
+        let columns = self.columns_of(&q, !alone);
+        let slots = self.add(None, alias, columns)?;
         self.block().reads.extend(reads.into_iter().filter(|r| *r != me));
-        let shown = q.apart || lateral || self.keeps_tables() || self.is_unmerged(&its_name);
+        // (One with `:=` is made once in a statement, as MySQL makes it, also where a subquery is asked for each row.)
+        let mut q = q;
+        if self.assigns {
+            q.free = !outer;
+            self.lateral |= outer;
+        }
         Ok(self.item(items, Item::Derived { slots, query: Arc::new(q), lateral, shown }))
+    }
+
+    pub(super) fn columns_of(&self, q: &Query, merged: bool) -> Vec<Column> {
+        q.columns.iter().map(|o| self.column_of(o, merged)).collect()
+    }
+
+    /// Of a query in FROM or a view. `merged`: MySQL takes it into the query around it.
+    pub(super) fn column_of(&self, o: &Output, merged: bool) -> Column {
+        let handed = match self.hands_defaults {
+            None => None,
+            Some(merges) => o.handed().and_then(|h| h.on(merged && merges)),
+        };
+        Column { handed, ..Column::of(o) }
     }
 
     /// In a subquery of a change every table that is made is a table of its own. (A view's query isn't.)
@@ -966,8 +1035,8 @@ impl Binder<'_> {
             return match what {
                 CteIs::Query(query) => {
                     self.varying_ctes += !query.free as usize;
-                    let columns = query.columns.iter().map(Column::of).collect();
                     let shown = query.apart || self.keeps_tables() || self.is_unmerged(&alias);
+                    let columns = self.columns_of(&query, !shown);
                     let slots = self.add(None, alias, columns)?;
                     Ok(self.item(items, Item::Derived { slots, query, lateral: false, shown }))
                 }
@@ -1053,7 +1122,7 @@ impl Binder<'_> {
         let (base, mut reads) = self.body(&base, &[], None, &[])?;
         // Its types are the first part's, and any of its columns can be NULL.
         let mut base = renamed(base, &t.columns)?;
-        base.columns.iter_mut().for_each(|c| c.nullable = true);
+        base.columns.iter_mut().for_each(|c| (c.nullable, c.source, c.handed) = (true, None, None));
         let id = self.ctes.len();
         self.ctes.push(Cte { name: t.name.name.clone(), what: CteIs::Working(id, Arc::new(base.columns.clone())) });
         let step = self.body(&s.rest[split].body, &[], None, &[]);
@@ -1121,6 +1190,7 @@ impl Binder<'_> {
                 nullable: c.nullable,
                 source: Some(Source { alias: String::new(), table: table.clone(), column: at, view: None }),
                 hidden: c.invisible,
+                handed: None,
             });
         }
         let columns = self.held(columns)?;
@@ -1187,13 +1257,14 @@ impl Table {
 
 impl Column {
     pub(super) fn of(o: &Output) -> Column {
-        Column { name: o.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: None, hidden: false }
+        Column { name: o.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: None, hidden: false, handed: None }
     }
+
 }
 
 impl Output {
     pub(crate) fn plain(name: String, e: &Expr) -> Output {
-        Output { name, ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None, origin: Origin::Computed }
+        Output { name, ty: e.ty.clone().given_out(), strength: e.strength, nullable: e.nullable, source: None, origin: Origin::Computed, handed: None }
     }
 }
 
@@ -1287,7 +1358,7 @@ fn one_shape(arms: &mut Vec<Query>, types: Typing) -> Result<Vec<Output>, Error>
             return Err(Error::new(1271, "Illegal mix of collations for operation 'UNION'"));
         }
         c.nullable = arms.iter().any(|a| a.columns[n].nullable);
-        (c.source, c.origin) = (None, Origin::Alike);
+        (c.source, c.origin, c.handed) = (None, Origin::Alike, None);
     }
     *arms = std::mem::take(arms).into_iter().map(|a| a.cast_to(&columns, types)).collect::<Result<_, _>>()?;
     Ok(columns)

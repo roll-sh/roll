@@ -111,7 +111,7 @@ async fn a_databases_connections_are_limited() {
 async fn an_owner_finds_a_place_when_others_have_taken_theirs() {
     let s = server(quick(), None).await;
     *s.users.max_connections.lock() = Some(100);
-    let ann = LoginRecord { id: 9, user: "ann".into(), host: "%".into(), verifier: Verifier::Is(auth::verifier(PASSWORD)), locked: false, require_tls: false, max_connections: 0, owners: false };
+    let ann = LoginRecord { id: 9, user: "ann".into(), host: "%".into(), verifier: Verifier::Is(auth::verifier(PASSWORD)), locked: false, require_tls: false, max_connections: 0, owners: false, before: None };
     s.users.local.directory("my-1").put(ann).await.unwrap();
     let mut hers = Vec::new();
     for _ in 0..99 {
@@ -182,25 +182,21 @@ async fn who_guesses_is_slowed_and_nobody_elsewhere() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_old_worker_doesnt_slow_those_with_the_new_password() {
     let s = server(quick(), None).await;
-    drop(Client::connect(s.addr, "app.my-1").await);
     let before = mysql_server::told_so_far();
-    for new in ["rlmy_second", "rlmy_third"] {
-        *s.users.password.lock() = Some(new.into());
-        let old = if new == "rlmy_second" { PASSWORD } else { "rlmy_second" };
-        let began = Instant::now();
-        // (Also before the first with the new one.)
+    let (old, new) = ("rlmy_second", "rlmy_third");
+    (*s.users.password.lock(), *s.users.before.lock()) = (Some(new.into()), Some(old.into()));
+    let began = Instant::now();
+    // (The node has never seen anybody log in there, as after a restart.)
+    for _ in 0..2 {
         for _ in 0..40 {
             assert_eq!(error(&Client::log_in(s.addr, "app.my-1", old).await.err().unwrap()).0, 1045);
         }
         drop(Client::log_in(s.addr, "app.my-1", new).await.unwrap());
-        for _ in 0..40 {
-            assert_eq!(error(&Client::log_in(s.addr, "app.my-1", old).await.err().unwrap()).0, 1045);
-        }
-        drop(Client::log_in(s.addr, "app.my-1", new).await.unwrap());
-        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
     }
-    assert!(mysql_server::told_so_far().old - before.old >= 160);
-    // The first is as wrong as any other by now.
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+    assert!(mysql_server::told_so_far().old - before.old >= 80);
+    until("the catalog hears of each", || s.users.tried_old.load(SeqCst) == 80).await;
+    // The one before that is as wrong as any other.
     for _ in 0..20 {
         assert_eq!(error(&Client::log_in(s.addr, "app.my-1", PASSWORD).await.err().unwrap()).0, 1045);
     }

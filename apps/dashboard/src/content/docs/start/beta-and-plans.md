@@ -1,15 +1,15 @@
 ---
 title: The beta and the plans
-description: roll is in beta. How you get in, what is free, what the Pro, Team and Scale plans will include, and what happens when you reach a limit.
+description: roll is in beta. How you get in, what is free, what the Pro, Team and Scale plans include, and what happens when you reach a limit.
 ---
 
 roll is in beta. Anyone can ask to join by signing in at [roll.sh/signin](/signin), and we let people in from the list. roll emails you when your account is open.
 
-## What it costs now
+## What it costs
 
-The Free plan costs nothing and needs no card. Paid plans can't be bought yet: there is no checkout on roll.sh. Until there is, everyone is on Free.
+The Free plan costs nothing and needs no card. Everyone starts on it. You buy Pro, Team or Scale under [Billing](/dashboard/settings/billing) in the dashboard, where you also see what you've used.
 
-Nobody is charged for anything during this time. Your plan is under [Billing](/dashboard/settings/billing) in the dashboard.
+You pay for the days left of the month when you buy a plan, and on the 1st of each month after that. What you pay comes back as usage.
 
 ## What the plans include
 
@@ -20,13 +20,15 @@ Nobody is charged for anything during this time. Your plan is under [Billing](/d
 | Team | $100 | {{asleep.team}} | A team |
 | Scale | $500 | {{asleep.scale}} | Larger teams and many machines |
 
-These are the numbers the plans start with. Free includes 20 hours a month of a sandbox awake at 2 vCPU and 4 GB, with one sandbox awake at a time and two in all. Pro includes $20 of use, Team $100 and Scale $500. The prices of what comes on top are on the [pricing page](/pricing).
-
-Until billing starts, the limit on sandboxes is a different one: a person or an organisation can have 5.
+Free includes 20 hours a month of a sandbox awake at 2 vCPU and 4 GB, with one sandbox awake at a time and two in all. Pro includes $20 of use, Team $100 and Scale $500. The prices of what comes on top are on the [pricing page](/pricing).
 
 ## When you reach a limit
 
-Nothing on Free turns into a bill. An account's apps may use {{apps.free}} a month at no charge. Past that they pause until the month ends, and visitors see a page that says so. Their settings, variables and data stay.
+Nothing on Free turns into a bill. Apps may use {{apps.free}} a month at no charge, which you share with the organisations you made. Past that they pause until the month ends, and visitors see a page that says so. Their settings, variables and data stay.
+
+On a paid plan you pay for what you use past its price, up to your spend cap. The cap starts at twice the price, and you can change it. At the cap things go to sleep, and nothing is deleted.
+
+You can make as many organisations as you like. What Free includes is for a person and all the Free organisations they made together: sandboxes, disk of sleeping sandboxes, CI minutes and apps. An organisation on a paid plan has its own.
 
 [Limits](/docs/reference/limits) lists every number.
 

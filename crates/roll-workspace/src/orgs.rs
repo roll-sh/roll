@@ -162,6 +162,9 @@ pub struct Org {
     pub member_machines: bool,
     pub created_by: String,
     pub created_at: i64,
+    /// Nothing is in it: when its name comes free (docs/orgs.md, "Names").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_free_at: Option<i64>,
     /// The caller's role, when they're a member.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<OrgRole>,
@@ -341,10 +344,10 @@ pub(crate) fn no_org(r: &str) -> Error {
     Error::NotFound(format!("no org {r}"))
 }
 
-const ORG_COLUMNS: &str = "o.id, o.name, o.display_name, o.code_owner, o.base_repo, o.base_project, o.created_by, o.created_at, (SELECT COUNT(*) FROM org_members c WHERE c.org_id = o.id), o.member_machines";
+const ORG_COLUMNS: &str = "o.id, o.name, o.display_name, o.code_owner, o.base_repo, o.base_project, o.created_by, o.created_at, (SELECT COUNT(*) FROM org_members c WHERE c.org_id = o.id), o.member_machines, (SELECT u.told_at FROM org_name_use u WHERE u.org_id = o.id)";
 
 fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<Org> {
-    let role: Option<String> = r.get(10)?;
+    let role: Option<String> = r.get(11)?;
     Ok(Org {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -356,6 +359,7 @@ fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<Org> {
         member_machines: r.get::<_, i64>(9)? != 0,
         created_by: r.get(6)?,
         created_at: r.get(7)?,
+        name_free_at: r.get::<_, Option<i64>>(10)?.map(|told| told + crate::unused::NOTICE_MS),
         role: role.as_deref().map(OrgRole::stored),
         members: r.get(8)?,
     })
@@ -526,7 +530,10 @@ pub(crate) fn settle_for(c: &Conn<'_>, now: i64, org: &str, user: &str, actor: &
     match settle(c, now, org, user, &actor.id)? {
         Settled::Same => return Ok(()),
         Settled::Skipped => return record(c, now, "org.join_skipped", org, actor, Some(user), through.noted(json!({ "why": format!("an org has at most {MEMBERS_MAX} members, and a person is in at most {ORGS_MAX} orgs") }))),
-        Settled::Joined(r) => record(c, now, "org.join", org, actor, Some(user), through.noted(json!({ "role": r })))?,
+        Settled::Joined(r) => {
+            record(c, now, "org.join", org, actor, Some(user), through.noted(json!({ "role": r })))?;
+            crate::org_shares::follow(c, now, actor, org, user)?;
+        }
         Settled::Left(old) => {
             let why = match through {
                 Through::Group(_) => "no longer in a linked group",
@@ -535,6 +542,7 @@ pub(crate) fn settle_for(c: &Conn<'_>, now: i64, org: &str, user: &str, actor: &
             record(c, now, "org.remove", org, actor, Some(user), through.noted(json!({ "role": old, "why": why })))?;
             crate::shortcuts::forget_org(c, user, org)?;
             lost(c, now, org, actor, user)?;
+            crate::org_shares::follow(c, now, actor, org, user)?;
         }
         Settled::Changed(old, new) => {
             record(c, now, "org.role", org, actor, Some(user), through.noted(json!({ "old": old, "new": new })))?;
@@ -854,7 +862,8 @@ impl Workspace {
             for m in &members {
                 record(c, now, "org.lost", &id, actor, Some(m), json!({ "projects": [id] }))?;
             }
-            for t in ["org_members", "org_invites", "org_names", "org_groups"] {
+            crate::org_shares::forget_org(c, now, actor, &id)?;
+            for t in ["org_members", "org_invites", "org_names", "org_groups", "org_name_use"] {
                 c.execute(&format!("DELETE FROM {t} WHERE org_id = ?"), [id.as_str()])?;
             }
             crate::shortcuts::forget_deleted_org(c, &id)?;
@@ -1111,6 +1120,7 @@ impl Workspace {
             }
             crate::shortcuts::forget_org(c, user, &id)?;
             lost(c, now, &id, actor, user)?;
+            crate::org_shares::follow(c, now, actor, &id, user)?;
             crate::affiliations::follow(c, now, actor, &id, user)
         })?;
         self.run_events();
@@ -1348,6 +1358,7 @@ impl Workspace {
             c.execute("INSERT INTO org_members (org_id, user_id, role, added_by, added_at) VALUES (?, ?, ?, ?, ?)", params![p.org, user, p.role, p.created_by, now])?;
             c.execute("UPDATE org_invites SET state = 'used', used_by = ?, used_at = ? WHERE id = ?", params![user, now, p.id])?;
             record(c, now, "org.accept", &p.org, &actor, Some(user), json!({ "invite": p.id, "role": p.role }))?;
+            crate::org_shares::follow(c, now, &actor, &p.org, user)?;
             crate::affiliations::follow(c, now, &actor, &p.org, user)?;
             Ok(p.org)
         })?;
@@ -1537,6 +1548,7 @@ impl Workspace {
                 record(c, now, "project.transfer", project, &actor, None, json!({ "from": from, "to": org }))?;
                 // The org's people reach it now: the live feed tells them.
                 crate::events::emit(c, project, now, crate::events::Kind::ProjectUpdated, project, &actor.id, json!({ "owner": org }))?;
+                crate::org_shares::moved_in(c, now, &actor, project, &org)?;
                 if from.starts_with(roles::ORG_PREFIX) {
                     left_org(c, now, &actor, &from, project, &org)?;
                 }

@@ -226,7 +226,7 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         | (V::Time(_), V::Time(_))
         | (V::Oid(_), V::Oid(_))
         | (V::Bool(_), V::Bool(_)) => Some(a.cmp_total(b)),
-        _ => None,
+        _ => crate::sql::func::ops::dated_cmp(a, b),
     }
 }
 

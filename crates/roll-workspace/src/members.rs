@@ -667,7 +667,7 @@ impl Workspace {
             owner_of(c, actor.scope(), project)?;
             let Some((role, envs)) = role_of(c, project, user)? else {
                 // In only through groups: leaving is the groups' (their admins or identity provider).
-                let via: Vec<String> = c.query("SELECT g.name FROM group_members gm JOIN group_roles gr ON gr.group_id = gm.group_id JOIN groups g ON g.id = gm.group_id WHERE gr.project_id = ? AND gm.user_id = ? ORDER BY g.name", [project, user], |r| r.get(0))?;
+                let via: Vec<String> = c.query(&format!("SELECT {} FROM group_members gm JOIN group_roles gr ON gr.group_id = gm.group_id JOIN groups g ON g.id = gm.group_id WHERE gr.project_id = ? AND gm.user_id = ? ORDER BY g.name", crate::groups::NAME), [project, user], |r| r.get(0))?;
                 if !via.is_empty() {
                     let who = if leaving { "you're" } else { "they're" };
                     return Err(Error::Conflict(format!("{who} in this project only through the group {}: ask roll's operator or an admin to change the group", via.join(", "))));

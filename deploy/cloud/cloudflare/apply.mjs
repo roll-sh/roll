@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Converges roll cloud's Cloudflare zones on zones.json: DNS records, zone settings, Worker
-// routes and cache rules. Idempotent: a second run plans nothing. It only changes or deletes
+// routes, cache and configuration rules, and the fallback origin of customers' own domains. Idempotent: a second run plans nothing. It only changes or deletes
 // records that carry zones.json's `comment` (the ones it made), Worker routes for patterns it
-// lists or that run a script it lists, and cache rules whose description ends with the comment;
+// lists or that run a script it lists, and rules whose description ends with the comment;
 // everything else in the zones is left alone.
 //
 //   node deploy/cloud/cloudflare/apply.mjs [--dry-run] [--stack roll-cloud]
@@ -10,8 +10,9 @@
 //
 // `{region}` anywhere in the file is its `region` (or --region): the AWS region of the stack
 // whose NLB the regional names point at. A second region is a copy of the file.
-// CLOUDFLARE_API_TOKEN: Zone Read, DNS Edit, Zone Settings Edit, Workers Routes Edit and Cache
-// Rules Edit on both zones. The origin (the NLB) comes from the stack's outputs (`--stack`, through the AWS CLI)
+// CLOUDFLARE_API_TOKEN: Zone Read, DNS Edit, Zone Settings Edit, Workers Routes Edit, Cache
+// Rules Edit and Config Rules Edit on both zones, and SSL and Certificates Edit where one has a
+// fallbackOrigin. The origin (the NLB) comes from the stack's outputs (`--stack`, through the AWS CLI)
 // or is given; with Elastic IPs it's A records, else a CNAME. --dry-run reads and prints the
 // plan without changing anything. No dependencies.
 import { execFileSync } from "node:child_process";
@@ -161,12 +162,12 @@ function ruleBody(r) {
 }
 
 /**
- * Cache rules (the zone's `http_request_cache_settings` phase): zones.json's, their description
+ * Cache rules and configuration rules (a zone's phase each): zones.json's, their description
  * marked with `comment`, after every rule it didn't make (kept as they are, in their order): a
  * later rule's settings override an earlier one's, so the edge never caches what ours bypass. The
  * phase's whole rule list, or null when it already ends with ours.
  */
-export function planCacheRules(want, existing, comment) {
+export function planRules(want, existing, comment) {
   const mark = ` (${comment})`;
   const ours = (want ?? []).map((r) => ({ description: r.description + mark, expression: r.expression, action: r.action, action_parameters: r.action_parameters, enabled: r.enabled ?? true }));
   const isOurs = (r) => (r.description ?? "").endsWith(mark);
@@ -260,9 +261,13 @@ export async function apply({ config: raw, region, token, api = DEFAULT_API, ori
       changes += rp.delete.length + rp.update.length + rp.create.length;
     }
 
-    // Cache rules.
-    if (zone.cacheRules) {
-      const path = `/zones/${zoneId}/rulesets/phases/http_request_cache_settings/entrypoint`;
+    // Cache rules and configuration rules.
+    for (const [what, want, phase] of [
+      ["cache", zone.cacheRules, "http_request_cache_settings"],
+      ["configuration", zone.configRules, "http_config_settings"],
+    ]) {
+      if (!want) continue;
+      const path = `/zones/${zoneId}/rulesets/phases/${phase}/entrypoint`;
       let existing = [];
       try {
         existing = (await cf("GET", path)).result?.rules ?? [];
@@ -270,10 +275,26 @@ export async function apply({ config: raw, region, token, api = DEFAULT_API, ori
         // No rule in the phase yet: no entrypoint either.
         if (!/HTTP 404/.test(e.message)) throw e;
       }
-      const rules = planCacheRules(zone.cacheRules, existing, config.comment);
+      const rules = planRules(want, existing, config.comment);
       if (rules) {
-        for (const r of zone.cacheRules) say(`~ cache rule: ${r.description}: ${r.expression} ⇒ ${JSON.stringify(r.action_parameters)}`);
+        for (const r of want) say(`~ ${what} rule: ${r.description}: ${r.expression} ⇒ ${JSON.stringify(r.action_parameters)}`);
         if (!dryRun) await cf("PUT", path, { rules });
+        changes++;
+      }
+    }
+
+    // The fallback origin of customers' own domains (Cloudflare for SaaS), after its record.
+    if (zone.fallbackOrigin) {
+      const path = `/zones/${zoneId}/custom_hostnames/fallback_origin`;
+      let have;
+      try {
+        have = (await cf("GET", path)).result?.origin;
+      } catch (e) {
+        if (!/HTTP 404/.test(e.message)) throw e;
+      }
+      if (have !== zone.fallbackOrigin) {
+        say(`~ fallback origin: ${have ?? "none"}  ⇒  ${zone.fallbackOrigin}`);
+        if (!dryRun) await cf("PUT", path, { origin: zone.fallbackOrigin });
         changes++;
       }
     }

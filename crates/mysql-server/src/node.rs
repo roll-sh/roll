@@ -11,7 +11,7 @@ use budget::cores::Cores;
 use budget::{Budget, Share, Who};
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use mysql_engine::{LoginRecord, Verifier};
+use mysql_engine::{Before, LoginRecord, Verifier};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -25,6 +25,12 @@ use tokio_util::sync::CancellationToken;
 
 /// A move that holds clients up for longer is in the node's log.
 const A_PAUSE: Duration = Duration::from_millis(100);
+
+/// So many databases leave this node at the same time, when all have to. The others go on serving their clients until it's their turn:
+/// if all stopped at once, each one's clients would wait until nearly all are written out.
+const LEAVE_AT_ONCE: usize = 8;
+/// One with more to write than this, or that nobody is connected to, doesn't take a place from those. They go one after the other.
+const MUCH: usize = 1 << 20;
 /// So often one that waits looks whether its database is another node's by now: nobody tells that.
 const LOOK_AFTER: Duration = Duration::from_millis(100);
 
@@ -79,6 +85,8 @@ pub struct Config {
 }
 
 const MB: usize = 1 << 20;
+/// So long a database that nobody uses may go on with what it's at ([`Database::is_at_work`]).
+const AT_WORK: Duration = Duration::from_secs(90);
 
 impl Default for Config {
     fn default() -> Self {
@@ -123,6 +131,7 @@ pub(crate) struct Account {
     pub host: String,
     pub id: u64,
     pub verifier: [u8; 32],
+    pub before: Option<Before>,
     /// Connections it may have itself; 0: as many as the database.
     pub most: u32,
     pub who: Option<Who>,
@@ -142,7 +151,7 @@ impl Known {
         }
         // The last hundredth of them is for the API's users: whoever else takes all there are doesn't keep the owner out.
         let kept = if l.owners { 0 } else { self.max_connections / 100 };
-        Some(Account { host: l.host.clone(), id: l.id, verifier, most: l.max_connections, who: None, max_connections: self.max_connections - kept, owners: l.owners })
+        Some(Account { host: l.host.clone(), id: l.id, verifier, before: l.before, most: l.max_connections, who: None, max_connections: self.max_connections - kept, owners: l.owners })
     }
 }
 
@@ -161,6 +170,11 @@ pub trait Catalog: Send + Sync + 'static {
             }
             Ok(all)
         })
+    }
+
+    /// Somebody tried the password that user `id` of `db` had before: it's still in use somewhere. Told of every such try.
+    fn tried_old<'a>(&'a self, _db: &'a str, _id: u64, _before: &'a Before) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
     }
 
     /// The database and whoever pays for it: all of theirs share an owner's part of the node. `None`: it is
@@ -270,8 +284,13 @@ impl<E: Engine> Drop for Lease<E> {
             rt.spawn(async move {
                 let idle = node.cfg.unload_after;
                 tokio::time::sleep(idle).await;
-                if slot.released.lock().elapsed() >= idle {
+                while slot.released.lock().elapsed() >= idle {
+                    if slot.released.lock().elapsed() < idle + AT_WORK && slot.is_at_work().await {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
                     node.close(&slot, Close::IfUnused).await;
+                    return;
                 }
             });
         }
@@ -319,6 +338,11 @@ enum State<E: Engine> {
 }
 
 impl<E: Engine> Slot<E> {
+    /// Nobody uses it, and it's at something for those who did.
+    async fn is_at_work(&self) -> bool {
+        self.uses.load(Ordering::SeqCst) == 0 && matches!(&*self.state.lock().await, State::Open { db, .. } if db.is_at_work())
+    }
+
     /// From here on nobody new uses the database, and who has nothing open lets go of it.
     async fn turn_away(&self) {
         if let State::Open { round, .. } = &*self.state.lock().await {
@@ -363,6 +387,8 @@ pub struct Node<E: Engine> {
     pub(crate) disk: Arc<Scratch>,
     /// The node is stopping.
     pub(crate) stopping: CancellationToken,
+    /// Places for databases that leave ([`Node::turn_to_leave`]).
+    leaving: [tokio::sync::Semaphore; 2],
     /// Says which commands were slow.
     pub(crate) slow: crate::told::Slow,
     /// After too many wrong passwords.
@@ -408,6 +434,7 @@ impl<E: Engine> Node<E> {
             owner: OnceLock::new(),
             loaded: Mutex::default(),
             stopping: CancellationToken::new(),
+            leaving: [tokio::sync::Semaphore::new(LEAVE_AT_ONCE), tokio::sync::Semaphore::new(1)],
             slow: Default::default(),
             brake: Default::default(),
             guessed: Default::default(),
@@ -625,8 +652,10 @@ impl<E: Engine> Node<E> {
             };
             let moves = async {
                 ending.await;
+                let began = Instant::now();
+                let mut turn = node.turn_to_leave(&watched.id, &db, tenure.as_ref()).await;
                 let connections = node.connections(&watched.id);
-                (node.clear(&watched, tenure).await, connections)
+                (node.clear(&watched, tenure, began, &mut turn).await, connections, turn)
             };
             let went = tokio::select! {
                 // In this order: an unload looks to `lost` like a takeover, from when it begins.
@@ -638,7 +667,8 @@ impl<E: Engine> Node<E> {
             };
             drop(db);
             match went {
-                Ok((held, connections)) => {
+                // (Until it's closed it has its turn.)
+                Ok((held, connections, _turn)) => {
                     let began = Instant::now();
                     node.close(&watched, Close::Now).await;
                     let held = held + began.elapsed();
@@ -650,6 +680,25 @@ impl<E: Engine> Node<E> {
             }
         });
         Ok(Some(lease))
+    }
+
+    /// Wait until a database that has to leave may, which goes on serving its clients meanwhile. `None`: it leaves whoever else does,
+    /// as it has waited for two fifths of the `grace`, the node stops, or the database isn't this node's any more.
+    async fn turn_to_leave(&self, id: &str, db: &E::Database, tenure: Option<&Weak<dyn Tenure>>) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        let apart = db.unwritten() > MUCH || self.connections(id) == 0;
+        // (Nobody tells when it's lost: another node may have it then, and newer commits.)
+        let lost = async {
+            while tenure.is_none_or(|t| t.upgrade().is_some_and(|t| t.holds())) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = lost => None,
+            () = self.stopping.cancelled() => None,
+            turn = self.leaving[usize::from(apart)].acquire() => turn.ok(),
+            () = tokio::time::sleep(self.cfg.grace * 2 / 5) => None,
+        }
     }
 
     /// What is open isn't the database any more: nothing of it is written, and who is in the middle of
@@ -707,8 +756,8 @@ impl<E: Engine> Node<E> {
     /// Nobody has any time if it is another node's already.
     ///
     /// Answers for how long in all nobody could begin anything.
-    async fn clear(&self, slot: &Arc<Slot<E>>, tenure: Option<Weak<dyn Tenure>>) -> Duration {
-        let (began, grace) = (Instant::now(), self.cfg.grace);
+    async fn clear(&self, slot: &Arc<Slot<E>>, tenure: Option<Weak<dyn Tenure>>, began: Instant, turn: &mut Option<tokio::sync::SemaphorePermit<'_>>) -> Duration {
+        let grace = self.cfg.grace;
         let goes_on = || slot.uses.load(Ordering::SeqCst) > 0 && tenure.as_ref().is_none_or(|t| t.upgrade().is_some_and(|t| t.holds()));
         let a_moment = async || {
             if began.elapsed() >= self.cfg.idle_grace && let Some(c) = self.peers.get(&slot.id) {
@@ -728,6 +777,8 @@ impl<E: Engine> Node<E> {
             if !goes_on() || until == grace {
                 break away;
             }
+            // (Others needn't wait for that transaction. This one leaves without a turn once it's over.)
+            drop(turn.take());
             let let_in = slot.let_in().await;
             held += away.elapsed();
             let Some(in_the_way) = let_in else { return held };

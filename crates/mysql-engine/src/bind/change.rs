@@ -4,6 +4,7 @@ use super::*;
 use crate::catalog;
 use crate::plan::{Lock, Order, Origin, Wait};
 use crate::planner::{self, From, Item};
+use super::numbering::Writes;
 use super::parts::{put_part, put_parts};
 use crate::typing;
 
@@ -205,7 +206,7 @@ impl Binder<'_> {
                 for of in beside.chunk_by(|a, b| from(a.0) == from(b.0)) {
                     let n = of[0].0;
                     let columns = of.iter().map(|(n, o)| Column {
-                        name: n.name.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: o.source.clone(), hidden: true,
+                        name: n.name.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: o.source.clone(), hidden: true, handed: None,
                     }).collect();
                     let alias = n.table.as_ref().map_or(BESIDE, |t| &t.name).to_string();
                     self.add(n.schema.as_ref().map(|s| s.name.clone()), alias, columns)?;
@@ -235,6 +236,7 @@ impl Binder<'_> {
             Source::Values(rows) => !b.lent.is_empty() || rows.iter().flatten().any(|g| matches!(g, Given::Value(e) if !e.slots().is_empty())),
             Source::Query(_) => false,
         };
+        crate::plan::is_storable(self.unsure(Writes::Insert(i), &[table.id], false).as_deref())?;
         Ok(Insert { table, columns, source, reads_row, on_duplicate, subqueries: b.subqueries.into(), check })
     }
 
@@ -284,7 +286,17 @@ impl Binder<'_> {
             }
             Ok(changed)
         })?;
+        self.changes_no_view("UPDATE")?;
+        crate::plan::is_storable(self.unsure(Writes::Update(u), &tables.iter().map(|t| t.table.id).collect::<Vec<_>>(), query.width == tables[0].table.columns.len() + 1).as_deref())?;
         Ok(Target { tables, query, set })
+    }
+
+    /// With `:=` in a statement the server makes a table of a view, and that one can't be changed.
+    fn changes_no_view(&self, verb: &str) -> Bound<()> {
+        match &self.through_view {
+            Some(name) if self.assigns => Err(not_updatable(name, verb).into()),
+            _ => Ok(()),
+        }
     }
 
     pub fn delete(&mut self, d: &ast::Delete) -> Bound<Target> {
@@ -321,6 +333,8 @@ impl Binder<'_> {
             }
             Ok(out)
         })?;
+        self.changes_no_view("DELETE")?;
+        crate::plan::is_storable(self.unsure(Writes::Delete(d), &tables.iter().map(|t| t.table.id).collect::<Vec<_>>(), false).as_deref())?;
         Ok(Target { tables, query, set: vec![] })
     }
 
@@ -333,6 +347,7 @@ impl Binder<'_> {
         which: impl FnOnce(&mut Self) -> Bound<Vec<Changed>>,
     ) -> Bound<(Query, Vec<Changing>)> {
         self.blocks.push(Block { clause: "where clause", ..Block::default() });
+        let mut through_view = None;
         let bound = (|| -> Bound<_> {
             let mut f = From::default();
             if let [ast::TableRef { kind: ast::TableRefKind::Table(_), .. }] = from {
@@ -377,6 +392,9 @@ impl Binder<'_> {
             let mut written = Vec::with_capacity(changed.len());
             for (n, c) in changed.iter().enumerate() {
                 let t = &b.tables[c.table];
+                if let Some(v) = c.view {
+                    through_view = Some(b.tables[v].alias.clone());
+                }
                 let check = c.view.and_then(|v| b.tables[v].merged.as_ref()).filter(|m| !m.check.is_empty())
                     .map(|m| ViewCheck { view: format!("{}.{}", m.name.schema, m.name.name), on: m.check.clone(), subqueries: Arc::from([]), partitions: None });
                 let place = t.first_slot;
@@ -440,9 +458,14 @@ impl Binder<'_> {
         })();
         let b = self.blocks.pop().unwrap();
         let (root, mut tables) = bound?;
+        self.through_view = through_view;
         self.all_found()?;
         // Only how many there are counts here: each slot is a column.
-        let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), strength: mysql_types::Coercibility::Ignorable, nullable: true, source: None, origin: Origin::Computed };
+        let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), strength: mysql_types::Coercibility::Ignorable, nullable: true, source: None, origin: Origin::Computed, handed: None };
+        let mut root = root;
+        if self.assigns {
+            root.row_by_row(&|name| self.given_vars.contains_key(name));
+        }
         let query = Query::new(root, b.width, vec![column; b.width], b.subqueries.into());
         if let Some(t) = tables.iter().find(|t| self.reread.iter().any(|(id, _)| *id == t.table.id)) {
             return Err(reads_target(&t.table).into());

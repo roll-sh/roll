@@ -21,7 +21,8 @@ impl Binder<'_> {
         if !matches!(self.block().clause, "field list" | "order clause") {
             return Err(Error::new(3593, format!("You cannot use the window function '{}' in this context.'", name)).into());
         }
-        let ty = ty.counted();
+        // (Its numbers come out of a table, as a derived table's do.)
+        let ty = ty.counted().given_out();
         let spec = self.window_spec(over, 0)?;
         let partition = self.exprs(&spec.partition_by)?;
         let mut order = Vec::with_capacity(spec.order_by.len());
