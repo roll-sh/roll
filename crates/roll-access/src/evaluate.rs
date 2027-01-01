@@ -583,7 +583,7 @@ impl Ctx {
             grant_name: Some(self.grant.name.clone()),
             source: if self.mcp.is_some() { "mcp" } else { "api" }.into(),
             tool: self.mcp.as_ref().map(|m| m.tool.to_string()),
-            method: self.method.clone(),
+            method: roll_net::said::method_name(&self.method).into(),
             route: self.route.clone(),
             product: self.about.or(row.map(|r| r.product)).map(str::to_string),
             action: action.map(|a| a.as_str().to_string()),

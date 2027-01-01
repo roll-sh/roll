@@ -4845,8 +4845,11 @@ async fn the_audit_log_names_who_did_what_through_roll() {
     assert_eq!(r.status(), 403);
     assert!(r.text().await.unwrap().contains("needs admin on who"));
 
+    // An unusual method is `other`.
+    assert_eq!(e.call_from("ana", OFFICE, Method::POST, &format!("{path}/request"), Some(json!({ "method": "unusual", "path": "/" }))).await.0, 400);
     let (s, page) = e.call_from("ana", ELSEWHERE, Method::GET, &format!("{path}/audit?size=1000"), None).await;
     assert_eq!(s, 200, "{page}");
+    assert!(page.to_string().contains(r#""method":"other""#) && !page.to_string().to_lowercase().contains("unusual"), "{page}");
     let all = page["entries"].as_array().unwrap().clone();
     let did = |action: &str, outcome: &str| {
         let found = all.iter().find(|x| x["event"] == "roll_control" && x["actor"] == "usr_ana" && x["entry"]["event.action"] == action && x["entry"]["event.outcome"] == outcome);

@@ -57,12 +57,6 @@ impl<F: Fn(&Host, &Uri, &HeaderMap) -> Target + Send + Sync + 'static> Routes fo
     }
 }
 
-/// A method as a log names it: an unusual one is `other`.
-pub fn method_name(method: &Method) -> &'static str {
-    const USUAL: [&str; 10] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE", "LIST"];
-    USUAL.into_iter().find(|m| *m == method.as_str()).unwrap_or("other")
-}
-
 /// Marks a request that came in through the HTTPS listener (a request extension), so a router's
 /// own access logging can leave the request to [`Observe`].
 #[derive(Clone, Copy, Debug)]
