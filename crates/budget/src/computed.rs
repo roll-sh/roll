@@ -4,14 +4,20 @@
 
 use std::cell::Cell;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// Less than this is taken from the clock on the wall: the processor's takes longer to read. And it isn't read more often than that.
+/// Less than this is taken from the clock on the wall: the processor's takes longer to read. And for a beginning it isn't read more often than that.
 pub(crate) const EXACT: Duration = Duration::from_millis(1);
 
 thread_local! {
     /// What this thread's clock said last, and when.
     static READ: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+    /// Which one it is. Nobody has the number of a thread that has ended, as they may have its address, and even the system's number for it.
+    static THREAD: u64 = {
+        static THREADS: AtomicU64 = AtomicU64::new(0);
+        THREADS.fetch_add(1, Relaxed)
+    };
 }
 
 /// The processor's time of this thread.
@@ -36,7 +42,7 @@ pub struct Computes {
     since: Instant,
     /// This thread's clock then, or a little before. And which thread it is.
     clock: Duration,
-    thread: usize,
+    thread: u64,
 }
 
 impl Computes {
@@ -57,7 +63,7 @@ impl Computes {
                     clock
                 }
             };
-            Computes { since, clock, thread: std::ptr::from_ref(read).addr() }
+            Computes { since, clock, thread: THREAD.with(|t| *t) }
         })
     }
 
@@ -78,7 +84,7 @@ impl Computes {
     /// The same for whoever has just looked at the clock. On another thread than it began on, all that passed.
     pub fn until(&self, now: Instant) -> Duration {
         let passed = now.saturating_duration_since(self.since);
-        if passed < EXACT || !*IS_FINE || READ.with(|read| std::ptr::from_ref(read).addr()) != self.thread {
+        if passed < EXACT || !*IS_FINE || THREAD.with(|t| *t) != self.thread {
             return passed;
         }
         let clock = thread_clock();
@@ -119,5 +125,31 @@ mod tests {
         // (Of another thread nothing can be said but what passed.)
         let all = std::thread::spawn(move || c.so_far()).join().unwrap();
         assert!(all >= MS * 30, "{all:?}");
+    }
+
+    /// A task begins on a thread that has computed much, and that one ends. The next thread has its address, and has computed nothing.
+    #[test]
+    fn a_thread_isnt_taken_for_one_that_has_ended() {
+        for _ in 0..5 {
+            let c = std::thread::spawn(|| {
+                compute_for(MS * 50);
+                Computes::begins()
+            });
+            let c = c.join().unwrap();
+            std::thread::spawn(move || {
+                compute_for(MS * 6);
+                assert!(c.had(MS * 5), "{:?}", c.so_far());
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    /// By the clock on the wall, which every kernel has.
+    fn compute_for(much: Duration) {
+        let began = Instant::now();
+        while began.elapsed() < much {
+            std::hint::spin_loop();
+        }
     }
 }

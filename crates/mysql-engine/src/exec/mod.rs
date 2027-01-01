@@ -109,7 +109,7 @@ impl<'a> Cx<'a> {
     pub async fn step(&mut self) -> Result<()> {
         self.killer.check()?;
         self.killer.lets_go().await;
-        if self.since.had(SLICE) && self.killer.runs().is_none_or(|r| self.since.had(r.slice())) {
+        if self.since.began().elapsed() >= SLICE && self.since.had(self.killer.runs().map_or(SLICE, |r| r.slice())) {
             tokio::task::yield_now().await;
             self.since = Computes::begins();
             self.env.work.rested();
