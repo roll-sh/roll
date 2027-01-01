@@ -1810,6 +1810,9 @@ POST   /v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm {owner_wide?: b
        admin: no longer `untrusted` (`confirmed_by` is them), and with `owner_wide` for every repo (`repo: null`). 400 a
        non-boolean `owner_wide`, 404.
 DELETE /v1/code/agents/{owner}/bots/{handle}/memory/{id} → 204                        admin
+POST   /v1/code/agents/{owner}/bots/{handle}/copy {to, handle?} → 201 Bot             who manages both owners, in their
+       session (403 `needs_session` for any token): a new bot of `to` (bots.md §2.4); the original stays. 400 for its own
+       owner, 404 for an owner they aren't in, 409 `handle_taken` (give another `handle`).
 GET    /v1/code/agents/{owner}/bots/{handle}/schedules → ScheduledAsk[]               member; oldest first
 POST   /v1/code/agents/{owner}/bots/{handle}/schedules ScheduledAskInput → 201 ScheduledAsk
        admin, as a person (403 an org's token and the operator: each run acts within its maker's rights); a bot's turn makes

@@ -24,6 +24,7 @@ pub(crate) mod home_update;
 pub(crate) mod inbox;
 pub(crate) mod limits;
 pub(crate) mod lower;
+pub(crate) mod copy;
 pub(crate) mod manage;
 pub(crate) mod orgs;
 pub(crate) mod outside;
