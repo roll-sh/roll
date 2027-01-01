@@ -34,11 +34,14 @@
 //! now and then whether it's somebody else's turn ([`Runs::go_on`]). Nothing is kept here for a database that isn't in
 //! use, but what it had lately, for some seconds.
 //!
+//! **Where a command's time went** ([`Runs::took`]) is known from the same looks at the clock, and one more each time it's woken.
+//!
 //! **Working time** ([`Runs::tell`]). What a command computed is told to whoever counts it: the processor's time where that
 //! may differ from what passed, and without what [`Runs::apart`] does.
 
 use crate::Who;
 use parking_lot::{Condvar, Mutex, MutexGuard};
+use steps::Step;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -404,7 +407,8 @@ impl Cores {
         drop(state);
         let mut owner = std::hash::DefaultHasher::new();
         who.owner.hash(&mut owner);
-        Arc::new(Runs { cores: self.clone(), who: who.clone(), owner: owner.finish() as usize | 1, had, now: Mutex::default(), goes_back: Mutex::default(), tells: OnceLock::new() })
+        let woken = Arc::new(Woken { at: AtomicU64::new(0), whom: Mutex::new(Waker::noop().clone()) });
+        Arc::new(Runs { cores: self.clone(), who: who.clone(), owner: owner.finish() as usize | 1, had, now: Mutex::default(), goes_back: Mutex::default(), tells: OnceLock::new(), wakes: woken.clone().into(), woken })
     }
 
     /// Somebody waits for a place: who has one gives it back after a slice.
@@ -859,12 +863,67 @@ pub struct Runs {
     /// Called when others have the thread ([`Runs::with_its_place`]).
     goes_back: Mutex<Option<GoesBack>>,
     tells: OnceLock<Tells>,
+    woken: Arc<Woken>,
+    /// It is what wakes the command.
+    wakes: Waker,
 }
 
 type GoesBack = Arc<dyn Fn() + Send + Sync>;
 
 /// Told of working time.
 pub type Tells = Arc<dyn Fn(Duration) + Send + Sync>;
+
+/// Where a command's time went. What is left of `all` it waited for something else: a lock, the disk, its client, or that it goes on
+/// after a rest it took by itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Took {
+    pub all: Duration,
+    /// For a place.
+    pub place: Duration,
+    pub computed: Duration,
+    /// For what it was said to wait for ([`Runs::waits_for`]): its commit to be stored, and memory.
+    pub commit: Duration,
+    pub memory: Duration,
+    /// It was woken, and no thread came to it.
+    pub ready: Duration,
+    /// So long it held its thread at a stretch, at most ([`steps`]).
+    pub longest: Duration,
+}
+
+impl Took {
+    pub fn other(&self) -> Duration {
+        self.all.saturating_sub(self.place + self.computed + self.commit + self.memory + self.ready)
+    }
+}
+
+/// What a command may wait for that has a number of its own in [`Took`].
+#[derive(Clone, Copy, Debug)]
+pub enum For {
+    /// A turn of another kind than a place here.
+    Place,
+    Commit,
+    Memory,
+}
+
+/// Wakes whoever has the command, and keeps when that was asked first.
+struct Woken {
+    /// Microseconds since [`EPOCH`], and 0 if it isn't woken.
+    at: AtomicU64,
+    whom: Mutex<Waker>,
+}
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if self.at.load(Relaxed) == 0 {
+            self.at.store((micros(Instant::now()) as u64).max(1), Relaxed);
+        }
+        self.whom.lock().wake_by_ref();
+    }
+}
 
 #[derive(Default)]
 struct Now {
@@ -882,6 +941,14 @@ struct Now {
     ask: Option<Arc<Ask>>,
     /// It asks for so many beside.
     beside: usize,
+    /// It waits for one since then.
+    asked: Option<Instant>,
+    /// Where its time went so far, and when it began and last gave its thread back.
+    took: Took,
+    began: Option<Instant>,
+    paused: Option<Instant>,
+    /// What it does now with the runtime's thread.
+    step: Option<Step>,
     /// The runtime had its turn after that: what the command came in was found on a socket.
     rested: Option<Instant>,
     /// It is to end: it needs no place for that.
@@ -945,7 +1012,37 @@ impl Runs {
         self.asks();
         let mut now = self.now.lock();
         (now.used, now.ends, now.rested) = (Duration::ZERO, false, waited);
-        Self::start(&mut now);
+        (now.took, now.paused, now.asked) = (Took::default(), None, None);
+        let step = Step::begins();
+        now.began = Some(step.began());
+        Self::start_at(&mut now, step.began());
+        now.step = Some(step);
+    }
+
+    /// Where the time of the command went that was polled last ([`Timed`]).
+    pub fn took(&self) -> Took {
+        let now = self.now.lock();
+        Took { all: now.began.zip(now.paused).map_or(Duration::ZERO, |(began, paused)| paused - began), ..now.took }
+    }
+
+    /// `f` is a wait for `what`.
+    pub async fn waits_for<F: Future>(&self, what: For, f: F) -> F::Output {
+        // (What it computes meanwhile, or waits for a thread, isn't counted twice.)
+        let counted = || {
+            let now = self.now.lock();
+            let t = &now.took;
+            t.place + t.computed + t.ready + t.commit + t.memory + now.since.map_or(Duration::ZERO, |s| s.elapsed())
+        };
+        let (began, before) = (Instant::now(), counted());
+        let r = f.await;
+        let waited = began.elapsed().saturating_sub(counted().saturating_sub(before));
+        let took = &mut self.now.lock().took;
+        *match what {
+            For::Place => &mut took.place,
+            For::Commit => &mut took.commit,
+            For::Memory => &mut took.memory,
+        } += waited;
+        r
     }
 
     /// Of a command that has several, the next one isn't to end because the one before was.
@@ -968,15 +1065,20 @@ impl Runs {
         if let Some(since) = now.since.take() {
             let worked = at.saturating_duration_since(since);
             now.used += worked;
+            now.took.computed += worked;
             self.add(worked, at);
             now.work += now.clock.map_or(worked, |c| thread_clock().saturating_sub(c)).saturating_sub(now.apart);
         }
     }
 
     fn start(now: &mut Now) {
+        Self::start_at(now, Instant::now());
+    }
+
+    fn start_at(now: &mut Now, at: Instant) {
         now.clock = (now.used >= EXACT).then(thread_clock);
         now.apart = Duration::ZERO;
-        now.since = Some(Instant::now());
+        now.since = Some(at);
     }
 
     /// From here on `tells` hears how much its commands compute, in a runtime. (What they did before is somebody else's:
@@ -1042,10 +1144,26 @@ impl Runs {
         Self::start(&mut self.now.lock());
     }
 
+    /// The same where it was woken for it.
+    fn resume_woken(&self) {
+        let woken = self.woken.at.swap(0, Relaxed);
+        let (mut now, step) = (self.now.lock(), Step::begins());
+        Self::start_at(&mut now, step.began());
+        // (It may have been woken while it still ran.)
+        if let (1.., Some(paused)) = (woken, now.paused) {
+            now.took.ready += step.began().saturating_duration_since(paused.max(*EPOCH + Duration::from_micros(woken)));
+        }
+        now.step = Some(step);
+    }
+
     /// Others have the thread, and its place.
     fn pause(&self) {
         let (at, mut now) = (Instant::now(), self.now.lock());
         self.count(&mut now, at);
+        now.paused = Some(at);
+        if let Some(step) = now.step.take() {
+            now.took.longest = now.took.longest.max(step.held_until(at));
+        }
         if let Some(place) = now.place.take() {
             self.cores.leave(&self.who, place, at);
         }
@@ -1091,6 +1209,9 @@ impl Runs {
                     *asked = Asked::Gone;
                     drop(asked);
                     (now.place, now.ask) = (Some(place), None);
+                    if let Some(asked) = now.asked.take() {
+                        now.took.place += place.since.saturating_duration_since(asked);
+                    }
                     return true;
                 }
                 Asked::Waits(w) if !now.ends => {
@@ -1116,7 +1237,7 @@ impl Runs {
         }
         match self.enter(&now, now.rested, waker) {
             Ok(place) => now.place = Some(place),
-            Err(ask) => now.ask = Some(ask),
+            Err(ask) => (now.ask, now.asked) = (Some(ask), Some(Instant::now())),
         }
         now.place.is_some()
     }
@@ -1156,7 +1277,8 @@ impl Runs {
         }
     }
 
-    /// Wait for something on this thread, without a place, and without counting it.
+    /// Wait for something on this thread, without a place, and without counting it. Only where what else the thread had to do goes on on
+    /// another one ([`steps::aside`]), or on one that isn't the runtime's: a thread that is held so shows nowhere.
     pub fn waits<T>(&self, f: impl FnOnce() -> T) -> T {
         self.pause();
         let _back = Back(self);
@@ -1189,7 +1311,7 @@ impl Runs {
             now.beside += 1;
             now.place.take()
         };
-        let mut asks = Asks(self, None);
+        let (mut asks, began) = (Asks(self, None), Instant::now());
         if let Some(place) = own {
             self.cores.leave(&self.who, place, Instant::now());
         }
@@ -1220,6 +1342,7 @@ impl Runs {
         })
         .await;
         drop(asks);
+        self.now.lock().took.place += place.since.saturating_duration_since(began);
         Beside { runs: self.clone(), place, since: Some(Instant::now()) }
     }
 }
@@ -1317,13 +1440,24 @@ impl<F: Future + Unpin> Future for Timed<'_, F> {
                 self.0.pause();
             }
         }
+        {
+            debug_assert!(!self.runs.wakes.will_wake(cx.waker()), "one command inside another of the same connection would wake itself for ever");
+            let mut whom = self.runs.woken.whom.lock();
+            if !whom.will_wake(cx.waker()) {
+                whom.clone_from(cx.waker());
+            }
+        }
         match self.begins.take() {
-            Some(waited) => self.runs.begin(waited),
-            None => self.runs.resume(),
+            Some(waited) => {
+                self.runs.woken.at.store(0, Relaxed);
+                self.runs.begin(waited);
+            }
+            None => self.runs.resume_woken(),
         }
         // (Also if it panics.)
         let _pause = Pause(self.runs);
-        Pin::new(&mut self.f).poll(cx)
+        let runs = self.runs;
+        Pin::new(&mut self.f).poll(&mut Context::from_waker(&runs.wakes))
     }
 }
 
@@ -1407,6 +1541,52 @@ mod tests {
 
     fn sum(all: &[Arc<AtomicUsize>]) -> f64 {
         all.iter().map(|d| d.load(Relaxed)).sum::<usize>() as f64
+    }
+
+    /// Where a command's time went: each part is at least what it was made to be, and they don't overlap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_command_knows_where_its_time_went() {
+        let cores = Cores::new(1);
+        let (runs, other) = (cores.runs(&who("a", "a")), cores.runs(&who("b", "b")));
+        // Somebody has the only place, for 60 ms without a break.
+        let holds = std::thread::spawn(move || {
+            let held = other.cores.enter(&other.who, None, || Waker::noop().clone()).ok().unwrap();
+            std::thread::sleep(MS * 60);
+            other.cores.leave(&other.who, held, Instant::now());
+        });
+        while cores.state.lock().held == 0 {
+            tokio::time::sleep(MS).await;
+        }
+        let of = runs.clone();
+        let command = tokio::spawn(async move {
+            let runs = of.clone();
+            // (Its first milliseconds need no place.)
+            let work = std::pin::pin!(async move {
+                compute(FREE.as_millis() as u64 + 1);
+                tokio::task::yield_now().await;
+                Gate::new(&runs, std::pin::pin!(async { compute(20) })).await;
+                runs.waits_for(For::Commit, tokio::time::sleep(MS * 40)).await;
+                runs.waits_for(For::Memory, tokio::time::sleep(MS * 25)).await;
+                // It's woken, and its one worker has something else to do.
+                let (tell, told) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    let _ = tell.send(());
+                    compute(30);
+                });
+                told.await.unwrap();
+                tokio::time::sleep(MS * 50).await;
+            });
+            Timed::new(&of, None, work).await;
+        });
+        command.await.unwrap();
+        holds.join().unwrap();
+        let t = runs.took();
+        let least = [(t.place, 30), (t.computed, 26), (t.longest, 20), (t.commit, 39), (t.memory, 24), (t.ready, 29), (t.other(), 49)];
+        assert!(least.iter().all(|(had, least)| *had >= MS * *least), "{t:?}");
+        assert!(t.place + t.computed + t.commit + t.memory + t.ready <= t.all, "{t:?}");
+        // The next one begins anew.
+        Timed::new(&runs, None, std::pin::pin!(async {})).await;
+        assert!(runs.took().all < t.all / 2 && runs.took().commit.is_zero(), "{:?}", runs.took());
     }
 
     /// Several count at once, and each looks at the clock first: who looked first may be here last.

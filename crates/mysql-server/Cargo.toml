@@ -25,6 +25,7 @@ roll-tls.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 tempfile.workspace = true
+steps.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true

@@ -12,6 +12,7 @@ http-body.workspace = true
 http-body-util.workspace = true
 parking_lot.workspace = true
 rustix = { workspace = true, features = ["time"] }
+steps.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

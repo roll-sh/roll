@@ -237,7 +237,7 @@ impl Place {
             // (One wait, however many rounds it has: who queued anew would have everybody behind them who came meanwhile.)
             let mut both = std::pin::pin!(turns::place(database, node, runs.who(), Duration::from_secs(86_400 * 365)));
             let placed = loop {
-                let placed = killer.wait("Waiting for its turn", std::pin::pin!(tokio::time::timeout(self.patience(), both.as_mut()))).await?.ok().flatten();
+                let placed = killer.wait(crate::TURN, std::pin::pin!(tokio::time::timeout(self.patience(), both.as_mut()))).await?.ok().flatten();
                 if placed.is_some() || !self.had_turn.load(Relaxed) || database.has_room() && node.has_room() {
                     break placed;
                 }
