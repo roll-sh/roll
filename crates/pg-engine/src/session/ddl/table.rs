@@ -4274,7 +4274,9 @@ impl Ddl<'_, '_> {
         let mut full = false;
         loop {
             if full && streams {
-                return Ok((rows, headers, Some(scan)));
+                // (None of them is kept: a slow expression would have them wait for as long as it takes.)
+                held.now(0);
+                return Ok((Vec::new(), Vec::new(), Some(self.scan_rows(t).scan)));
             }
             batch.clear();
             scan.fill_batch(&mut batch, 256)?;
@@ -4285,7 +4287,7 @@ impl Ddl<'_, '_> {
                 self.ctx.check()?;
                 let (key, bytes) = batch.get(i);
                 let row = crate::exec::scan::decode_table_row(t, bytes)?;
-                full = held.add(REWRITE_ROW + crate::exec::workmem::row_memory(&row));
+                full = held.add(rewrite_row_memory(&row));
                 rows.push((key.to_vec(), row));
                 let (xmin, tid, _) = crate::exec::scan::split_header_tid(bytes)?;
                 headers.push((xmin, tid));
@@ -4353,8 +4355,7 @@ impl Ddl<'_, '_> {
         let (mut rows, stored, rest) = self.rewrite_input(old, &mut held, streams)?;
         let mut room = Room { old: held.bytes(), held, made: 0, streams };
         if let Some(rest) = rest {
-            drop((stored, room));
-            return self.rewrite_streamed(old, new, change, f, rows, RowsLeft::Rest(rest));
+            return self.rewrite_streamed(old, new, change, f, RowsLeft::Scan(rest));
         }
         // The rows keep their places in the heap: the rewrite PostgreSQL does too happens at
         // the end of the ALTER TABLE (ATRewriteTables), which lays the heap out afresh from
@@ -4404,7 +4405,7 @@ impl Ddl<'_, '_> {
                 self.ctx.check()?;
                 rows[i].1 = checked(std::mem::take(&mut rows[i].1))?;
                 if room.full(&rows[i].1, 0) {
-                    return self.rewrite_streamed(old, new, change, f, rows, RowsLeft::Made(i + 1, Some(run)));
+                    return self.rewrite_streamed(old, new, change, f, RowsLeft::held(rows, i + 1, Some(run), room));
                 }
             }
             crate::exec::sizing::estkeep::before_rewrite(old, self.ctx);
@@ -4420,7 +4421,7 @@ impl Ddl<'_, '_> {
             Ok(entries) => entries,
             Err(made) => {
                 drop(stored);
-                return self.rewrite_streamed(old, new, change, f, rows, RowsLeft::Made(made, None));
+                return self.rewrite_streamed(old, new, change, f, RowsLeft::held(rows, made, None, room));
             }
         };
         let failed = owner.failed();
@@ -4507,10 +4508,11 @@ impl Ddl<'_, '_> {
         self.rewrites.contains(&new.oid) && new.oid == old.oid && old.has_rowid() && new.has_rowid()
     }
 
-    /// The rest of a rewrite's rows, `rows` (in key order) those it has read: as they come where that is the heap's order, else all of them
-    /// sorted by their places in it (`in_heap_order`), which the keys alone tell.
-    fn in_order(&self, old: &Table, rows: &mut Vec<(Vec<u8>, Row)>, mut rest: crate::txn::TxnScan) -> Result<RowsLeft> {
+    /// The rows of `scan`, which are in key order: as they come where that is the heap's order, else sorted by their places in it
+    /// (`in_heap_order`), which the keys alone tell.
+    fn in_order(&self, old: &Table, mut scan: crate::txn::TxnScan) -> Result<RowsLeft> {
         let mut keys: Vec<(Vec<u8>, usize)> = Vec::new();
+        // (They stay in memory however many there are: a table whose places are known has no more than `sizing::max_versions`.)
         if crate::exec::sizing::needs_rekey(old, &self.ctx.sess.db) {
             for r in self.scan_rows(old).scan.raw() {
                 self.ctx.check()?;
@@ -4519,7 +4521,7 @@ impl Ddl<'_, '_> {
             crate::exec::sizing::in_heap_order(old, &mut keys, self.ctx);
         }
         if keys.is_sorted_by_key(|k| k.1) {
-            return Ok(RowsLeft::Rest(rest));
+            return Ok(RowsLeft::Scan(scan));
         }
         let mut place = vec![0u32; keys.len()];
         keys.iter().enumerate().for_each(|(i, k)| place[k.1] = i as u32);
@@ -4530,13 +4532,10 @@ impl Ddl<'_, '_> {
             let place = places.next().ok_or_else(|| crate::error::internal("a rewrite reads a row its first look at the keys didn't"))?;
             sort.push(&place.to_be_bytes(), [&crate::storage::row::encode_row(row), &[]])
         };
-        for (_, row) in std::mem::take(rows) {
-            push(&row)?;
-        }
         let mut batch = crate::storage::batch::RowBatch::default();
         loop {
             batch.clear();
-            rest.fill_batch(&mut batch, 256)?;
+            scan.fill_batch(&mut batch, 256)?;
             if batch.is_empty() {
                 return Ok(RowsLeft::Sorted(sort));
             }
@@ -4547,7 +4546,7 @@ impl Ddl<'_, '_> {
         }
     }
 
-    /// `rewrite_column` of a table whose rows aren't held: `rows`, then those of `rest`, each written before the next is read. The scan
+    /// `rewrite_column` of a table whose rows aren't held: each of `rest` is written before the next is read. The scan
     /// began before the old heap went and goes on reading it. The indexes are built from the new one, as reindex_relation does: what one fails with comes after what a row fails with.
     fn rewrite_streamed(
         &mut self,
@@ -4555,18 +4554,21 @@ impl Ddl<'_, '_> {
         new: &Table,
         change: Option<(usize, &Expr)>,
         f: impl Fn(Row) -> Result<Row>,
-        mut rows: Vec<(Vec<u8>, Row)>,
-        rest: RowsLeft,
+        mut rest: RowsLeft,
     ) -> Result<()> {
         use crate::exec::sizing;
-        let (rest, made, run) = match rest {
-            RowsLeft::Rest(scan) => (self.in_order(old, &mut rows, scan)?, 0, None),
-            RowsLeft::Made(n, run) => {
+        let (mut made, mut run) = (0, None);
+        match &mut rest {
+            RowsLeft::Held { made: n, run: r, .. } => {
                 crate::exec::dml::REWRITES_SWITCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                (RowsLeft::Made(n, None), n, run)
+                (made, run) = (*n, r.take());
             }
-            sorted => (sorted, 0, None),
-        };
+            RowsLeft::Sorted(_) => {}
+            RowsLeft::Scan(_) => {
+                let RowsLeft::Scan(scan) = rest else { unreachable!() };
+                rest = self.in_order(old, scan)?;
+            }
+        }
         crate::exec::dml::REWRITES_STREAMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.laid_out.retain(|(o, _)| *o != new.oid);
         self.laid_out_rows.retain(|(o, _)| *o != new.oid);
@@ -4594,13 +4596,17 @@ impl Ddl<'_, '_> {
         sizing::rekey_rewrite(old, new, None, ctx);
         let invalid_nn = unchecked_not_nulls(new);
         let each = |put: &mut dyn FnMut(&[u8], Row) -> Result<()>| -> Result<()> {
-            for (i, (key, row)) in rows.into_iter().enumerate() {
-                ctx.check()?;
-                put(&key, if i < made { row } else { self.rewritten_row(new, &invalid_nn, f(row)?)? })?;
-            }
             let mut rest = match rest {
-                RowsLeft::Rest(scan) => scan,
-                RowsLeft::Made(..) => return Ok(()),
+                RowsLeft::Scan(scan) => scan,
+                RowsLeft::Held { rows, mut held, .. } => {
+                    for (i, (key, row)) in rows.into_iter().enumerate() {
+                        ctx.check()?;
+                        // (It is in the hands of `put` now, or gone.)
+                        held.now(held.bytes() - rewrite_row_memory(&row));
+                        put(&key, if i < made { row } else { self.rewritten_row(new, &invalid_nn, f(row)?)? })?;
+                    }
+                    return Ok(());
+                }
                 RowsLeft::Sorted(sort) => {
                     return sort.each(|row| {
                         ctx.check()?;
@@ -11968,6 +11974,10 @@ pub(super) fn type_max(ty: &DataType) -> i64 {
 /// entries, and its place in the order they are sorted into.
 const REWRITE_ROW: usize = 160;
 
+fn rewrite_row_memory(row: &[Value]) -> usize {
+    REWRITE_ROW + crate::exec::workmem::row_memory(row)
+}
+
 /// What a rewrite holds of its rows: `old` bytes of the old ones, which the new ones take the places of and may be bigger than. `streams`:
 /// whether it can go on without holding them.
 struct Room {
@@ -11980,20 +11990,26 @@ struct Room {
 impl Room {
     /// Whether `row` is one too many, with `more` bytes held beside the rows.
     fn full(&mut self, row: &[Value], more: usize) -> bool {
-        self.made += REWRITE_ROW + crate::exec::workmem::row_memory(row);
+        self.made += rewrite_row_memory(row);
         self.held.now(self.old.max(self.made + more)) && self.streams
     }
 }
 
-/// Where the rows of a rewrite that go one by one come from (`Ddl::rewrite_streamed`), after the ones it holds.
+/// Where the rows of a rewrite that go one by one come from (`Ddl::rewrite_streamed`).
 enum RowsLeft {
-    /// The scan that read those goes on.
-    Rest(crate::txn::TxnScan),
-    /// It holds all of them, so many of them new rows already: these took more than it may hold. (With the heap that takes the old
-    /// one's place, if it is that kind of rewrite.)
-    Made(usize, Option<crate::txn::spill::FreshRun>),
-    /// They are sorted, all of them.
+    Scan(crate::txn::TxnScan),
+    /// It holds all of them (`held`: what they take, less with each that goes), `made` of them new rows already: these took more than
+    /// it may hold. (`run`: the heap that takes the old one's place, if it is that kind of rewrite.)
+    Held { rows: Vec<(Vec<u8>, Row)>, made: usize, run: Option<crate::txn::spill::FreshRun>, held: Held },
     Sorted(crate::exec::bytesort::ByteSort),
+}
+
+impl RowsLeft {
+    fn held(rows: Vec<(Vec<u8>, Row)>, made: usize, run: Option<crate::txn::spill::FreshRun>, room: Room) -> RowsLeft {
+        let mut held = room.held;
+        held.now(rows.iter().map(|(_, r)| rewrite_row_memory(r)).sum());
+        RowsLeft::Held { rows, made, run, held }
+    }
 }
 
 /// Whose rows `stream_rows` writes: CREATE TABLE AS's, a materialized view's, which are frozen, or a table's own, rewritten.

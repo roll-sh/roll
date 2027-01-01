@@ -1855,6 +1855,7 @@ impl Ddl<'_, '_> {
                 return Ok((ClusterInput::Stored(copy, order.into_iter().map(|(_, i)| i).collect()), holds));
             }
             rows = copy.decode(t, self.ctx)?;
+            holds.now(rows.iter().map(|(r, _)| CLUSTER_ROW + crate::exec::workmem::row_memory(r)).sum());
         }
         let (rows, kept) = order.into_iter().map(|(_, i)| std::mem::take(&mut rows[i])).unzip();
         Ok((ClusterInput::Decoded(rows, kept, Vec::new()), holds))
