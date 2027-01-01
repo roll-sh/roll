@@ -20,7 +20,6 @@ const WARNING_BYTES: usize = 1 << 20;
 pub const TIME: Duration = Duration::from_secs(30);
 /// How long what was stopped has to say what became of it: a commit on its way is waited for.
 const SETTLES: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
-pub(crate) const MOVING: &str = "the database is moving to another node; try again";
 
 /// `moved`: resolves when the database can't stay here any longer. `kept`: what keeps it open.
 ///
@@ -57,7 +56,7 @@ async fn session(engine: &Arc<Engine>, runs: Arc<Runs>, q: Query, mut room: Room
         Err(e) => {
             // (Nothing ran.)
             let _ = asks.send(Err(match e.code {
-                1053 => tenant_control::Error::Busy(MOVING.into()),
+                1053 => tenant_control::Error::Moving,
                 _ => refused(e.message.clone(), e.code, e.sqlstate(), 0),
             }));
             return;
@@ -69,9 +68,10 @@ async fn session(engine: &Arc<Engine>, runs: Arc<Runs>, q: Query, mut room: Room
     let asked = Asked::of(&q);
     let work = Box::pin(async move {
         let results = all(&mut session, q, &mut room).await;
+        let changed_nothing = asked.reads && session.used().rows_written == 0;
         // Rolls back what an error left open.
         session.end().await;
-        results.map(|r| (r, room))
+        results.map(|r| (r, room, changed_nothing))
     });
     let mut work = Timed::new(&runs, None, Gate::new(&runs, work));
     let (results, stopped) = tokio::select! {
@@ -90,7 +90,7 @@ async fn session(engine: &Arc<Engine>, runs: Arc<Runs>, q: Query, mut room: Room
     };
     let whole = results.is_some();
     let results = results.unwrap_or_else(|| Err(Failed(0, Error::new(1053, UNSURE)))).map_err(|e| failed(asked, e, stopped));
-    let _ = asks.send(results.map(|(results, room)| (Answer { results, ms: began.elapsed().as_secs_f64() * 1e3 }, room)));
+    let _ = asks.send(results.map(|(results, room, changed_nothing)| (Answer { results, ms: began.elapsed().as_secs_f64() * 1e3, changed_nothing }, room)));
     if !whole {
         // Nobody hears of it any more, and it goes on to its end all the same.
         let _ = work.await;
@@ -116,6 +116,8 @@ const UNSURE: &str = "the database moved to another node or its storage didn't a
 #[derive(Clone, Copy)]
 struct Asked {
     read_only: bool,
+    /// Each statement only reads. (What a function that it calls does is another matter.)
+    reads: bool,
     /// It commits once, at its end. (A CALL or DDL can have done so before it was stopped.)
     undone: bool,
 }
@@ -123,18 +125,18 @@ struct Asked {
 impl Asked {
     fn of(q: &Query) -> Self {
         let undone = q.read_only || q.statements.iter().all(|s| starts(&s.sql, &["INSERT", "REPLACE", "UPDATE", "DELETE"]) || only_reads(&s.sql));
-        Self { read_only: q.read_only, undone }
+        Self { read_only: q.read_only, reads: q.statements.iter().all(|s| only_reads(&s.sql)), undone }
     }
 }
 
 fn failed(q: Asked, Failed(statement, e): Failed, stopped: Option<Stopped>) -> tenant_control::Error {
-    use tenant_control::Error::{Busy, Uncertain};
+    use tenant_control::Error::{Moving, Uncertain};
     match (e.code, stopped) {
         (1053, Some(Stopped::Late)) if q.read_only => late(statement),
-        (1053, _) if q.read_only => Busy(MOVING.into()),
+        (1053, _) if q.read_only => Moving,
         (1053, _) => Uncertain(UNSURE.into()),
         (1317 | 1927, Some(Stopped::Late)) => late(statement),
-        (1317 | 1927, Some(Stopped::Moved)) if q.undone => Busy(MOVING.into()),
+        (1317 | 1927, Some(Stopped::Moved)) if q.undone => Moving,
         (1317 | 1927, Some(Stopped::Moved)) => Uncertain(UNSURE.into()),
         _ => refused(e.message.clone(), e.code, e.sqlstate(), statement),
     }
@@ -395,7 +397,7 @@ mod tests {
     #[global_allocator]
     static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
 
-    use tenant_control::Error::{Busy, Uncertain};
+    use tenant_control::Error::{Moving, Uncertain};
     use mysql_types::{DateTime, Decimal};
 
     fn room(bytes: usize) -> Room {
@@ -502,7 +504,7 @@ mod tests {
 
         // Stopped before it committed: nothing of it is there.
         let r = run(engine.clone(), runs(), query("INSERT INTO t SELECT SLEEP(30)"), (), soon()).await;
-        assert!(matches!(r, Err(Busy(_))), "{:?}", r.err());
+        assert!(matches!(r, Err(Moving)), "{:?}", r.err());
         assert_eq!(rows().await, 0);
 
         // Its commit is on its way: it is waited for.

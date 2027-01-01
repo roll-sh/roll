@@ -238,7 +238,7 @@ fn valid_tag(tag: &str) -> bool {
 }
 
 /// Where releases and the record are read, and reports written.
-struct Source(Objects);
+struct Source(Objects, StorageConfig);
 
 impl Source {
     fn open(spec: &str) -> anyhow::Result<Self> {
@@ -255,7 +255,7 @@ impl Source {
             }
             None => StorageConfig::Local(PathBuf::from(spec)),
         };
-        Ok(Source(Objects::new(&config)?))
+        Ok(Source(Objects::new(&config)?, config))
     }
 
     async fn desired(&self) -> anyhow::Result<Option<Desired>> {
@@ -617,10 +617,23 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn sha256_sync(path: &Path) -> std::io::Result<String> {
+    use roll_crypto::ring::digest;
+    use std::io::Read as _;
     let mut f = std::fs::File::open(path)?;
-    let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h)?;
-    Ok(hex(&h.finalize()))
+    // (Hundreds of megabytes: ring hashes them with the processor's own instructions wherever it has them.)
+    let mut h = digest::Context::new(&digest::SHA256);
+    let mut buf = vec![0; 256 << 10];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => return Ok(hex(h.finish().as_ref())),
+            Ok(n) => {
+                h.update(&buf[..n]);
+                rests();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 pub(crate) async fn sha256_file(path: &Path) -> anyhow::Result<String> {
@@ -740,7 +753,7 @@ impl Supervisor {
         let desired = desired.context("fleet/release.json can't be read: not starting a build the fleet may have left")?;
         let ctx = Arc::new(Ctx { args, source, shared: Mutex::new(shared), fds, listen_fds, share_env, image, node, known: Mutex::new(HashMap::new()) });
         let want = target(desired.as_ref(), &ctx.image, &ctx.node, component.name()).map(|t| t.serve.to_string()).unwrap_or_else(|| ctx.image.clone());
-        let release = prepare(ctx.clone(), want.clone()).await.with_context(|| format!("the fleet serves {want} on this image, and it can't run here"))?;
+        let release = prepare(ctx.clone(), want.clone(), true).await.with_context(|| format!("the fleet serves {want} on this image, and it can't run here"))?;
         let mut slots = slots;
         // The slots' homes are what a process before this one left (rolld's are caches).
         if component == Component::Rolld {
@@ -791,10 +804,109 @@ impl Ctx {
     }
 }
 
+/// So long a fetch gives way. On a full node it may have a few percent of a processor, and a thread can't have back the priority it gave up.
+const GIVES_WAY_FOR: Duration = Duration::from_secs(60);
+
+/// The object `key`, written to `to`: how many bytes, and their SHA-256. Fetching and checking hundreds of megabytes took half a processor for ten
+/// seconds and more on each node before a swap, all nodes at once. So unless it's `urgent` it gives way to others, and rests ([`rests`]). If it isn't
+/// over after `most`, or fails, it begins again like everything else: a release waits for every node. Each try has a file of its own, and nothing else that it
+/// writes: what is left of one that was given up may still be at that, and at reading it, for a moment.
+async fn fetch(source: &Source, key: &str, to: &Path, urgent: bool, most: Duration) -> anyhow::Result<(u64, String)> {
+    async fn one(from: Objects, key: String, to: PathBuf) -> anyhow::Result<(u64, String)> {
+        let out = tokio::fs::File::create(&to).await?;
+        let bytes = from.download(&key, out).await.with_context(|| key.clone())?;
+        Ok((bytes, sha256_file(&to).await?))
+    }
+    if !urgent {
+        let mut aside = to.as_os_str().to_owned();
+        aside.push(".aside");
+        let aside = PathBuf::from(aside);
+        // (With a client of its own: a connection belongs to the runtime that opened it. One of the supervisor's, which looks every two seconds what the
+        // fleet should run, would stand still as often as this thread rests, and end with it.)
+        let (config, name, file) = (source.1.clone(), key.to_string(), aside.clone());
+        match gives_way_for(most, async move { one(Objects::new(&config)?, name, file).await }).await {
+            Ok(Some(Ok(got))) => {
+                tokio::fs::rename(&aside, to).await?;
+                return Ok(got);
+            }
+            Ok(None) => info!(key, after_s = most.as_secs(), "supervise: a fetch wasn't over while it gave way, and begins again"),
+            // (Whatever is wrong with this way isn't to cost a release.)
+            Ok(Some(Err(e))) | Err(e) => warn!(key, error = %format!("{e:#}"), "supervise: a fetch that gave way failed, and begins again"),
+        }
+        let _ = tokio::fs::remove_file(&aside).await;
+    }
+    one(source.0.clone(), key.into(), to.into()).await
+}
+
+/// `work` on a thread that gives way, if it's over within `most`. Otherwise it has ended when this says so, but for what it has on the runtime's threads
+/// for files just then. It ends too when nobody waits for it any more.
+async fn gives_way_for<T: Send + 'static>(most: Duration, work: impl Future<Output = T> + Send + 'static) -> anyhow::Result<Option<T>> {
+    let (mut tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name("fetch".into()).spawn(move || {
+        gives_way();
+        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => return drop(tx.send(Err(e))),
+        };
+        let done = rt.block_on(async {
+            let mut work = std::pin::pin!(work);
+            let work = std::future::poll_fn(|cx| {
+                let r = work.as_mut().poll(cx);
+                rests();
+                r
+            });
+            tokio::select! {
+                r = tokio::time::timeout(most, work) => r.ok(),
+                () = tx.closed() => None,
+            }
+        });
+        let _ = tx.send(Ok(done));
+    })?;
+    Ok(rx.await.context("the fetch stopped")??)
+}
+
+/// The priority of what gives way (`nice`): beside one other thread that wants the same processor it has a tenth of it. Not the lowest, which has
+/// one part in seventy: then hardly any fetch on a busy node would be over before it gives way no longer.
+#[cfg(target_os = "linux")]
+const GIVES_WAY: i32 = 10;
+
+/// This thread, and what it starts from now on, leaves the processor to others. (Linux has a priority for each thread.)
+fn gives_way() {
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, GIVES_WAY) } != 0 {
+        warn!(error = %std::io::Error::last_os_error(), "supervise: a fetch has the priority of everything else");
+    }
+}
+
+/// If this thread gives way, it rests three times as long as it computed since it last did: a quarter of a processor at most, also where nobody
+/// else wants it. (A container's limit knows no priorities.)
+fn rests() {
+    #[cfg(target_os = "linux")]
+    {
+        thread_local!(static RESTED: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) });
+        if unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) } != GIVES_WAY {
+            return;
+        }
+        let computed = thread_clock().saturating_sub(RESTED.get());
+        if computed >= Duration::from_millis(2) {
+            std::thread::sleep(computed * 3);
+            RESTED.set(RESTED.get() + computed);
+        }
+    }
+}
+
+/// How long this thread has computed.
+#[cfg(target_os = "linux")]
+fn thread_clock() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
 /// Build `tag` on disk, checked against hashes this process holds: the image's own, one fetched
-/// before (its files hashed again now), or fetched now. A copy on disk that doesn't match is
+/// before (its files hashed again now), or fetched now ([`fetch`]). A copy on disk that doesn't match is
 /// fetched again.
-async fn prepare(ctx: Arc<Ctx>, tag: String) -> anyhow::Result<Release> {
+async fn prepare(ctx: Arc<Ctx>, tag: String, urgent: bool) -> anyhow::Result<Release> {
     let c = ctx.component();
     if tag == ctx.image {
         let path = match (&ctx.args.builtin, c) {
@@ -852,9 +964,7 @@ async fn prepare(ctx: Arc<Ctx>, tag: String) -> anyhow::Result<Release> {
         let got_file = tmp.join(c.file());
         let key = format!("releases/{tag}/{}", c.file());
         let started = Instant::now();
-        let out = tokio::fs::File::create(&got_file).await?;
-        let bytes = ctx.source.0.download(&key, out).await.with_context(|| key.clone())?;
-        let got = sha256_file(&got_file).await?;
+        let (bytes, got) = fetch(&ctx.source, &key, &got_file, urgent, GIVES_WAY_FOR).await?;
         anyhow::ensure!(got == want, "{key}: sha256 {got}, its manifest says {want}");
         if c == Component::Rolld {
             use std::os::unix::fs::PermissionsExt;
@@ -1014,7 +1124,7 @@ impl Supervisor {
         if !self.current.ready || served < Duration::from_secs(self.ctx.args.restart_after_s) || self.staged.is_some() || !self.room() {
             return Ok(false);
         }
-        let release = prepare(self.ctx.clone(), self.current.tag.clone()).await?;
+        let release = prepare(self.ctx.clone(), self.current.tag.clone(), true).await?;
         let slot = self.free_slot().expect("room");
         let new = spawn(&self.ctx, &mut self.slots, &release, slot, false).await?;
         set_oom_score(self.component(), &new, OOM_SERVING);
@@ -1211,7 +1321,7 @@ impl Supervisor {
             f.handle.abort();
         }
         info!(%tag, urgent, "supervise: getting a new build ready");
-        let handle = tokio::spawn(prepare(self.ctx.clone(), tag.clone()));
+        let handle = tokio::spawn(prepare(self.ctx.clone(), tag.clone(), urgent));
         self.fetching = Some(Fetching { tag, urgent, handle });
     }
 
@@ -1356,6 +1466,73 @@ mod tests {
         let stat = "anon 340000000\nfile 400000100\nshmem 100\ninactive_file 100000000\nactive_file 300000000\n";
         assert_eq!(cached(stat, ""), 400_000_000);
         assert_eq!(cached("active_file 1\ntotal_inactive_file 2\ntotal_active_file 3\n", "total_"), 5);
+    }
+
+    /// A file's hash is the same by whatever computes it, and who gives way keeps that for what it starts, not for anybody else.
+    #[test]
+    fn a_fetch_gives_way_and_nobody_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, bytes) = (dir.path().join("f"), (0..700_001u32).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(sha256_sync(&path).unwrap(), hex(&Sha256::digest(&bytes)));
+        #[cfg(target_os = "linux")]
+        {
+            let mine = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            let before = mine();
+            let of_others = std::thread::spawn(move || {
+                gives_way();
+                (mine(), std::thread::spawn(mine).join().unwrap())
+            });
+            assert_eq!(of_others.join().unwrap(), (GIVES_WAY, GIVES_WAY));
+            assert_eq!(mine(), before);
+            // It rests three times as long as its clock says that it computed. (The last piece has no rest after it. Some kernels count in steps of
+            // 10 ms, and more of them than there was work: so the work itself isn't asked for here.)
+            std::fs::write(&path, vec![7; 24 << 20]).unwrap();
+            let (computed, passed) = std::thread::spawn(move || {
+                gives_way();
+                let began = Instant::now();
+                sha256_sync(&path).unwrap();
+                (thread_clock(), began.elapsed())
+            })
+            .join()
+            .unwrap();
+            assert!(passed + Duration::from_millis(40) >= computed * 3, "{computed:?} of {passed:?}");
+        }
+    }
+
+    /// A fetch that is given up in the middle and begun again leaves the whole file and nothing else, whatever the first still wrote then.
+    #[tokio::test]
+    async fn a_fetch_that_begins_again_leaves_one_whole_file() {
+        let (source, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let objects = Source::open(source.path().to_str().unwrap()).unwrap();
+        let bytes: Vec<u8> = (0..20_000_000u32).map(|i| (i % 251) as u8).collect();
+        let want = hex(&Sha256::digest(&bytes));
+        objects.0.put("releases/x/rolld", bytes.clone().into()).await.unwrap();
+        for (n, most) in [Duration::ZERO, Duration::from_millis(1), Duration::from_millis(5), Duration::from_millis(20), Duration::from_secs(100)].into_iter().enumerate() {
+            let dir = to.path().join(n.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            let got = fetch(&objects, "releases/x/rolld", &dir.join("rolld"), false, most).await.unwrap();
+            assert_eq!(got, (bytes.len() as u64, want.clone()));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(std::fs::read(dir.join("rolld")).unwrap() == bytes, "after {most:?}");
+            let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).filter(|f| f != "rolld" && f != "rolld.aside").collect();
+            assert!(left.is_empty(), "{left:?}");
+        }
+    }
+
+    /// What gives way and isn't over in its time has ended then, and can be begun again.
+    #[tokio::test]
+    async fn who_gives_way_does_so_for_a_while() {
+        let ms = Duration::from_millis;
+        assert_eq!(gives_way_for(ms(20_000), async { 7 }).await.unwrap(), Some(7));
+        let here = Arc::new(());
+        let its = here.clone();
+        let never = async move {
+            let _its = its;
+            std::future::pending::<()>().await
+        };
+        assert_eq!(gives_way_for(ms(50), never).await.unwrap(), None);
+        assert_eq!(Arc::strong_count(&here), 1, "nothing of it is left");
     }
 
     /// What the program's file has of the serving process' memory isn't asked for again: it counts as free, and the second has its own.

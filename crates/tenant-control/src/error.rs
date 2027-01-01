@@ -33,6 +33,10 @@ pub enum Error {
     /// Nothing ran: the database is another node's.
     #[error("the database is on another node now; try again")]
     Elsewhere,
+    /// The same of one that is on its way to another node; or what ran was undone, and left nothing. [`crate::run_on_owner`] asks its next
+    /// owner then, so a client only hears this if that takes too long. **Only where that is known**: the request is done again.
+    #[error("the database is moving to another node; try again")]
+    Moving,
     /// It may have been done. Never with a word of trying again.
     #[error("{0}")]
     Uncertain(String),
@@ -80,7 +84,7 @@ impl Error {
             Error::SpendCap => (StatusCode::PAYMENT_REQUIRED, "spend_cap_reached"),
             Error::TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
             Error::Late(_) => (StatusCode::REQUEST_TIMEOUT, "timeout"),
-            Error::Busy(_) | Error::Elsewhere => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+            Error::Busy(_) | Error::Elsewhere | Error::Moving => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
             Error::Uncertain(_) => (StatusCode::INTERNAL_SERVER_ERROR, "uncertain"),
             Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
@@ -102,12 +106,21 @@ impl From<tenant_log::Error> for Error {
         match e {
             tenant_log::Error::OutOfHistory(m) => Error::OutOfHistory(m),
             e @ tenant_log::Error::Unknown(_) => Error::Uncertain(e.to_string()),
+            // (Not [`Error::Moving`]: how far the request had come isn't known here.)
             tenant_log::Error::Fenced(_) => Error::Busy("the database is moving to another node; try again".into()),
             tenant_log::Error::Storage(why) if tenant_log::is_newer(&why) => newer(&why),
             e => Error::Internal(e.into()),
         }
     }
 }
+
+/// On an answer: whoever runs the request may send it to the database's next owner, as it has done nothing here.
+#[derive(Clone, Copy)]
+pub(crate) struct NothingDone;
+
+/// On an answer of something that only read: should its database have gone to another node while it ran, that one is asked instead.
+#[derive(Clone, Copy)]
+pub struct ChangedNothing;
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
@@ -125,6 +138,9 @@ impl IntoResponse for Error {
             body.as_object_mut().expect("an object").extend(extra.clone());
         }
         let mut r = (status, Json(body)).into_response();
+        if matches!(self, Error::Elsewhere | Error::Moving) {
+            r.extensions_mut().insert(NothingDone);
+        }
         if status == StatusCode::SERVICE_UNAVAILABLE {
             r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
         }

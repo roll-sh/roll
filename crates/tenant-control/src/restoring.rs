@@ -101,7 +101,7 @@ impl Control {
                 self.catalog.restored(&d.id, &d.tenant)
             }
             // (It moved meanwhile, or is gone.)
-            Err(Error::Elsewhere | Error::NotFound(_) | Error::Conflict { .. }) => Ok(()),
+            Err(Error::Elsewhere | Error::Moving | Error::NotFound(_) | Error::Conflict { .. }) => Ok(()),
             Err(e) => {
                 tracing::warn!(id = d.id, error = %e, "getting a restored database ready failed; it's tried again");
                 self.catalog.not_restored(d)

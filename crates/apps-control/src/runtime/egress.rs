@@ -340,7 +340,7 @@ impl<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> J
             let _permit = permit;
             match body {
                 None => {
-                    let _ = tokio::io::copy_bidirectional(&mut caller, &mut up).await;
+                    let _ = roll_net::both_ways::both_ways(&mut caller, &mut up).await;
                 }
                 Some(n) => {
                     let (cr, mut cw) = tokio::io::split(caller);

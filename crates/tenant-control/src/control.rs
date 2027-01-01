@@ -41,7 +41,7 @@ pub trait Engine: Send + Sync + 'static {
         self.is_open(id)
     }
     /// Open `d` and let it go again as after a request: what a node that died left in its log is put
-    /// in order. [`Error::Elsewhere`]: it's another node's by now, or moves.
+    /// in order. [`Error::Elsewhere`] and [`Error::Moving`]: it's another node's by now, or soon.
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>>;
     /// What database `id` may do from now on, if it's open here. One that is opened asks [`Control::room`].
     fn room(&self, _id: &str, _room: Room) {}

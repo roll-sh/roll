@@ -545,7 +545,8 @@ a break, with `db`, the connection's `id`, `what` it was (`query`, `execute`, `s
 its time went: `place_ms` it waited for its account's turn on the node's cores, `computed_ms`, `commit_ms` until its commit was stored (and there was room
 for it among what isn't in tables yet), `memory_ms` until there was memory for it,
 `ready_ms` it was woken and no thread came to it, or no processor came to its thread, and `other_ms` for the rest (a lock, the disk, a client that reads slowly, or that it
-went on after a rest). `held_ms` is its longest step, without what it did aside. Never what it asked. A node writes 30 a minute of those that
+went on after a rest). `held_ms` is its longest step, without what it did aside, and `busy_in` the
+operator of its plan (`scan`, `sort`, `hash join`, …, or `other` outside of them) that worked longest without a pause or another one, `busy_ms`. Never what it asked. A node writes 30 a minute of those that
 held a thread and 30 of the others, and then how many it left out (`left_out`). What the line doesn't say:
 
 - **The time begins when the command is first looked at.** If it lay on the socket because something held the thread, that is in none of
@@ -983,6 +984,8 @@ costs nothing for it.
 
 - **What**: queries, rows read, rows written, commits, wakes, working time, and the bytes on its bill (above). While a database is open,
   what it grew by is an estimate, taken once a minute while it's used, and its next close says the number.
+- **A query over HTTP that is asked of the next owner** because its database moved (`run_on_owner`) is counted by both: as two queries, and
+  with the rows that the first had read.
 - **A database that sleeps** gets smaller while its history grows old. The collection of garbage says so (`Collected::shorter`),
   and its bill follows from that day on.
 - **Who paid**: the account when the day ended. A database that goes to another project is on that one's bill from that

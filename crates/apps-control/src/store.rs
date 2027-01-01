@@ -4338,16 +4338,19 @@ impl Store {
     /// What somebody deployed that `deployment` runs: itself, or where roll moved it from, however
     /// often ([`crate::model::ROLL`]).
     pub(crate) fn moved_from(&self, deployment: &str) -> Result<String> {
-        Ok(self.db.query_row(
+        // (From the row's own id: a value that is sent has another collation than the columns on Postgres, which takes only one of
+        // them in a query like this.)
+        let from = self.db.query_row(
             "WITH RECURSIVE moved (id, n) AS (
-                SELECT CAST(? AS TEXT), 0
+                SELECT id, 0 FROM deployments WHERE id = ?
                 UNION ALL
                 SELECT d.rollback_of, moved.n + 1 FROM moved JOIN deployments d ON d.id = moved.id
                 WHERE d.cause = 'rollback' AND d.actor = 'roll' AND d.rollback_of IS NOT NULL AND moved.n < 10000
             ) SELECT id FROM moved ORDER BY n DESC LIMIT 1",
             params![deployment],
             |r| r.get(0),
-        )?)
+        );
+        Ok(from.optional()?.unwrap_or_else(|| deployment.to_string()))
     }
 
     /// What somebody deployed that `deployment` runs, and of that a rollback's (or promotion's)
@@ -4359,7 +4362,8 @@ impl Store {
     }
 
     /// Holds that a move of roll's own set, before it stopped doing that: lifted, or given back to
-    /// the rollback of somebody else's that it moved. Which environments' were lifted.
+    /// the rollback of somebody else's that it moved. Which environments' were lifted. One that can't be is said and tried again the
+    /// next time; the others don't wait for it.
     pub fn lift_moves_holds(&self) -> Result<Vec<(String, String)>> {
         let held: Vec<(String, String, String)> = self.db.query(
             &format!("SELECT service, name, held_by FROM environments WHERE EXISTS (SELECT 1 FROM deployments WHERE id = held_by AND {})", crate::model::IS_MOVE),
@@ -4368,11 +4372,16 @@ impl Store {
         )?;
         let mut lifted = Vec::new();
         for (service, env, by) in held {
-            let made = self.moved_from(&by)?;
-            let back = self.db.query_row("SELECT 1 FROM deployments WHERE id = ? AND cause = 'rollback'", [&made], |_| Ok(())).optional()?.is_some();
-            let n = self.execute("UPDATE environments SET held_by = ? WHERE service = ? AND name = ? AND held_by = ?", params![back.then_some(made), service, env, by])?;
-            if n > 0 && !back {
-                lifted.push((service, env));
+            let lift = || -> Result<bool> {
+                let made = self.moved_from(&by)?;
+                let back = self.db.query_row("SELECT 1 FROM deployments WHERE id = ? AND cause = 'rollback'", [&made], |_| Ok(())).optional()?.is_some();
+                let n = self.execute("UPDATE environments SET held_by = ? WHERE service = ? AND name = ? AND held_by = ?", params![back.then_some(made), service, env, by])?;
+                Ok(n > 0 && !back)
+            };
+            match lift() {
+                Ok(true) => lifted.push((service, env)),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(%service, %env, error = %e, "apps: a hold of a move of roll's own couldn't be lifted"),
             }
         }
         Ok(lifted)
@@ -9668,7 +9677,7 @@ mod tests {
     fn an_audit_entry_commits_with_the_change_it_records() {
         use crate::audit::{Audit, Pending};
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         let entries = |s: &Store| s.events(0, 100).unwrap().into_iter().filter(|e| e.kind.starts_with("audit.")).map(|e| e.kind).collect::<Vec<_>>();
         let p = std::sync::Arc::new(Pending::new(vec![Audit::project("signing.set", "prj_a", Some("ada".into()), serde_json::json!({ "keys": 1 }))]));
@@ -9696,7 +9705,7 @@ mod tests {
     fn a_target_follows_only_the_defaults_of_its_day() {
         use crate::notify::{DEFAULT_EVENTS, DEFAULTS_ADDED};
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         let (newest, _) = DEFAULTS_ADDED[DEFAULTS_ADDED.len() - 1];
         let before: Vec<&str> = DEFAULTS_ADDED[..DEFAULTS_ADDED.len() - 1].iter().flat_map(|g| g.1.iter().copied()).collect();
@@ -9736,7 +9745,7 @@ mod tests {
     #[test]
     fn only_a_branch_known_masked_under_todays_rules_opens_an_environment() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         s.execute("INSERT INTO services (id, project, name, source, build, run, created_at) VALUES ('svc_a', 'prj_a', 'api', '{\"kind\": \"upload\"}', '{}', '{}', 0)", params![]).unwrap();
         s.execute("INSERT INTO links (service, kind, ref, prefix) VALUES ('svc_a', 'postgres', 'db', '')", params![]).unwrap();
@@ -9767,7 +9776,7 @@ mod tests {
     #[test]
     fn left_link_keys_outlive_the_purge_and_are_claimed_once() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         s.execute("INSERT INTO services (id, project, name, source, build, run, created_at) VALUES ('svc_a', 'prj_new', 'api', '{}', '{}', '{}', 0)", params![]).unwrap();
         s.put_link_keys("svc_a", "production", LinkKind::Bucket, "assets", &LinkKeys { names: vec!["AWS_ACCESS_KEY_ID".into()], ..Default::default() }).unwrap();
@@ -9786,7 +9795,7 @@ mod tests {
     #[test]
     fn notifications_are_queued_once_and_claimed_once() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         s.set_state("notify", "0").unwrap();
         let page = [("ntf_a".to_string(), 1, "deploy.failed".to_string()), ("ntf_a".to_string(), 2, "crash_loop".to_string())];
@@ -9808,7 +9817,7 @@ mod tests {
     #[test]
     fn traffic_since_a_minute_counts_no_hour_before_it() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         let row = |minute: i64| crate::flows::TrafficRow { minute, peer: "svc_a".into(), conns: 1, bytes_in: 0, bytes_out: 0, resets: 0 };
         // 10:00 and 10:30 rolled up into hour 10, 11:00 into hour 11; 11:30 still a minute.
@@ -9825,7 +9834,7 @@ mod tests {
     #[test]
     fn a_landing_read_again_never_queues_an_older_revision() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         let at = |sha: &str| NewDeployment { trigger: Trigger::Push, revision: Some(sha.into()), message: String::new(), image: None, plan: None, rollback_of: None, run: Default::default(), upload: None, status: DeployStatus::Queued, actor: None, no_traffic: false, no_cache: false, git: None, expect_vars: None };
         let x = s.create_deployment("svc_a", "production", at("x"), "", None).unwrap();
@@ -9844,7 +9853,7 @@ mod tests {
     #[test]
     fn what_roll_moved_by_itself_is_still_what_was_deployed() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         s.db.execute("INSERT INTO environments (service, name, branch, ephemeral, active, slug, port, created_at) VALUES ('svc_a', 'mcp', NULL, 0, NULL, 'a', NULL, 0)", params![]).unwrap();
         let live = std::cell::RefCell::new(None::<String>);
@@ -9864,14 +9873,53 @@ mod tests {
         assert_eq!(s.live_deployment("svc_a", "mcp").unwrap(), ours);
         let back = goes_live(Trigger::Rollback, Some(&twice), "operator", None);
         assert_eq!(s.live_deployment("svc_a", "mcp").unwrap(), Some((back.clone(), None)));
-        goes_live(Trigger::Rollback, Some(&back), "roll", None);
-        assert_eq!(s.live_deployment("svc_a", "mcp").unwrap(), Some((back, None)));
+        let moved = goes_live(Trigger::Rollback, Some(&back), "roll", None);
+        assert_eq!(s.live_deployment("svc_a", "mcp").unwrap(), Some((back.clone(), None)));
+        // And what a rollback that names none goes back from.
+        let (live, of) = s.original_of(&moved).unwrap();
+        assert_eq!((live.id, of), (back, Some(made)));
+        assert_eq!(s.moved_from("dep_none").unwrap(), "dep_none");
+    }
+
+    /// The holds that moves of roll's own set: gone, but where a person had rolled back before, and one that can't be changed keeps none
+    /// of the others.
+    #[test]
+    fn each_hold_of_a_move_is_lifted_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
+        let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
+        let made = |service: &str, trigger: Trigger, of: Option<&str>, actor: &str| {
+            let d = NewDeployment { trigger, revision: None, message: String::new(), image: Some("img".into()), plan: None, rollback_of: of.map(str::to_string), run: Default::default(), upload: None, status: DeployStatus::Queued, actor: Some(actor.into()), no_traffic: false, no_cache: false, git: None, expect_vars: None };
+            s.create_deployment(service, "production", d, "", None).unwrap().id
+        };
+        let mut rollback = String::new();
+        for (service, rolled_back) in [("svc_a", false), ("svc_b", false), ("svc_c", true), ("svc_d", false)] {
+            s.db.execute("INSERT INTO environments (service, name, branch, ephemeral, active, slug, port, created_at) VALUES (?, 'production', NULL, 0, NULL, ?, NULL, 0)", params![service, service]).unwrap();
+            let mut live = made(service, Trigger::Upload, None, "operator");
+            if rolled_back {
+                live = made(service, Trigger::Rollback, Some(&live), "operator");
+                rollback = live.clone();
+            }
+            let moved = made(service, Trigger::Rollback, Some(&live), crate::model::ROLL);
+            assert!(s.set_hold(service, "production", Some(&moved)).unwrap());
+        }
+        let refuse = match s.db.backend() {
+            code_sql::Backend::Sqlite => "CREATE TRIGGER refused BEFORE UPDATE OF held_by ON environments WHEN OLD.service = 'svc_a' BEGIN SELECT RAISE(ABORT, 'not now'); END",
+            code_sql::Backend::Postgres => "CREATE FUNCTION refused() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''not now''; END'; CREATE TRIGGER refused BEFORE UPDATE OF held_by ON environments FOR EACH ROW WHEN (OLD.service = 'svc_a') EXECUTE FUNCTION refused()",
+        };
+        s.db.write(|c| c.execute_batch(refuse)).unwrap();
+        let mut lifted = s.lift_moves_holds().unwrap();
+        lifted.sort();
+        assert_eq!(lifted, [("svc_b".to_string(), "production".to_string()), ("svc_d".to_string(), "production".to_string())]);
+        let held = |service: &str| s.environment(service, "production").unwrap().held_by;
+        assert!(held("svc_a").is_some(), "tried again the next time");
+        assert_eq!((held("svc_b"), held("svc_c"), held("svc_d")), (None, Some(rollback), None));
     }
 
     #[test]
     fn a_node_with_an_older_lease_cannot_switch_after_a_newer_one_has() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         s.db.execute("INSERT INTO environments (service, name, branch, ephemeral, active, slug, port, created_at) VALUES ('svc_a', 'production', NULL, 0, NULL, 'a', NULL, 0)", params![]).unwrap();
         let sw = |from, to, epoch| Switch { service: "svc_a", env: "production", from, to, ready_ms: None, epoch: Some(epoch), vars_hash: None, snapshot: None, seed: None };

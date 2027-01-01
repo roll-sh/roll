@@ -740,6 +740,45 @@ async fn force_close_from_management() {
     wait_for(|| h.broker.connections().is_empty()).await;
 }
 
+/// The broker ends the connection of a client that has messages to take still, and sends on meanwhile: it has them all, and hears why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_sends_on_hears_the_goodbye() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const MESSAGES: usize = 200;
+    let h = Harness::start().await;
+    let (mut from, mut to) = tokio::net::TcpStream::connect(h.addr).await.unwrap().into_split();
+    let bytes = |p: Packet| p.to_bytes(packet::V5);
+    to.write_all(&bytes(Packet::Connect(Box::new(connect_packet(packet::V5, "behind", true))))).await.unwrap();
+    to.write_all(&bytes(Packet::Subscribe { id: 1, props: Props::default(), filters: vec![("large".into(), SubOpts { qos: 0, ..Default::default() })] })).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (mut other, _) = Raw::connect(h.addr, connect_packet(packet::V5, "other", true)).await;
+    for _ in 0..MESSAGES {
+        other.send(&Packet::Publish(Publish { dup: false, qos: 0, retain: false, topic: "large".into(), packet_id: 0, props: Props::default(), payload: Bytes::from(vec![7u8; 100_000]) })).await;
+    }
+    let ping = bytes(Packet::PingReq);
+    let sends = tokio::spawn(async move {
+        while to.write_all(&ping).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for c in h.broker.connections() {
+        c.request_close("closed via management plugin");
+    }
+    let (mut heard, mut b) = (Vec::new(), vec![0; 512 << 10]);
+    loop {
+        match timeout(2 * T, from.read(&mut b)).await.unwrap() {
+            Ok(0) => break,
+            Ok(n) => heard.extend_from_slice(&b[..n]),
+            Err(e) => panic!("after {} bytes: {e}", heard.len()),
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(heard.len() > MESSAGES * 100_000, "{} bytes", heard.len());
+    assert!(heard.ends_with(&bytes(Packet::Disconnect { code: 0x98, props: Props::default() })));
+    sends.abort();
+}
+
 #[tokio::test]
 async fn packet_too_large() {
     let bc = BrokerConfig { max_message_size: 1024, ..Default::default() };

@@ -75,18 +75,27 @@ where
     Fut: Future<Output = Response>,
 {
     let run = |req: Request, guard: roll_cluster::Guard| async move {
+        // (A WebSocket is asked for with GET too, and its connection is with whoever answered it.)
+        let only_reads = req.method() == axum::http::Method::GET && !roll_cluster::is_upgrade(req.headers());
         let r = local(req).await;
+        // (Said as the cluster's layer says it of itself, which the node that the client came by hears too.)
+        if r.extensions().get::<crate::error::NothingDone>().is_some() {
+            return roll_cluster::unavailable(Duration::from_millis(50));
+        }
         // Another owner may have opened the database before what ran here was stored, and not know
         // of it. What was told a client must be there for the next one (tenant-log, `Tenant`). By
         // tenure: the lease may be this node's again after someone else had it, even with the same epoch.
         let ours = cluster.tenure(key) == Some(guard.tenure());
         drop(guard);
+        if !ours && (only_reads || r.extensions().get::<crate::error::ChangedNothing>().is_some()) {
+            return roll_cluster::unavailable(Duration::from_millis(50));
+        }
         if ours { r } else { crate::Error::Uncertain("the database moved to another node while this ran, so what it did may be stored or not: look before you send it again".into()).into_response() }
     };
     cluster.dispatch(key, req, run).await
 }
 
-/// Whether `r` is the cluster layer's: no owner took the request.
+/// Whether `r` says that no owner took the request, or that the one who did did nothing of it.
 fn nothing_ran(r: &Response) -> bool {
     r.status() == StatusCode::LOOP_DETECTED || r.headers().contains_key("x-roll-code-unavailable")
 }

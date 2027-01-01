@@ -236,7 +236,7 @@ pub async fn webhook(code: Arc<Code>, req: Request) -> Result<StatusCode> {
         // Recorded: the owners handle them once they can (or whoever takes their repos next).
         Ok(Ok((super::inbox::Outcome::Unavailable, unreached))) => {
             let ids: Vec<String> = unreached.iter().map(|(id, _)| id.clone()).collect();
-            super::inbox::release(&code, &ids, claimed_until);
+            super::inbox::release(&code, &ids, claimed_until, 0);
             for (_, repo) in &unreached {
                 code.kick_owner(repo);
             }

@@ -181,6 +181,9 @@ async fn again<T, F: Future<Output = anyhow::Result<T>>>(ask: impl Fn() -> F) ->
     ask().await
 }
 
+/// How long a service that came to this node waits for ECS to say how its tasks are ([`Fargate::adopt`]).
+const LOOKS: Duration = Duration::from_secs(5);
+
 /// Whether the app runs in it, and nobody asked it to stop: one a new owner keeps.
 fn stays_up(t: &Task) -> bool {
     t.last_status() == Some("RUNNING") && t.desired_status() != Some("STOPPED") && container(t, APP).is_none_or(|c| c.last_status() != Some("STOPPED"))
@@ -783,10 +786,12 @@ impl Runtime for Fargate {
         let tasks = self.found.lock().get(&spec.name).cloned()?;
         // The newest one that runs of the deployment its name says.
         let mut keep: Option<(String, Task)> = None;
+        // All the looks together: the service waits for them.
+        let until = tokio::time::Instant::now() + LOOKS;
         for (arn, listed) in &tasks {
             // Many services move at once at a release, when ECS may not answer: a look that failed says nothing about the task, which
             // is then as `list` read it a moment ago ([`Runtime::running`] looks again).
-            let now = match again(|| self.describe(arn)).await {
+            let now = match tokio::time::timeout_at(until, again(|| self.describe(arn))).await.unwrap_or_else(|_| Err(anyhow!("no answer in time"))) {
                 Ok(now) => now,
                 Err(e) => {
                     warn!(task = arn, error = %format!("{e:#}"), "apps: a running task couldn't be looked at; it's kept as it was listed");

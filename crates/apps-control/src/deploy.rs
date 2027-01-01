@@ -4649,7 +4649,14 @@ impl Apps {
         self.restart_every_pass(now).await;
         if now - self.logs_expired.load(std::sync::atomic::Ordering::Relaxed) >= 3_600_000 {
             self.logs_expired.store(now, std::sync::atomic::Ordering::Relaxed);
-            for (service, env) in self.db(|s| s.lift_moves_holds()).await.unwrap_or_default() {
+            let lifted = self.db(|s| s.lift_moves_holds()).await.unwrap_or_else(|e| {
+                warn!(error = %e, "apps: the holds of roll's own moves couldn't be read");
+                Vec::new()
+            });
+            if !lifted.is_empty() {
+                tracing::info!(environments = lifted.len(), "apps: deploys resumed that moves of roll's own had held");
+            }
+            for (service, env) in lifted {
                 self.logs.sink(format!("env:{service}/{env}"), Stream::System).line("deploys resumed: they were held after a move of roll's own, which nobody had rolled back. Pushes made meanwhile weren't deployed: push again, or deploy");
                 self.changed(&service);
             }
