@@ -12,7 +12,9 @@
 //! 3. once the record says this node serves it (deploy.sh flips nodes one at a time, `nodes`), it
 //!    gets SIGHUP (take connections), says it does (`ROLL_SERVING_FILE`), and the old child gets
 //!    SIGUSR2 (the handover: it stops accepting at once, hands its leases over as on SIGTERM, and
-//!    exits). The sockets stay open in the supervisor throughout, so no connection is refused.
+//!    exits). The sockets stay open in the supervisor throughout, so no connection is refused. (When
+//!    the node stops it lets go of them: a connection that comes after the child's own are closed
+//!    is refused.)
 //!
 //! A child that dies after serving well for a while is started again here, on the sockets still open
 //! ([`Supervisor::restart`]): seconds, where the task's replacement takes most of a minute, long
@@ -418,8 +420,8 @@ struct Report {
 struct Ctx {
     args: SuperviseArgs,
     source: Source,
-    /// Kept open for good: the children's listeners.
-    _shared: Vec<std::net::TcpListener>,
+    /// The children's listeners, kept open from child to child, until this node stops.
+    shared: Mutex<Vec<std::net::TcpListener>>,
     fds: Vec<RawFd>,
     listen_fds: String,
     /// Variables the children get set to a shared listener's address.
@@ -670,7 +672,7 @@ impl Supervisor {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         let desired = desired.context("fleet/release.json can't be read: not starting a build the fleet may have left")?;
-        let ctx = Arc::new(Ctx { args, source, _shared: shared, fds, listen_fds, share_env, image, node, known: Mutex::new(HashMap::new()) });
+        let ctx = Arc::new(Ctx { args, source, shared: Mutex::new(shared), fds, listen_fds, share_env, image, node, known: Mutex::new(HashMap::new()) });
         let want = target(desired.as_ref(), &ctx.image, &ctx.node, component.name()).map(|t| t.serve.to_string()).unwrap_or_else(|| ctx.image.clone());
         let release = prepare(ctx.clone(), want.clone()).await.with_context(|| format!("the fleet serves {want} on this image, and it can't run here"))?;
         let mut slots = slots;
@@ -1222,6 +1224,9 @@ impl Supervisor {
         if let Some(f) = self.fetching.take() {
             f.handle.abort();
         }
+        // No child comes after this one: once it takes nothing more, whoever still connects is refused, and doesn't wait in a queue
+        // that nobody reads.
+        self.ctx.shared.lock().unwrap().clear();
         self.current.signal(libc::SIGTERM);
         if let Some(staged) = self.staged.take() {
             self.retire(staged, libc::SIGTERM);
