@@ -31,5 +31,11 @@ rand.workspace = true
 ring.workspace = true
 rsa.workspace = true
 sha1.workspace = true
+sha1_11.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
+
+# sha2 0.10 asks an arm64 processor for its SHA instructions only with `asm` (on x86-64 it always does, and 0.11 does on both). Without them
+# SHA-256 is four and a half times slower, and every node of roll's is arm64. Not on Windows, where sha2-asm doesn't build.
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
