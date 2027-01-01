@@ -1,0 +1,517 @@
+/* The comparison pages (marketing/compare): one line, somebody else above it and roll below it. */
+.cp-page {
+  --cp-out: cubic-bezier(0.23, 1, 0.32, 1);
+  /* roll's side in bands, like the logo: the widest one at the line. */
+  --cp-bands: linear-gradient(to top, #000 0 17%, #0000 17% 19.5%, #000 19.5% 32%, #0000 32% 35.5%, #000 35.5% 44%, #0000 44% 49%, #000 49%);
+}
+.cp-scene {
+  margin-top: clamp(1.75rem, 4vw, 3.25rem);
+}
+.cp-side {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1.5rem;
+}
+.cp-halves + .cp-side,
+.cp-turns + .cp-side {
+  align-items: flex-start;
+}
+.cp-name {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  font-size: clamp(1.375rem, 2.2vw, 1.875rem);
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.04em;
+}
+.cp-note {
+  margin-top: 0.625rem;
+  max-width: 27rem;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.cp-plan {
+  height: 1.875rem;
+  padding-inline: 0.75rem;
+  border-radius: 99px;
+  border: 1px solid var(--line-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+.cp-plan:hover {
+  color: var(--fg);
+  border-color: var(--subtle);
+}
+.cp-plan[aria-pressed="true"] {
+  color: var(--bg);
+  background: var(--fg);
+  border-color: var(--fg);
+}
+.cp-said {
+  flex: none;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.cp-said b {
+  display: block;
+  font-size: clamp(1.625rem, 4.4vw, 3.5rem);
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.05em;
+}
+.cp-said span {
+  display: block;
+  margin-top: 0.5rem;
+  font-size: 13px;
+  color: var(--muted);
+}
+.cp-halves {
+  position: relative;
+  margin-block: 1.5rem;
+  touch-action: pan-y;
+}
+.cp-sky,
+.cp-water {
+  height: clamp(7rem, 13vw, 11.5rem);
+  overflow: hidden;
+}
+.cp-sky {
+  color: var(--cp-their);
+  border-bottom: 1px solid var(--fg);
+}
+.cp-water {
+  color: var(--fg);
+}
+.cp-grow {
+  height: 100%;
+  transform-origin: bottom;
+  animation: cp-grow 1.1s var(--cp-out) backwards;
+}
+.cp-water .cp-grow {
+  transform-origin: top;
+}
+.cp-water .cp-grow > * {
+  scale: 1 -1;
+  mask: var(--cp-bands);
+}
+@keyframes cp-grow {
+  from {
+    transform: scaleY(0);
+  }
+}
+.cp-hills {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.cp-now {
+  position: absolute;
+  inset-block: 0;
+  width: 0;
+  border-left: 1px solid color-mix(in oklab, var(--accent) 80%, transparent);
+  pointer-events: none;
+}
+.cp-now span,
+.cp-now i {
+  position: absolute;
+  left: 0.5rem;
+  white-space: nowrap;
+  font-style: normal;
+  font-size: 12px;
+  line-height: 1.25rem;
+  font-variant-numeric: tabular-nums;
+}
+.cp-now[data-late] span,
+.cp-now[data-late] i {
+  left: auto;
+  right: 0.5rem;
+}
+.cp-now span:first-child {
+  top: 0;
+}
+.cp-now span:last-child {
+  bottom: 0;
+}
+.cp-now span:empty {
+  display: none;
+}
+.cp-now i {
+  top: 50%;
+  left: 0;
+  right: auto;
+  padding-inline: 0.375rem;
+  border-radius: 99px;
+  background: var(--accent);
+  color: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.cp-now[data-late] i {
+  left: 0;
+  right: auto;
+}
+.cp-slider {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 5rem;
+  align-items: center;
+  gap: 1.25rem;
+  margin-top: 1.75rem;
+  font-size: 14px;
+  font-weight: 500;
+}
+.cp-slider output {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.cp-slider input {
+  appearance: none;
+  width: 100%;
+  height: 1.75rem;
+  border-radius: 99px;
+  background: none;
+  cursor: grab;
+}
+.cp-slider input::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 9px;
+  background: linear-gradient(to right, var(--fg) calc(var(--cp-at) * 100%), var(--line-2) 0);
+}
+.cp-slider input::-moz-range-track {
+  height: 3px;
+  border-radius: 9px;
+  background: linear-gradient(to right, var(--fg) calc(var(--cp-at) * 100%), var(--line-2) 0);
+}
+.cp-slider input::-webkit-slider-thumb {
+  appearance: none;
+  width: 1.375rem;
+  height: 1.375rem;
+  margin-top: calc(-0.6875rem + 1.5px);
+  border-radius: 99px;
+  background: var(--fg);
+  border: 4px solid var(--bg);
+  box-shadow: 0 0 0 1px var(--fg);
+}
+.cp-slider input::-moz-range-thumb {
+  width: 0.875rem;
+  height: 0.875rem;
+  border-radius: 99px;
+  background: var(--fg);
+  border: 4px solid var(--bg);
+  box-shadow: 0 0 0 1px var(--fg);
+}
+.cp-turns {
+  display: flex;
+  gap: 1.25rem;
+  margin-bottom: 1.5rem;
+  font-size: 13px;
+  color: var(--muted);
+}
+.cp-turns li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.cp-turns i {
+  width: 0.625rem;
+  height: 0.625rem;
+  border-radius: 2px;
+}
+
+@media (max-width: 47.99rem) {
+  /* Name and sum beside each other, and what's to know about them under both. */
+  .cp-side {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: start;
+    gap: 0.75rem 1rem;
+  }
+  .cp-side > :first-child {
+    display: contents;
+  }
+  .cp-side .cp-said {
+    grid-area: 1 / 2 / span 2;
+  }
+  .cp-side [role="group"],
+  .cp-side .cp-note {
+    grid-column: 1;
+    margin-top: 0;
+  }
+  .cp-side .cp-note {
+    grid-column: 1 / -1;
+  }
+  .cp-slider {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.5rem 1rem;
+  }
+  .cp-slider input {
+    grid-area: 2 / 1 / auto / -1;
+  }
+}
+
+/* A team: a head each, standing on what it costs. Under the line there's nothing to stand on. */
+.cp-heads {
+  display: flex;
+  align-items: flex-end;
+  gap: clamp(2px, 0.5vw, 8px);
+  height: 100%;
+}
+.cp-heads i {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  height: 100%;
+  min-width: 0;
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+.cp-heads i[data-in] {
+  opacity: 1;
+}
+.cp-heads i::before {
+  content: "";
+  width: 84%;
+  aspect-ratio: 1;
+  margin: 0 auto 12%;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.cp-heads i[data-machine]::before {
+  border-radius: 22%;
+}
+.cp-heads b {
+  flex: 0 1 auto;
+  border-radius: clamp(2px, 0.7vw, 10px) clamp(2px, 0.7vw, 10px) 0 0;
+  background: currentColor;
+  transition: height 0.5s var(--cp-out);
+}
+.cp-water[data-plain] {
+  height: auto;
+  padding-top: clamp(4px, 0.7vw, 10px);
+}
+.cp-water[data-plain] .cp-grow > * {
+  scale: none;
+  mask: none;
+}
+
+/* The table. On a phone a row's name stands over its two answers. */
+.cp-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 15px;
+  line-height: 1.55;
+}
+.cp-table th,
+.cp-table td {
+  vertical-align: top;
+  padding: 1.125rem 2rem 1.125rem 0;
+  border-top: 1px solid var(--line);
+  text-wrap: pretty;
+}
+.cp-table thead th {
+  padding-bottom: 1.25rem;
+  border-top: 0;
+  font-size: 1.25rem;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+.cp-table thead span {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+}
+.cp-table tbody th {
+  width: 24%;
+  font-weight: 500;
+}
+.cp-table tbody td {
+  width: 38%;
+  color: var(--muted);
+}
+.cp-table tbody td:last-child {
+  color: var(--fg);
+}
+@media (max-width: 47.99rem) {
+  .cp-table,
+  .cp-table thead,
+  .cp-table tbody {
+    display: block;
+  }
+  .cp-table tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 1.25rem;
+    padding-block: 1rem;
+    border-top: 1px solid var(--line);
+  }
+  .cp-table thead tr {
+    border-top: 0;
+    padding-top: 0;
+  }
+  .cp-table thead th:first-child {
+    display: none;
+  }
+  .cp-table :is(thead, tbody) :is(th, td) {
+    width: auto;
+    padding: 0;
+    border: 0;
+  }
+  .cp-table tbody th {
+    grid-column: 1 / -1;
+    margin-bottom: 0.375rem;
+    font-size: 13px;
+    color: var(--subtle);
+  }
+  .cp-table tbody td {
+    font-size: 14px;
+  }
+}
+
+/* What they have and roll hasn't: words that stand on the line, with nothing under them. */
+.cp-words {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: clamp(1.25rem, 3vw, 3rem);
+  row-gap: 0.25rem;
+  margin-bottom: -0.16em;
+  font-size: clamp(1.75rem, 5vw, 4.5rem);
+  font-weight: 600;
+  line-height: 1.08;
+  letter-spacing: -0.05em;
+  color: var(--cp-ink);
+}
+.cp-rule {
+  height: 1px;
+  background: var(--fg);
+}
+
+/* All of them on the line, by what they're for. */
+.cp-shelf {
+  display: grid;
+  grid-template-columns: 5fr 3fr 1.3fr 2fr 2fr 1.3fr;
+}
+.cp-group {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.cp-marks {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-around;
+  flex: 1;
+  padding-bottom: 1.125rem;
+  border-bottom: 1px solid var(--fg);
+}
+.cp-group:first-child .cp-marks {
+  padding-left: 0;
+}
+.cp-stand {
+  display: grid;
+  justify-items: center;
+  gap: 0.875rem;
+  padding: 0.75rem 0.25rem 0;
+  border-radius: 0.5rem;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+  text-align: center;
+  transition: color 0.2s, translate 0.35s var(--cp-out), opacity 0.25s;
+}
+.cp-stand svg,
+.cp-stand img {
+  width: clamp(2.25rem, 3.1vw, 3.25rem);
+  height: auto;
+}
+.cp-stand[data-on] {
+  color: var(--fg);
+}
+@media (hover: hover) {
+  .cp-marks:hover .cp-stand:not(:hover) {
+    opacity: 0.45;
+  }
+  .cp-stand:hover {
+    color: var(--fg);
+    translate: 0 -0.5rem;
+  }
+}
+.cp-under {
+  padding-top: 1.125rem;
+  text-align: center;
+  font-size: clamp(1.125rem, 1.7vw, 1.625rem);
+  font-weight: 600;
+  letter-spacing: -0.04em;
+}
+@media (max-width: 63.99rem) {
+  .cp-shelf {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-auto-flow: dense;
+    row-gap: 2.75rem;
+  }
+  .cp-group {
+    grid-column: span var(--cp-wide);
+  }
+  .cp-stand {
+    padding-inline: 0;
+  }
+  .cp-under {
+    padding-top: 0.75rem;
+    font-size: clamp(1rem, 2.6vw, 1.375rem);
+  }
+}
+
+/* The others in place of one: whoever hasn't what's asked for goes under. */
+.cp-row {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  align-items: end;
+  padding-top: 2rem;
+  border-bottom: 1px solid var(--fg);
+}
+.cp-one {
+  display: grid;
+  justify-items: center;
+  gap: 1rem;
+  padding-bottom: 1.25rem;
+  text-align: center;
+  font-size: clamp(0.8125rem, 1.7vw, 1.5rem);
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.04em;
+  transition: translate 0.6s var(--cp-out), opacity 0.4s;
+}
+.cp-one svg,
+.cp-one img {
+  width: clamp(2rem, 5.4vw, 5rem);
+  height: auto;
+}
+.cp-one canvas {
+  --cp-one: clamp(2.25rem, 5.6vw, 5.25rem);
+  width: var(--cp-one) !important;
+  height: var(--cp-one) !important;
+  margin-bottom: calc(var(--cp-one) * -0.16);
+}
+.cp-one[data-under] {
+  translate: 0 calc(100% + 1.25rem);
+  opacity: 0.3;
+}
+.cp-deep {
+  height: clamp(5.5rem, 13vw, 12rem);
+}
+@media (prefers-reduced-motion: reduce) {
+  .cp-grow {
+    animation: none;
+  }
+  .cp-page * {
+    transition-duration: 0.01ms;
+  }
+}

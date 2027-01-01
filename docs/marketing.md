@@ -87,8 +87,7 @@ compute rates for E2B, Daytona and Modal (`other-sandboxes.ts`). Verify those pr
 their date. Another company's price isn't shown in dollars there, since it reads as roll's own: say how
 many times as much it is (`timesOurs`). The CI section is the one place that has them (below).
 Sleep is free there because the sandbox's 8 GB is within every plan's free sleeping disk
-(`ASLEEP_FREE_GB` in `lib/marketing.ts`, the plans' `asleep_free_gb`): keep the amounts next to
-the claim, and change both together.
+(`ASLEEP_FREE_GB`, from `lib/plans.ts`): keep the amounts next to the claim.
 
 The hero uses the `valley` setting of `DitherScape` to frame the bots with hills.
 
@@ -224,6 +223,45 @@ one thing you remember from its page: the gelato shop, the building, the plug, t
   letter wrong. It answers nothing rather than guess.
 - A new product needs a drawing in `THINGS`, a place in `ORDER` (count the headline's "Fifteen"), its few words in `FOR`, its
   `WORDS`, and a phrase in `SAID`. Every class starts with `al-`.
+
+## The pricing page
+
+`/pricing` (`components/marketing/pricing/`, every class starts with `ps-`) says what roll costs: the plans with a dot
+for every sandbox that may be awake at once, a month somebody puts on a shop's scale, every price, the spend cap and
+what people ask. All of its words and numbers are `lib/pricing.ts`, and its Markdown (`lib/pricing-text.ts`) is made
+from the same.
+
+- `lib/plans.ts` are the plans for every public page, the home page's schema.org offers too. `pricing.test.ts` fails
+  when they, or the rates, differ from `crates/roll-billing`.
+- Three constants say what's true today. `PLANS_OPEN` (`lib/plans.ts`) is false until billing is on at api.roll.sh:
+  turning it on takes away "can't be bought yet" and "nobody is charged" everywhere. Beside it,
+  `SANDBOXES_TODAY` is how many sandboxes an account has until then, and `CI_OPEN` who has CI.
+- A product with no price says so ("No charge today"). Never put AWS's cost of it there, and never a price for a
+  product customers can't use yet.
+- Prices are by the month. The ones by the hour, the second and the gigabyte are in the folded table and the Markdown.
+- A month on the scale is at list price, with every bot awake at the same time and the website's visits spread over the
+  month, which is the most they can cost. The needle and the bill are one plan's total, the cheapest that fits.
+
+## The comparison pages
+
+`/compare`, `/compare/roll-vs-<company>` and `/alternatives/<company>` (`components/marketing/compare/`, data in `lib/compare/`)
+answer "roll vs Railway" and "Upstash alternatives". They're honest first: each says when to take the other one and
+what roll hasn't got, and only what people can use on roll.sh today is compared.
+
+- **One record a company** (`records.ts`): the answer, the table's rows, when to take which, the move, questions and
+  sources. The page, its Markdown (`text.ts`) and its schema.org come from it. `others.ts` is the same for the alternatives.
+  `pages.ts` has only names, titles and descriptions, because every public page loads it.
+- **Every fact about somebody else is read on their own page**, which is in `sources`, on the day `CHECKED_ON` says. What
+  isn't there is left out, and a row one side has no answer for isn't shown. Move the date only after reading all of them
+  again. What 2 vCPUs cost elsewhere is `components/marketing/other-sandboxes.ts`, for the home page too.
+- **When roll changes, change `ROWS`** (roll's side of every table) and read the records' `has` and `theirs`: Postgres,
+  disks, plans people can buy, a published price or a second place to run make many of them wrong.
+- **The picture is a horizon** (`horizon.tsx`): them above the line in their colour, roll below it in the logo's bands, both
+  put to the same made-up day, month or team by their own rules (`scene.ts`). What differs is what doesn't mirror, also
+  where the other one wins (Vercel is on for less time than roll). It says it's made up by what you can change in it.
+- On an alternatives page everyone stands on that line, and whoever hasn't what you ask for goes under it.
+- Other companies' marks are in `marks.tsx` and only name them; every page says roll isn't connected to them.
+- A new company needs an entry in `COMPANIES`, a record and a mark. An unknown address is a real 404. Every class starts with `cp-`.
 
 ## The free tools
 

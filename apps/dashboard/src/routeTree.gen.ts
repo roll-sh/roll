@@ -13,9 +13,13 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as BrandRouteImport } from './routes/brand'
 import { Route as DownloadRouteImport } from './routes/download'
 import { Route as ExploreRouteImport } from './routes/explore'
+import { Route as PricingRouteImport } from './routes/pricing'
 import { Route as SigninRouteImport } from './routes/signin'
 import { Route as OwnerIndexRouteImport } from './routes/$owner/index'
 import { Route as OwnerRepoRouteRouteImport } from './routes/$owner/$repo/route'
+import { Route as AlternativesSlugRouteImport } from './routes/alternatives/$slug'
+import { Route as CompareIndexRouteImport } from './routes/compare/index'
+import { Route as ComparePairRouteImport } from './routes/compare/$pair'
 import { Route as DashboardIndexRouteImport } from './routes/dashboard/index'
 import { Route as DashboardAccountRouteImport } from './routes/dashboard/account'
 import { Route as DashboardChatLinkRouteImport } from './routes/dashboard/chat-link'
@@ -173,6 +177,11 @@ const ExploreRoute = ExploreRouteImport.update({
   path: '/explore',
   getParentRoute: () => rootRouteImport,
 } as any)
+const PricingRoute = PricingRouteImport.update({
+  id: '/pricing',
+  path: '/pricing',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SigninRoute = SigninRouteImport.update({
   id: '/signin',
   path: '/signin',
@@ -186,6 +195,21 @@ const OwnerIndexRoute = OwnerIndexRouteImport.update({
 const OwnerRepoRouteRoute = OwnerRepoRouteRouteImport.update({
   id: '/$owner/$repo',
   path: '/$owner/$repo',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AlternativesSlugRoute = AlternativesSlugRouteImport.update({
+  id: '/alternatives/$slug',
+  path: '/alternatives/$slug',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const CompareIndexRoute = CompareIndexRouteImport.update({
+  id: '/compare/',
+  path: '/compare/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ComparePairRoute = ComparePairRouteImport.update({
+  id: '/compare/$pair',
+  path: '/compare/$pair',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardIndexRoute = DashboardIndexRouteImport.update({
@@ -895,8 +919,11 @@ export interface FileRoutesByFullPath {
   '/brand': typeof BrandRoute
   '/download': typeof DownloadRoute
   '/explore': typeof ExploreRoute
+  '/pricing': typeof PricingRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
+  '/alternatives/$slug': typeof AlternativesSlugRoute
+  '/compare/$pair': typeof ComparePairRoute
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
@@ -942,6 +969,7 @@ export interface FileRoutesByFullPath {
   '/tools/secret-generator': typeof ToolsSecretGeneratorRoute
   '/v2/$': typeof V2SplatRoute
   '/$owner/': typeof OwnerIndexRoute
+  '/compare/': typeof CompareIndexRoute
   '/dashboard/': typeof DashboardIndexRoute
   '/products/': typeof ProductsIndexRoute
   '/tools/': typeof ToolsIndexRoute
@@ -1040,7 +1068,10 @@ export interface FileRoutesByTo {
   '/brand': typeof BrandRoute
   '/download': typeof DownloadRoute
   '/explore': typeof ExploreRoute
+  '/pricing': typeof PricingRoute
   '/signin': typeof SigninRoute
+  '/alternatives/$slug': typeof AlternativesSlugRoute
+  '/compare/$pair': typeof ComparePairRoute
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
@@ -1086,6 +1117,7 @@ export interface FileRoutesByTo {
   '/tools/secret-generator': typeof ToolsSecretGeneratorRoute
   '/v2/$': typeof V2SplatRoute
   '/$owner': typeof OwnerIndexRoute
+  '/compare': typeof CompareIndexRoute
   '/dashboard': typeof DashboardIndexRoute
   '/products': typeof ProductsIndexRoute
   '/tools': typeof ToolsIndexRoute
@@ -1185,8 +1217,11 @@ export interface FileRoutesById {
   '/brand': typeof BrandRoute
   '/download': typeof DownloadRoute
   '/explore': typeof ExploreRoute
+  '/pricing': typeof PricingRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
+  '/alternatives/$slug': typeof AlternativesSlugRoute
+  '/compare/$pair': typeof ComparePairRoute
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
@@ -1232,6 +1267,7 @@ export interface FileRoutesById {
   '/tools/secret-generator': typeof ToolsSecretGeneratorRoute
   '/v2/$': typeof V2SplatRoute
   '/$owner/': typeof OwnerIndexRoute
+  '/compare/': typeof CompareIndexRoute
   '/dashboard/': typeof DashboardIndexRoute
   '/products/': typeof ProductsIndexRoute
   '/tools/': typeof ToolsIndexRoute
@@ -1332,8 +1368,11 @@ export interface FileRouteTypes {
     | '/brand'
     | '/download'
     | '/explore'
+    | '/pricing'
     | '/signin'
     | '/$owner/$repo'
+    | '/alternatives/$slug'
+    | '/compare/$pair'
     | '/dashboard/account'
     | '/dashboard/chat-link'
     | '/dashboard/client-errors'
@@ -1379,6 +1418,7 @@ export interface FileRouteTypes {
     | '/tools/secret-generator'
     | '/v2/$'
     | '/$owner/'
+    | '/compare/'
     | '/dashboard/'
     | '/products/'
     | '/tools/'
@@ -1477,7 +1517,10 @@ export interface FileRouteTypes {
     | '/brand'
     | '/download'
     | '/explore'
+    | '/pricing'
     | '/signin'
+    | '/alternatives/$slug'
+    | '/compare/$pair'
     | '/dashboard/account'
     | '/dashboard/chat-link'
     | '/dashboard/client-errors'
@@ -1523,6 +1566,7 @@ export interface FileRouteTypes {
     | '/tools/secret-generator'
     | '/v2/$'
     | '/$owner'
+    | '/compare'
     | '/dashboard'
     | '/products'
     | '/tools'
@@ -1621,8 +1665,11 @@ export interface FileRouteTypes {
     | '/brand'
     | '/download'
     | '/explore'
+    | '/pricing'
     | '/signin'
     | '/$owner/$repo'
+    | '/alternatives/$slug'
+    | '/compare/$pair'
     | '/dashboard/account'
     | '/dashboard/chat-link'
     | '/dashboard/client-errors'
@@ -1668,6 +1715,7 @@ export interface FileRouteTypes {
     | '/tools/secret-generator'
     | '/v2/$'
     | '/$owner/'
+    | '/compare/'
     | '/dashboard/'
     | '/products/'
     | '/tools/'
@@ -1767,8 +1815,11 @@ export interface RootRouteChildren {
   BrandRoute: typeof BrandRoute
   DownloadRoute: typeof DownloadRoute
   ExploreRoute: typeof ExploreRoute
+  PricingRoute: typeof PricingRoute
   SigninRoute: typeof SigninRoute
   OwnerRepoRouteRoute: typeof OwnerRepoRouteRouteWithChildren
+  AlternativesSlugRoute: typeof AlternativesSlugRoute
+  ComparePairRoute: typeof ComparePairRoute
   DashboardAccountRoute: typeof DashboardAccountRoute
   DashboardChatLinkRoute: typeof DashboardChatLinkRoute
   DashboardClientErrorsRoute: typeof DashboardClientErrorsRoute
@@ -1814,6 +1865,7 @@ export interface RootRouteChildren {
   ToolsSecretGeneratorRoute: typeof ToolsSecretGeneratorRoute
   V2SplatRoute: typeof V2SplatRoute
   OwnerIndexRoute: typeof OwnerIndexRoute
+  CompareIndexRoute: typeof CompareIndexRoute
   DashboardIndexRoute: typeof DashboardIndexRoute
   ProductsIndexRoute: typeof ProductsIndexRoute
   ToolsIndexRoute: typeof ToolsIndexRoute
@@ -1907,6 +1959,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ExploreRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/pricing': {
+      id: '/pricing'
+      path: '/pricing'
+      fullPath: '/pricing'
+      preLoaderRoute: typeof PricingRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/signin': {
       id: '/signin'
       path: '/signin'
@@ -1926,6 +1985,27 @@ declare module '@tanstack/react-router' {
       path: '/$owner/$repo'
       fullPath: '/$owner/$repo'
       preLoaderRoute: typeof OwnerRepoRouteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/alternatives/$slug': {
+      id: '/alternatives/$slug'
+      path: '/alternatives/$slug'
+      fullPath: '/alternatives/$slug'
+      preLoaderRoute: typeof AlternativesSlugRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/compare/': {
+      id: '/compare/'
+      path: '/compare'
+      fullPath: '/compare/'
+      preLoaderRoute: typeof CompareIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/compare/$pair': {
+      id: '/compare/$pair'
+      path: '/compare/$pair'
+      fullPath: '/compare/$pair'
+      preLoaderRoute: typeof ComparePairRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/': {
@@ -2992,8 +3072,11 @@ const rootRouteChildren: RootRouteChildren = {
   BrandRoute: BrandRoute,
   DownloadRoute: DownloadRoute,
   ExploreRoute: ExploreRoute,
+  PricingRoute: PricingRoute,
   SigninRoute: SigninRoute,
   OwnerRepoRouteRoute: OwnerRepoRouteRouteWithChildren,
+  AlternativesSlugRoute: AlternativesSlugRoute,
+  ComparePairRoute: ComparePairRoute,
   DashboardAccountRoute: DashboardAccountRoute,
   DashboardChatLinkRoute: DashboardChatLinkRoute,
   DashboardClientErrorsRoute: DashboardClientErrorsRoute,
@@ -3039,6 +3122,7 @@ const rootRouteChildren: RootRouteChildren = {
   ToolsSecretGeneratorRoute: ToolsSecretGeneratorRoute,
   V2SplatRoute: V2SplatRoute,
   OwnerIndexRoute: OwnerIndexRoute,
+  CompareIndexRoute: CompareIndexRoute,
   DashboardIndexRoute: DashboardIndexRoute,
   ProductsIndexRoute: ProductsIndexRoute,
   ToolsIndexRoute: ToolsIndexRoute,

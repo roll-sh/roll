@@ -20,7 +20,7 @@ Nobody is charged for anything during this time. Your plan is under [Billing](/d
 | Team | $100 | {{asleep.team}} | A team |
 | Scale | $500 | {{asleep.scale}} | Larger teams and many machines |
 
-These are the numbers the plans start with. Free includes 20 hours a month of a sandbox awake at 2 vCPU and 4 GB, with one sandbox awake at a time and two in all. Pro includes $20 of use, Team $100 and Scale $500. The prices of what comes on top are on [the home page](/#pricing).
+These are the numbers the plans start with. Free includes 20 hours a month of a sandbox awake at 2 vCPU and 4 GB, with one sandbox awake at a time and two in all. Pro includes $20 of use, Team $100 and Scale $500. The prices of what comes on top are on the [pricing page](/pricing).
 
 Until billing starts, the limit on sandboxes is a different one: a person or an organisation can have 5.
 

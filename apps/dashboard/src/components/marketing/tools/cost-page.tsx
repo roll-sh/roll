@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { EXAMPLE_WORKFLOW, exampleJobs, MACHINES, onGitHub, onRoll, PLANS, readWorkflow, usd, type CiJob, type Machine, type PlanId } from "@/lib/tools/actions";
+import { CI_OPEN, PLANS_OPEN } from "@/lib/plans";
 import { words } from "@/lib/tools/words/github-actions-cost";
 import { WRAP } from "../layout";
 import { FOCUS } from "../nav-panels";
@@ -108,12 +109,12 @@ export function CostPage({ now }: { now: number }) {
           </Receipt>
           <Receipt head="The same on roll" sub="roll’s prices" className="tl-cost-second">
             {moving.map((l, i) => <Row key={i} name={<>{l.job.name}{l.job.copies > 1 && `\u00a0×\u00a0${l.job.copies}`}</>} note={`${count(l.minutes)} min on ${l.runsOn}`} sum={usd(l.usd)} />)}
-            {moving.length > 0 && Math.abs(rest) >= 0.005 && <Row name={roll.plan.price ? `With ${roll.plan.name}, ${usd(roll.plan.price)}` : "In Free’s 2,000 minutes"} note={roll.plan.price ? `${count(roll.plan.minutes)} minutes and ${usd(roll.plan.usage)} of usage are in it` : undefined} sum={`${rest < 0 ? "−" : "+"}${usd(Math.abs(rest))}`} />}
+            {moving.length > 0 && Math.abs(rest) >= 0.005 && <Row name={roll.plan.price ? `With ${roll.plan.name}, ${usd(roll.plan.price)}` : `In Free’s ${count(roll.plan.minutes)} minutes`} note={roll.plan.price ? `${count(roll.plan.minutes)} minutes and ${usd(roll.plan.usage)} of usage are in it` : undefined} sum={`${rest < 0 ? "−" : "+"}${usd(Math.abs(rest))}`} />}
             {roll.lines.some((l) => !l.runsOn) && <Row name="Stays at GitHub" note={roll.lines.filter((l) => !l.runsOn).map((l) => l.job.name).join(", ")} sum={usd(roll.stays)} />}
             <Row strong name="A month" sum={usd(roll.total)} />
             <p className="tl-receipt-foot">
               {moving.length ? "No rounding: jobs are billed by the millisecond." : "None of these jobs can move: roll runs Linux on x64."}{" "}
-              {matrix && "A machine that comes from a matrix is a line you change by hand. "}CI on roll isn’t open to everyone yet, and its paid plans can’t be bought yet.
+              {matrix && "A machine that comes from a matrix is a line you change by hand. "}{[!CI_OPEN && "CI on roll isn’t open to everyone yet.", !PLANS_OPEN && "Paid plans can’t be bought yet."].filter(Boolean).join(" ")}
             </p>
           </Receipt>
           <div className="tl-cost-share"><Copy label="Copy a link to this bill" text={() => window.location.href} /></div>

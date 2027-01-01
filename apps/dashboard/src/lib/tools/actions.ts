@@ -5,6 +5,7 @@
  * roll's: docs/billing.md, "CI prices".
  */
 import { CI_MINUTE } from "@/lib/ci-ran";
+import { PLANS as PLANS_OF_ROLL } from "@/lib/plans";
 import { nextRuns, parseCron } from "./cron";
 import { readYaml, YamlError, type Yaml } from "./yaml";
 
@@ -164,13 +165,8 @@ export function onGitHub(jobs: readonly CiJob[], runs: number, plan: PlanId, ope
 const ON_ROLL: Partial<Record<Machine, { runsOn: string; cpu: number }>> = { "linux-1": { runsOn: "roll-1", cpu: 1 }, linux: { runsOn: "roll", cpu: 2 }, "linux-4": { runsOn: "roll-4", cpu: 4 }, "linux-8": { runsOn: "roll-8", cpu: 8 }, "linux-16": { runsOn: "roll-16", cpu: 16 } };
 export const rollMachine = (j: CiJob) => (/^ubuntu-(?!24\.04$)\d\d\.\d\d$/.test(j.label) ? null : (ON_ROLL[j.machine] ?? null));
 
-/** roll's plans: their price, and the minutes of two CPUs and the usage in it, a month (docs/billing.md). Free stops when its minutes are used up. */
-const ROLL_PLANS = [
-  { name: "Free", price: 0, minutes: 2_000, usage: 0 },
-  { name: "Pro", price: 20, minutes: 4_000, usage: 20 },
-  { name: "Team", price: 100, minutes: 20_000, usage: 100 },
-  { name: "Scale", price: 500, minutes: 100_000, usage: 500 },
-] as const;
+/** roll's plans: their price, and the minutes of two CPUs and the usage in it, a month. Free stops when its minutes are used up. */
+const ROLL_PLANS = PLANS_OF_ROLL.map((p) => ({ name: p.name, price: p.usd, minutes: p.ciMinutes, usage: p.usd }));
 
 export interface RollBill {
   lines: { job: CiJob; minutes: number; usd: number; runsOn: string | null }[];
