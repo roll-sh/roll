@@ -51717,12 +51717,11 @@ plan before one is kept. Not for arrays, enums, ranges, composites, reg* types a
 
 **A literal whose input reads the clock is in no plan kept by its text** (a364, 2027-01-01; found by rv-a368-4). 'now', 'today' and a time that takes today's date were bound into the plan kept for a simple query's template or a Parse's text, so the
 next statements of a session stored the first one's time. `datetime::read_by_clock` says whether an input read it (not which word was written), and `literals::recording` counts that as rows read: nothing of it is kept. Test:
-`a_literal_read_by_the_clock_is_in_no_kept_plan`. **Open:** a statement that is prepared (by a name, PREPARE, a PL/pgSQL function's, a SQL function's) has its literals read again by each custom plan, where 18.6 reads them once, until it analyzes again.
+`a_literal_read_by_the_clock_is_in_no_kept_plan`. **Open:** a literal in a PL/pgSQL or SQL function is read again when the function plans again (a change of the catalog, a custom plan), where 18.6 reads it once, until it analyzes again.
 
 **A text becomes a date by its transaction's clock, and a clock is always given** (a364, 2027-01-01; found by rv-a368-4). A bound parameter, a fast path call's argument and what COPY FROM reads had a `FormatCtx` whose clock was 0: 'now', 'today' and the
 like were 2000-01-01, and `WHERE d > $1` with 'yesterday' took every row. `datetime::Clock` has no public field now: it is made `at` a transaction's start, or `NONE` for what only writes values (reading by that fails in builds with assertions, and
 takes the time it is in others). `Settings::format_ctx` asks for one. A Bind with parameters opens the transaction before it reads them (`Session::begin_input`). Tests: golden a364_clock_words, `a_clock_word_in_a_parameter_is_of_its_transaction`.
-**Open:** a named statement's literal 'now' is read anew by its first five executions (custom plans); from the sixth, the kept plan, it is the time of the Parse again, as 18.6's is from the first.
 
 ## One place says how much memory the server may use (agent 375, 2027-01-01)
 
@@ -51736,3 +51735,6 @@ takes the time it is in others). `Settings::format_ctx` asks for one. A Bind wit
 
 It is set before anything asks (`set_given_memory`, first in `roll-engine`'s `profile`). The memtable alone still goes by the node (`node_memory`): by a compute's own size it would be 8 MB in place of 32 and write more; not measured yet.
 
+**A constant's cast is folded only if it is immutable** (`fold_cast`, `expr::cast_folds`, a364, 2027-01-01; found by a372). It was worked out at bind, so a PL/pgSQL function, a column's default, a view or a prepared statement kept what the clock, TimeZone,
+DateStyle, IntervalStyle, lc_monetary or the search path had made of it. Now it is left to run, as eval_const_expressions leaves a stable call (`volcast.py` compared 6,480 pairs of types). A literal of unknown type is still read as it is parsed. Estimates work such a cast out
+(`costs::Est::constant`, `custom::estimate_casts`). Test: golden a364_stable_casts.

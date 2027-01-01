@@ -618,7 +618,7 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
     let mut out = Vec::new();
     for b in &bound {
         let ix = b.index.clone();
-        if !ix.valid || !index_readable(ctx, &ix) {
+        if !ix.valid || !index_readable(ctx, &ix) || b.by_a_setting() {
             continue;
         }
         let am = match ix.method.as_str() {

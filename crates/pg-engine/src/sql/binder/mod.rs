@@ -1254,8 +1254,8 @@ pub struct Binder<'b, 'a> {
     pub(crate) fmgr_call: bool,
     /// A custom plan: `$n` is its value.
     pub param_consts: bool,
-    /// A custom plan's value cast by a routine that isn't immutable was left to run
-    /// (`fold_cast`): `custom::estimate_casts` evaluates such casts as planning does.
+    /// A constant cast by a routine that isn't immutable was left to run (`fold_cast`): of a custom plan's values,
+    /// `custom::estimate_casts` evaluates such casts as planning does.
     pub kept_casts: bool,
     /// An analysis to be kept: where its SELECT's own level placed the WHERE is noted
     /// (`custom::WhereSite`), for custom plans made from it (`Analyzed::bind_values`).
@@ -4264,25 +4264,16 @@ impl<'b, 'a> Binder<'b, 'a> {
                 self.note_builtin_call(func);
             }
         }
-        // (A custom plan folds a typed value's cast only when the cast is immutable, as
-        // eval_const_expressions does: `$1::int[]` of a text value stays a call of the
-        // stable array_in, which EXPLAIN shows over the value as a cstring. A literal of
-        // unknown type takes its type as it is parsed.)
-        if self.param_consts
+        // (A typed value's cast is folded only when it is immutable, as eval_const_expressions does: `'now'::text::timestamptz` in a
+        // function, a column's default or a prepared statement is another time at each run, `date '2026-06-01'::timestamptz` goes by the
+        // time zone of the run. `$1::int[]` of a custom plan's text value stays a call of the stable array_in, which EXPLAIN shows over
+        // the value as a cstring. A literal of unknown type takes its type as it is parsed.)
+        if !self.deparse
             && matches!(e, Expr::Const(ref v, _) if !v.is_null())
             && !matches!(from, DataType::Unknown)
-            && !crate::sql::expr::cast_immutable(&from, &to)
+            && !crate::sql::expr::cast_folds(&from, &to)
         {
             self.kept_casts = true;
-            return Ok(Expr::Cast(Box::new(e), from, to, explicit));
-        }
-        // (Nor does it fold one in what has to be immutable, which is refused for it: `('2024-01-06'::date)::text` goes by DateStyle.)
-        if matches!(self.clause(), Clause::IndexExpr | Clause::IndexPredicate | Clause::Generated | Clause::PartitionKey)
-            && !self.deparse
-            && matches!(e, Expr::Const(ref v, _) if !v.is_null())
-            && !matches!(from, DataType::Unknown)
-            && !crate::sql::expr::cast_immutable(&from, &to)
-        {
             return Ok(Expr::Cast(Box::new(e), from, to, explicit));
         }
         if let Expr::Const(v, _) = &e

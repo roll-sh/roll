@@ -2590,6 +2590,24 @@ pub fn cast_immutable(from: &DataType, to: &DataType) -> bool {
     }
 }
 
+/// Whether a constant's cast may be worked out once for all (eval_const_expressions): not one by a stable function, which is run by each
+/// execution. Beside `cast_immutable`'s, those by a reg* type's name or an aclitem's, which the catalog and the search path give.
+pub fn cast_folds(from: &DataType, to: &DataType) -> bool {
+    use DataType as T;
+    let named = |t: &DataType| {
+        matches!(
+            t,
+            T::Regclass | T::Regtype | T::Regproc | T::Regprocedure | T::Regnamespace | T::Regrole | T::Regconfig | T::Regdictionary
+                | T::Regoper | T::Regoperator | T::Regcollation | T::Aclitem
+        )
+    };
+    let text = |t: &DataType| matches!(t, T::Text | T::Varchar(_) | T::Bpchar(_) | T::Name | T::Char);
+    if let (T::Array(a), T::Array(b)) = (from, to) {
+        return cast_folds(a, b);
+    }
+    cast_immutable(from, to) && (matches!(from, T::Unknown) || !(named(from) && text(to) || text(from) && named(to)))
+}
+
 /// Whether `e` is a `raising` expression.
 pub fn is_raising(e: &Expr) -> bool {
     matches!(e, Expr::Call(f, _, _) if f.oid == 0 && f.name == "raise_error")
