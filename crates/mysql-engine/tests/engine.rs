@@ -220,7 +220,7 @@ async fn what_programs_do_with_a_variable_counts_too() {
     assert_eq!(a.run("DELETE FROM t WHERE plain(id) > 3; UPDATE v SET x = 9 WHERE id = @one; INSERT INTO tr SELECT id, @n FROM t; SELECT * FROM tr ORDER BY id").await, "ok 1\nok 1\nok 2\n1|6\n2|7");
 }
 
-/// What sleeps doesn't say of which type a variable is that was set to NULL, or that a prepared statement takes as what it was then.
+/// What sleeps doesn't say of which type a variable was when a statement was prepared that takes it so. A NULL has its variable's type still.
 #[tokio::test]
 async fn a_session_sleeps_when_its_prepared_statements_need_no_more_than_their_text() {
     let s = Server::start().await;
@@ -232,8 +232,13 @@ async fn a_session_sleeps_when_its_prepared_statements_need_no_more_than_their_t
     let (why, session) = *a.0.sleep().err().unwrap();
     assert_eq!(why, Awake::VariableType);
     a.0 = session;
-    assert_eq!(a.run("DEALLOCATE PREPARE p; SET @l = 1; SET @l = NULL").await, "ok 0\nok 0\nok 0");
-    assert_eq!(a.0.sleep().err().unwrap().0, Awake::VariableType);
+    a.run("DEALLOCATE PREPARE p; SET @i = 1, @u = CAST(1 AS UNSIGNED), @d = 1.25, @r = 1e0, @s = _latin1'x' COLLATE latin1_bin; SET @i = NULL, @u = NULL, @d = NULL, @r = NULL, @s = NULL, @never = NULL").await;
+    let typed = "CREATE TABLE z AS SELECT @i i, @u u, @d d, @r r, @s s, @never n; SELECT COLUMN_TYPE, COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_NAME = 'z' ORDER BY ORDINAL_POSITION; SELECT * FROM z; DROP TABLE z";
+    let before = a.run(typed).await;
+    assert!(before.contains("bigint|NULL\nbigint unsigned|NULL\ndecimal") && before.contains("latin1_bin"), "{before}");
+    let asleep = a.0.sleep().ok().unwrap();
+    let mut a = support::Client(s.engine.wake(asleep, Access::Full).await.unwrap());
+    assert_eq!(a.run(typed).await, before);
 }
 
 #[tokio::test]
