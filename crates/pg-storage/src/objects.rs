@@ -81,14 +81,22 @@ fn local_cas_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-/// `dir` and what it is in. With `fsync` the new ones are on the disk too: the store itself sees only to those within it.
-fn create_dir(dir: &std::path::Path, fsync: bool) -> std::io::Result<()> {
+/// `dir` and what it is in. With `fsync` their entries are on the disk too: the store itself sees only to those within `dir`. That of
+/// `dir` also when it was there, as whoever made it a moment ago may not have seen to it.
+pub fn create_dir(dir: &std::path::Path, fsync: bool) -> std::io::Result<()> {
     let dir = std::path::absolute(dir)?;
     let new = dir.ancestors().take_while(|d| !d.exists()).count();
     std::fs::create_dir_all(&dir)?;
     if fsync && cfg!(unix) {
         // Each is an entry of the one it is in.
-        dir.ancestors().skip(1).take(new).try_for_each(|d| std::fs::File::open(d)?.sync_all())?;
+        for d in dir.ancestors().skip(1).take(new.max(1)) {
+            match std::fs::File::open(d).and_then(|f| f.sync_all()) {
+                // (One may make something in a directory that one can't read. And where nothing was made, nothing may fail: not every file
+                // system syncs directories.)
+                Err(e) if new == 0 || e.kind() == std::io::ErrorKind::PermissionDenied => tracing::warn!(dir = %d.display(), error = %e, "a directory can't be synced"),
+                r => r?,
+            }
+        }
     }
     Ok(())
 }
@@ -1102,6 +1110,22 @@ pub(crate) mod tests {
         let (plain, durable) = (Objects::new(&config).unwrap(), Objects::new_durable(&config).unwrap());
         assert!(plain.durable() && durable.durable());
         assert_eq!(plain.description, durable.description);
+    }
+
+    /// A durable store opens in a directory whose own one can't be read, only used.
+    #[cfg(unix)]
+    #[test]
+    fn a_durable_store_opens_where_the_directory_above_cant_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_, above) = temp_objects("unreadable");
+        let mode = |m| std::fs::set_permissions(&above, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o300);
+        let opened = Objects::new_durable(&StorageConfig::Local(above.join("new")));
+        mode(0o700);
+        opened.unwrap();
+        // Nor does one that was there fail where directories can't be synced.
+        #[cfg(target_os = "linux")]
+        create_dir(std::path::Path::new("/proc/self"), true).unwrap();
     }
 
     #[test]

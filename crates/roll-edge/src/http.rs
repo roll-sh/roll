@@ -11,7 +11,7 @@
 //! [`serve_plain`] is the plain-HTTP listener: ACME HTTP-01 answers and redirects to HTTPS.
 
 use crate::acme::Http01;
-use crate::drain::{Drain, GOODBYE};
+use crate::drain::{Drain, GOODBYE, Route};
 use crate::hosts::{Host, Hostnames};
 use crate::listener::{self, Accepted, ListenOptions};
 use crate::trusted::TrustedProxies;
@@ -57,6 +57,12 @@ impl<F: Fn(&Host, &Uri, &HeaderMap) -> Target + Send + Sync + 'static> Routes fo
     }
 }
 
+/// A method as a log names it: an unusual one is `other`.
+pub fn method_name(method: &Method) -> &'static str {
+    const USUAL: [&str; 10] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE", "LIST"];
+    USUAL.into_iter().find(|m| *m == method.as_str()).unwrap_or("other")
+}
+
 /// Marks a request that came in through the HTTPS listener (a request extension), so a router's
 /// own access logging can leave the request to [`Observe`].
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +70,9 @@ pub struct ViaEdge;
 
 /// Sees every response the listener sends (it may wrap the body, e.g. to log when it ends).
 pub trait Observe: Send + Sync + 'static {
+    /// What a log calls requests for `host` whose route it doesn't know.
+    fn name(&self, host: &Host) -> &'static str;
+
     fn observe(&self, host: &Host, method: &Method, started: Instant, resp: Response<Body>) -> Response<Body>;
 }
 
@@ -119,10 +128,11 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
             // Held by each request too, until its answer's last byte.
             let requests = Arc::new(());
             let request = Arc::downgrade(&requests);
-            let svc = hyper::service::service_fn(move |req| {
+            let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
                 let (cfg, routes, accepted, stopping, held) = (cfg.clone(), routes.clone(), accepted.clone(), stopping.clone(), request.upgrade());
                 async move {
                     let asked = stopping.asked().request(req.method());
+                    req.extensions_mut().insert(asked.route());
                     let mut resp = handle(req, &accepted, &cfg, routes.as_ref()).await;
                     close_with_answer(&stopping, &mut resp);
                     let asked = stopping.asked().answer(asked, resp.status(), resp.headers());
@@ -284,6 +294,9 @@ async fn handle(req: Request<Incoming>, accepted: &Accepted, cfg: &HttpsConfig, 
     let method = req.method().clone();
     let host_name = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().authority().map(|a| a.to_string()));
     let host = host_name.as_deref().map_or(Host::Unknown, |h| cfg.hosts.classify(h));
+    if let (Some(o), Some(r)) = (&cfg.observe, req.extensions().get::<Route>()) {
+        r.on(o.name(&host));
+    }
     let resp = match host_name {
         Some(name) => route(req, accepted, cfg, routes, &host, &name).await,
         None => text(StatusCode::BAD_REQUEST, "no Host header\n"),

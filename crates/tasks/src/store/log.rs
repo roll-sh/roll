@@ -125,6 +125,7 @@ pub fn objects_from_url(url: &str) -> Result<(Arc<dyn ObjectStore>, String)> {
         "memory" => (Arc::new(object_store::memory::InMemory::new()), prefix),
         "file" => {
             std::fs::create_dir_all(rest)?;
+            // (What is in it is synced; its own entry, in the one above, isn't.)
             (Arc::new(object_store::local::LocalFileSystem::new_with_prefix(rest)?.with_fsync(true)), "tasks".into())
         }
         "s3" | "s3express" => {
