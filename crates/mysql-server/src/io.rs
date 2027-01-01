@@ -42,6 +42,14 @@ const KEEP: usize = 64 << 10;
 const LOOK: Duration = Duration::from_secs(15);
 /// What is about to be sent counts from here on.
 const LARGE: usize = 128 << 10;
+/// So much takes some 10 ms to pack or to unpack, and so much to copy: more doesn't keep the thread from others.
+const MUCH_TO_PACK: usize = 256 << 10;
+pub(crate) const MUCH_TO_COPY: usize = MAX_PAYLOAD;
+
+/// `f` works on `bytes`.
+pub(crate) fn with<T>(bytes: usize, much: usize, f: impl FnOnce() -> T) -> T {
+    if bytes < much { f() } else { steps::aside(f) }
+}
 
 /// Why no payload came.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,7 +246,7 @@ impl Input {
                 self.room(larger, patience).await?;
                 self.count(larger)?;
             }
-            if let Some(mut payload) = self.packets.next(&mut self.plain, max).map_err(Broken::Protocol)? {
+            if let Some(mut payload) = with(larger, MUCH_TO_COPY, || self.packets.next(&mut self.plain, max)).map_err(Broken::Protocol)? {
                 // One of several packets was put together in a buffer of its own.
                 let mut size = payload.len();
                 if size < whole / 2 {
@@ -264,7 +272,8 @@ impl Input {
                     self.room(size, patience).await?;
                     self.count(size)?;
                 }
-                if compress::decode(algorithm, &mut self.frames, &mut self.raw, &mut self.plain).map_err(Broken::Protocol)? {
+                let size = compress::next_size(&self.raw).unwrap_or(0);
+                if with(size, MUCH_TO_PACK, || compress::decode(algorithm, &mut self.frames, &mut self.raw, &mut self.plain)).map_err(Broken::Protocol)? {
                     continue;
                 }
             }
@@ -307,6 +316,8 @@ pub(crate) struct Output {
     pub compression: Option<Algorithm>,
     /// What was collected, as frames, until all of them went.
     framed: Vec<u8>,
+    /// So much was packed since others last had the thread for it.
+    packed: usize,
     /// So much went of what is going: of `framed`, or of `packets` without compression.
     sent: usize,
     /// A client that takes nothing for this long is gone.
@@ -352,8 +363,15 @@ impl Output {
         loop {
             // Frames have numbers: they are made once, and all of them go before the next.
             if let Some(algorithm) = self.compression && self.framed.is_empty() {
-                compress::encode(algorithm, &mut self.frames, &self.packets.out, &mut self.framed);
+                let size = self.packets.out.len();
+                with(size, MUCH_TO_PACK, || compress::encode(algorithm, &mut self.frames, &self.packets.out, &mut self.framed));
                 self.packets.out.clear();
+                // (A client that takes each piece at once never makes it wait.)
+                self.packed += size;
+                if self.packed >= MUCH_TO_PACK {
+                    self.packed = 0;
+                    tokio::task::yield_now().await;
+                }
             }
             let data = if self.compression.is_some() { &mut self.framed } else { &mut self.packets.out };
             while self.sent < data.len() {
@@ -468,7 +486,7 @@ impl Wire {
         let (r, w) = tokio::io::split(io);
         Wire {
             input: Mutex::new(Input { r, raw: BytesMut::new(), plain: BytesMut::new(), packets: Packets::default(), frames: 0, compression: None, share: None, taken: 0, runs: 0, whole: [0; 2], place: None, lapses: None, quiet: QUIET, came: 0 }),
-            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), sent: 0, patience: Duration::from_secs(60), link: Link::default(), close, gone: false, share: None, tenure: None, lost: false, runs: None, unsent: 0, beside: 0, went: 0 },
+            output: Output { w, packets: Writer::default(), frames: 0, compression: None, framed: Vec::new(), packed: 0, sent: 0, patience: Duration::from_secs(60), link: Link::default(), close, gone: false, share: None, tenure: None, lost: false, runs: None, unsent: 0, beside: 0, went: 0 },
         }
     }
 

@@ -28,6 +28,7 @@ roll-crypto.workspace = true
 roll-edge.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+steps.workspace = true
 tokio-util.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
