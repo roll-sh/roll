@@ -552,7 +552,11 @@ impl Databases {
             all.held.extend([of(s, "sqlite_clients", |s| s.holds().clients), of(s, "sqlite_pages", |s| s.holds().pages), of(s, "sqlite_unflushed", |s| s.holds().unflushed)]);
             all.beside.push(of(s, "sqlite_workers", |s| s.holds().workers));
         }
-        all.more = Some(of(&self.free, "databases", |f| f.more()));
+        // (Asked anew: what is known is from when somebody last wanted memory, which at rest may be long ago.)
+        all.more = Some(of(&self.free, "databases", |f| {
+            f.look();
+            f.more()
+        }));
         all
     }
 
