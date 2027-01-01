@@ -41,19 +41,21 @@ pub(crate) struct Short {
     /// The most that one of them waits for.
     most: usize,
     looked: Option<Instant>,
+    /// Somebody looks again when that's long enough ago.
+    later: bool,
 }
 
 impl Store {
     /// Write out those that hold most: of each of the owners who wait, and of anybody until `n` more would leave the node half
-    /// empty, which is as far as somebody who holds much may fill it.
-    fn write_out(&self, owner: &Arc<str>, n: usize) {
+    /// empty, which is as far as somebody who holds much may fill it. False if that was done just now.
+    fn write_out(&self, owner: &Arc<str>, n: usize) -> bool {
         let (owners, n) = {
             let mut s = self.short.lock();
             s.owners.insert(owner.clone());
             s.most = s.most.max(n);
             if s.looked.is_some_and(|t| t.elapsed() < LOOKS) {
                 // (Whoever waits comes again.)
-                return;
+                return false;
             }
             s.looked = Some(Instant::now());
             (std::mem::take(&mut s.owners), std::mem::take(&mut s.most))
@@ -72,6 +74,23 @@ impl Store {
                 merge::write_out_soon(&core);
             }
         }
+        true
+    }
+
+    /// After a commit of `owner`'s: what the node has much of is written out before anybody waits for it. If others looked just now it's
+    /// done a little later, as there may be no commit after this one.
+    fn filled(self: &Arc<Self>, owner: Arc<str>) {
+        if self.unflushed.held() <= self.unflushed.share().node / 2 || self.write_out(&owner, 0) || std::mem::replace(&mut self.short.lock().later, true) {
+            return;
+        }
+        let store = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(LOOKS).await;
+            if let Some(store) = store.upgrade() {
+                store.short.lock().later = false;
+                store.filled(owner);
+            }
+        });
     }
 }
 
@@ -145,13 +164,10 @@ impl Core {
         }
     }
 
-    /// After a commit: what the node has much of is written out before anybody waits for it.
+    /// After a commit ([`Store::filled`]).
     pub fn filled(&self) {
-        let all = &self.store.unflushed;
-        if all.held() > all.share().node / 2 {
-            // (Not within the call: it asks whose each database is, this one too.)
-            let owner = self.who.lock().owner.clone();
-            self.store.write_out(&owner, 0);
-        }
+        // (Not within the call: it asks whose each database is, this one too.)
+        let owner = self.who.lock().owner.clone();
+        self.store.filled(owner);
     }
 }
