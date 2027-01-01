@@ -381,6 +381,8 @@ struct Block {
     apart: bool,
     /// [`Query::by_key`], [`Query::gathers`], [`Query::otherwise`]
     by_key: bool,
+    /// [`Query::settled`](crate::plan::Query::settled)
+    settled: crate::digits::Settled,
     gathers: bool,
     otherwise: bool,
     unmerged: Vec<String>,

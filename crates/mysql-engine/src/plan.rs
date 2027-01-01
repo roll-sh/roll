@@ -286,6 +286,8 @@ pub struct Query {
     pub free: bool,
     /// Named in FROM it is a table of its own there, not a part of the query that names it: [`crate::digits`].
     pub apart: bool,
+    /// Of a query that gives dates: its tables that have one row.
+    pub settled: crate::digits::Settled,
     /// WHERE gives a whole unique key of one of its tables: [`crate::digits::is_by_key`].
     pub by_key: bool,
     /// It has an aggregate, HAVING or a window function: IN and EXISTS can't join it.
@@ -907,7 +909,7 @@ pub enum Edge {
 
 impl Query {
     pub fn new(root: Node, width: usize, columns: Vec<Output>, subqueries: Arc<[Subquery]>) -> Query {
-        let mut q = Query { plain: None, indexed: false, root, width, columns, subqueries, depth: 0, counts: None, free: false, apart: true, by_key: false, gathers: false, otherwise: false, takes: true, mixed: false, rules: None, unsure: None };
+        let mut q = Query { plain: None, indexed: false, root, width, columns, subqueries, depth: 0, counts: None, free: false, apart: true, settled: Default::default(), by_key: false, gathers: false, otherwise: false, takes: true, mixed: false, rules: None, unsure: None };
         q.measure();
         q
     }
