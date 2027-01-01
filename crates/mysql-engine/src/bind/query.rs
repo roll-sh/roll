@@ -280,10 +280,11 @@ impl Binder<'_> {
                 root.row_by_row();
             }
             let q = Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, otherwise: b.otherwise, rules: b.rules, ..Query::new(root, b.width, columns, b.subqueries.into()) };
-            match self.assigns {
-                true => (Query { out_of_order: q.reads_out_of_order(), ..q }.evaluated_last(), b.reads),
-                false => (q, b.reads),
+            if !self.assigns {
+                return (q, b.reads);
             }
+            self.out_of_order = self.out_of_order.take().or_else(|| q.reads_out_of_order());
+            (q.evaluated_last(), b.reads)
         })
     }
 

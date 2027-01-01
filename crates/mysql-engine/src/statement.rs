@@ -1650,7 +1650,10 @@ pub(crate) enum Meant {
 impl<'a> What<'a> {
     fn bind(self, b: &mut Binder<'a>) -> Bound<Meant> {
         Ok(match self {
-            What::Query(q) => Meant::Query(b.query(q)?),
+            What::Query(q) => {
+                let q = b.query(q)?;
+                Meant::Query(Query { out_of_order: b.out_of_order.take(), ..q })
+            }
             What::Values(q, list) => {
                 b.given = Some(list);
                 Meant::Query(b.query(q)?)

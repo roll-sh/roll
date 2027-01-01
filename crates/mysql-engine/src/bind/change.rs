@@ -142,7 +142,6 @@ impl Binder<'_> {
                     return Err(wrong_count(1).into());
                 }
                 let kept = matches!(&i.source, ast::InsertSource::Query(q) if matches!(&q.body, ast::QueryBody::Select(s) if s.options.buffer_result));
-                q.is_storable()?;
                 q.goes_into_columns(columns.len(), kept || q.root.reads(table.id) && !q.root.is_one_row());
                 Some(q)
             }
@@ -236,6 +235,7 @@ impl Binder<'_> {
             Source::Values(rows) => !b.lent.is_empty() || rows.iter().flatten().any(|g| matches!(g, Given::Value(e) if !e.slots().is_empty())),
             Source::Query(_) => false,
         };
+        crate::plan::is_storable(self.out_of_order.as_deref())?;
         Ok(Insert { table, columns, source, reads_row, on_duplicate, subqueries: b.subqueries.into(), check })
     }
 
@@ -285,6 +285,7 @@ impl Binder<'_> {
             }
             Ok(changed)
         })?;
+        crate::plan::is_storable(self.out_of_order.as_deref())?;
         // (The rows are found before the first is changed.)
         let given: Vec<&Expr> = set.iter().filter_map(|(_, _, g)| if let Given::Value(e) = g { Some(e) } else { None }).collect();
         if let Some(name) = query.gives_to(&given) {

@@ -299,7 +299,7 @@ pub struct Query {
     pub mixed: bool,
     /// Which of its columns decide others.
     pub rules: Option<Arc<crate::bind::depends::Rules>>,
-    /// [`Query::reads_out_of_order`]
+    /// [`Query::reads_out_of_order`], of a whole statement's query: that of any query in it.
     pub out_of_order: Option<String>,
 }
 
@@ -603,28 +603,13 @@ impl Query {
         let itself = || variables(all.iter().copied(), true).intersection(&read).next().map(|n| n.to_string());
         of(&self.root, &read).or_else(|| if joined { itself() } else { None })
     }
+}
 
-    /// The same of a query whose answer is to be stored, and of all that it reads.
-    pub fn is_storable(&self) -> Result<(), mysql_types::Error> {
-        if let Some(name) = &self.out_of_order {
-            return Err(mysql_types::Error::unsupported(format!(
-                "@{name} given a value and read in one query with a join, GROUP BY, a window, ORDER BY @{name} := ... or a subquery in its condition, where the result is stored: write a window function, or number the rows in a derived table with an ORDER BY of its own and join that"
-            )));
-        }
-        fn of(n: &Node) -> Result<(), mysql_types::Error> {
-            match &n.op {
-                Op::Derived { query, .. } => query.is_storable(),
-                Op::Set { first, rest } => std::iter::once(first).chain(rest.iter().map(|(_, _, q)| q)).try_for_each(|q| q.is_storable()),
-                Op::Filter { input, .. } | Op::Project { input, .. } | Op::Aggregate { input, .. } | Op::Window { input, .. }
-                | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => of(input),
-                Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => of(left).and_then(|()| of(right)),
-                Op::Recursive { base, step, .. } => base.is_storable().and_then(|()| step.is_storable()),
-                _ => Ok(()),
-            }
-        }
-        crate::walk::deeper(|| of(&self.root))?;
-        self.subqueries.iter().try_for_each(|s| s.query.is_storable())
-    }
+/// What a statement says that stores what such a query answers: [`Query::reads_out_of_order`]. Whoever binds it knows of all its queries.
+pub fn is_storable(out_of_order: Option<&str>) -> Result<(), mysql_types::Error> {
+    out_of_order.map_or(Ok(()), |name| Err(mysql_types::Error::unsupported(format!(
+        "@{name} given a value and read in one query with a join, GROUP BY, a window, ORDER BY @{name} := ... or a subquery in its condition, where the result is stored: write a window function, or number the rows in a derived table with an ORDER BY of its own and join that"
+    ))))
 }
 
 /// One of them gives a user variable a value.

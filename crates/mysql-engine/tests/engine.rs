@@ -147,7 +147,7 @@ async fn a_variable_that_depends_on_the_plan_is_not_stored() {
         "SELECT id, @n, 0 FROM t ORDER BY (@n := x)",
         "SELECT t.id, @n, w.a FROM t LEFT JOIN w ON w.id = t.id AND (@n := t.id) > 1",
         "SELECT t.id, @n := @n + 1, 0 FROM t JOIN t u ON u.g = t.g",
-        "SELECT id, 0, 0 FROM t WHERE (@n := id) AND EXISTS (SELECT 1 FROM w WHERE w.id = @n)",
+        "SELECT id, g, x FROM t WHERE (@n := id) AND EXISTS (SELECT 1 FROM w WHERE w.id = @n)",
         "SELECT * FROM (SELECT g, @n := @n + SUM(x), 0 FROM t GROUP BY g) v",
     ] {
         for how in ["INSERT INTO w", "REPLACE INTO w", "CREATE TABLE c (id INT, a INT, b INT)"] {
@@ -157,6 +157,8 @@ async fn a_variable_that_depends_on_the_plan_is_not_stored() {
         assert!(!a.run(q).await.contains("1235 "), "{q} may be shown");
     }
     assert!(a.run("UPDATE t SET x = @n WHERE (@n := id) > 1").await.starts_with("1235 "));
+    assert!(a.run("UPDATE t JOIN (SELECT g, @n := @n + SUM(x) s FROM t GROUP BY g) v USING (g) SET t.x = v.s").await.starts_with("1235 "));
+    assert!(a.run("INSERT INTO w VALUES (1, (SELECT MAX(s) FROM (SELECT @n := @n + SUM(x) s FROM t GROUP BY g) v), 0)").await.starts_with("1235 "));
     assert!(a.run("UPDATE t JOIN t u ON u.g = t.g SET t.x = (@n := @n + 1)").await.starts_with("1235 "));
     assert_eq!(a.run("SELECT COUNT(*) FROM w; SHOW TABLES LIKE 'c'; SELECT SUM(x) FROM t").await, "0\n18");
     // What doesn't hang on it is: the groups in a query of their own, and a variable that is only given a value.
