@@ -25,6 +25,11 @@
 #include <stdlib.h>
 #include <stdarg.h>
 
+#include "lua.h"
+
+/* roll: no text gets longer */
+#define STRBUF_MAX_LENGTH ((size_t)256 * 1024 * 1024)
+
 /* Size: Total bytes allocated to *buf
  * Length: String length, excluding optional NULL terminator.
  * Dynamic: True if created via strbuf_new()
@@ -37,6 +42,7 @@ typedef struct {
     int dynamic;
     int reallocs;
     int debug;
+    lua_State *l; /* roll: hears that there is no memory, if it's set */
 } strbuf_t;
 
 #ifndef STRBUF_DEFAULT_SIZE

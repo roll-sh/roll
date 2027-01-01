@@ -27,6 +27,14 @@ const GC_PERIOD: u32 = 50;
 /// thousand levels anyway; this keeps the Rust recursion well inside a thread's stack).
 const MAX_DEPTH: usize = 1000;
 
+const STACK_LIMIT: &str = "ERR reached lua stack limit";
+
+/// What a script's answer may take. A value can be in it many times, and is as many in the reply.
+const ANSWER: usize = 256 << 20;
+/// The same for a command's arguments: the longest value, and some.
+const ARGUMENTS: usize = (512 + 64) << 20;
+const TOO_LARGE: &str = "ERR the script has run, but its answer takes more memory than there is for it";
+
 /// Annotates a raised error with the position that raised it (the C caller when the error comes
 /// from a C function such as redis.call).
 const ERROR_HANDLER_BODY: &str = "  local i = dbg.getinfo(2,'nSl')\n  if i and i.what == 'C' then\n    i = dbg.getinfo(3,'nSl')\n  end\n  if type(err) ~= 'table' then\n    err = {err='ERR ' .. tostring(err)}\n  end\n  if i then\n    err['source'] = i.source\n    err['line'] = i.currentline\n  end\n  return err\n";
@@ -357,6 +365,12 @@ unsafe fn take_args(l: *mut lua_State) -> Option<Vec<Bytes>> {
             push_error(l, b"Please specify at least one argument for this call");
             return None;
         }
+        let strings = (1..=argc).filter(|&j| lua_type(l, j) == LUA_TSTRING).map(|j| lua_objlen(l, j)).sum::<usize>();
+        if strings > ARGUMENTS {
+            lua_pop(l, argc);
+            push_error(l, b"-OOM the command's arguments take more memory than there is for them");
+            return None;
+        }
         let mut args = Vec::with_capacity(argc as usize);
         for j in 1..=argc {
             if lua_type(l, j) == LUA_TNUMBER {
@@ -495,14 +509,47 @@ unsafe fn push_array(l: *mut lua_State, items: &[Reply], resp3: bool) {
 /// Convert (and pop) the value on the stack top into a reply for the caller. `script_resp3` is
 /// the protocol the script selected (booleans depend on it), `caller_resp3` the caller's.
 pub(crate) unsafe fn pop_reply(l: *mut lua_State, script_resp3: bool, caller_resp3: bool) -> Reply {
-    unsafe { pop_reply_at(l, script_resp3, caller_resp3, 0) }
+    let mut a = Answer { taken: 0, within: Vec::new(), bad: None };
+    let r = unsafe { pop_reply_at(l, script_resp3, caller_resp3, &mut a) };
+    a.bad.map_or(r, Reply::error)
 }
 
-unsafe fn pop_reply_at(l: *mut lua_State, s3: bool, c3: bool, depth: usize) -> Reply {
+/// An answer that is being made.
+struct Answer {
+    taken: usize,
+    /// The tables that the value is in which is being converted.
+    within: Vec<*const std::ffi::c_void>,
+    /// Why there is none: nothing more is converted then.
+    bad: Option<&'static str>,
+}
+
+impl Answer {
+    /// One value more with so many bytes. (The first may be as long as it is.)
+    fn takes(&mut self, bytes: usize) -> bool {
+        let n = self.taken + size_of::<Reply>() + 32 + bytes;
+        if self.taken > 0 && n > ANSWER {
+            self.bad = Some(TOO_LARGE);
+        }
+        self.taken = n;
+        self.bad.is_none()
+    }
+
+    /// The string on the stack top, which is there `times` as it's converted.
+    unsafe fn takes_text(&mut self, l: *mut lua_State, times: usize) -> bool {
+        self.takes(unsafe { lua_objlen(l, -1) } * times)
+    }
+}
+
+unsafe fn pop_reply_at(l: *mut lua_State, s3: bool, c3: bool, a: &mut Answer) -> Reply {
     unsafe {
-        if depth > MAX_DEPTH || lua_checkstack(l, 4) == 0 {
+        let bytes = if lua_type(l, -1) == LUA_TSTRING { lua_objlen(l, -1) } else { 0 };
+        if !a.takes(bytes) {
             lua_pop(l, 1);
-            return Reply::error("ERR reached lua stack limit");
+            return Reply::Nil;
+        }
+        if a.within.len() > MAX_DEPTH || lua_checkstack(l, 4) == 0 {
+            lua_pop(l, 1);
+            return Reply::error(STACK_LIMIT);
         }
         let r = match lua_type(l, -1) {
             LUA_TSTRING => Reply::Bulk(Bytes::copy_from_slice(to_bytes(l, -1).unwrap_or_default())),
@@ -517,7 +564,19 @@ unsafe fn pop_reply_at(l: *mut lua_State, s3: bool, c3: bool, depth: usize) -> R
             // C's (long long) cast; arm64 saturates and maps NaN to 0, as Rust's `as` does.
             // `(long long)lua_tonumber()`: out of range it is what the CPU's conversion gives.
             LUA_TNUMBER => Reply::Int(crate::fp::c_i64(lua_tonumber(l, -1))),
-            LUA_TTABLE => return table_reply(l, s3, c3, depth),
+            LUA_TTABLE => {
+                let table = lua_topointer(l, -1);
+                if a.within.contains(&table) {
+                    // It has no end.
+                    a.bad = Some(STACK_LIMIT);
+                    lua_pop(l, 1);
+                    return Reply::Nil;
+                }
+                a.within.push(table);
+                let r = table_reply(l, s3, c3, a);
+                a.within.pop();
+                return r;
+            }
             _ => Reply::Nil,
         };
         lua_pop(l, 1);
@@ -539,21 +598,32 @@ fn sanitize(b: &[u8]) -> String {
     redis_proto::escape(b).replace(['\r', '\n'], " ")
 }
 
-unsafe fn table_reply(l: *mut lua_State, s3: bool, c3: bool, depth: usize) -> Reply {
+unsafe fn table_reply(l: *mut lua_State, s3: bool, c3: bool, a: &mut Answer) -> Reply {
     unsafe {
         if raw_get(l, b"err") == LUA_TSTRING {
+            // (A text takes eight times as much for a moment, if all of it has to be escaped.)
+            if !a.takes_text(l, 8) {
+                lua_pop(l, 2);
+                return Reply::Nil;
+            }
+            let msg = sanitize(to_bytes(l, -1).unwrap_or_default());
             lua_pop(l, 1);
-            let info = error_info(l);
-            lua_pop(l, 1);
-            if depth == 0
+            if a.within.len() == 1
                 && let Some(run) = run_ctx(l)
             {
-                run.error_counted = info.counted;
+                raw_get(l, b"ignore_error_stats_update");
+                run.error_counted = lua_toboolean(l, -1) != 0;
+                lua_pop(l, 1);
             }
-            return Reply::Error(sanitize(&info.msg));
+            lua_pop(l, 1);
+            return Reply::Error(msg);
         }
         lua_pop(l, 1);
         if raw_get(l, b"ok") == LUA_TSTRING {
+            if !a.takes_text(l, 8) {
+                lua_pop(l, 2);
+                return Reply::Nil;
+            }
             let s = sanitize(to_bytes(l, -1).unwrap_or_default());
             lua_pop(l, 2);
             return if s == "OK" { Reply::Ok } else { Reply::Status(s) };
@@ -566,6 +636,10 @@ unsafe fn table_reply(l: *mut lua_State, s3: bool, c3: bool, depth: usize) -> Re
         }
         lua_pop(l, 1);
         if raw_get(l, b"big_number") == LUA_TSTRING {
+            if !a.takes_text(l, 2) {
+                lua_pop(l, 2);
+                return Reply::Nil;
+            }
             let n = String::from_utf8_lossy(to_bytes(l, -1).unwrap_or_default()).replace(['\r', '\n'], " ");
             lua_pop(l, 2);
             return Reply::BigNum(n);
@@ -573,9 +647,14 @@ unsafe fn table_reply(l: *mut lua_State, s3: bool, c3: bool, depth: usize) -> Re
         lua_pop(l, 1);
         if raw_get(l, b"verbatim_string") == LUA_TTABLE {
             if raw_get(l, b"format") == LUA_TSTRING {
-                let fmt = to_bytes(l, -1).unwrap_or_default().to_vec();
+                // (Enough to tell which it is, and for its three letters.)
+                let fmt: Vec<u8> = to_bytes(l, -1).unwrap_or_default().iter().take(4).copied().collect();
                 lua_pop(l, 1);
                 if raw_get(l, b"string") == LUA_TSTRING {
+                    if !a.takes_text(l, 1) {
+                        lua_pop(l, 3);
+                        return Reply::Nil;
+                    }
                     let s = Bytes::copy_from_slice(to_bytes(l, -1).unwrap_or_default());
                     lua_pop(l, 3);
                     return verbatim(&fmt, s, c3);
@@ -589,38 +668,40 @@ unsafe fn table_reply(l: *mut lua_State, s3: bool, c3: bool, depth: usize) -> Re
         if raw_get(l, b"map") == LUA_TTABLE {
             let mut pairs = Vec::new();
             lua_pushnil(l);
-            while lua_next(l, -2) != 0 {
+            while a.bad.is_none() && lua_next(l, -2) != 0 {
                 lua_pushvalue(l, -2);
-                let k = pop_reply_at(l, s3, c3, depth + 1);
-                let v = pop_reply_at(l, s3, c3, depth + 1);
+                let k = pop_reply_at(l, s3, c3, a);
+                let v = pop_reply_at(l, s3, c3, a);
                 pairs.push((k, v));
             }
-            lua_pop(l, 2);
+            // (Left before its end there is a key still.)
+            lua_pop(l, 2 + a.bad.is_some() as c_int);
             return Reply::Map(pairs);
         }
         lua_pop(l, 1);
         if raw_get(l, b"set") == LUA_TTABLE {
             let mut items = Vec::new();
             lua_pushnil(l);
-            while lua_next(l, -2) != 0 {
+            while a.bad.is_none() && lua_next(l, -2) != 0 {
                 lua_pop(l, 1);
                 lua_pushvalue(l, -1);
-                items.push(pop_reply_at(l, s3, c3, depth + 1));
+                items.push(pop_reply_at(l, s3, c3, a));
             }
-            lua_pop(l, 2);
+            // (Left before its end there is a key still.)
+            lua_pop(l, 2 + a.bad.is_some() as c_int);
             return Reply::Set(items);
         }
         lua_pop(l, 1);
         let mut items = Vec::new();
         let mut j = 1;
-        loop {
+        while a.bad.is_none() {
             lua_rawgeti(l, -1, j);
             j += 1;
             if lua_type(l, -1) == LUA_TNIL {
                 lua_pop(l, 1);
                 break;
             }
-            items.push(pop_reply_at(l, s3, c3, depth + 1));
+            items.push(pop_reply_at(l, s3, c3, a));
         }
         lua_pop(l, 1);
         Reply::Array(items)

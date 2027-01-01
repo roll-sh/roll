@@ -134,6 +134,9 @@ it does). `mem()` must be O(1).
   script raises their own limits, depends on the thread's stack.
 - A bare byte 0xff in an inline command, or in the first line of a script or function, is kept, as
   Valkey on arm64 does. Valkey on x86-64 drops it (`sdsparsearg` reads it as "no character").
+- A script's answer that is in itself is the error `reached lua stack limit`. One that takes more than 256 MB, as a value can be
+  in it many times, is an error, but a single value may be as long as it is. `cjson.encode` and `cmsgpack.pack` end at 256 MB
+  or 10 million values, and a command's arguments from a script at 576 MB.
 - On a cluster or behind the edge, `MIGRATE`, `REPLICAOF` and `FAILOVER` connect to public addresses
   only (`Config::refused_addr`; rolld's `ROLL_REDIS_ALLOW_PRIVATE` allows the others).
 - Unordered listings (`KEYS`, `SMEMBERS` of a hash table) come in another order.
