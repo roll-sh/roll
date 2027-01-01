@@ -527,6 +527,10 @@ impl DatabaseSignals {
                 ("MysqlOpen", "Count", m.open as u64),
                 ("MysqlHeld", "Milliseconds", worst.held_ms),
                 ("MysqlReady", "Milliseconds", worst.ready_ms),
+                ("MysqlWrong", "Count", m.told.wrong - told.wrong),
+                ("MysqlOldPassword", "Count", m.told.old - told.old),
+                ("MysqlBraked", "Count", m.told.braked - told.braked),
+                ("MysqlGuessedFrom", "Count", m.guessed_from as u64),
             ]);
         }
         all.iter().for_each(|(name, _, n)| _ = f.insert((*name).into(), (*n).into()));
@@ -1127,10 +1131,10 @@ mod tests {
         let well = l(DatabaseSignals::default());
         assert_eq!((well["StoreWait"].as_u64(), well["GarbageStoppedHours"].as_i64(), well.get("MysqlNoMemory")), (Some(0), Some(0), None));
         // How many were refused since the last line, and how full it is now.
-        let told = mysql_server::Told { no_place: 2, no_memory: 12, failed: 0 };
-        let full = l(DatabaseSignals { mysql: Some((mysql_control::engine::Signals { told, open: 3, memory: 97, unflushed: 40 }, mysql_server::Worst { held_ms: 120, ready_ms: 7 })), ..Default::default() });
+        let told = mysql_server::Told { no_place: 2, no_memory: 12, failed: 0, wrong: 30, old: 4, braked: 9 };
+        let full = l(DatabaseSignals { mysql: Some((mysql_control::engine::Signals { told, open: 3, memory: 97, unflushed: 40, guessed_from: 6 }, mysql_server::Worst { held_ms: 120, ready_ms: 7 })), ..Default::default() });
         check_emf(&full);
-        assert_eq!(["MysqlNoPlace", "MysqlNoMemory", "MysqlFailed", "MysqlMemory", "MysqlUnflushed", "MysqlOpen", "MysqlHeld", "MysqlReady"].map(|m| full[m].as_u64().unwrap()), [2, 7, 0, 97, 40, 3, 120, 7]);
+        assert_eq!(["MysqlNoPlace", "MysqlNoMemory", "MysqlFailed", "MysqlMemory", "MysqlUnflushed", "MysqlOpen", "MysqlHeld", "MysqlReady", "MysqlWrong", "MysqlOldPassword", "MysqlBraked", "MysqlGuessedFrom"].map(|m| full[m].as_u64().unwrap()), [2, 7, 0, 97, 40, 3, 120, 7, 30, 4, 9, 6]);
     }
 
     #[test]

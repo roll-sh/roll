@@ -660,7 +660,7 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Client<S> {
         Client::with_password(io, caps, user, schema, PASSWORD).await
     }
 
-    async fn with_password(io: S, caps: u32, user: &str, schema: Option<&str>, password: &str) -> Result<Client<S>, Vec<u8>> {
+    pub async fn with_password(io: S, caps: u32, user: &str, schema: Option<&str>, password: &str) -> Result<Client<S>, Vec<u8>> {
         let mut c = Client { io, seq: 0, id: 0, caps };
         let g = c.recv().await.unwrap();
         let (id, nonce) = greeting(&g);

@@ -365,6 +365,9 @@ pub struct Node<E: Engine> {
     pub(crate) stopping: CancellationToken,
     /// Says which commands were slow.
     pub(crate) slow: crate::told::Slow,
+    /// After too many wrong passwords.
+    pub(crate) brake: Arc<crate::brake::Brake>,
+    pub(crate) guessed: crate::told::Guessed,
 }
 
 impl<E: Engine> Node<E> {
@@ -406,6 +409,8 @@ impl<E: Engine> Node<E> {
             loaded: Mutex::default(),
             stopping: CancellationToken::new(),
             slow: Default::default(),
+            brake: Default::default(),
+            guessed: Default::default(),
         })
     }
 
@@ -837,6 +842,11 @@ impl<E: Engine> Node<E> {
     /// Whether the database is loaded here.
     pub fn is_loaded(&self, id: &str) -> bool {
         self.loaded.lock().contains_key(id)
+    }
+
+    /// From how many networks somebody tried wrong passwords of one user within a day, where it's most.
+    pub fn guessed_from(&self) -> usize {
+        self.brake.networks()
     }
 
     pub fn loaded(&self) -> usize {
