@@ -34,7 +34,7 @@ Paths name a vhost and a queue: `/v1/vhosts/{vhost}/queues/{queue}`. The default
 | `SentTimestamp`                              | `published_at_ms`                                                        |
 | redrive policy, `maxReceiveCount`            | quorum queue with `x-dead-letter-exchange` / `x-dead-letter-routing-key` and `x-delivery-limit` |
 | DLQ redrive (`StartMessageMoveTask`)         | `roll queues replay <dlq>`, or `POST /v1/queues/vhosts/{vhost}/queues/{dlq}/replay` on the roll API |
-| `DelaySeconds` per message, message timers   | publish through an `x-delayed-message` exchange with an `x-delay` header (ms). Not dependable yet, see [Delayed messages](#delayed-messages) |
+| `DelaySeconds` per message, message timers   | publish through an `x-delayed-message` exchange with an `x-delay` header (ms), see [Delayed messages](#delayed-messages) |
 | `MessageRetentionPeriod`                     | messages stay until consumed. Set `x-message-ttl` (ms) to expire them.   |
 | FIFO queue, `MessageGroupId`                 | partial; see [FIFO](#fifo-queues)                                        |
 | `MessageDeduplicationId`                     | the message `id` (5-minute window), or an `Idempotency-Key` header (24 h) |
@@ -192,11 +192,17 @@ See [http-api.md](http-api.md#server-sent-events).
 
 ## Delayed messages
 
-**Delayed exchanges aren't dependable yet.** A delayed message can arrive twice or not at all, above
-all when roll runs on several servers, as roll cloud does. Don't use them for messages you can't
-lose or can't handle twice. Keep those on SQS for now. One can also come late if many queues are being
-declared and deleted in its vhost when it's sent: by up to 1.8 s with some 90 of them a second. And a publish
-that's answered with no may still arrive: if you send it again, it can be there twice.
+A delayed message that is persistent and was confirmed arrives, also if a server fails while it waits. What to
+expect:
+
+- **It can arrive twice,** as with SQS standard queues. That happens after a server failed. It also happens if a
+  publish was answered with no, or its connection was lost, and you send it again: "no" means that roll can't
+  promise it. The first one may still be taken in some seconds later, and arrive after the second. If a job mustn't
+  be done twice, give each message an id of your own and skip those you've had.
+- **It can be late.** The delay counts from when roll takes the message in, not from when you sent it. While another
+  server takes over from one that failed, nothing is taken in and nothing is delivered. In our tests confirmed
+  messages came up to 12 seconds late when one server was killed, and up to 23 when two were, one after the other.
+  Many queues being declared and deleted in the same vhost delay it too: by up to 1.8 s with some 90 of them a second.
 
 `DelaySeconds` maps to an `x-delayed-message` exchange. Declare it once and bind the queue:
 
@@ -216,8 +222,8 @@ curl -u guest:guest $ROLL/v1/vhosts/%2F/exchanges/orders.delayed/publish \
   -d '{"routing_key": "orders", "body": {"order": 1042}, "headers": {"x-delay": 30000}}'
 ```
 
-Delayed messages are stored when persistent, which is the HTTP default. That alone doesn't make them
-dependable yet (see above). There is no per-queue default delay; set `x-delay` on each message.
+Delayed messages are stored when persistent, which is the HTTP default. There is no per-queue default delay; set
+`x-delay` on each message.
 
 ## FIFO queues
 
@@ -346,7 +352,7 @@ There is no SQS importer. Run both systems side by side and move traffic in step
 - **FIFO message groups** have no direct equivalent. See [FIFO](#fifo-queues).
 - **Content-based deduplication** isn't built in.
 - **Queue-level `DelaySeconds`** doesn't exist. Delay per message through a
-  delayed exchange, which isn't dependable yet ([Delayed messages](#delayed-messages)).
+  delayed exchange ([Delayed messages](#delayed-messages)).
 - **Retention.** Messages don't expire unless you set `x-message-ttl`. Expired messages are
   dead-lettered when a dead-letter exchange is set.
 - **Lambda batching.** Webhooks send one message per request.
