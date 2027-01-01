@@ -1,0 +1,27 @@
+[package]
+name = "hash-speed"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]
+
+[features]
+# sha2 0.10 with the processor's instructions on arm64.
+asm = ["sha2/asm"]
+
+[dependencies]
+sha2 = "=0.10.9"
+sha2_11 = { package = "sha2", version = "=0.11.1" }
+sha1 = "=0.10.7"
+sha1_11 = { package = "sha1", version = "=0.11.0" }
+md-5 = "=0.11.0"
+aes-gcm = "=0.10.3"
+aes-gcm_11 = { package = "aes-gcm", version = "=0.11.1" }
+ring = "=0.17.14"
+aws-lc-rs = { version = "=1.18.2", default-features = false, features = ["alloc", "aws-lc-sys"] }
+crc32c = "=0.6.8"
+crc32fast = "=1.5.2"
+crc-fast = "=1.10.0"
+
+[profile.release]
+codegen-units = 1
