@@ -1,0 +1,64 @@
+/* A day on a clock with 24 hours. */
+.tl-dial {
+  --face: color-mix(in oklab, var(--tl) 6%, var(--panel));
+  position: relative;
+  width: min(100%, 21rem);
+  margin: 0 auto;
+}
+.tl-dial svg {
+  display: block;
+  width: 100%;
+}
+.tl-dial-face {
+  fill: var(--face);
+  stroke: var(--line-2);
+}
+.tl-dial-tick {
+  stroke: var(--subtle);
+}
+.tl-dial-hour {
+  fill: var(--muted);
+  font: 500 8.5px var(--font-mono);
+  /* Read over the marks of a job that runs then. */
+  paint-order: stroke;
+  stroke: var(--face);
+  stroke-width: 4px;
+}
+.tl-dial-run {
+  stroke: var(--tl);
+  stroke-linecap: round;
+}
+.tl-dial-hand {
+  transform-origin: 100px 100px;
+  transition: transform 700ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.tl-dial-hand line {
+  stroke: var(--fg);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.tl-dial-says {
+  position: absolute;
+  inset: 30%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: center;
+}
+.tl-dial-says b {
+  color: var(--fg);
+  font-size: 1.9rem;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tl-dial-hand {
+    transition: none;
+  }
+}

@@ -1,0 +1,105 @@
+/* The Actions bill: what you know on the left, two receipts on the right. */
+.tl-cost {
+  display: grid;
+  gap: 2.75rem 4rem;
+  align-items: start;
+  padding-top: clamp(1.75rem, 4svh, 2.75rem);
+  padding-bottom: 4.5rem;
+}
+@media (min-width: 64rem) {
+  .tl-cost {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
+  }
+}
+.tl-cost-h {
+  color: var(--muted);
+  font-size: 13.5px;
+}
+.tl-cost-job {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 10.5rem 3.9rem 5.4rem 2rem;
+  gap: 0.5rem;
+  align-items: center;
+  padding: 0.4rem 0;
+  border-bottom: 1px solid var(--line);
+}
+.tl-cost-job .tl-select {
+  height: 2.15rem;
+  padding: 0 0.4rem;
+  border-color: transparent;
+  background: none;
+  font-size: 13px;
+}
+.tl-cost-job .tl-select:hover {
+  border-color: var(--line-2);
+}
+.tl-cost-n {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  color: var(--subtle);
+  font-size: 12.5px;
+}
+.tl-cost-n input {
+  width: 100%;
+  min-width: 0;
+  height: 2.15rem;
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--fg);
+  font: 500 13px var(--font-mono);
+  text-align: center;
+  appearance: textfield;
+  outline: none;
+}
+.tl-cost-n input:focus {
+  box-shadow: inset 0 0 0 1px var(--tl);
+}
+.tl-cost-n input::-webkit-inner-spin-button {
+  display: none;
+}
+@media (max-width: 40rem) {
+  .tl-cost-job {
+    grid-template-columns: minmax(0, 1fr) 3.9rem 5.2rem 2rem;
+  }
+  .tl-cost-job .tl-select {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    color: var(--muted);
+  }
+}
+.tl-cost-yaml {
+  max-height: 20rem;
+}
+.tl-cost-yaml [data-mark="bad"] {
+  --mark: var(--danger);
+  background: color-mix(in oklab, var(--danger) 14%, transparent);
+}
+
+.tl-cost-till {
+  display: grid;
+  gap: 1.5rem;
+  align-items: start;
+  padding: clamp(1rem, 3vw, 2.25rem);
+  border-radius: 18px;
+  background:
+    radial-gradient(circle, color-mix(in oklab, var(--tl) 34%, transparent) 1px, transparent 1.4px) 0 0 / 15px 15px,
+    color-mix(in oklab, var(--tl) 7%, var(--panel));
+}
+@media (min-width: 40rem) {
+  .tl-cost-till {
+    grid-template-columns: 1fr 1fr;
+  }
+  .tl-cost-second {
+    margin-top: 2.5rem;
+  }
+}
+@media (min-width: 64rem) {
+  .tl-cost-till {
+    position: sticky;
+    top: 5rem;
+  }
+}
+.tl-cost-share {
+  grid-column: 1 / -1;
+}

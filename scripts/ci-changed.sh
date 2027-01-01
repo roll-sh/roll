@@ -34,7 +34,7 @@ echo "rust=$rust"
 
 # The dashboard, the desktop app, the packages, the VS Code extension.
 web='apps/|packages/|[^/]*\.(json|yaml|mjs|ts)$|\.npmrc|patches/|scripts/typecheck\.mjs|sdk/testdata/'
-web+='|crates/apps-control/src/|crates/agent-proto/src/automation\.rs|crates/code-control/src/agents/automations/|crates/roll-secrets/src/dotenv-cases\.json|docs/apps/openapi\.json'
+web+='|crates/apps-control/src/|crates/agent-proto/src/automation\.rs|crates/code-control/src/agents/automations/|crates/roll-secrets/src/dotenv-cases\.json|docs/apps/openapi\.json|crates/roll-billing/src/(plans|machines|ci)\.rs'
 echo "web=$(yes "$web")"
 
 echo "go=$(yes 'sdk/(go|kubernetes-operator|csi-provider|lambda-extension|testdata)/')"
