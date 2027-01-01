@@ -416,7 +416,7 @@ impl Txns {
                 // (An earlier try may have ended it, or the stream's owner before: that has the same range.)
                 let ended = || log.aborted().into_iter().filter(|a| a.producer_id == t.producer_id).max_by_key(|a| a.last_offset);
                 if !commit && let Some(a) = aborted.or_else(ended) {
-                    b.store.insert_aborted(&stream.id, tenure, &topic.id, i, &a)?;
+                    b.store.insert_aborted(&stream.id, tenure, &topic.id, i, &a, aborted.is_some())?;
                 }
                 drop(_marking);
                 b.request_flush(&p, &log, 0);

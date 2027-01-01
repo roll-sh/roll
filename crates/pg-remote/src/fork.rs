@@ -2,7 +2,7 @@
 
 use crate::image::{At, Op, Src};
 use crate::record::{self, FORMAT, Header};
-use crate::restore::{fetch, numbered};
+use crate::restore::{Ahead, fetch, log_upto, numbered};
 use crate::{Loaded, insist, log_key, now_ms};
 use anyhow::{Context, bail, ensure};
 use bytes::Bytes;
@@ -97,23 +97,26 @@ async fn start_from(objects: &Objects, l: &Loaded, to: &str, seq: u64, claims: V
 /// The earliest time (unix ms) the directory under `prefix` can be read as of. `None`: nothing
 /// is there.
 pub async fn history(objects: &Objects, prefix: &str) -> anyhow::Result<Option<i64>> {
-    let log = numbered(objects, prefix, "log").await?;
-    let Some(((_, first), (last, _))) = log.first().zip(log.last()) else { return Ok(None) };
     let checkpoints = numbered(objects, prefix, "ckpt").await?;
+    // (Only up to the oldest checkpoint: a day of the log is a page of names for every thousand
+    // records.)
+    let oldest = checkpoints.first().map(|(n, _)| *n);
+    let log = log_upto(objects, prefix, oldest.unwrap_or(u64::MAX)).await?;
     // The log is whole from its start (a claim's record alone stays longer than those around it).
-    let oldest = checkpoints.first().map_or(*last, |(n, _)| *n);
-    if log.iter().filter(|(n, _)| *n <= oldest).count() as u64 == oldest {
-        return Ok(Some(fetch(objects, first).await?.header.at));
+    if let Some(first) = log.first()
+        && oldest.or(log.last().copied()) == Some(log.len() as u64)
+    {
+        return Ok(Some(fetch(objects, &log_key(prefix, *first)).await?.header.at));
     }
     // From the record that makes the oldest checkpoint count.
+    let mut log = Ahead::new(objects, prefix);
     for (base, _) in checkpoints {
-        for (_, key) in log.iter().filter(|(n, _)| *n > base) {
-            let r = fetch(objects, key).await?.header;
-            if r.checkpoint == Some(base) {
-                return Ok(Some(r.at));
-            }
-            if r.checkpoint.is_some() {
-                break;
+        let mut n = base + 1;
+        while let Some(r) = log.at(n, u64::MAX).await? {
+            match r.header.checkpoint {
+                Some(c) if c == base => return Ok(Some(r.header.at)),
+                Some(_) => break,
+                None => n += 1,
             }
         }
     }

@@ -18,7 +18,7 @@ pub mod walk;
 
 pub use arrivals::Arrivals;
 pub use backend::{
-    Access, Credentials, FetchPlan, FetchRequest, Filter, GitBackend, GitError, GitResult, ReceiveOutcome, ReceiveRequest, Ref,
+    Access, Counted, Credentials, FetchPlan, FetchRequest, Filter, GitBackend, GitError, GitResult, ReceiveOutcome, ReceiveRequest, Ref,
     RefList, RefStatus, RefUpdate, Vouched, headers,
 };
 pub use budget::{BudgetError, Lease, MemoryBudget};

@@ -77,7 +77,8 @@ pub async fn collect(objects: &Objects, prefix: &str, history: Duration, now: i6
     Ok(cleared)
 }
 
-fn made(checkpoint: &str) -> Option<i64> {
+/// When a checkpoint was made, by its name.
+pub(crate) fn made(checkpoint: &str) -> Option<i64> {
     checkpoint.rsplit_once('-')?.1.parse().ok()
 }
 

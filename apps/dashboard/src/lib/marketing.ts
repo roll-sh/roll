@@ -77,6 +77,9 @@ export const INSTALL = "curl -fsSL https://roll.sh/install.sh | sh";
 /** What someone pastes into their coding agent: the page it names tells the agent the rest, sign-up too. */
 export const AGENT_PROMPT = "Read https://roll.sh/SKILL.md and set me up on roll.";
 
+/** roll's MCP server, where an agent finds the tools it needs by searching them (docs/mcp.md, "Search mode"). */
+export const MCP_URL = "https://api.roll.sh/v1/mcp?tools=search";
+
 export type GroupId = "data" | "messaging" | "build" | "platform";
 
 export const GROUPS: { id: GroupId; name: string }[] = [

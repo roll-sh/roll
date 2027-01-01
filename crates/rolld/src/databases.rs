@@ -481,7 +481,7 @@ impl Databases {
     pub fn signals(&self) -> impl Fn() -> crate::logs::DatabaseSignals + Send + Sync + 'static {
         let (log, controls, mysql) = (self.log.clone(), self.controls(), self.mysql_engine.clone());
         move || crate::logs::DatabaseSignals {
-            mysql: mysql.as_ref().map(|m| m.signals()),
+            mysql: mysql.as_ref().map(|m| (m.signals(), mysql_server::worst_since_last())),
             store_wait: log.waiting_for().unwrap_or_default(),
             garbage_stopped_ms: controls.iter().filter_map(|(_, c)| c.catalog.garbage_stopped_ms().ok().flatten()).min(),
         }

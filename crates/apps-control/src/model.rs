@@ -4759,7 +4759,7 @@ pub fn fix_for(error: &str, detail: Option<&str>) -> Option<String> {
     } else if all.contains('\r') || has("^m") || has("\\r'") || has("\\r\"") {
         "A script has Windows line endings (CRLF), so its `#!` line names a program that doesn't exist: convert it to LF (`dos2unix start.sh`, or `* text=auto eol=lf` in .gitattributes and `git add --renormalize .`)."
     } else if has("exec format error") {
-        "The image is for another processor than the one it runs on (an Apple Silicon build is arm64): build it for linux/amd64 (`docker build --platform linux/amd64`), or for both with `docker buildx build --platform linux/amd64,linux/arm64`."
+        "The image, or a program in it, is for another processor than the one it runs on: build it for both with `docker buildx build --platform linux/amd64,linux/arm64`, and download programs for the build's own processor (`$TARGETARCH`), not always amd64."
     } else if (has("econnrefused") || has("connection refused")) && ["127.0.0.1:5432", "localhost:5432", "::1:5432", "127.0.0.1:6379", "localhost:6379", "127.0.0.1:3306", "localhost:3306", "127.0.0.1:27017", "localhost:27017"].iter().any(|a| has(a)) {
         "It looks for a database on its own machine, which has none: link one (the service's Links, `roll apps link`) and read its address from DATABASE_URL or REDIS_URL instead of localhost."
     } else if has("eaddrinuse") || has("address already in use") {
