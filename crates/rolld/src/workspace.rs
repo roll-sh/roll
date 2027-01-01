@@ -131,7 +131,8 @@ impl roll_workspace::unused::OrgUse for OrgUse {
                     title: format!("The name {name} comes free on {day}"),
                     text: "Nothing is in the organisation, so somebody else can take its name from then. Put something in it and it keeps the name: a repository with code, an app, a database. Otherwise the organisation stays, under another name.".into(),
                     detail: None,
-                    path: format!("/dashboard/orgs/{name}/notifications"),
+                    // Where something can be put in it.
+                    path: format!("/{name}?tab=repositories"),
                     people: Vec::new(),
                     admins: true,
                     wait_ms: 0,
