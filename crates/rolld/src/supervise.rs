@@ -1004,6 +1004,8 @@ impl Supervisor {
                         Ok(false) => {}
                         Err(e) => error!(error = %format!("{e:#}"), "supervise: couldn't start it again here"),
                     }
+                    // Nobody serves them any more, and no child comes: as in `shutdown`.
+                    self.ctx.shared.lock().unwrap().clear();
                     if let Some(staged) = self.staged.take() {
                         self.retire(staged, libc::SIGTERM);
                     }
