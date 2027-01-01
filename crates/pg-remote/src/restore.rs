@@ -457,7 +457,7 @@ impl Remote {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::image::At;
     use rand::rngs::StdRng;
@@ -522,7 +522,7 @@ mod tests {
     }
 
     /// Everything a [`Loaded`] says.
-    fn all(l: &Loaded) -> String {
+    pub(crate) fn all(l: &Loaded) -> String {
         let files: BTreeMap<_, _> = l.image.files.iter().map(|(id, f)| (id, (&f.pieces, f.len, f.changed))).collect();
         let bodies: BTreeMap<_, _> = l.bodies.iter().map(|(n, b)| (n, b.as_slice())).collect();
         let names = (&l.image.names.paths, l.image.names.ids.iter().collect::<BTreeMap<_, _>>(), &l.image.names.dirs);
@@ -532,7 +532,7 @@ mod tests {
     /// A made-up history: servers that take over from each other with clocks that differ, pauses of
     /// a moment or an hour, checkpoints that count soon, late or never, a takeover cut off, a start
     /// cleared. Its records' times.
-    async fn made_up(objects: &Objects, prefix: &str, rng: &mut StdRng, from: i64) -> Vec<i64> {
+    pub(crate) async fn made_up(objects: &Objects, prefix: &str, rng: &mut StdRng, from: i64) -> Vec<i64> {
         let put = async |key: String, h: &Header, body: &[u8]| objects.put(&key, Bytes::from(record::encode(h, body).unwrap())).await.map(drop).unwrap();
         let (mut now, mut skew, mut owner, mut times) = (from, 0, 0, Vec::new());
         let (mut image, mut claims, mut counted) = (Image::default(), Vec::new(), Vec::new());
@@ -660,8 +660,8 @@ mod tests {
     }
 
     /// A record says that a checkpoint counts which its name, an hour ahead, or the listing had
-    /// passed over: the read starts there. Where it is gone (a clearing cut short takes checkpoints
-    /// before the records up to them) it goes on from an older one while the records say enough,
+    /// passed over: the read starts there. Where it is gone (a clearing cut short once took
+    /// checkpoints before the records up to them) it goes on from an older one while the records say enough,
     /// and else says what can be read.
     #[tokio::test]
     async fn a_checkpoint_counts_when_a_record_says_so() {

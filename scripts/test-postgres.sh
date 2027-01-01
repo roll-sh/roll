@@ -41,7 +41,7 @@ if [[ $e2e_only == 0 ]]; then
   cargo clippy "${CRATES[@]}" --all-targets -- -D warnings
   cargo test "${CRATES[@]}" --lib --bins
   # A made-up engine. A real one, here and in pg-control's e2e and cluster tests: ROLL_ENGINE_BIN.
-  cargo test -p pg-remote --test remote
+  cargo test -p pg-remote --test remote --test loads
 fi
 
 if [[ $unit_only == 0 ]]; then
