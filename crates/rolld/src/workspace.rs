@@ -93,6 +93,73 @@ impl roll_workspace::OrgOwners for OrgOwners {
     }
 }
 
+/// What's in an org, for its name (docs/orgs.md, "Names"), and where its owners hear of it.
+pub struct OrgUse {
+    pub code: Option<Arc<code_control::Code>>,
+    pub packages: crate::access::PackagesSlot,
+    /// Without billing roll is somebody's own: names there are the operator's to free.
+    pub billing: Arc<roll_billing::Billing>,
+    pub notify: Arc<roll_notify::Notify>,
+}
+
+impl roll_workspace::unused::OrgUse for OrgUse {
+    fn in_use(&self, id: &str, code_owner: Option<&str>) -> Result<bool, String> {
+        let payer = self.billing.payer(id).map_err(|e| e.to_string())?;
+        if self.billing.unlimited(&payer).map_err(|e| e.to_string())? || self.billing.bars_paying_for(&payer).map_err(|e| e.to_string())?.is_some() {
+            return Ok(true);
+        }
+        let Some(owner) = code_owner else { return Ok(false) };
+        if let Some(p) = self.packages.0.get()
+            && p.count_of_owner(owner).map_err(|e| e.to_string())? > 0
+        {
+            return Ok(true);
+        }
+        self.code.as_ref().map_or(Ok(false), |c| c.owner_in_use(owner).map_err(|e| e.to_string()))
+    }
+
+    fn tell(&self, id: &str, name: &str, news: roll_workspace::unused::NameNews) -> Result<(), String> {
+        use roll_workspace::unused::NameNews;
+        let source = format!("org-name:{id}:");
+        let wrong = match news {
+            NameNews::Free => return self.notify.forget(id, &source).map_err(|e| e.to_string()),
+            NameNews::Kept => Vec::new(),
+            NameNews::FreeAt(at) => {
+                let day = chrono::DateTime::from_timestamp_millis(at).map(|d| d.format("%-d %B").to_string()).unwrap_or_default();
+                vec![roll_notify::Notice {
+                    topic: &roll_notify::ORG_NAME_UNUSED,
+                    key: format!("{source}{name}"),
+                    title: format!("The name {name} comes free on {day}"),
+                    text: "Nothing is in the organisation, so somebody else can take its name from then. Put something in it and it keeps the name: a repository with code, an app, a database. Otherwise the organisation stays, under another name.".into(),
+                    detail: None,
+                    path: format!("/dashboard/orgs/{name}/notifications"),
+                    people: Vec::new(),
+                    admins: true,
+                    wait_ms: 0,
+                }]
+            }
+        };
+        self.notify.sync(id, &source, &wrong).map_err(|e| e.to_string())
+    }
+}
+
+/// Free the names of orgs with nothing in them, every ten minutes on the node that leads; the
+/// first time once everything that could be in one has started.
+pub fn sweep_unused_orgs(workspace: Arc<roll_workspace::Workspace>, cluster: Arc<roll_cluster::Cluster>) {
+    tokio::spawn(async move {
+        code_sql::started().await;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            let (ws, cluster) = (workspace.clone(), cluster.clone());
+            let now = chrono::Utc::now().timestamp_millis();
+            match tokio::task::spawn_blocking(move || if cluster.singleton("workspace:names") { ws.sweep_unused_orgs(now) } else { Ok(0) }).await {
+                Ok(Err(e)) => tracing::warn!(error = %e, "workspace: looking for orgs with nothing in them failed; tried again"),
+                Err(e) => tracing::warn!(error = %e, "workspace: looking for orgs with nothing in them stopped; tried again"),
+                Ok(Ok(_)) => {}
+            }
+        }
+    });
+}
+
 /// What a signed-in person reaches of their orgs' roll code owners, for roll code on every request
 /// (docs/orgs.md): an org's owners and admins manage its owner and are admins of its repos; its
 /// members have its base permission.

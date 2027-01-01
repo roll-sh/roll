@@ -67,8 +67,10 @@ fn severity<S: serde::Serializer>(s: &Severity, to: S) -> Result<S::Ok, S::Error
 pub static GATEWAY_SIGNED_OUT: Topic = Topic { id: "gateway.signed_out", group: "Model gateway", name: "An account needs a new sign-in", severity: Severity::Warning, usual: true };
 pub static GATEWAY_REFUSED: Topic = Topic { id: "gateway.refused", group: "Model gateway", name: "An account keeps being refused", severity: Severity::Warning, usual: true };
 pub static GATEWAY_NO_ACCOUNT: Topic = Topic { id: "gateway.no_account", group: "Model gateway", name: "No account is left for a provider", severity: Severity::Critical, usual: true };
+/// (docs/orgs.md, "Names".)
+pub static ORG_NAME_UNUSED: Topic = Topic { id: "org.name_unused", group: "Organisation", name: "Its name comes free, with nothing in it", severity: Severity::Warning, usual: true };
 
-pub static TOPICS: [&Topic; 3] = [&GATEWAY_NO_ACCOUNT, &GATEWAY_SIGNED_OUT, &GATEWAY_REFUSED];
+pub static TOPICS: [&Topic; 4] = [&GATEWAY_NO_ACCOUNT, &GATEWAY_SIGNED_OUT, &GATEWAY_REFUSED, &ORG_NAME_UNUSED];
 
 /// What a place hears: `"usual"`, `"all"` or a list of topics.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -326,6 +328,18 @@ impl Notify {
         })?;
         self.wake.notify_one();
         Ok(())
+    }
+
+    /// What `source` said is wrong in `account` is over, and not because somebody solved it: nobody
+    /// is told.
+    pub fn forget(&self, account: &str, source: &str) -> Result<()> {
+        let now = now_ms();
+        self.db.write(|c| -> Result<()> {
+            for (id, _) in store::open_keys(c, account, source)? {
+                store::forget(c, &id, now)?;
+            }
+            Ok(())
+        })
     }
 
     // ── settings ──

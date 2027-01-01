@@ -1167,6 +1167,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }));
     workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone(), packages: packages_slot.clone() }));
     if let Some(b) = &billing {
+        workspace.set_org_use(std::sync::Arc::new(workspace::OrgUse { code: code.as_ref().map(|c| c.code.clone()), packages: packages_slot.clone(), billing: b.clone(), notify: notify.clone() }));
+        // (A read region's replica writes nothing.)
+        if !region::read_region(&args.region) {
+            workspace::sweep_unused_orgs(workspace.clone(), cluster.clone());
+        }
         workspace.set_affiliate_rules(std::sync::Arc::new(billing::AffiliateRules(b.clone())));
         // Who pays for an org changed: its machines are held to that one's plan and spend cap now,
         // not at billing's next pass.
