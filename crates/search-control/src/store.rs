@@ -306,8 +306,11 @@ fn remote_row(r: &Row) -> code_sql::Result<RemoteLink> {
     Ok(RemoteLink { cluster_id: r.get(0)?, alias: r.get(1)?, target_id: r.get(2)?, key_id: r.get(3)?, credentials: r.get(4)?, minted: r.get(5)?, created_at: r.get(6)?, made_by: r.get(7)? })
 }
 
+/// How many indices one statement raises the change number of.
+const RAISED_AT_ONCE: usize = 1000;
+
 fn follow_grant_row(r: &Row) -> code_sql::Result<crate::follows::FollowGrantRow> {
-    Ok(crate::follows::FollowGrantRow { leader_id: r.get(0)?, follower_id: r.get(1)?, index_uuid: r.get(2)?, key_id: r.get(3)?, expires_at: r.get(4)?, created_at: r.get(5)? })
+    Ok(crate::follows::FollowGrantRow { leader_id: r.get(0)?, follower_id: r.get(1)?, index_uuid: r.get(2)?, key_id: r.get(3)?, expires_at: r.get(4)?, created_at: r.get(5)?, change: r.get(6)?, raised_by: r.get(7)? })
 }
 
 /// One entry of a cluster's IP allowlist.
@@ -935,6 +938,9 @@ impl Store {
         db.ensure_schema(
             "CREATE TABLE IF NOT EXISTS search_follow_grants (leader_id TEXT NOT NULL, follower_id TEXT NOT NULL, index_uuid TEXT NOT NULL, key_id TEXT NOT NULL, expires_at INTEGER, created_at INTEGER NOT NULL, PRIMARY KEY (leader_id, follower_id, index_uuid))",
         )?;
+        // Whether there is something new to look for (`crate::follows`, "The change number").
+        db.add_column("search_follow_grants", "change", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("search_follow_grants", "raised_by", "INTEGER")?;
         // The web crawler's verified sites and unverified crawls (`crate::sites`).
         db.ensure_schema(
             "CREATE TABLE IF NOT EXISTS search_crawler_sites (cluster_id TEXT NOT NULL, site TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, token TEXT NOT NULL, status TEXT NOT NULL, error TEXT, failures INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, verified_at INTEGER, lapsed_at INTEGER, checked_at INTEGER, due_at INTEGER, claimed_at INTEGER, PRIMARY KEY (cluster_id, site))",
@@ -2305,11 +2311,33 @@ impl Store {
     pub async fn put_follow_grant(&self, g: &crate::follows::FollowGrantRow) -> anyhow::Result<()> {
         self.db.write(|x| {
             x.execute(
-                "INSERT INTO search_follow_grants (leader_id, follower_id, index_uuid, key_id, expires_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-                 ON CONFLICT (leader_id, follower_id, index_uuid) DO UPDATE SET key_id = excluded.key_id, expires_at = excluded.expires_at, created_at = excluded.created_at",
-                params![g.leader_id, g.follower_id, g.index_uuid, g.key_id, g.expires_at, g.created_at],
+                "INSERT INTO search_follow_grants (leader_id, follower_id, index_uuid, key_id, expires_at, created_at, change, raised_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                 ON CONFLICT (leader_id, follower_id, index_uuid) DO UPDATE SET key_id = excluded.key_id, expires_at = excluded.expires_at, created_at = excluded.created_at, \
+                 change = search_follow_grants.change + 1, \
+                 raised_by = CASE WHEN search_follow_grants.raised_by > excluded.raised_by OR excluded.raised_by IS NULL THEN search_follow_grants.raised_by ELSE excluded.raised_by END",
+                params![g.leader_id, g.follower_id, g.index_uuid, g.key_id, g.expires_at, g.created_at, g.change, g.raised_by],
             )
         })?;
+        Ok(())
+    }
+
+    /// Raises the change number of every grant for these leaders' indices, in one statement
+    /// (a further one per [`RAISED_AT_ONCE`]): `(leader id, index uuid, the number of the lease
+    /// it's raised under)`. That number only goes up: one of an owner that was replaced stays out.
+    pub async fn raise_changes(&self, of: &[(String, String, i64)]) -> anyhow::Result<()> {
+        for of in of.chunks(RAISED_AT_ONCE) {
+            let rows: Vec<String> = (0..of.len()).map(|i| format!("(?{}, ?{}, CAST(?{} AS BIGINT))", i * 3 + 1, i * 3 + 2, i * 3 + 3)).collect();
+            let sql = format!(
+                "WITH new (leader_id, index_uuid, epoch) AS (VALUES {}) UPDATE search_follow_grants SET change = change + 1, \
+                 raised_by = CASE WHEN raised_by > new.epoch THEN raised_by ELSE new.epoch END \
+                 FROM new WHERE search_follow_grants.leader_id = new.leader_id AND search_follow_grants.index_uuid = new.index_uuid",
+                rows.join(", ")
+            );
+            self.db.write(|x| {
+                let args: Vec<&dyn code_sql::ToValue> = of.iter().flat_map(|(l, i, e)| [l as &dyn code_sql::ToValue, i, e]).collect();
+                x.execute(&sql, args)
+            })?;
+        }
         Ok(())
     }
 
@@ -2317,7 +2345,7 @@ impl Store {
     pub async fn follow_grants_of(&self, leader_id: &str) -> anyhow::Result<Vec<crate::follows::FollowGrantRow>> {
         Ok(self.db.read(|x| {
             x.query(
-                "SELECT leader_id, follower_id, index_uuid, key_id, expires_at, created_at FROM search_follow_grants WHERE leader_id = ?1 ORDER BY follower_id, index_uuid",
+                "SELECT leader_id, follower_id, index_uuid, key_id, expires_at, created_at, change, raised_by FROM search_follow_grants WHERE leader_id = ?1 ORDER BY follower_id, index_uuid",
                 params![leader_id],
                 follow_grant_row,
             )
@@ -2328,7 +2356,7 @@ impl Store {
     pub async fn follow_grant(&self, leader_id: &str, follower_id: &str, index_uuid: &str) -> anyhow::Result<Option<crate::follows::FollowGrantRow>> {
         Ok(self.db.read(|x| {
             x.query_row(
-                "SELECT leader_id, follower_id, index_uuid, key_id, expires_at, created_at FROM search_follow_grants WHERE leader_id = ?1 AND follower_id = ?2 AND index_uuid = ?3",
+                "SELECT leader_id, follower_id, index_uuid, key_id, expires_at, created_at, change, raised_by FROM search_follow_grants WHERE leader_id = ?1 AND follower_id = ?2 AND index_uuid = ?3",
                 params![leader_id, follower_id, index_uuid],
                 follow_grant_row,
             )

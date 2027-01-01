@@ -1,7 +1,8 @@
 # Organisations (design)
 
 Status: **v1 built**: orgs, members, invites, base permissions, transfers, renames, the billing
-seam, and SCIM groups linked to an org ([Groups from an identity provider](#groups-from-an-identity-provider)).
+seam, SCIM groups linked to an org ([Groups from an identity provider](#groups-from-an-identity-provider)),
+and orgs that belong together ([Affiliated organisations](#affiliated-organisations)).
 What v1 leaves out is at the end ([Deferred](#deferred)).
 
 An org is how roll works like GitHub: it owns repositories and projects, its members have roles,
@@ -208,7 +209,8 @@ before the org is written; if the workspace write fails, the code owner is remov
 Each is one workspace write with its audit row (`member_events`: `org.create`, `org.update`,
 `org.rename`, `org.delete`, `org.invite`, `org.invite_revoke`, `org.accept`, `org.decline`,
 `org.role`, `org.visibility`, `org.remove`, `org.leave`, `org.join`, `org.join_skipped`, `org.group_link`,
-`org.group_unlink`, `org.project_left`, `project.transfer`), written to roll's audit log by roll-access. A removal or
+`org.group_unlink`, `org.affiliate`, `org.affiliate_ask`, `org.affiliate_change`,
+`org.affiliate_no`, `org.affiliate_end`, `org.project_left`, `project.transfer`), written to roll's audit log by roll-access. A removal or
 leave also records `org.lost` naming the org's projects, which ends the person's secrets leases and
 shares there and revokes their tokens confined to one they no longer reach, exactly as a group
 change does (`group.lost`).
@@ -243,6 +245,44 @@ is a member while the provider keeps them in it, as Okta's group push to app rol
   identity provider takes them out of the group, or an owner unlinks it.
 - roll's own admins stay outside SCIM: the provider never reaches an admin (docs/accounts.md,
   "SCIM"), so a group never makes one a member.
+
+### Affiliated organisations
+
+A company makes an org for each of its products because a name in an address has to be unique. Each
+stays an org of its own, at its own address, with its own page, people and things; what it adds is a
+link to the company's. There's one kind of link, **affiliated**, one level deep, with three switches:
+
+| | what it does | a new org made from Acme | two orgs that exist |
+| --- | --- | --- | --- |
+| `public` | Rocket's page says "Affiliated with Acme", and Acme's page lists Rocket | off | on |
+| `pays` | Acme pays for what Rocket uses, on Acme's plan | on | off |
+| `access` | `admins`: Acme's owners and admins have the same role in Rocket. `everyone`: its members are in Rocket too. `none` | `everyone` | `none` |
+
+- **One level.** An org has at most one parent, and one with a parent has none of its own under it. An
+  address is never `acme/rocket`. How many a parent takes is its plan's (`affiliated_orgs`: 2 on free,
+  50 on the others), 50 at most.
+- **Making one** (`POST /v1/orgs/{org}/affiliated`) is the parent's owners' and admins'. With access on,
+  its maker gets no membership of their own: they're in it as what they are in the parent, so leaving
+  the company leaves it too.
+- **Linking two that exist, or turning something on, takes an owner of each.** `PUT
+  /v1/orgs/{org}/affiliated/{other}` does what the caller may do alone at once (somebody who owns both
+  does all of it, and turning something off never needs the other side) and puts the rest to the other
+  org's owners as an ask (`oaf_…`), mailed to them and waiting in their settings for 7 days. An ask
+  holds only what it turns on, so a yes never undoes what was changed since. Whoever asked must still
+  be an owner when it's answered. Declined, the same org asks again only once those 7 days are over.
+- **Ending it** is either side's owners', alone. Both keep everything they have.
+- **Access is a membership**, kept as a linked group's is: every write that changes who is in the parent
+  settles the affiliated orgs' memberships in the same transaction, `via` names the org, and somebody
+  kept in by it can't be removed there and can't leave (403 `managed`): they leave the parent, or an owner
+  turns access off. An invite beside it stands on its own. When access goes and nobody else is left as
+  an owner who can sign in, the owner turning it off stays as one; without one it's 409 `last_owner`.
+- **Who knows.** What isn't public is told only to people of both orgs and the owners and admins of
+  either: somebody invited to Rocket alone isn't told about Acme, on its page, in `via`, on its bill or
+  over the API.
+- **Who pays** is kept with its dates, so what was used is charged to whoever paid at that time
+  (docs/billing.md, "Affiliated organisations"). An org with a plan or an unpaid invoice of its own
+  can't be paid for (409 `has_plan`): it cancels that first.
+- Deleting either org ends its links.
 
 ### Transfer
 
@@ -333,6 +373,12 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | `GET /v1/orgs/{org}/groups` | `admin` | `OrgGroup[]` |
 | `PUT /v1/orgs/{org}/groups/{group} {role}` | `admin`, and an owner's rules | `OrgGroup`; 400 `owner` or not a SCIM group; 403 not an owner, or not in the group; 404 no group; 409 `limit` |
 | `DELETE /v1/orgs/{org}/groups/{group}` | `admin`, and an owner's rules | 204; 403 not an owner; 404 not linked |
+| `GET /v1/orgs/{org}/affiliated` | `read` | `{parent: Affiliation \| null, orgs: Affiliation[], asks: Ask[], most?}`: those the caller may know of; `asks` and `most` (how many the plan takes; not with a parent) for its owners and admins |
+| `POST /v1/orgs/{org}/affiliated {name, display_name?, public?, pays?, access?}` | `admin` | 201 `Org`; 409 taken or `plan_limit`; unset: `false`, `true`, `everyone` |
+| `PUT /v1/orgs/{org}/affiliated/{other} {as?, public?, pays?, access?}` | `admin`, and an owner's rules | `{affiliation: Affiliation \| null, ask: Ask \| null}`. `as`: what `other` is to this org (`parent`, or `child`, the default) where they aren't linked yet; 403 not an owner; 409 `conflict`, `plan_limit`, `has_plan`, `last_owner` |
+| `DELETE /v1/orgs/{org}/affiliated/{other}` | `admin`, and an owner's rules | 204: it ends |
+| `POST /v1/orgs/{org}/affiliated/asks/{ask}/accept` | `admin`, and an owner's rules | as `GET …/affiliated` |
+| `DELETE /v1/orgs/{org}/affiliated/asks/{ask}` | `admin`, and an owner's rules | 204: declined, or taken back |
 | `GET /v1/org-invites` | a person's session only | `OrgInvite[]` for them |
 | `POST /v1/org-invites/{invite}/accept` | a person's session only | `OrgMember` |
 | `POST /v1/org-invites/{invite}/decline` | a person's session only | 204 |
@@ -353,6 +399,8 @@ roll org delete ORG
 roll org members ORG | invite ORG (HANDLE | EMAIL) [--role member] | set-role ORG USER --role ROLE
 roll org remove ORG USER | leave ORG | invites ORG | revoke-invite ORG INVITE
 roll org transfer-project PROJECT ORG | transfer-repo OWNER/REPO ORG
+roll org affiliated ORG | affiliate ORG OTHER [--new | --under] [--public on|off] [--pays on|off] [--access none|admins|everyone]
+roll org accept-affiliation ORG ASK | unaffiliate ORG OTHER
 ```
 
 Accepting an invite is the person's session's: `roll org accept INVITE` only prints the dashboard's
@@ -360,7 +408,8 @@ link for it.
 
 ### MCP
 
-`workspace_list_orgs`, `workspace_get_org` and `workspace_list_org_members` (read). The rest are a
+`workspace_list_orgs`, `workspace_get_org`, `workspace_list_org_members` and
+`workspace_list_affiliated_orgs` (read). The rest are a
 person's calls (`crates/roll-mcp/src/no-tool.txt`).
 
 ## Tables
@@ -376,6 +425,9 @@ org_members(org_id, user_id, role, added_by, added_at, public INTEGER NOT NULL D
             PRIMARY KEY (org_id, user_id));
   -- direct: NULL when it's role (invited, or the maker), 'none' when only linked groups hold them
 org_groups(org_id, group_id, role, added_by, added_at, PRIMARY KEY (org_id, group_id));
+org_affiliations(child_id TEXT PRIMARY KEY, parent_id, public, pays, access, created_by, created_at);
+org_affiliation_asks(id, parent_id, child_id, asked_by, public, pays, access, state, created_by, created_at, expires_at);
+org_payers(org_id, since, payer_id, until, PRIMARY KEY (org_id, since));   -- who paid, and when
 org_invites(id, org_id, token_hash UNIQUE, user_id, email, role, state, created_by, created_at,
             expires_at, used_by, used_at);
 ```
@@ -391,6 +443,7 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
   connection's groups are linked, not the connection itself.
 - **Billing**: plans and invoices are docs/billing.md; seats aren't planned.
 - **Outside collaborators** on one repo, and members' per-repo permissions.
+- **Affiliated orgs** share no bots, AI keys or GitHub connection: each has its own.
 - A base permission lowered doesn't end secrets leases at once (a removal does, through `org.lost`);
   the next request already sees the lower role.
 - A person's own `rlc_` code tokens don't carry their orgs; their roll tokens do.
@@ -405,7 +458,8 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
   up to the viewer's own, `coversOrgRole`; "via" names a member's linked groups, and such a member
   has no Remove), Invitations (by handle or email; resend, revoke), Groups from your identity
   provider (owners link a SCIM group they're in as member or admin, change its role, unlink it;
-  admins see the list), Base
+  admins see the list), Affiliated organisations (`components/owner/affiliated.tsx`, `#affiliated`: a list whose
+  rows open to the three switches, a new one, linking one that exists, and what was asked either way), Base
   permissions (with Members' own machines), Rename (the page 308s from the old name) and, for owners, Delete (typed, refused
   while it holds anything). `lib/orgs-seam.ts` decides the tabs; `GET /v1/code`'s `caller.orgs`
   says what a person reaches of each org's owner, so repo pages show their actions too.
@@ -413,9 +467,10 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
   the sidebar's spaces (its own row for somebody in no org yet), the account menu, and the list of all spaces.
   Its address comes from the name, checked as it's typed (`GET /v1/code/names/{name}`), and is asked for only where
   that one is taken. Then the same sheet has its people, to invite the first ones, over its new space.
-  `/dashboard/orgs/new` is the same form on a page, for public pages' links and ⌘K.
+  `/dashboard/orgs/new` is the same form on a page, for public pages' links and ⌘K. Somebody who manages an org
+  may affiliate the new one with it there.
 - **Looking after one**: that sheet again (invites, people and their roles), from its space's menu, the account menu,
-  the list of all spaces and the line on Home that says whose it is. "All settings" goes to the org's page.
+  the list of all spaces and the line on Home that says whose it is. It names the orgs it's affiliated with. "All settings" goes to the org's page.
 - **Accepting**: an invite's link is `/dashboard/invites?org_invite=…`; the page also lists the person's
   pending org invites to accept or decline by id.
 - **Desks** (docs/desks.md): each org a person is in has a desk of its own, beside one for their own things,

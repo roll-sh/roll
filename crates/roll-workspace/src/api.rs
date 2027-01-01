@@ -122,6 +122,10 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/orgs/{org}/invites/{invite}/resend", post(resend_org_invite))
         .route("/v1/orgs/{org}/groups", get(org_groups))
         .route("/v1/orgs/{org}/groups/{group}", put(link_org_group).delete(unlink_org_group))
+        .route("/v1/orgs/{org}/affiliated", get(affiliated).post(create_affiliated))
+        .route("/v1/orgs/{org}/affiliated/{other}", put(affiliate).delete(end_affiliation))
+        .route("/v1/orgs/{org}/affiliated/asks/{ask}", delete(drop_affiliation_ask))
+        .route("/v1/orgs/{org}/affiliated/asks/{ask}/accept", post(accept_affiliation))
         .route("/v1/org-invites", get(my_org_invites))
         .route("/v1/org-invites/{invite}/accept", post(accept_org_invite))
         .route("/v1/org-invites/{invite}/decline", post(decline_org_invite))
@@ -797,6 +801,84 @@ async fn link_org_group(State(ws): S, me: Caller, Path((org, group)): Path<(Stri
 async fn unlink_org_group(State(ws): S, me: Caller, Path((org, group)): Path<(String, String)>) -> crate::Result<StatusCode> {
     let actor = me.actor();
     blocking(ws, move |ws| ws.unlink_org_group(&actor, &org, &group)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Who the org is affiliated with, and which orgs with it (docs/orgs.md, "Affiliated
+/// organisations").
+async fn affiliated(State(ws): S, me: Caller, Path(org): Path<String>) -> crate::Result<Response> {
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.affiliated(&actor, &org)).await?).into_response())
+}
+
+/// A new org affiliated with this one. What it says nothing of is as a company making a name for
+/// one of its projects wants it: paid for and open to its people, and not shown publicly.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewAffiliated {
+    name: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    public: bool,
+    #[serde(default = "yes")]
+    pays: bool,
+    #[serde(default = "everyone")]
+    access: crate::AffiliateAccess,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn everyone() -> crate::AffiliateAccess {
+    crate::AffiliateAccess::Everyone
+}
+
+async fn create_affiliated(State(ws): S, me: Caller, Path(org): Path<String>, b: Bytes) -> crate::Result<Response> {
+    let NewAffiliated { name, display_name, public, pays, access } = body(&b)?;
+    let actor = me.actor();
+    let maker = me.person.as_ref().map(|p| p.user.clone());
+    let terms = crate::AffiliateTerms { public, pays, access };
+    let made = blocking(ws, move |ws| ws.create_affiliated_org(&actor, &org, maker.as_deref(), &name, display_name.as_deref(), terms)).await?;
+    Ok((StatusCode::CREATED, Json(made)).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AffiliateBody {
+    #[serde(rename = "as", default)]
+    side: Option<crate::AffiliateSide>,
+    #[serde(default)]
+    public: Option<bool>,
+    #[serde(default)]
+    pays: Option<bool>,
+    #[serde(default)]
+    access: Option<crate::AffiliateAccess>,
+}
+
+/// Affiliate two orgs, or change what their link does; where it takes the other's owners, ask them.
+async fn affiliate(State(ws): S, me: Caller, Path((org, other)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let AffiliateBody { side, public, pays, access } = body(&b)?;
+    let actor = me.actor();
+    let change = crate::AffiliateChange { public, pays, access };
+    Ok(Json(blocking(ws, move |ws| ws.affiliate(&actor, &org, &other, side, change)).await?).into_response())
+}
+
+async fn end_affiliation(State(ws): S, me: Caller, Path((org, other)): Path<(String, String)>) -> crate::Result<StatusCode> {
+    let actor = me.actor();
+    blocking(ws, move |ws| ws.end_affiliation(&actor, &org, &other)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn accept_affiliation(State(ws): S, me: Caller, Path((org, ask)): Path<(String, String)>) -> crate::Result<Response> {
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.accept_affiliation(&actor, &org, &ask)).await?).into_response())
+}
+
+async fn drop_affiliation_ask(State(ws): S, me: Caller, Path((org, ask)): Path<(String, String)>) -> crate::Result<StatusCode> {
+    let actor = me.actor();
+    blocking(ws, move |ws| ws.drop_affiliation_ask(&actor, &org, &ask)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -550,6 +550,9 @@ pub struct ClusterData {
     /// The cluster this stores, once it is loaded ([`ClusterData::bind`]): requests hand their
     /// follower work to a task of its own, which needs the cluster for as long as it runs.
     bound: std::sync::OnceLock<Weak<Cluster>>,
+    /// The runtime it was bound on, for tasks that a write starts: an operation is logged on whatever
+    /// thread the engine runs it.
+    rt: std::sync::OnceLock<tokio::runtime::Handle>,
     /// The cluster's follower indices between looks at their leaders ([`follow`]), by uuid.
     follows: Mutex<HashMap<String, Arc<follow::FollowIndex>>>,
     follow_cfg: Mutex<FollowConfig>,
@@ -685,6 +688,7 @@ impl ClusterData {
             epoch: Instant::now(),
             tasks,
             bound: std::sync::OnceLock::new(),
+            rt: std::sync::OnceLock::new(),
             follows: Mutex::new(HashMap::new()),
             follow_cfg: Mutex::new(FollowConfig::default()),
             follow_task: AtomicBool::new(false),
@@ -1141,7 +1145,7 @@ impl ClusterData {
             }
         }
         self.ensure_follow_task(cluster);
-        self.notify_followers(cluster);
+        self.refresh_followed(cluster);
         if !closed.is_empty() {
             // Elasticsearch flushes an index as it closes: its commit holds every document.
             self.commit_indices(cluster, &closed).await.map_err(|e| self.classify(e))?;
@@ -1378,6 +1382,7 @@ impl ClusterData {
             Ok(lsn) => {
                 st.lsn.fetch_max(lsn, Ordering::SeqCst);
                 self.last_lsn.fetch_max(lsn, Ordering::SeqCst);
+                self.note_followed_write(&st.id.index_uuid, lsn);
                 Ok(())
             }
             Err(e) => {

@@ -1055,8 +1055,9 @@ which copies every setting, comes with its own routes (slice 3).
 - **The registry is the grants.** A leader's owner knows which of its indices have followers,
   and which follower clusters, from the grants it holds (read at every load, kept current by
   every grant and revocation). Nothing else is registered.
-- **When.** A write to a followed index notes its LSN. After each request a task of the
-  cluster's waits until those writes are in object storage, at the WAL's own pace
+- **When.** An operation of a followed index notes its LSN where it gets it, whoever writes (a
+  request, a task that goes on after its answer, the node itself), and starts a task of the
+  cluster's. That waits until those writes are in object storage, at the WAL's own pace
   (`Wal::shipped`: no upload is added for it), then tells each follower cluster once per batch
   and index.
 - **How.** The catalog says where the follower cluster lives: on this node, in process
@@ -1083,7 +1084,7 @@ which copies every setting, comes with its own routes (slice 3).
   | a write every 10 s | 125 | 61 |
   | writes back to back | 319 | 85 |
 
-  An idle follower costs what it did: about 120 looks an hour, some 720 requests (§10), all of
+  An idle follower costs what it did (until the change number, below): about 120 looks an hour, some 720 requests (§10), all of
   them the fallback, which stays at 30 s so a lost message costs at most that. A leader that
   writes now and then halves its follower's looks: each write is one look when it lands, and
   the rest are the fallback. Under back-to-back writes a notified follower looks at most once
@@ -1091,6 +1092,29 @@ which copies every setting, comes with its own routes (slice 3).
   made due by a message waits out the poll since the last). A longer fallback while notifications arrive would take the idle
   cost down with it; that is a setting (`--search-follow-idle-poll`), and the fallback's length
   is the delay a lost message costs.
+
+**The change number** (`search-control` `follows.rs`; `persist/follow.rs` `settled`). An idle follower
+doesn't list its leader's storage at every look:
+
+- **Who raises it.** `search_follow_grants` has `change` per follower index. The leader's owner raises
+  it after it stored a state, a commit point (a tombstone too) or an adoption record
+  (`Store::on_change`), and after log with the index's operations is in object storage. At most one
+  statement every 30 s for everything on the node, the first after a quiet time at once; what the
+  catalog didn't take stays noted and is tried again. A leader nobody follows, or that writes nothing,
+  costs nothing. Object storage first, then the number: a change is seen late, never missed.
+- **Who may be believed.** `raised_by` is the number of the lease under which it's raised, and only goes
+  up. A follower goes by the number only while the leader has no lease, or one that runs and has that
+  number. So under an owner that doesn't raise it (an older release beside this one) every look is a
+  full one. One gap: an older server that takes an unloaded cluster, writes and gives it up again between
+  two looks is seen by the next full look.
+- **When a follower looks.** It asks as before every look (`follow_check`, which reads the grant), and
+  then needs no look if nobody told it of something new and the number, the grant and the lease are those
+  from before its last look that left nothing open. The mark from before, so a change during a look
+  has another one.
+- **It looks anyway** every 10 minutes (each index at its own moment of them), and sooner where the
+  leader's node logs much: before 600 more files have come, going by what came between its last two
+  looks. A look reads through everybody's files before it comes to its leader's, so more of them would
+  make the first operation after a quiet time late.
 
 **Section 7's other 1b points, deferred.**
 - **`forget_follower` and the retention view** (the leader's `_stats` showing each follower's

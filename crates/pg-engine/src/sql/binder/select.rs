@@ -6152,12 +6152,12 @@ impl Binder<'_, '_> {
             // pull_up_constant_function: a scalar function of constants that folds to a
             // constant (immutable, or an inlined SQL function) is a one-row FROM item of it.
             // (A strict one over a NULL is NULL whatever it is: evaluate_function.)
-            let null = fdef.strict && args.iter().any(|a| matches!(a, Expr::Const(Value::Null, _)));
+            let null = b.over_null(&fdef, &args) == Some(true);
             if !fdef.returns_set
                 && (null || fdef.volatility == 'i' || (fdef.language == "sql" && fdef.volatility == 's'))
-                && fdef.out_cols.is_empty()
+                && (fdef.out_cols.is_empty() || null && fdef.out_cols.len() == 1)
                 && !matches!(fdef.ret, DataType::Record | DataType::Row(_))
-                && args.iter().all(|a| matches!(a, Expr::Const(..)))
+                && (null || args.iter().all(|a| matches!(a, Expr::Const(..))))
                 && !b.deparse
                 && let Some(node) = l.items.first()
                 && let Ok(e) = b.in_clause(Clause::FromFunction, |b| b.bind_expr(node))
@@ -6179,12 +6179,15 @@ impl Binder<'_, '_> {
                     _ => None,
                 }
             {
-                let cols = vec![OutCol::new(name.clone(), e.ty())];
+                // (A lone OUT parameter names the column.)
+                let out = fdef.out_cols.first().map(|(n, _)| n.clone());
+                let named = out.is_some();
+                let cols = vec![OutCol::new(out.unwrap_or_else(|| name.clone()), e.ty())];
                 let plan = Plan::Project {
                     input: Arc::new(Plan::One),
                     exprs: vec![e],
                 };
-                return Ok(Some((plan, cols, DataType::Unknown, false, true)));
+                return Ok(Some((plan, cols, DataType::Unknown, named, true)));
             }
             // A C function has no body: its native code runs as a built-in function does.
             if fdef.language == "c" {
@@ -6205,6 +6208,11 @@ impl Binder<'_, '_> {
                 expand = None;
                 b.in_sql_fn(&fdef, at, |b| b.range_fn_body(&fdef, &args, &name, &mut expand))
             })?;
+            // (Nor is a STRICT one merged here whose body gives something for a NULL, as in an expression: `user_call`. One over a
+            // constant NULL is never called, and what else it is given isn't computed.)
+            let merge = fdef.returns_set || !null && (at.is_none_or(|c| !c.inlined()) || b.null_for_null(&fdef, &args, &body));
+            let at = at.map(|c| c.merged_if(merge));
+            let args: Vec<Expr> = if null { args.iter().map(|a| Expr::Const(Value::Null, a.ty())).collect() } else { args };
             let mut body = b.sql_fn_plan(&fdef, at, body, Some((crate::sql::plan::SqlFnPlace::From { name: name.clone() }, &args)));
             mark_scan(&mut body);
             if let Some(outs) = expand {
@@ -7908,17 +7916,18 @@ fn srf_stages(
 
 impl Binder<'_, '_> {
     /// A FROM call of a SQL function returning one scalar that inlines to a constant over
-    /// its constant arguments: the constant.
+    /// its constant arguments, or is NULL without being called (`over_null`): the constant.
     fn folded_from_call(&mut self, c: &SrfCall) -> Option<Expr> {
-        if c.body.is_none()
-            || c.ncols != 1
-            || !c.domains.is_empty()
-            || matches!(c.ty, DataType::Row(_) | DataType::Record)
-            || !c.args.iter().all(|a| matches!(a, Expr::Const(..)))
-        {
+        if c.body.is_none() || c.ncols != 1 || !c.domains.is_empty() || matches!(c.ty, DataType::Row(_) | DataType::Record) {
             return None;
         }
         let f = self.cat.functions.get(&c.func.oid).cloned()?;
+        if self.over_null(&f, &c.args) == Some(true) {
+            return Some(Expr::Const(Value::Null, c.ty.clone()));
+        }
+        if !c.args.iter().all(|a| matches!(a, Expr::Const(..))) {
+            return None;
+        }
         if f.language != "sql" || f.returns_set || !f.out_cols.is_empty() {
             return None;
         }

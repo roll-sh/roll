@@ -1418,7 +1418,7 @@ pub fn ri_function(oid: u32) -> Arc<crate::catalog::Function> {
     let mut f = (*base).clone();
     f.oid = oid;
     f.name = ri_fn::name(oid).to_string();
-    f.body = f.name.clone();
+    f.body = f.name.as_str().into();
     Arc::new(f)
 }
 

@@ -125,6 +125,7 @@ pub struct FormatCtx {
 impl FormatCtx {
     /// What date/time input decoding needs.
     pub fn dt_ctx(&self) -> datetime::DtCtx<'_> {
+        datetime::note_read_by_session();
         datetime::DtCtx {
             tz: &self.tz,
             now: self.clock,
@@ -2101,6 +2102,7 @@ pub fn parse_value_ex(s: &str, ty: &DataType, ctx: &FormatCtx, explicit: bool) -
             *m,
         )),
         T::Interval(m) => {
+            datetime::note_read_by_session();
             Value::Interval(datetime::parse_interval_ex(s, ctx.interval_style, *m)?)
         }
         T::Uuid => Value::Uuid(crate::types::Uuid128::new(parse_uuid(s)?)),
@@ -2110,6 +2112,7 @@ pub fn parse_value_ex(s: &str, ty: &DataType, ctx: &FormatCtx, explicit: bool) -
         }
         // Checked, then kept as written (xml_in).
         T::Xml => {
+            datetime::note_read_by_session();
             let opt = if ctx.xml_document {
                 super::xml::XmlOption::Document
             } else {

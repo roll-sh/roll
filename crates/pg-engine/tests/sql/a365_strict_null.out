@@ -1,0 +1,353 @@
+> CREATE SCHEMA a365_sn
+-- CREATE SCHEMA
+
+> SET search_path = a365_sn
+-- SET
+
+> CREATE TABLE t(k int, a int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 1), (2, NULL), (3, 4)
+-- INSERT 0 3
+
+> CREATE TABLE lg(id serial, m text)
+-- CREATE TABLE
+
+> CREATE TYPE c2 AS (x int, y int)
+-- CREATE TYPE
+
+> ANALYZE t
+-- ANALYZE
+
+> CREATE FUNCTION seen() RETURNS text LANGUAGE plpgsql AS $$DECLARE r text; BEGIN SELECT string_agg(m, ' ' ORDER BY id) INTO r FROM lg; DELETE FROM lg; RETURN r; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION w(int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$BEGIN INSERT INTO lg(m) VALUES ('w' || coalesce($1::text, 'null')); RETURN 7; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION lo(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN coalesce($1, 5); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION bad(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$BEGIN IF $1 > 2 THEN RAISE EXCEPTION 'too big'; END IF; RETURN $1; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tw(int, int) RETURNS int LANGUAGE sql VOLATILE STRICT AS 'SELECT lo($1) + $2'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tws(int, int) RETURNS int LANGUAGE sql STABLE STRICT AS 'SELECT lo($1) + $2'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tp(int, int) RETURNS int LANGUAGE sql VOLATILE STRICT AS 'SELECT $1 + $2'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION two(int, int, OUT r int) LANGUAGE sql VOLATILE STRICT AS 'SELECT lo($1) + $2'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION twc(int, int) RETURNS c2 LANGUAGE sql VOLATILE STRICT AS 'SELECT $1, $2'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION twl(int, int) RETURNS int LANGUAGE plpgsql STRICT AS 'BEGIN RETURN $2; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tset(int, int) RETURNS SETOF int LANGUAGE sql VOLATILE STRICT AS 'SELECT lo($1) + $2'
+-- CREATE FUNCTION
+
+> SELECT * FROM tw(NULL, w(1))
+tw:int4
+NULL
+-- SELECT 1
+
+> SELECT * FROM tws(NULL, w(2))
+tws:int4
+NULL
+-- SELECT 1
+
+> SELECT * FROM tp(w(3), NULL)
+tp:int4
+NULL
+-- SELECT 1
+
+> SELECT * FROM two(NULL, w(4))
+r:int4
+NULL
+-- SELECT 1
+
+> SELECT * FROM twc(NULL, w(5))
+x:int4 | y:int4
+NULL | NULL
+-- SELECT 1
+
+> SELECT * FROM twl(NULL, w(6))
+twl:int4
+NULL
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+NULL
+-- SELECT 1
+
+> SELECT * FROM tw(NULL, (SELECT w(1)))
+tw:int4
+NULL
+-- SELECT 1
+
+> SELECT * FROM tw(NULL, w(1)), t ORDER BY k
+tw:int4 | k:int4 | a:int4
+NULL | 1 | 1
+NULL | 2 | NULL
+NULL | 3 | 4
+-- SELECT 3
+
+> SELECT k, v FROM t, LATERAL tw(NULL, 1 / (k - 1)) v ORDER BY k
+k:int4 | v:int4
+1 | NULL
+2 | NULL
+3 | NULL
+-- SELECT 3
+
+> SELECT k, v FROM t LEFT JOIN LATERAL two(1 / (k - 1), NULL) v ON true ORDER BY k
+k:int4 | v:int4
+1 | NULL
+2 | NULL
+3 | NULL
+-- SELECT 3
+
+> SELECT seen()
+seen:text
+NULL
+-- SELECT 1
+
+> SELECT * FROM tset(NULL, w(7))
+tset:int4
+-- SELECT 0
+
+> SELECT seen()
+seen:text
+w7
+-- SELECT 1
+
+> SELECT * FROM tw(NULL, w(1)) WITH ORDINALITY
+tw:int4 | ordinality:int8
+NULL | 1
+-- SELECT 1
+
+> SELECT * FROM ROWS FROM (tw(NULL, w(2)), twl(NULL, w(3)), generate_series(1, 2))
+tw:int4 | twl:int4 | generate_series:int4
+NULL | NULL | 1
+NULL | NULL | 2
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+NULL
+-- SELECT 1
+
+> DO $$DECLARE n int; m int; BEGIN SELECT v INTO m FROM tw(n, w(8)) v; INSERT INTO lg(m) VALUES (coalesce(m::text, 'none')); END$$
+-- DO
+
+> SELECT seen()
+seen:text
+none
+-- SELECT 1
+
+> SELECT * FROM tw(NULL, bad(3))
+ERROR P0001: too big
+CONTEXT: PL/pgSQL function bad(integer) line 1 at RAISE
+
+> SELECT * FROM tp(NULL, 1 / 0)
+ERROR 22012: division by zero
+
+> SELECT * FROM two(NULL, bad(1))
+r:int4
+NULL
+-- SELECT 1
+
+> CREATE FUNCTION c1(int) RETURNS int LANGUAGE sql VOLATILE STRICT AS 'SELECT lo(tp($1, NULL))'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION c2f(int) RETURNS int LANGUAGE sql STABLE STRICT AS 'SELECT lo($1 + NULL)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION c3(int) RETURNS int LANGUAGE sql STABLE STRICT AS 'SELECT num_nulls($1 + NULL)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION c4(int, int) RETURNS int LANGUAGE sql STABLE STRICT AS 'SELECT $1 + coalesce($2 + NULL, 5)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION c5(int) RETURNS int LANGUAGE sql STABLE STRICT AS 'SELECT $1 + 1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION c6(int, OUT a int, OUT b int) LANGUAGE sql STABLE STRICT AS 'SELECT $1, 7'
+-- CREATE FUNCTION
+
+> SELECT k, v FROM t, LATERAL c1(a) v ORDER BY k
+k:int4 | v:int4
+1 | 5
+2 | NULL
+3 | 5
+-- SELECT 3
+
+> SELECT k, v FROM t, LATERAL c2f(a) v ORDER BY k
+k:int4 | v:int4
+1 | 5
+2 | NULL
+3 | 5
+-- SELECT 3
+
+> SELECT k, v FROM t, LATERAL c3(a) v ORDER BY k
+k:int4 | v:int4
+1 | 1
+2 | NULL
+3 | 1
+-- SELECT 3
+
+> SELECT k, v FROM t, LATERAL c4(k, a) v ORDER BY k
+k:int4 | v:int4
+1 | 6
+2 | NULL
+3 | 8
+-- SELECT 3
+
+> SELECT k, v FROM t, LATERAL c5(a) v ORDER BY k
+k:int4 | v:int4
+1 | 2
+2 | NULL
+3 | 5
+-- SELECT 3
+
+> SELECT k, v FROM t, LATERAL c6(a) v ORDER BY k
+k:int4 | v:record
+1 | (1,7)
+2 | (,)
+3 | (4,7)
+-- SELECT 3
+
+> SELECT k, c1(a), c2f(a), c3(a), c4(k, a), c5(a), c6(a) FROM t ORDER BY k
+k:int4 | c1:int4 | c2f:int4 | c3:int4 | c4:int4 | c5:int4 | c6:record
+1 | 5 | 5 | 1 | 6 | 2 | (1,7)
+2 | NULL | NULL | NULL | NULL | NULL | NULL
+3 | 5 | 5 | 1 | 8 | 5 | (4,7)
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) SELECT * FROM tw(3, 4)
+QUERY PLAN:text
+Function Scan on tw
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM tp(3, 4)
+QUERY PLAN:text
+Result
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM tw(NULL, w(1))
+QUERY PLAN:text
+Result
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM two(NULL, w(1))
+QUERY PLAN:text
+Result
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k, v FROM t, LATERAL c5(a) v
+QUERY PLAN:text
+Nested Loop
+  ->  Seq Scan on t
+  ->  Function Scan on v
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k, v FROM t, LATERAL c2f(a) v
+QUERY PLAN:text
+Nested Loop
+  ->  Seq Scan on t
+  ->  Function Scan on c2f v
+-- EXPLAIN
+
+> CREATE DOMAIN under AS int CHECK (value > -100)
+-- CREATE DOMAIN
+
+> CREATE FUNCTION g1(int) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS 'SELECT (NULL::int + $1)::under::int'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g2(int) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS 'SELECT NULL::int + $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g3(int) RETURNS under LANGUAGE sql IMMUTABLE STRICT AS 'SELECT NULL::int + $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION g5(int) RETURNS text LANGUAGE sql IMMUTABLE STRICT AS 'SELECT (NULL::int + $1)::text::varchar(3)'
+-- CREATE FUNCTION
+
+> SELECT k, g1(w(a)), g2(w(a)), g3(w(a)), g5(w(a)) FROM t ORDER BY k
+k:int4 | g1:int4 | g2:int4 | g3:int4 | g5:text
+1 | NULL | NULL | NULL | NULL
+2 | NULL | NULL | NULL | NULL
+3 | NULL | NULL | NULL | NULL
+-- SELECT 3
+
+> SELECT seen()
+seen:text
+NULL
+-- SELECT 1
+
+> SELECT k, g1(1 / (k - 1)), g3(1 / (k - 1)), g5(1 / (k - 1)) FROM t ORDER BY k
+k:int4 | g1:int4 | g3:int4 | g5:text
+1 | NULL | NULL | NULL
+2 | NULL | NULL | NULL
+3 | NULL | NULL | NULL
+-- SELECT 3
+
+> CREATE DOMAIN pos AS int CHECK (value > -100)
+-- CREATE DOMAIN
+
+> CREATE DOMAIN nn AS int CHECK (value IS NOT NULL)
+-- CREATE DOMAIN
+
+> CREATE FUNCTION d1(int) RETURNS pos LANGUAGE sql STABLE STRICT AS 'SELECT lo($1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION d2(int) RETURNS nn LANGUAGE sql STABLE STRICT AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION d3(int, int) RETURNS pos LANGUAGE sql VOLATILE STRICT AS 'SELECT $1 + $2'
+-- CREATE FUNCTION
+
+> SELECT k, v FROM t, LATERAL d1(a) v ORDER BY k
+k:int4 | v:int4
+1 | 1
+2 | NULL
+3 | 4
+-- SELECT 3
+
+> SELECT * FROM d1(NULL)
+d1:int4
+NULL
+-- SELECT 1
+
+> SELECT * FROM d2(NULL)
+d2:int4
+NULL
+-- SELECT 1
+
+> SELECT d1(NULL), d2(NULL)
+d1:int4 | d2:int4
+NULL | NULL
+-- SELECT 1
+
+> SELECT * FROM d3(NULL, w(9))
+d3:int4
+NULL
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+NULL
+-- SELECT 1
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_sn CASCADE
+-- DROP SCHEMA
+

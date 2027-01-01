@@ -1,6 +1,8 @@
 //! The executor: plans run as pull-based iterators over rows.
 
 pub mod agg;
+pub(crate) mod blockfile;
+pub(crate) mod bytesort;
 pub mod derive;
 pub mod dml;
 pub mod epq;
@@ -10,6 +12,7 @@ pub mod fastsort;
 pub mod groupsets;
 pub mod hashjoin;
 pub mod hashspill;
+pub mod heldrows;
 pub mod merge;
 mod mergesim;
 pub mod kernel;

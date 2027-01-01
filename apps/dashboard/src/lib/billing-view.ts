@@ -5,7 +5,7 @@
  * BigInt, never floats, and only rounded to the cent for reading (`formatUsd`).
  */
 
-import { formatUsd, type BillingSummary, type Plan, type Quotas, type Statement, type StatementLine, type Usd } from "./billing-api";
+import { formatUsd, type BilledOrg, type BillingSummary, type Plan, type Quotas, type Statement, type StatementLine, type Usd } from "./billing-api";
 
 /** $1 in nano-dollars. */
 const NANOS = 1_000_000_000n;
@@ -106,6 +106,9 @@ export function monthView(s: Pick<BillingSummary, "period" | "usage_usd" | "incl
   };
 }
 
+/** An org on a bill, as a person reads it: one they may not know of has no name. */
+export const orgSaid = (o: Pick<BilledOrg, "account" | "name" | "display_name">) => o.display_name || o.name || (o.account ? "An organisation that's gone" : "Others");
+
 /** roll's own account (plan `internal`): free, its usage shown and none of it charged. */
 export const isInternal = (s: Pick<BillingSummary, "internal">) => s.internal != null;
 
@@ -199,9 +202,12 @@ const csvCell = (v: string | number) => {
  * totals rows, so the file adds up the way the page does.
  */
 export function statementCsv(s: Statement): string {
-  const rows: (string | number)[][] = [["period", "product", "resource", "description", "quantity", "unit", "amount_usd"]];
-  for (const l of s.lines) rows.push([s.period, l.product, l.resource, l.description, l.quantity, l.unit, l.amount_usd]);
-  const total = (what: string, amount: Usd | null) => rows.push([s.period, "", "", what, "", "", amount ?? ""]);
+  const rows: (string | number)[][] = [["period", "organisation", "product", "resource", "description", "quantity", "unit", "amount_usd"]];
+  const names = new Map((s.orgs ?? []).map((o) => [o.account, o.name ?? o.account ?? ""]));
+  const of = (l: StatementLine) => (l.org ? (names.get(l.org) ?? l.org) : "");
+  // What another org paid for is in none of the totals: its lines are left out.
+  for (const l of s.lines) if (!l.paid) rows.push([s.period, of(l), l.product, l.resource, l.description, l.quantity, l.unit, l.amount_usd]);
+  const total = (what: string, amount: Usd | null) => rows.push([s.period, "", "", "", what, "", "", amount ?? ""]);
   total("usage", s.usage_usd);
   total(`plan (${s.plan})`, s.price_usd);
   total("included usage applied", s.included_applied_usd);
@@ -256,6 +262,7 @@ export function planRows(plans: Plan[]): PlanRow[] {
     { label: "Free CI minutes", values: plans.map((p) => (contract(p) ? "Per contract" : `${count(p.ci.free_minutes)} / month`)) },
     { label: "CI at once", values: plans.map((p) => (contract(p) ? "Per contract" : p.ci.vcpus == null ? "Unlimited" : `${count(p.ci.vcpus)} vCPU`)) },
     { label: "Spend cap by default", values: plans.map((p) => (contract(p) ? "None unless set" : capWords(p))) },
+    { label: "Affiliated organisations", values: plans.map((p) => (contract(p) ? "Per contract" : `Up to ${count(p.affiliated_orgs)}`)) },
     { label: "Machines awake", values: q((x) => count(x.awake)) },
     { label: "Machines", values: q((x) => count(x.machines)) },
     { label: "Creates", values: q((x) => (x.creates_per_minute == null ? "Unlimited" : `${x.creates_per_minute} / min · ${count(x.creates_per_day)} / day`)) },

@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, post, put};
 use roll_billing::machines::{self, Interval, MachinesConfig};
 use roll_billing::money::{NANOS_PER_USD, usd};
-use roll_billing::stripe::{self, Checkout, InvoiceItem, Stripe, StripeError};
+use roll_billing::stripe::{self, Checkout, FinalInvoice, InvoiceItem, Stripe, StripeError};
 use roll_billing::{
     Alone, Billing, Config, DAY_MS, Directory, Internal, StripeSetup, period_start_ms,
 };
@@ -60,6 +60,10 @@ impl Stripe for FakeStripe {
     async fn invoice_item(&self, item: &InvoiceItem) -> Result<String, StripeError> {
         self.items.lock().unwrap().push(item.clone());
         Ok(format!("ii_{}", self.next()))
+    }
+    async fn final_invoice(&self, i: &FinalInvoice) -> Result<Option<String>, StripeError> {
+        self.calls.lock().unwrap().push(format!("final {} {} {}", i.customer, i.payment_method.as_deref().unwrap_or("by email"), i.idempotency_key));
+        Ok(Some(format!("in_{}", self.next())))
     }
 }
 
@@ -159,6 +163,7 @@ impl Directory for Orgs {
         Ok(match org {
             "acme" | "org_acme" => Some("org_acme".into()),
             "roll" | "rollsh" | "org_roll" => Some("org_roll".into()),
+            "rocket" | "org_rocket" => Some("org_rocket".into()),
             _ => None,
         })
     }
@@ -171,6 +176,24 @@ impl Directory for Orgs {
             "org_ops" => Some(Internal::Operator),
             _ => None,
         })
+    }
+
+    /// `org_rocket` is affiliated with acme, which has paid for it since the fifth.
+    fn payers(&self, account: &str) -> Result<Vec<roll_billing::Paid>, String> {
+        Ok(if account == "org_rocket" { vec![roll_billing::Paid { payer: "org_acme".into(), since: at("2026-12", 4 * 86_400_000), until: None }] } else { vec![] })
+    }
+
+    fn pays_for(&self, account: &str) -> Result<Vec<String>, String> {
+        Ok(if account == "org_acme" { vec!["org_rocket".into()] } else { vec![] })
+    }
+
+    fn names(&self, org: &str) -> Result<Option<(String, String)>, String> {
+        Ok(org.strip_prefix("org_").map(|n| (n.into(), n.to_uppercase())))
+    }
+
+    /// `usr_guest` is in rocket alone.
+    fn knows(&self, user: &str, _: &str, _: &str) -> Result<bool, String> {
+        Ok(user != "usr_guest")
     }
 }
 
@@ -341,6 +364,10 @@ impl World {
 
     fn statement(&self, account: &str, period: &str) -> Value {
         self.b.statement(account, period).unwrap()
+    }
+
+    fn calls_to_stripe(&self, what: &str) -> Vec<String> {
+        self.stripe.calls.lock().unwrap().iter().filter(|c| c.starts_with(what)).cloned().collect()
     }
 
     fn calls(&self) -> Vec<String> {
@@ -1376,6 +1403,47 @@ async fn overage_is_invoiced_once_and_equals_the_statement() {
     let _ = NANOS_PER_USD;
 }
 
+/// Ending a plan doesn't make what was used on it free: its last month is charged as the plan's, on
+/// an invoice of its own, and events of the subscription that come late don't bring it back.
+#[tokio::test]
+async fn a_plan_that_ends_is_charged_for_its_last_month_once() {
+    let w = world().await;
+    let send = async |id: &str, kind: &str, object: Value| {
+        let body = event(id, kind, object);
+        assert_eq!(hook(&w, &body, Some(stripe::sign(WEBHOOK_SECRET, &body, w.b.now() / 1000))).await, 200, "{id}");
+    };
+    let dec = at("2026-12", 0);
+    w.b.set_now(Some(dec + 9 * DAY_MS));
+    send("evt_a", "customer.subscription.created", subscription("org_acme", "price_pro", "active")).await;
+    // $23.66 of usage by the 30th: $3.66 past what Pro includes.
+    w.feed(vec![
+        iv(1, "org_acme", "v1", "vm", 2, 4, 8, "running", false, 1, dec, MONTH),
+        iv(2, "org_acme", "v2", "vm", 2, 4, 8, "running", false, 1, dec, MONTH),
+    ]);
+    w.b.tick().await.unwrap();
+    let on_pro = w.statement("org_acme", "2026-12");
+    assert_ne!(on_pro["overage_due_usd"], "0.000000000");
+    w.b.set_now(Some(dec + 30 * DAY_MS));
+    let mut gone = subscription("org_acme", "price_pro", "canceled");
+    gone["ended_at"] = json!((dec + 30 * DAY_MS) / 1000);
+    gone["default_payment_method"] = json!("pm_1");
+    send("evt_b", "customer.subscription.deleted", gone).await;
+    send("evt_c", "customer.subscription.updated", subscription("org_acme", "price_pro", "active")).await;
+    let s = w.b.summary("org_acme").unwrap();
+    assert_eq!((s["plan"].as_str(), s["subscribed"].as_bool()), (Some("free"), Some(false)), "{s}");
+    let open = w.statement("org_acme", "2026-12");
+    assert_eq!((&open["plan"], &open["overage_due_usd"]), (&json!("pro"), &on_pro["overage_due_usd"]), "said before it's charged");
+    w.b.set_now(Some(at("2027-01", 2 * HOUR)));
+    w.b.tick().await.unwrap();
+    w.b.tick().await.unwrap();
+    let items = w.stripe.items.lock().unwrap().clone();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].cents * 10_000_000, roll_billing::money::parse_usd(on_pro["overage_due_usd"].as_str().unwrap()).unwrap());
+    let finals: Vec<String> = w.calls_to_stripe("final");
+    assert_eq!(finals, ["final cus_9 pm_1 roll-final-sub_1"]);
+    assert_eq!(w.statement("org_acme", "2027-01")["plan"], "free");
+}
+
 #[tokio::test]
 async fn rolls_own_accounts_are_free_and_never_limited() {
     let w = world().await;
@@ -1633,4 +1701,52 @@ async fn ci_uses_the_free_minutes_then_the_plan() {
     assert_eq!(before["state"], "settled");
     w.set_plan("org_acme", "scale").await;
     assert_eq!(w.statement("org_acme", "2026-12")["usage_usd"], before["usage_usd"]);
+}
+
+/// An org another pays for (docs/orgs.md, "Affiliated organisations"): on that one's plan and cap,
+/// its use on that one's bill from the day it began, and each sees no more of the other than that.
+#[tokio::test]
+async fn an_affiliated_orgs_use_is_on_the_bill_of_who_pays() {
+    let w = world().await;
+    w.b.set_now(Some(at("2026-12", 20 * 86_400_000)));
+    w.set_plan("org_acme", "pro").await;
+    // Before and after the fifth (the blocks are ten minutes), and acme's own.
+    let day = 86_400_000 / roll_billing::ci::BLOCK_MS;
+    w.b.record(&[ci("org_rocket", "old", day, 100), ci("org_rocket", "app", 6 * day, 3_000), ci("org_acme", "api", 6 * day, 3_000)]).await.unwrap();
+    let acme = w.statement("org_acme", "2026-12");
+    // 6,000 minutes between them, 4,000 free, and the rest at $0.0012, half of it each's.
+    assert_eq!(acme["usage_usd"], "2.400000000", "{acme}");
+    let split: Vec<(&str, &str)> = acme["orgs"].as_array().unwrap().iter().map(|o| (o["name"].as_str().unwrap(), o["usage_usd"].as_str().unwrap())).collect();
+    assert_eq!(split, [("acme", "1.200000000"), ("rocket", "1.200000000")]);
+    let rocket = w.statement("org_rocket", "2026-12");
+    assert_eq!((rocket["usage_usd"].as_str(), rocket["paid_usd"].as_str(), rocket["total_due_usd"].as_str()), (Some("0.000000000"), Some("1.200000000"), Some("0.000000000")), "{rocket}");
+    assert!(!rocket.to_string().contains("api"), "nothing of acme's: {rocket}");
+
+    let (_, s) = w.call("GET", "/v1/orgs/rocket/billing", None, Some("usr_ada")).await;
+    assert_eq!((s["plan"].as_str(), s["paid_by"]["name"].as_str(), s["usage_usd"].as_str(), s["cap_usd"].is_null()), (Some("pro"), Some("acme"), Some("1.200000000"), true), "{s}");
+    let (_, s) = w.call("GET", "/v1/orgs/rocket/billing", None, Some("usr_guest")).await;
+    assert_eq!((s["paid_for"].as_bool(), s["paid_by"].is_null()), (Some(true), true), "who pays isn't theirs to know: {s}");
+    let (_, s) = w.call("GET", "/v1/orgs/acme/billing", None, Some("usr_guest")).await;
+    assert_eq!((s["orgs"][1]["name"].is_null(), s["orgs"][1]["usage_usd"].as_str()), (true, Some("1.200000000")), "{s}");
+    let (code, e) = w.call("POST", "/v1/orgs/rocket/billing/checkout", Some(json!({ "plan": "pro" })), Some("usr_ada")).await;
+    assert_eq!(code, 409, "{e}");
+    let sum = |v: Value| v["usd"].as_array().unwrap().iter().map(|d| d.as_str().unwrap().parse::<f64>().unwrap()).sum::<f64>();
+    assert!((sum(w.b.days("org_acme").unwrap()) - 2.4).abs() < 1e-6 && (sum(w.b.days("org_rocket").unwrap()) - 1.2).abs() < 1e-6);
+
+    // Its machines have acme's limits, and stop at acme's cap with acme's.
+    w.b.tick().await.unwrap();
+    {
+        let m = w.machines.lock().unwrap();
+        assert_eq!(m.quotas["org_rocket"], m.quotas["org_acme"]);
+    }
+    w.b.record(&[ci("org_acme", "api", 7 * day, 100_000)]).await.unwrap();
+    assert!(matches!(w.b.check_spend("org_rocket"), Err(roll_billing::Error::SpendCap(_))));
+    w.b.tick().await.unwrap();
+    assert!(w.calls().contains(&"suspend org_rocket spend_cap".into()), "{:?}", w.calls());
+    w.call("PUT", "/v1/orgs/acme/billing/cap", Some(json!({ "cap_usd": "1000" })), Some("usr_ada")).await;
+    assert!(w.calls().contains(&"resume org_rocket".into()), "at once: {:?}", w.calls());
+    // Settled on acme's account alone.
+    w.b.set_now(Some(at("2027-01", 7_200_000)));
+    w.b.tick().await.unwrap();
+    assert_eq!(w.statement("org_rocket", "2026-12")["overage_usd"], "0.000000000");
 }

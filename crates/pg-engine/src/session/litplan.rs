@@ -927,6 +927,8 @@ pub(super) struct Parsed {
     pub param_types: Vec<DataType>,
     pub param_oids: Vec<(usize, u32)>,
     pub fixed_result: Option<super::ResultRow>,
+    /// `PlanUses::literals`.
+    pub literals: Option<Arc<FormatCtx>>,
     pub bq: Arc<BoundQuery>,
 }
 
