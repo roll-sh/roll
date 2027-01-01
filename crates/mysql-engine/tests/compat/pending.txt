@@ -3225,6 +3225,14 @@ query/made_once edcc540d answer
 query/made_once ee5ffb25 columns
 query/made_once f15c2787 columns
 query/made_once f879e41d columns
+query/one_group 07b8ff39 columns
+query/one_group 08f5ee0a columns
+query/one_group 41f5926e columns
+query/one_group 44bca9bc columns
+query/one_group 4fb0027e columns
+query/one_group 890f3806 columns
+query/one_group 8c9043f5 columns
+query/one_group d3ba9b57 columns
 query/order 63113aa6 columns
 query/order f33e46a8 columns
 query/orphans_loose 02af8150 answer

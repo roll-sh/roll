@@ -10,7 +10,7 @@ use super::many::{Held, Many, Pace};
 use super::sort::Sorter;
 use super::spill::{Parts, Run};
 use super::work::{Budget, Charge};
-use super::{BATCH, Cx, one_key, row_key};
+use super::{BATCH, Cx, as_it_is, one_key, row_key};
 use crate::plan::{Aggregate, Expr, Order};
 use crate::typing;
 use mysql_types::agg::State;
@@ -78,17 +78,30 @@ impl Grouping {
             budget: budget.clone(), keys: keys.iter().map(|k| k.ty.clone()).collect(), rollup, by_key: Held::new(Charge::new(budget)), groups: Vec::new(),
             charge: Charge::new(budget), seen: Charge::new(budget), beyond: None, cut_at: 0, level: 0, later: None, pieces: Vec::new(), out: None,
         };
-        // Without GROUP BY there is one group, of no rows too.
+        // Without GROUP BY there is one group, of no rows too. Nobody looks for it by a key.
         if keys.is_empty() {
-            g.by_key.insert(Vec::new(), 0);
             g.groups.push((0, vec![], aggregates.iter().map(Collected::new).collect()));
         }
         g
     }
 
+    /// A row without GROUP BY whose values the aggregates take where they stand in it. `false`: one of them needs more than that,
+    /// and the row is still to be added.
+    pub fn add_from(&mut self, row: &[Value], aggregates: &[Aggregate], env: &mut Env) -> Result<bool> {
+        let direct = |a: &Aggregate| a.func.is_some() && !a.distinct && a.order.is_empty() && a.args.len() < 2 && a.args.iter().all(|e| as_it_is(e, row).is_some());
+        if !self.keys.is_empty() || !aggregates.iter().all(direct) {
+            return Ok(false);
+        }
+        for (c, a) in self.groups[0].2.iter_mut().zip(aggregates) {
+            c.feed(a, a.args.first().and_then(|e| as_it_is(e, row)).map_or(&[], std::slice::from_ref), env, &mut self.charge)?;
+        }
+        Ok(true)
+    }
+
     /// A row: its key's values, and for each aggregate its arguments and what it orders by.
     pub async fn add(&mut self, key: Row, args: Vec<Row>, aggregates: &[Aggregate], env: &mut Env) -> Result<()> {
-        let (mut bytes, mut late) = (row_key(&key, &self.keys)?, Vec::new());
+        let mut late = Vec::new();
+        let mut bytes = if self.keys.is_empty() { Vec::new() } else { row_key(&key, &self.keys)? };
         if self.rollup {
             for level in (0..self.keys.len()).rev() {
                 let mut shorter = key.clone();
@@ -188,8 +201,9 @@ impl Grouping {
 
     #[allow(clippy::too_many_arguments, reason = "a row and where it goes")]
     fn put(&mut self, level: usize, bytes: Vec<u8>, mut key: Row, args: Vec<Row>, aggregates: &[Aggregate], late: &mut Vec<Late>, env: &mut Env) -> Result<()> {
-        let at = match self.by_key.get(&bytes) {
-            Some(at) => *at,
+        let known = if self.keys.is_empty() { Some(0) } else { self.by_key.get(&bytes).copied() };
+        let at = match known {
+            Some(at) => at,
             None => {
                 self.charge.keep(&mut key)?;
                 self.charge.add(aggregates.len() * size_of::<Collected>())?;
