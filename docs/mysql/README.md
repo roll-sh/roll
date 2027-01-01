@@ -749,7 +749,8 @@ serve connections. One call of a function isn't divided. `max_execution_time` an
 
 **Many at once** (`budget::cores`). A statement that has run for 5 ms needs a place to go on, and a node has as many as
 processors. It has it until it gives its thread back; then the next goes in: of the owner whose databases had the least
-(for their plan) since anybody waits, of that owner's database that had the least, and there who has waited longest. So
+(for their plan) since anybody waits, of that owner's database that had the least, and there who began first, though a command stands behind
+those that began while it computed, and four times as long: so many small ones are over one after the other, and a long one doesn't keep them waiting. So
 a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
 
 The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
@@ -766,7 +767,8 @@ All of this goes by what a command's thread computed, not by what passed meanwhi
 on them in between, or a container's limit stops everybody, and a command of one millisecond would count as thirty.
 
 These first 5 ms count for that quarter, and not for where the owner stands in the line: everybody has them, and with them counted
-somebody whose other connections do small commands all the time would wait for a place without end.
+somebody whose other connections do small commands all the time would wait for a place without end. A command that waits though it computed less
+is let go within 50 ms once its owner had less than that quarter again, or those that come then would pass it.
 
 **Nobody waits without end** (`budget::cores::PATIENCE`). However much an owner had, they have a turn once six rounds have passed them
 by, a round being as many turns as owners wait, and so has each of an owner's databases among these. With 100 owners who all want to
