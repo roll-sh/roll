@@ -2298,7 +2298,7 @@ async fn a_card_is_found_by_either_of_its_names() {
     api.ws.place(Scope::All, &c, Kind::Queue, "taken", 0.0, 0.0).unwrap();
     api.ws.set_owners(std::sync::Arc::new(TwoNames));
     for r in ["shop", "vh_shop"] {
-        assert_eq!(api.ws.projects_of("queue", r).unwrap(), [b.clone()], "{r}");
+        assert_eq!(api.ws.projects_of("queue", r).unwrap(), std::slice::from_ref(&b), "{r}");
     }
     assert!(api.ws.projects_of("queue", "taken").unwrap().is_empty());
     assert!(api.ws.place(Scope::All, &a, Kind::Queue, "taken", 0.0, 0.0).is_err());

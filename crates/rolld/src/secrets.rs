@@ -2701,7 +2701,7 @@ impl roll_workspace::Owners for People {
         let given = || vec![r#ref.to_string()];
         let Some(b) = self.queues.as_ref().filter(|_| kind == roll_workspace::Kind::Queue) else { return given() };
         match b.kept_vhost(r#ref) {
-            Some(v) => Some(v.name.clone()).filter(|_| b.goes_by_name(&v)).into_iter().chain(v.id).collect(),
+            Some(v) => b.goes_by_name(&v).then(|| v.name.clone()).into_iter().chain(v.id).collect(),
             None if b.vhost_exists(r#ref) => Vec::new(),
             None => given(),
         }
