@@ -1,5 +1,5 @@
 // The pictures a link to a marketing page is shown with in a chat or a post (`og:image`, lib/site-pages.ts):
-// the home page's crew at work, the All products page's shelves, and every product's own drawing from
+// the home page's crew at work, the All products page's shelves, the pricing page's scale, and every product's own drawing from
 // its card on the home page with what the card says. The documentation's is a command of its own. Run it again after changing one of those, and look at each
 // at 400 px wide, which is how Discord shows it:
 //
@@ -36,7 +36,7 @@ const PRODUCTS = {
 };
 
 const CSS = `
-  body > :not(.og):not(:has(.hc-wrap)):not(:has(.al-stage)) { visibility: hidden }
+  body > :not(.og):not(:has(.hc-wrap)):not(:has(.al-stage)):not(:has(.ps-scale)) { visibility: hidden }
   header { display: none !important }
   .og { position: fixed; inset: 0; z-index: 100000; overflow: hidden; color: #ededed; pointer-events: none }
   .og-logo { position: absolute; left: 56px; top: 44px; display: flex; align-items: center; gap: 14px; font-size: 40px; font-weight: 600; line-height: 1.5; letter-spacing: -0.05em }
@@ -124,6 +124,21 @@ if (wanted("docs")) {
     line("roll logs -f", "#ededed", "$ ");
   });
   await save(page, "docs");
+}
+if (wanted("pricing")) {
+  const page = await open("/pricing");
+  await page.evaluate(() => document.querySelector("#month").scrollIntoView());
+  await page.waitForTimeout(3000);
+  await words(page, { text: "What roll\ncosts.", size: 118, ground: "#000" });
+  await page.evaluate(() => {
+    const scale = document.querySelector(".ps-scale");
+    scale.style.cssText += "position:absolute;right:56px;top:-64px;width:480px;max-width:none;margin:0";
+    const over = document.querySelector(".og");
+    over.classList.add("ps-page");
+    over.appendChild(scale);
+  });
+  await page.waitForTimeout(500);
+  await save(page, "pricing");
 }
 const slugs = Object.keys(PRODUCTS).filter(wanted);
 if (slugs.length) {

@@ -2,6 +2,7 @@ import { useReducedMotion } from "@roll/brand";
 import { ChevronDown } from "lucide-react";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { BotAvatar } from "@/components/bots/bot-avatar";
+import { Link } from "@/components/link";
 import { APPS_FREE_USD, ASLEEP_FREE_GB, SANDBOX_RATE } from "@/lib/marketing";
 import { formatMonthly, HOURS_A_MONTH, WORK_HOURS_A_MONTH } from "@/lib/sandbox-sizes";
 import { BOTS } from "../bots";
@@ -79,7 +80,7 @@ export function Price() {
             E2B and Daytona charge {timesOurs(E2B.hourly)} times as much for the same size. Modal charges {timesOurs(MODAL.hourly)} times as much.
           </p>
           <p className="mt-3 max-w-lg text-[14px] text-pretty text-muted">
-            Databases and AI models aren’t in this.{hours === HOURS_A_MONTH && " Awake all month needs Pro, $20 a month with $20 of usage included."}
+            <Link href="/pricing" className={`rounded-sm text-fg underline underline-offset-4 ${FOCUS}`}>See every price</Link>. Databases and AI models aren’t in this.{hours === HOURS_A_MONTH && " Awake all month needs Pro, $20 a month with $20 of usage included."}
           </p>
         </div>
 

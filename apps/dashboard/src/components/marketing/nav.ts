@@ -40,7 +40,7 @@ export const SETUP: SetupLine[] = [
 export const FOOTER: { title: string; href: string; external?: boolean }[] = [
   { title: "All products", href: "/products" },
   { title: "Docs", href: "/docs" },
-  { title: "Sandbox pricing", href: "/#pricing" },
+  { title: "Pricing", href: "/pricing" },
   { title: "Desktop app", href: "/download" },
   { title: "Brand", href: "/brand" },
   { title: "Source", href: SOURCE },

@@ -63,7 +63,7 @@ second time. Commands remember who you are from here on.
 
 If they told you what they want, do that. If not, look at the project you're in and suggest what
 fits, in a sentence or two. Wait for their yes: an app that's deployed can be reached by others, and
-some things cost money (https://roll.sh/#pricing).
+some things cost money (https://roll.sh/pricing).
 
 - **Put the app online.** `roll up` in its folder deploys it and prints its address.
 - **Give it Redis or search.** `roll redis --help` and `roll search --help`. Postgres, NoSQL, storage,

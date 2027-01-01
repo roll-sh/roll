@@ -16,11 +16,11 @@ Every page below but the legal ones is there as plain text too: add .md to its a
 
 ### What does roll cost?
 
-You can start for free, with 20 hours of a sandbox and $10 of apps every month. Pro is $20 a month, and you get that $20 back as usage. On Pro, a sandbox with 2 vCPUs and 4 GB of memory costs $4.82 a month if it never sleeps.
+You can start for free, with 20 hours of a sandbox and $10 of apps every month. Pro is $20 a month, and you get that $20 back as usage. On Pro, a sandbox with 2 vCPUs and 4 GB of memory costs $4.82 a month if it never sleeps. While roll is in beta nobody is charged. Every price is at roll.sh/pricing.
 
 ### What happens when nobody uses it?
 
-It goes to sleep, and the next visit wakes it up. An app costs nothing while it sleeps. A sleeping sandbox is free up to 16 GB of disk on the free plan and 40 GB on Pro. Redis and search keep your data, so you only pay for storing it.
+It goes to sleep, and the next visit wakes it up. An app costs nothing while it sleeps. A sleeping sandbox is free up to 16 GB of disk on the free plan and 40 GB on Pro. Redis and search keep your data, and there’s no charge for either yet.
 
 ### Which coding agents work with roll?
 
@@ -58,6 +58,10 @@ Paste this into your coding agent: “Read https://roll.sh/SKILL.md and set me u
 - [Streams](https://roll.sh/products/streams): Write down what happened once, and every service reads it at its own pace. The clients and tools made for Kafka connect as they are. Works with: Kafka protocol, Kafka 4.1 tools. Used instead of: Kafka, Confluent, Amazon MSK.
 - [Queues](https://roll.sh/products/queues): Keeps your jobs in line and gives each one to a single worker. If a worker stops halfway, another one gets it. Code for RabbitMQ only needs a new address. Works with: RabbitMQ 4: AMQP, MQTT, STOMP. Used instead of: RabbitMQ, Amazon MQ, CloudAMQP, SQS.
 - [Tasks](https://roll.sh/products/tasks): Say when a job should run and roll calls your address then. It tries again when that fails, and a workflow goes on where it stopped. Works with: HTTP messages, schedules, workflows. Used instead of: a job queue, cron boxes, a workflow engine.
+
+## Pricing
+
+- [Pricing: plans, sandboxes, apps and CI · roll](https://roll.sh/pricing): Start for free. Pro is $20 a month, and you get it back as usage. What sandboxes, apps, CI and the rest cost, and how the spend cap works.
 
 ## Docs
 

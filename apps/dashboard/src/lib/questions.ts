@@ -1,4 +1,5 @@
 import { AGENT_PROMPT, APPS_FREE_USD, ASLEEP_FREE_GB, PRODUCTS, SANDBOX_RATE } from "./marketing";
+import { PLANS_OPEN } from "./plans";
 import { formatMonthly } from "./sandbox-sizes";
 
 const list = (names: string[]) => `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
@@ -15,12 +16,12 @@ export const QUESTIONS: { q: string; a: string }[] = [
   {
     q: "What does roll cost?",
     // docs/billing.md, "Plans": free has 20 awake hours of this size a month.
-    a: `You can start for free, with 20 hours of a sandbox and $${APPS_FREE_USD} of apps every month. Pro is $20 a month, and you get that $20 back as usage. On Pro, a sandbox with 2 vCPUs and 4 GB of memory costs ${formatMonthly(SANDBOX_RATE.running.price_usd)} a month if it never sleeps.`,
+    a: `You can start for free, with 20 hours of a sandbox and $${APPS_FREE_USD} of apps every month. Pro is $20 a month, and you get that $20 back as usage. On Pro, a sandbox with 2 vCPUs and 4 GB of memory costs ${formatMonthly(SANDBOX_RATE.running.price_usd)} a month if it never sleeps.${PLANS_OPEN ? "" : " While roll is in beta nobody is charged."} Every price is at roll.sh/pricing.`,
   },
   {
     q: "What happens when nobody uses it?",
     // Apps: lib/marketing.ts; sandboxes: docs/billing.md, "Free while asleep"; Redis and search: an idle one is its storage.
-    a: `It goes to sleep, and the next visit wakes it up. An app costs nothing while it sleeps. A sleeping sandbox is free up to ${ASLEEP_FREE_GB[0].gb} GB of disk on the free plan and ${ASLEEP_FREE_GB[1].gb} GB on Pro. Redis and search keep your data, so you only pay for storing it.`,
+    a: `It goes to sleep, and the next visit wakes it up. An app costs nothing while it sleeps. A sleeping sandbox is free up to ${ASLEEP_FREE_GB[0].gb} GB of disk on the free plan and ${ASLEEP_FREE_GB[1].gb} GB on Pro. Redis and search keep your data, and there’s no charge for either yet.`,
   },
   {
     q: "Which coding agents work with roll?",
