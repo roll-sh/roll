@@ -16,7 +16,7 @@ In capitals: rows that are wrong.
 | 5 | 20 | 125 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 5 | 12 | 39 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
-| 4 | 24 | 125 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
+| 4 | 25 | 126 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
 | 4 | 11 | 19 | column definitions: length of var_string, no binary, no no_default_value | apps/metabase: `SHOW TABLES` |
 | 4 | 7 | 39 | column definitions: extra binary, extra not_null, extra unsigned, … | apps/django: `SHOW INDEX FROM `shopapp_item`` |
 | 4 | 7 | 18 | column definitions: charset, extra blob, length of json | apps/drizzle: `select `posts`.`id`, `posts`.`user_id`, `posts`.`title`, `posts`.`body`, `posts`.`price`, `posts_user`.`data` ` |
@@ -30,7 +30,7 @@ In capitals: rows that are wrong.
 | 3 | 3 | 5 | column definitions: length of blob, length of var_string | apps/hibernate: `SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN CA` |
 | 3 | 3 | 3 | column definitions: extra binary, no auto_increment, no part_key, … | apps/drizzle: `with `sq` as (select `id` from `users`) select `id` from `sq`` |
 | 2 | 22 | 666 | column definitions: type long_blob is blob | apps/hibernate: `select case when c1_0.city='Oslo' then 1 else 2 end,count(distinct c1_0.name),group_concat(c1_0.name order by ` |
-| 2 | 8 | 14 | column definitions: no num | apps/django: `SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shopapp_item` ` |
+| 2 | 9 | 54 | column definitions: no num | apps/django: `SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shopapp_item` ` |
 | 2 | 7 | 13 | column definitions: length of var_string, no no_default_value, table | apps/pma: `SHOW SESSION VARIABLES LIKE 'character_set_server'` |
 | 2 | 5 | 7 | column definitions: extra binary, length of var_string, no no_default_value, … | apps/hibernate: `select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made,c1_0.name` |
 | 2 | 5 | 5 | answer: columns' names or how many | apps/metabase: `SHOW GRANTS FOR CURRENT_USER()` |
@@ -183,6 +183,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 2 | column definitions: extra binary, extra not_null, length of double | types/digits_into_texts: `EXECUTE q USING @v9` |
 | 0 | 1 | 2 | column definitions: extra part_key, extra pri_key, type longlong is long | session/prepared_forms: `SELECT id, NTH_VALUE(n, ?) OVER (ORDER BY id) l FROM t ORDER BY id` |
 | 0 | 1 | 2 | no error where MySQL has 1210 | session/parameters: `SELECT id FROM t ORDER BY id LIMIT ?` |
+| 0 | 1 | 2 | no error where MySQL has 1264 | types/dates_of_groups: `INSERT INTO x (n) SELECT MAX(d) k FROM p IGNORE INDEX (ki) GROUP BY i` |
 | 0 | 1 | 2 | no error where MySQL has 1525 | review/random_finds: `SELECT t.id FROM t WHERE '1 ' IN (SELECT q.dt FROM o q) ORDER BY t.id` |
 | 0 | 1 | 1 | 1062 23000 Duplicate entry '…' for key '…' | basic/keys: `UPDATE k SET a = a + 1` |
 | 0 | 1 | 1 | 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '…' at line 1 | basic/prepared: `PREPARE two FROM 'SELECT 1; SELECT 2'` |
@@ -251,7 +252,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 43748 of 47219 answers right (2975 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 43911 of 47385 answers right (3015 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -604,7 +605,8 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/compare | 20 | 25 | 3 |
 | types/dates | 114 | 114 | 0 |
 | types/dates_into_numbers | 273 | 289 | 6 |
-| types/dates_of_groups | 1087 | 1087 | 0 |
+| types/dates_of_groups | 1084 | 1087 | 0 |
+| types/dates_on_the_way | 166 | 166 | 40 |
 | types/digits_into_texts | 2474 | 2499 | 152 |
 | types/digits_of_programs | 75 | 76 | 0 |
 | types/doubles_between_two_texts | 30 | 32 | 5 |
