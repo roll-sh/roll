@@ -281,6 +281,8 @@ async fn an_import_that_ends_early_is_gone_on_with() {
         git(&src, &["add", "-A"]);
         git(&src, &["commit", "-qm", &format!("commit {i}")]);
     }
+    git(&src, &["tag", "-a", "v1", "-m", "one"]);
+    let (tag, tagged): (Oid, Oid) = (git(&src, &["rev-parse", "v1"]).parse().unwrap(), git(&src, &["rev-parse", "v1^{commit}"]).parse().unwrap());
     let objects: Vec<(Kind, Bytes)> = all_objects(&src).into_iter().map(|(_, k, d)| (k, d)).collect();
     let whole = store(&dir.path().join("whole"));
     whole.create_repo(REPO).unwrap();
@@ -304,7 +306,8 @@ async fn an_import_that_ends_early_is_gone_on_with() {
             break;
         }
         drop(import);
-        // Every commit that's there has its tree, and its parents.
+        // Every commit that's there has its tree, and a tag its commit.
+        assert!(!broken.has_git_object(REPO, &tag).unwrap() || broken.changeset_of_git(REPO, &tagged).unwrap().is_some(), "after {turns} turns");
         for (oid, cs) in &expected {
             if let Some(there) = broken.changeset_of_git(REPO, oid).unwrap() {
                 assert_eq!(there, *cs);
@@ -312,8 +315,17 @@ async fn an_import_that_ends_early_is_gone_on_with() {
             }
         }
     }
-    broken.import_git(REPO, objects).await.unwrap();
+    broken.import_git(REPO, objects.clone()).await.unwrap();
     for (oid, cs) in &expected {
         assert_eq!(broken.changeset_of_git(REPO, oid).unwrap(), Some(*cs));
+    }
+    assert_eq!(broken.peel_tag(REPO, &tag).unwrap(), broken.changeset_of_git(REPO, &tagged).unwrap().unwrap());
+
+    // All of it once more, as git sends it when it finds nothing in common: none of it goes to the database again.
+    if !on_postgres() {
+        let refuse = |table: &str| format!("CREATE TRIGGER no_{table} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'written again'); END;");
+        broken.db().ensure_schema(&["trees", "blobs", "git_commits", "changesets"].map(refuse).concat()).unwrap();
+        let again = broken.import_git(REPO, objects).await.unwrap();
+        assert!(again.commits.is_empty() && again.trees > 0);
     }
 }
