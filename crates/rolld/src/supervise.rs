@@ -1226,19 +1226,20 @@ impl Supervisor {
             return;
         }
         let slot = self.free_slot().expect("room");
-        if !f.urgent && self.ctx.args.min_memory_mb > 0 {
-            if let Some((free, _)) = memory() {
-                // (If it can't be told, all that isn't free may be its.)
-                let own = self.current.proc.id().and_then(own_memory).unwrap_or_else(|| (total_memory_mb().unwrap_or(0) << 20).saturating_sub(free));
-                let needed = second_needs(self.ctx.args.min_memory_mb << 20, own);
-                let (free_mb, needed_mb, own_mb) = (free >> 20, needed >> 20, own >> 20);
-                if free < needed {
-                    let error = format!("{free_mb} MiB of memory available, {needed_mb} needed for a second process beside one that holds {own_mb}");
-                    warn!(tag = %f.tag, free_mb, needed_mb, own_mb, %error, "supervise: not starting a new build");
-                    return self.fail(f.tag, error);
-                }
-                info!(tag = %f.tag, free_mb, needed_mb, own_mb, "supervise: there is memory for a second process");
+        if !f.urgent
+            && self.ctx.args.min_memory_mb > 0
+            && let Some((free, _)) = memory()
+        {
+            // (If it can't be told, all that isn't free may be its.)
+            let own = self.current.proc.id().and_then(own_memory).unwrap_or_else(|| (total_memory_mb().unwrap_or(0) << 20).saturating_sub(free));
+            let needed = second_needs(self.ctx.args.min_memory_mb << 20, own);
+            let (free_mb, needed_mb, own_mb) = (free >> 20, needed >> 20, own >> 20);
+            if free < needed {
+                let error = format!("{free_mb} MiB of memory available, {needed_mb} needed for a second process beside one that holds {own_mb}");
+                warn!(tag = %f.tag, free_mb, needed_mb, own_mb, %error, "supervise: not starting a new build");
+                return self.fail(f.tag, error);
             }
+            info!(tag = %f.tag, free_mb, needed_mb, own_mb, "supervise: there is memory for a second process");
         }
         match spawn(&self.ctx, &mut self.slots, &release, slot, true).await {
             Ok(child) => {
