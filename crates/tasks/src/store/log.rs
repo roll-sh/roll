@@ -564,8 +564,10 @@ impl Follower {
         let from = self.last;
         loop {
             // One after the other, as there are a few at most while it follows closely. Who finds more than that after a
-            // while of nothing is far behind, and mustn't be when the leader dies now.
-            let at_once = if self.last - from < 8 { 1 } else { 64 };
+            // while of nothing is far behind, and mustn't be when the leader dies now: then as many at once as it found
+            // so far. (Not more: each that isn't there yet is a request too.)
+            let found = self.last - from;
+            let at_once = if found < 8 { 1 } else { found.min(64) };
             let mut next = futures::stream::iter(self.last + 1..=self.last + at_once)
                 .map(|seq| {
                     let (objects, path) = (objects.clone(), wal_path(&prefix, seq));
