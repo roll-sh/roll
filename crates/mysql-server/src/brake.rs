@@ -99,51 +99,38 @@ struct Tries {
     wrong: u32,
     /// When it was used last.
     seen: Instant,
-    right: Option<Box<Right>>,
     /// While somebody waits.
     line: Option<Arc<Line>>,
 }
 
-/// The passwords it logged in with rightly: the last, and the one before that. Once it has another, an old worker may go on with one of
-/// them beside good ones. That opens nothing, and costs nothing.
+/// A network's last right login of a user.
 struct Right {
     last: Instant,
     /// The user's number: one that is made anew under the same name is another.
     user: u64,
+    /// The last password, and the one before that. Once the user has another, an old worker may go on with one of them beside good ones.
+    /// That opens nothing, and costs nothing.
     passwords: [Verifier; 2],
 }
 
 impl Tries {
     fn new(of_user: bool, now: Instant) -> Tries {
-        Tries { of_user, store: Store(now), day: Store(now), wrong: 0, seen: now, right: None, line: None }
+        Tries { of_user, store: Store(now), day: Store(now), wrong: 0, seen: now, line: None }
     }
 
     fn rate(&self) -> Rate {
         if self.of_user { USER } else { DATABASE }
     }
 
-    fn was_right(&self, now: Instant) -> bool {
-        self.right.as_ref().is_some_and(|r| now.saturating_duration_since(r.last) < DAY)
-    }
-
-    /// Whether the day's store counts.
-    fn by_day(&self, now: Instant) -> bool {
-        self.of_user && !self.was_right(now)
-    }
-
-    fn wait(&self, now: Instant) -> Duration {
-        let day = if self.by_day(now) { self.day.wait(USER_A_DAY, now) } else { Duration::ZERO };
+    /// `by_day`: whether the day's store counts.
+    fn wait(&self, by_day: bool, now: Instant) -> Duration {
+        let day = if by_day { self.day.wait(USER_A_DAY, now) } else { Duration::ZERO };
         self.store.wait(self.rate(), now).max(day)
     }
 
-    /// How much it matters, for [`budget::counts`]: by what is gone of its stores. A login that was right counts as little more than one
-    /// or two wrong ones, and ten wrong ones within the day as more: who guesses may have a database of their own and log in there
-    /// as often as they like, and isn't to push out by that what they have used up.
-    fn matters(&self, now: Instant) -> Option<u64> {
-        let gone = self.store.gone(self.rate(), now).max(10 * self.day.gone(USER_A_DAY, now));
-        let right = if self.was_right(now) { 101 } else { 0 };
-        let lives = self.line.is_some() || gone > 0 || now.saturating_duration_since(self.seen) < DAY;
-        lives.then_some(gone.max(right))
+    /// How much is gone of its stores, where a wrong one within the day counts as ten.
+    fn gone(&self, now: Instant) -> u64 {
+        self.store.gone(self.rate(), now).max(10 * self.day.gone(USER_A_DAY, now))
     }
 }
 
@@ -156,66 +143,133 @@ struct Line {
     waiting: AtomicUsize,
 }
 
-#[derive(Default)]
-struct State {
-    tries: HashMap<(IpAddr, Id), Tries>,
+/// What is known of networks, by what it's about.
+struct Table<V> {
+    of: HashMap<(IpAddr, Id), V>,
     /// How many of them are a network's.
     networks: HashMap<IpAddr, usize>,
     /// With so many it's looked which are over.
     look: usize,
 }
 
+impl<V> Default for Table<V> {
+    fn default() -> Self {
+        Table { of: HashMap::new(), networks: HashMap::new(), look: 0 }
+    }
+}
+
+impl<V> Table<V> {
+    /// Room for `new` more of this network. `matters`: how much one does, and those that do least go; `None` if it's over.
+    fn room(&mut self, network: IpAddr, new: usize, matters: impl Fn(&V) -> Option<u64>) {
+        let here = self.networks.get(&network).copied().unwrap_or(0) + new > EACH;
+        if here {
+            budget::counts::forget(&mut self.of, |k| k.0 == network, &matters);
+        }
+        let all = self.of.len() + new > MOST;
+        if all {
+            budget::counts::forget(&mut self.of, |_| true, &matters);
+        }
+        let look = self.of.len() + new > self.look.max(EACH);
+        if look && !all {
+            self.of.retain(|_, v| matters(v).is_some());
+            self.look = 2 * self.of.len();
+        }
+        if here || all || look {
+            self.of.shrink_to(2 * self.of.len());
+            self.networks.clear();
+            self.of.keys().for_each(|k| *self.networks.entry(k.0).or_default() += 1);
+        }
+    }
+
+    fn or_insert(&mut self, at: (IpAddr, Id), new: impl FnOnce() -> V) -> &mut V {
+        self.of.entry(at).or_insert_with(|| {
+            *self.networks.entry(at.0).or_default() += 1;
+            new()
+        })
+    }
+
+    fn remove(&mut self, at: &(IpAddr, Id)) {
+        if self.of.remove(at).is_some()
+            && let Some(n) = self.networks.get_mut(&at.0)
+        {
+            *n -= 1;
+            if *n == 0 {
+                self.networks.remove(&at.0);
+            }
+        }
+    }
+}
+
+/// Two tables, so that right logins push out only right ones: who guesses may have a database of their own and log in there as often as
+/// they like, and isn't to get rid by that of what they have used up.
+#[derive(Default)]
+struct State {
+    tries: Table<Tries>,
+    right: Table<Right>,
+    /// When the first of these was.
+    began: Option<Instant>,
+}
+
 impl State {
+    /// Whether the day's store counts for this user.
+    fn by_day(&self, key: &Key, now: Instant) -> bool {
+        self.right.of.get(&key.of(0)).is_none_or(|r| now.saturating_duration_since(r.last) >= DAY)
+    }
+
+    fn wait(&self, key: &Key, what: usize, now: Instant) -> Duration {
+        self.tries.of.get(&key.of(what)).map_or(Duration::ZERO, |t| t.wait(what == 0 && self.by_day(key, now), now))
+    }
+
     /// Both of a try are there after this.
     fn both(&mut self, key: &Key, now: Instant) {
-        let new = (0..2).filter(|w| !self.tries.contains_key(&key.of(*w))).count();
+        let new = (0..2).filter(|w| !self.tries.of.contains_key(&key.of(*w))).count();
         if new == 0 {
             return;
         }
-        let matters = |t: &Tries| t.matters(now);
-        let here = self.networks.get(&key.network).copied().unwrap_or(0) + new > EACH;
-        if here {
-            budget::counts::forget(&mut self.tries, |k| k.0 == key.network, matters);
-        }
-        let all = self.tries.len() + new > MOST;
-        if all {
-            budget::counts::forget(&mut self.tries, |_| true, matters);
-        }
-        let look = self.tries.len() + new > self.look.max(EACH);
-        if look && !all {
-            self.tries.retain(|_, t| matters(t).is_some());
-            self.look = 2 * self.tries.len();
-        }
-        if here || all || look {
-            self.tries.shrink_to(2 * self.tries.len());
-            self.networks.clear();
-            self.tries.keys().for_each(|k| *self.networks.entry(k.0).or_default() += 1);
-        }
+        self.tries.room(key.network, new, |t| {
+            let gone = t.gone(now);
+            (t.line.is_some() || gone > 0 || now.saturating_duration_since(t.seen) < DAY).then_some(gone)
+        });
         for what in 0..2 {
-            self.tries.entry(key.of(what)).or_insert_with(|| {
-                *self.networks.entry(key.network).or_default() += 1;
-                Tries::new(what == 0, now)
-            });
+            self.tries.or_insert(key.of(what), || Tries::new(what == 0, now));
         }
     }
 
     /// One of each store, or how long until there is one.
     fn take(&mut self, key: &Key, now: Instant) -> Result<bool, Duration> {
         self.both(key, now);
-        let wait = (0..2).map(|w| self.tries[&key.of(w)].wait(now)).max().unwrap_or_default();
+        let wait = self.wait(key, 0, now).max(self.wait(key, 1, now));
         if !wait.is_zero() {
             return Err(wait);
         }
-        let mut by_day = false;
+        let by_day = self.by_day(key, now);
         for what in 0..2 {
-            let t = self.tries.get_mut(&key.of(what)).expect("made above");
-            (t.seen, by_day) = (now, by_day || t.by_day(now));
+            let t = self.tries.of.get_mut(&key.of(what)).expect("made above");
             t.store.take(t.rate(), now);
-            if t.by_day(now) {
+            if what == 0 && by_day {
                 t.day.take(USER_A_DAY, now);
             }
         }
         Ok(by_day)
+    }
+
+    /// The last right logins stay.
+    fn was_right(&mut self, key: &Key, user: u64, password: &Verifier, now: Instant) {
+        let (at, began) = (key.of(0), *self.began.get_or_insert(now));
+        if !self.right.of.contains_key(&at) {
+            self.right.room(key.network, 1, |r| (now.saturating_duration_since(r.last) < DAY).then(|| r.last.saturating_duration_since(began).as_millis() as u64));
+        }
+        let new = Right { last: now, user, passwords: [*password, [0; 32]] };
+        match self.right.of.get_mut(&at) {
+            Some(r) if r.user == user => {
+                if r.passwords[0] != *password {
+                    r.passwords = [*password, r.passwords[0]];
+                }
+                r.last = now;
+            }
+            Some(other) => *other = new,
+            None => _ = self.right.or_insert(at, || new),
+        }
     }
 }
 
@@ -242,7 +296,7 @@ impl Drop for Waits<'_> {
     fn drop(&mut self) {
         let mut s = self.of.0.lock();
         if self.line.waiting.fetch_sub(1, SeqCst) == 1
-            && let Some(t) = s.tries.get_mut(&self.at).filter(|t| t.line.as_ref().is_some_and(|l| Arc::ptr_eq(l, &self.line)))
+            && let Some(t) = s.tries.of.get_mut(&self.at).filter(|t| t.line.as_ref().is_some_and(|l| Arc::ptr_eq(l, &self.line)))
         {
             t.line = None;
         }
@@ -259,7 +313,7 @@ impl Brake {
     pub async fn enter(self: &Arc<Self>, key: &Key, until: Instant) -> Result<Option<Try>, SqlError> {
         let free = {
             let (s, now) = (self.0.lock(), Instant::now());
-            (0..2).all(|w| s.tries.get(&key.of(w)).is_none_or(|t| t.line.is_none() && t.wait(now).is_zero()))
+            (0..2).all(|w| s.tries.of.get(&key.of(w)).is_none_or(|t| t.line.is_none()) && s.wait(key, w, now).is_zero())
         };
         if free { Ok(None) } else { self.wait(key, until).await.map(Some) }
     }
@@ -267,7 +321,7 @@ impl Brake {
     /// For the comparison. `None`: others were faster, and it's to be waited for.
     pub fn take(self: &Arc<Self>, key: &Key) -> Option<Try> {
         let mut s = self.0.lock();
-        if (0..2).any(|w| s.tries.get(&key.of(w)).is_some_and(|t| t.line.is_some())) {
+        if (0..2).any(|w| s.tries.of.get(&key.of(w)).is_some_and(|t| t.line.is_some())) {
             return None;
         }
         s.take(key, Instant::now()).ok().map(|by_day| self.taken(key, by_day))
@@ -282,7 +336,7 @@ impl Brake {
         let mut s = self.0.lock();
         s.both(key, Instant::now());
         let at = key.of(what);
-        let line = s.tries.get_mut(&at).expect("made above").line.get_or_insert_default().clone();
+        let line = s.tries.of.get_mut(&at).expect("made above").line.get_or_insert_default().clone();
         if line.waiting.load(SeqCst) >= WAIT[what] {
             return Err(refused());
         }
@@ -296,7 +350,11 @@ impl Brake {
         let user = self.line(key, 0)?;
         let _turn = user.line.turn.lock().await;
         // First for the user's: who waits for that isn't in the way of the database's other users.
-        while let Some(wait) = { let (s, now) = (self.0.lock(), Instant::now()); s.tries.get(&user.at).map(|t| t.wait(now)).filter(|w| !w.is_zero()) } {
+        loop {
+            let wait = self.0.lock().wait(key, 0, Instant::now());
+            if wait.is_zero() {
+                break;
+            }
             pause(wait, until, &[&user.line]).await?;
         }
         let all = self.line(key, 1)?;
@@ -313,14 +371,14 @@ impl Brake {
     /// The passwords with which this network logged in as `user` lately. Where there is none it's one that nobody has.
     pub fn were_right(&self, key: &Key, user: Option<u64>) -> [Verifier; 2] {
         let s = self.0.lock();
-        s.tries.get(&key.of(0)).and_then(|t| t.right.as_ref()).filter(|r| Some(r.user) == user).map_or([[0; 32]; 2], |r| r.passwords)
+        s.right.of.get(&key.of(0)).filter(|r| Some(r.user) == user).map_or([[0; 32]; 2], |r| r.passwords)
     }
 
     /// From how many networks the wrong passwords of one user came within a day, where it's most.
     pub fn networks(&self) -> usize {
         let (s, now) = (self.0.lock(), Instant::now());
         let mut of = HashMap::<Id, usize>::new();
-        s.tries.iter().filter(|(_, t)| t.of_user && t.wrong > 0 && now.saturating_duration_since(t.seen) < DAY).for_each(|(k, _)| *of.entry(k.1).or_default() += 1);
+        s.tries.of.iter().filter(|(_, t)| t.of_user && t.wrong > 0 && now.saturating_duration_since(t.seen) < DAY).for_each(|(k, _)| *of.entry(k.1).or_default() += 1);
         of.into_values().max().unwrap_or(0)
     }
 }
@@ -338,20 +396,7 @@ async fn pause(wait: Duration, until: Instant, lines: &[&Line]) -> Result<(), Sq
 impl Try {
     /// It was right for the user with this number, and is given back.
     pub fn right(self, user: u64, password: &Verifier) {
-        let mut s = self.of.0.lock();
-        let Some(t) = s.tries.get_mut(&self.key.of(0)) else { return drop(s) };
-        let last = Instant::now();
-        match &mut t.right {
-            Some(r) if r.user == user => {
-                if r.passwords[0] != *password {
-                    r.passwords = [*password, r.passwords[0]];
-                }
-                r.last = last;
-            }
-            other => *other = Some(Box::new(Right { last, user, passwords: [*password, [0; 32]] })),
-        }
-        // (It's given back as this goes, which takes the lock.)
-        drop(s);
+        self.of.0.lock().was_right(&self.key, user, password, Instant::now());
     }
 
     /// It was wrong. `Some`: that was the last in the store, with how many wrong ones there were and whether this network ever logged
@@ -359,9 +404,18 @@ impl Try {
     pub fn wrong(mut self) -> Option<(u32, bool)> {
         self.wrong = true;
         let mut s = self.of.0.lock();
-        let t = s.tries.get_mut(&self.key.of(0))?;
-        t.wrong = t.wrong.saturating_add(1);
-        (!t.wait(Instant::now()).is_zero()).then_some((t.wrong, t.right.is_some()))
+        let now = Instant::now();
+        let was_right = s.right.of.contains_key(&self.key.of(0));
+        // (If it had to give way meanwhile, it counts all the same.)
+        if (0..2).any(|w| !s.tries.of.contains_key(&self.key.of(w))) {
+            _ = s.take(&self.key, now);
+        }
+        for what in 0..2 {
+            let t = s.tries.of.get_mut(&self.key.of(what))?;
+            (t.wrong, t.seen) = (t.wrong.saturating_add(1), now);
+        }
+        let wrong = s.tries.of.get(&self.key.of(0))?.wrong;
+        (!s.wait(&self.key, 0, now).is_zero()).then_some((wrong, was_right))
     }
 }
 
@@ -370,14 +424,19 @@ impl Drop for Try {
         if self.wrong {
             return;
         }
-        let mut s = self.of.0.lock();
+        let (mut s, now) = (self.of.0.lock(), Instant::now());
         for what in 0..2 {
-            let Some(t) = s.tries.get_mut(&self.key.of(what)) else { continue };
+            let at = self.key.of(what);
+            let Some(t) = s.tries.of.get_mut(&at) else { continue };
             t.store.back(t.rate());
             if what == 0 && self.by_day {
                 t.day.back(USER_A_DAY);
             }
             t.line.iter().for_each(|l| l.back.notify_one());
+            // (Who logs in rightly leaves nothing here.)
+            if t.wrong == 0 && t.line.is_none() && t.gone(now) == 0 {
+                s.tries.remove(&at);
+            }
         }
     }
 }
@@ -450,7 +509,7 @@ mod tests {
         });
         futures::future::join_all(all.collect::<Vec<_>>()).await;
         assert_eq!(*order.lock(), [0, 1, 2, 3]);
-        assert!(b.0.lock().tries.values().all(|t| t.line.is_none()), "no line is left");
+        assert!(b.0.lock().tries.of.values().all(|t| t.line.is_none()), "no line is left");
     }
 
     #[tokio::test(start_paused = true)]
@@ -525,19 +584,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn nobody_loses_the_count_of_their_guesses_by_other_logins() {
         let b = Arc::new(Brake::default());
-        let own = |n: usize| b.take(&Key::new(from(1), "my-own", &format!("u{n}"))).unwrap().right(1, &[1; 32]);
-        many(&b, app(1), false, 20).await;
-        (0..3 * EACH).for_each(own);
-        assert!(b.take(&app(1)).is_none(), "its twenty are gone still");
-        // Also once those are back, if it has used up much of the day's.
-        for _ in 0..200 {
-            compares(&b, app(1), false).await;
+        let own = || (0..3 * EACH).for_each(|n| b.take(&Key::new(from(1), "my-own", &format!("u{n}"))).unwrap().right(1, &[1; 32]));
+        let gone = |b: &Brake, what: usize| b.0.lock().tries.of[&app(1).of(what)].wrong;
+        for round in 1..=5 {
+            many(&b, app(1), false, 10).await;
+            own();
+            assert_eq!([gone(&b, 0), gone(&b, 1)], [10 * round; 2]);
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        (0..3 * EACH).for_each(own);
-        assert!(b.0.lock().tries[&app(1).of(0)].day.gone(USER_A_DAY, Instant::now()) > 150);
+        assert!((45..=50).contains(&b.0.lock().tries.of[&app(1).of(0)].day.gone(USER_A_DAY, Instant::now())), "less one for every ten seconds");
         let s = b.0.lock();
-        assert!(s.networks[&from(1)] <= EACH && s.tries.len() <= EACH + 1, "{}", s.tries.len());
+        assert!(s.right.of.len() <= EACH && s.right.networks[&from(1)] == s.right.of.len() && s.tries.of.len() == 2, "{} {}", s.right.of.len(), s.tries.of.len());
     }
 
     /// Made-up names don't push out somebody who logs in, nor take more room than there is.
@@ -545,12 +602,51 @@ mod tests {
     async fn made_up_names_have_a_bound_and_dont_push_out_who_logs_in() {
         let b = Arc::new(Brake::default());
         b.take(&app(0)).unwrap().right(7, &[1; 32]);
-        for n in 0..2 * MOST as u32 {
-            _ = b.take(&Key::new(from(1 + n / 200), &format!("my-{n}"), "x")).unwrap().wrong();
+        // From behind the same address too.
+        for (n, network) in (0..2 * MOST as u32).map(|n| (n, 1 + n / 200)).chain((0..5_000).map(|n| (n, 0))) {
+            _ = b.take(&Key::new(from(network), &format!("my-{n}"), "x")).unwrap().wrong();
         }
         assert_eq!(b.were_right(&app(0), Some(7))[0], [1; 32]);
         let s = b.0.lock();
-        assert!(s.tries.len() <= MOST && s.networks.values().sum::<usize>() == s.tries.len(), "{}", s.tries.len());
+        assert!(s.tries.of.len() <= MOST && s.tries.networks.values().sum::<usize>() == s.tries.of.len(), "{}", s.tries.of.len());
+        assert!(s.tries.networks[&from(0)] <= EACH);
+    }
+
+    /// A pool of fifty that connects again every second, and beside it a worker with a wrong password on ten connections, which tries
+    /// again after a tenth of one.
+    #[tokio::test(start_paused = true)]
+    async fn a_good_pool_beside_a_worker_with_a_wrong_password() {
+        for (known, minutes) in [(false, 5), (true, 20)] {
+            let b = Arc::new(Brake::default());
+            if known {
+                compares(&b, app(1), true).await.unwrap();
+            }
+            let end = Instant::now() + Duration::from_secs(60 * minutes);
+            let all = (0..60).map(|n| {
+                let b = b.clone();
+                tokio::spawn(async move {
+                    let (right, mut waits, mut refused) = (n >= 10, vec![], 0);
+                    while Instant::now() < end {
+                        match compares(&b, app(1), right).await {
+                            Some(w) => waits.push(w),
+                            None => refused += 1,
+                        }
+                        tokio::time::sleep(Duration::from_millis(if right { 1_000 } else { 100 } + n % 7)).await;
+                    }
+                    (right, waits, refused)
+                })
+            });
+            let all: Vec<_> = futures::future::join_all(all.collect::<Vec<_>>()).await.into_iter().map(Result::unwrap).collect();
+            for who in [true, false] {
+                let mut waits: Vec<_> = all.iter().filter(|a| a.0 == who).flat_map(|a| &a.1).collect();
+                waits.sort();
+                let refused: usize = all.iter().filter(|a| a.0 == who).map(|a| a.2).sum();
+                println!("{minutes} minutes, {}: {} compared, waited {:?} (median) and {:?} at most, {refused} refused", if who { "good" } else { "wrong" }, waits.len(), waits[waits.len() / 2], waits[waits.len() - 1]);
+                if !who {
+                    assert!(waits.len() as u64 <= 20 + 60 * minutes + 10, "one a second");
+                }
+            }
+        }
     }
 
     /// Nothing stays of those that are over, and it's known from how many networks somebody was guessed at.
@@ -566,6 +662,6 @@ mod tests {
         for n in 0..2 * 6_000 {
             _ = b.take(&app(10_000 + n)).unwrap().wrong();
         }
-        assert!(b.0.lock().tries.keys().all(|k| k.0 >= from(10_000)));
+        assert!(b.0.lock().tries.of.keys().all(|k| k.0 >= from(10_000)));
     }
 }

@@ -539,15 +539,19 @@ compared, and only a wrong one costs it:
 | a network and a database, all its users | 200 | 2 a second |
 
 - **Whoever finds one empty waits in line, with a right password too.** If that were let in at once, whoever guesses would take "no answer yet"
-  for "wrong". 8 wait for a user and 16 for a database. One more, or who can't have their turn within the time of a login, hears 1040, "too many wrong
-  passwords for this user from this address", and not 1045: an application would take its right password for a wrong one.
+  for "wrong". 8 wait for a user and 16 for a database. One more hears 1040, "too many wrong passwords for this user from this address", and not 1045: an
+  application would take its right password for a wrong one. Who still waits when the time of a login is over is cut off.
+- **A worker with a wrong password hurts the good ones behind its address once it tries more than once a second.** One with ten connections, each trying
+  again after 0.1 s, beside a pool of 50 that connects again every second: 4 in 100 of the good logins got in, after 3 s, and the rest heard 1040
+  (`brake.rs`, `a_good_pool_beside_a_worker_with_a_wrong_password`). Connections that are open notice nothing.
 - **Who guesses elsewhere is in nobody's way**, and a user or a database that doesn't exist counts like any other. Who waits or is refused costs the
   catalog nothing, and no wrong password wakes a database.
 - **An old worker that goes on with the password from before a change** hears 1045 like everybody, and it costs the good ones beside it nothing. The
-  node remembers for that the last two passwords (what `caching_sha2_password` checks with) that were right from there. It's in memory only: after a
-  restart such a worker counts as one who guesses, until it's stopped.
-- **65,536 users and databases are counted at most, 1,024 of one network**, by a hash and without their names. When there are too many those go that have
-  used least. What was used within a day is kept, also of a database that sleeps: some 200 bytes, without a timer.
+  node remembers for that the last two passwords (what `caching_sha2_password` checks with) that were right from there. It's in memory only: after each
+  of roll's releases such a worker counts as one who guesses, and the good ones behind its address wait, until it's stopped.
+- **65,536 users and databases are counted at most, 1,024 of one network**, by a hash and without their names, and apart from them as many right
+  logins. When there are too many, those counts go that have used least, and the oldest right logins. Right ones never push out wrong ones, nor the other
+  way round. What was used within a day is kept, also of a database that sleeps: some 200 bytes, without a timer.
 - **What it doesn't stop:** somebody with many addresses, who has as many stores, about 9,500 tries a day for a user with each of them on each node.
   That's why a password set in SQL has to be a good one. And who shares an outgoing address with a customer, and knows the database's id and the
   user, can make that user wait from there. Apps of several customers on roll apps may leave by one address too; they aren't told apart yet.

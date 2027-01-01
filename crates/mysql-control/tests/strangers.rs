@@ -25,14 +25,15 @@ async fn packet(io: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     Ok(p)
 }
 
-/// Says that it is `app` of database `id`, with a password that is wrong.
-async fn stranger(addr: SocketAddr, id: &str) -> std::io::Result<()> {
-    refused(addr, &format!("app.{id}")).await.map(drop)
+/// Says that it is `app` of a database, with a password that is wrong: every time of another one that isn't there, as more than a few
+/// tries of one are braked before anybody is asked about it.
+async fn stranger(addr: SocketAddr) -> std::io::Result<()> {
+    static NTH: AtomicUsize = AtomicUsize::new(0);
+    refused(TcpStream::connect(addr).await?, &format!("app.my-{:020}", NTH.fetch_add(1, Relaxed))).await.map(drop)
 }
 
 /// How long `user` waits for the answer, with a password that is wrong.
-async fn refused(addr: SocketAddr, user: &str) -> std::io::Result<Duration> {
-    let mut io = TcpStream::connect(addr).await?;
+async fn refused(mut io: TcpStream, user: &str) -> std::io::Result<Duration> {
     packet(&mut io).await?;
     let caps = 0x200u32 | 0x8000 | 0x8_0000;
     let body = [&caps.to_le_bytes()[..], &(1u32 << 24).to_le_bytes(), &[255], &[0; 23], user.as_bytes(), &[0, 32], &[7; 32], b"caching_sha2_password\0"].concat();
@@ -74,7 +75,7 @@ async fn strangers_slow_nobody_else_down() {
             tokio::spawn(async move { front.accept(io, peer, None).await });
         }
     });
-    let (id, login) = n.create("shop").await;
+    let (_, login) = n.create("shop").await;
     let mut sleepers = Vec::new();
     for i in 0..20 {
         let (_, url) = n.create(&format!("s{i}")).await;
@@ -117,11 +118,11 @@ async fn strangers_slow_nobody_else_down() {
         }
     });
     for _ in 0..16 * 64 {
-        let (over, attack, refused, id) = (over.clone(), attack.clone(), refused.clone(), id.clone());
+        let (over, attack, refused) = (over.clone(), attack.clone(), refused.clone());
         all.push(tokio::spawn(async move {
             while !over.load(Relaxed) {
                 match attack.load(Relaxed) {
-                    true => _ = stranger(addr, &id).await.inspect(|_| _ = refused.fetch_add(1, Relaxed)),
+                    true => _ = stranger(addr).await.inspect(|_| _ = refused.fetch_add(1, Relaxed)),
                     false => tokio::time::sleep(Duration::from_millis(50)).await,
                 }
             }
@@ -166,7 +167,11 @@ async fn how_long_a_refusal_takes() {
     for round in 0..5000 {
         for i in 0..users.len() {
             let i = (i + round) % users.len();
-            let t = refused(addr, &users[i].1).await.unwrap();
+            // (Each round from another address: nobody has more than a few wrong ones, or it would be the brake that is measured.)
+            let from = SocketAddr::from(([127, 1, (round / 200) as u8, (round % 200) as u8 + 1], 0));
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(from).unwrap();
+            let t = refused(socket.connect(addr).await.unwrap(), &users[i].1).await.unwrap();
             // (The first ones find nothing warm.)
             if round >= 200 {
                 took[i].push(t.as_nanos() as f64 / 1000.0);
