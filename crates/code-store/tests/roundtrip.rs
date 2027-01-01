@@ -162,14 +162,14 @@ async fn git_round_trip() {
     assert!(diff.iter().any(|d| d.path.as_str() == "run.sh" && d.new_mode == Some(Mode::Regular) && d.old_mode == Some(Mode::Executable)));
 
     // A full fetch is exactly what `git rev-list --objects` reaches; an incremental fetch too.
-    let full: HashSet<Oid> = store.objects_for_fetch(REPO, &[main, tag], &[]).await.unwrap().into_iter().map(|(o, _)| o).collect();
+    let full: HashSet<Oid> = store.objects_for_fetch(REPO, &[main, tag], &[], &()).await.unwrap().into_iter().map(|(o, _)| o).collect();
     let mut expected = rev_list(&w, &["main"]);
     expected.insert(tag);
     assert_eq!(full, expected);
     let parent: Oid = git(&w, &["rev-parse", "main~1"]).parse().unwrap();
-    let inc: HashSet<Oid> = store.objects_for_fetch(REPO, &[main], &[parent]).await.unwrap().into_iter().map(|(o, _)| o).collect();
+    let inc: HashSet<Oid> = store.objects_for_fetch(REPO, &[main], &[parent], &()).await.unwrap().into_iter().map(|(o, _)| o).collect();
     assert_eq!(inc, rev_list(&w, &["main", &format!("^{parent}")]));
-    let none = store.objects_for_fetch(REPO, &[main], &[main]).await.unwrap();
+    let none = store.objects_for_fetch(REPO, &[main], &[main], &()).await.unwrap();
     assert!(none.is_empty());
 
     // Changesets made through the API produce objects git accepts.
@@ -186,7 +186,7 @@ async fn git_round_trip() {
         .unwrap();
     store.land(REPO, "main", cs).await.unwrap();
     let new_commit = store.refs(REPO).unwrap()[0].commit;
-    for (oid, kind) in store.objects_for_fetch(REPO, &[new_commit], &[main]).await.unwrap() {
+    for (oid, kind) in store.objects_for_fetch(REPO, &[new_commit], &[main], &()).await.unwrap() {
         let (_, data) = store.git_object(REPO, &oid).await.unwrap().unwrap();
         let written = git_stdin(&w, &["hash-object", "-t", kind.as_str(), "-w", "--stdin"], &data);
         assert_eq!(written, oid.hex(), "{kind:?}");
@@ -227,7 +227,7 @@ async fn a_fetch_across_a_change_and_its_undo_misses_nothing() {
     store.create_repo(REPO).unwrap();
     store.import_git(REPO, all_objects(&w).into_iter().map(|(_, k, d)| (k, d)).collect()).await.unwrap();
     let [tip, old]: [Oid; 2] = ["main", "main~3"].map(|r| git(&w, &["rev-parse", r]).parse().unwrap());
-    let sent: HashSet<Oid> = store.objects_for_fetch(REPO, &[tip], &[old]).await.unwrap().into_iter().map(|(o, _)| o).collect();
+    let sent: HashSet<Oid> = store.objects_for_fetch(REPO, &[tip], &[old], &()).await.unwrap().into_iter().map(|(o, _)| o).collect();
     let missing: Vec<Oid> = rev_list(&w, &["main", &format!("^{old}")]).difference(&sent).copied().collect();
     assert!(missing.is_empty(), "left out: {missing:?}");
 }
@@ -261,7 +261,7 @@ async fn a_line_of_commits_is_read_at_once() {
     }
     assert!(store.commit_line(REPO, &rev("main^{tree}"), 256).unwrap().is_empty());
 
-    let sent: HashSet<Oid> = store.objects_for_fetch(REPO, &[rev("main")], &[rev("main~280")]).await.unwrap().into_iter().map(|(o, _)| o).collect();
+    let sent: HashSet<Oid> = store.objects_for_fetch(REPO, &[rev("main")], &[rev("main~280")], &()).await.unwrap().into_iter().map(|(o, _)| o).collect();
     let missing = rev_list(&w, &["main", "^main~280"]).difference(&sent).count();
     assert_eq!(missing, 0);
 }
@@ -347,4 +347,86 @@ async fn an_import_that_ends_early_is_gone_on_with() {
     heard.sort();
     all.sort();
     assert_eq!(heard, all, "each once");
+}
+
+/// What a plan asked for: how often, and rows; and whether it's one that takes long.
+#[derive(Default)]
+struct Counts(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicBool);
+
+impl code_store::Watch for Counts {
+    fn step(&self, rows: usize, _: usize) -> futures::future::BoxFuture<'_, anyhow::Result<()>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.1.fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn is_long(&self) {
+        self.2.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The plan of a clone has what git's own list has, and asks for hundreds of commits at once, however many branches were merged: small ones
+/// all along, or long ones side by side; from the tips on, by pages of all of the repo's, or first the one and then the other.
+#[tokio::test]
+async fn a_whole_clone_is_planned_in_few_questions() {
+    let commit = |mark: usize, branch: &str, from: &str| {
+        format!("commit refs/heads/{branch}\nmark :{mark}\ncommitter A <a@x.dev> {} +0000\ndata 1\nm\n{from}M 644 inline {branch}.txt\ndata <<END\n{}\nEND\n\n", 1_700_000_000 + mark, "x".repeat(mark % 50))
+    };
+    // Of three: one on main, one beside it, and their merge; and one branch of forty that began long before it's merged.
+    // (And a folder that's too large to be read with others.)
+    let mut small = commit(1, "main", "") + &(0..2500).map(|n| format!("M 644 inline d/{n:05}\ndata 1\nx\n")).collect::<String>();
+    for n in 0..400 {
+        let m = 2 + 3 * n;
+        small += &(commit(m, "main", "") + &commit(m + 1, "side", &format!("from :{m}\n")) + &commit(m + 2, "main", &format!("from :{m}\nmerge :{}\n", m + 1)));
+    }
+    small += &(0..40).map(|n| commit(1300 + n, "long", if n == 0 { "from :301\n" } else { "" })).collect::<String>();
+    small += &commit(1400, "main", "from :1201\nmerge :1339\n");
+    // Forty branches of sixty commits, one after the other merged into main.
+    let mut long = commit(1, "main", "");
+    for b in 0..40 {
+        long += &(0..60).map(|n| commit(100 + b * 60 + n, &format!("b{b}"), if n == 0 { "from :1\n" } else { "" })).collect::<String>();
+    }
+    for b in 0..40 {
+        long += &commit(3000 + b, "main", &format!("from :{}\nmerge :{}\n", if b == 0 { 1 } else { 2999 + b }, 159 + b * 60));
+    }
+    for (stream, depths, commits, most) in [(small, vec![None, Some(5), Some(900)], 1242, 40), (long, vec![None], 2441, 60)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = tmp.path().join("work");
+        std::fs::create_dir_all(&w).unwrap();
+        git(&w, &["init", "-q", "-b", "main"]);
+        git_stdin(&w, &["fast-import", "--quiet"], stream.as_bytes());
+        let store = store(&tmp.path().join("store"));
+        store.create_repo(REPO).unwrap();
+        store.import_git(REPO, all_objects(&w).into_iter().map(|(_, k, d)| (k, d)).collect()).await.unwrap();
+        let tip: Oid = git(&w, &["rev-parse", "main"]).parse().unwrap();
+        // One that's made ahead isn't begun for a repo with more commits.
+        for (by_pages, made) in [(commits - 1, false), (commits, true)] {
+            let (store, counts) = (self::store(&tmp.path().join("store")), Counts::default());
+            let plan = store.clone_plan(REPO, &[tip], code_store::Part { by_pages, ..code_store::Part::whole(1_000_000) }, &counts).await.unwrap();
+            assert_eq!((plan.is_some(), counts.0.into_inner() > 0), (made, made));
+        }
+        for (depth, by_pages) in depths.into_iter().map(|d| (d, 0)).chain([(None, 400), (None, code_store::BY_PAGES)]) {
+            // (Another one has no plan yet.)
+            let store = self::store(&tmp.path().join("store"));
+            let counts = Counts::default();
+            let part = code_store::Part { depth, most: None, by_pages, ..code_store::Part::whole(0) };
+            let plan = store.clone_plan(REPO, &[tip], part, &counts).await.unwrap().unwrap();
+            let has: HashSet<Oid> = plan.objects.iter().copied().collect();
+            assert_eq!(has.len(), plan.objects.len());
+            let (asked, rows) = (counts.0.into_inner(), counts.1.into_inner());
+            assert_eq!(counts.2.into_inner(), depth.is_none() && by_pages < commits, "depth {depth:?} of {commits}, by pages up to {by_pages}");
+            match depth {
+                None => {
+                    assert_eq!(has, rev_list(&w, &["main"]));
+                    // (Each commit, its folder, and some that two lines share.)
+                    assert!((1..=most).contains(&asked) && rows <= commits * 5 / 2, "{asked} questions for {rows} rows of {commits} commits");
+                }
+                Some(n) => {
+                    let short = tmp.path().join(format!("short{n}"));
+                    git(tmp.path(), &["clone", "-q", "--bare", "--single-branch", &format!("--depth={n}"), &format!("file://{}", w.display()), short.to_str().unwrap()]);
+                    assert_eq!(has, all_objects(&short).into_iter().map(|(o, _, _)| o).collect(), "depth {n}");
+                }
+            }
+        }
+    }
 }

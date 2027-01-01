@@ -1537,11 +1537,22 @@ thread_local! {
 
 /// Those who ask the database one after the other, however many they are ([`in_turn`]).
 #[derive(Clone)]
-pub struct Turns(Arc<tokio::sync::Semaphore>);
+pub struct Turns {
+    one: Arc<tokio::sync::Semaphore>,
+    /// Nanoseconds waited for it, all together.
+    waited: Arc<AtomicU64>,
+}
 
 impl Default for Turns {
     fn default() -> Turns {
-        Turns(Arc::new(tokio::sync::Semaphore::new(1)))
+        Turns { one: Arc::new(tokio::sync::Semaphore::new(1)), waited: Arc::default() }
+    }
+}
+
+impl Turns {
+    /// The same turns, with what's waited for them counted in `waited`.
+    pub fn counted(&self, waited: &Arc<AtomicU64>) -> Turns {
+        Turns { one: self.one.clone(), waited: waited.clone() }
     }
 }
 
@@ -1551,7 +1562,12 @@ thread_local!(static TURNS: RefCell<Option<Turns>> = const { RefCell::new(None) 
 /// another for each call, not for all of `f`; SQLite has readers of its own.)
 pub async fn in_turn<F: Future>(turns: &Turns, f: F) -> F::Output {
     let mut f = std::pin::pin!(f);
-    std::future::poll_fn(|cx| turns.with(|| f.as_mut().poll(cx))).await
+    std::future::poll_fn(|cx| {
+        // (Whoever takes the same turns already goes on counting its waits.)
+        let same = TURNS.with_borrow(|t| t.clone().filter(|t| Arc::ptr_eq(&t.one, &turns.one)));
+        same.as_ref().unwrap_or(turns).with(|| f.as_mut().poll(cx))
+    })
+    .await
 }
 
 impl Turns {
@@ -1579,11 +1595,14 @@ impl Turns {
 
 /// This thread's turn, if it takes turns and hasn't a connection already.
 fn turn(within: Duration) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
-    let Some(Turns(turns)) = TURNS.with_borrow(Clone::clone).filter(|_| HAS.with_borrow(Vec::is_empty)) else { return Ok(None) };
+    let Some(Turns { one: turns, waited }) = TURNS.with_borrow(Clone::clone).filter(|_| HAS.with_borrow(Vec::is_empty)) else { return Ok(None) };
     if let Ok(turn) = turns.clone().try_acquire_owned() {
         return Ok(Some(turn));
     }
-    match run(async move { tokio::time::timeout(within, turns.acquire_owned()).await }) {
+    let began = Instant::now();
+    let turn = run(async move { tokio::time::timeout(within, turns.acquire_owned()).await });
+    waited.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    match turn {
         Ok(turn) => Ok(turn.ok()),
         Err(_) => Err(Error::PoolTimeout(within)),
     }

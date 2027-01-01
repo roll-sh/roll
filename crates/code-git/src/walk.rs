@@ -8,6 +8,7 @@
 //! So an incremental fetch reads O(changed paths), not the whole tree.
 
 use crate::backend::{FetchPlan, FetchRequest, Filter, GitBackend, GitError, GitResult};
+use crate::cost::{Cost, Holds, set_bytes};
 use crate::history::parents_first;
 use crate::object::{CommitInfo, Kind, ObjectId, parse_commit, parse_tag, tree_entries};
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -18,26 +19,27 @@ const SLOP: usize = 5;
 
 struct Walker<'a, B: ?Sized> {
     b: &'a B,
+    cost: &'a Cost,
     repo: &'a str,
     commits: HashMap<ObjectId, CommitInfo>,
-    /// Commits read at once: more the longer it walks, for as long as they're new to it. `None`: one for each that's named.
-    ahead: Option<usize>,
+    /// How many commits to read from one that isn't there yet: twice as many as the line had that ends before it, and one alone where no
+    /// line does. So a long line is read in long steps, and a short branch beside it doesn't read what the long one has.
+    ahead: HashMap<ObjectId, usize>,
 }
 
-/// Commits read at once, at first and at most.
-const LINE: (usize, usize) = (8, 256);
+/// Commits read at once, at most.
+const LINE: usize = 256;
 
 impl<B: GitBackend + ?Sized> Walker<'_, B> {
     /// A commit's headers, or `None` if the object is missing or not a commit.
     async fn commit(&mut self, id: ObjectId) -> GitResult<Option<&CommitInfo>> {
         if !self.commits.contains_key(&id) {
-            let line = self.b.line_of(self.repo, &id, self.ahead.unwrap_or(1)).await?;
-            let (read, known) = (line.len(), self.commits.len());
+            let most = self.ahead.remove(&id).unwrap_or(1);
+            let line = self.b.line_of(self.repo, &id, most).await?;
+            let (read, parents) = (line.len(), line.iter().filter_map(|(_, c)| c.parents.first().copied()).collect::<Vec<_>>());
             self.commits.extend(line);
-            // (Before a merge there's a line that runs into one read already.)
-            let new = self.commits.len() - known;
-            self.ahead = self.ahead.map(|most| if new * 2 > read { (most * 2).min(LINE.1) } else { (most / 2).max(1) });
-            rest().await;
+            self.ahead.extend(parents.into_iter().filter(|p| !self.commits.contains_key(p)).map(|p| (p, (most * 2).min(LINE))));
+            self.cost.step(read as u64, Holds::Commits(self.commits.capacity() as u64 * COMMIT)).await?;
         }
         Ok(self.commits.get(&id))
     }
@@ -47,13 +49,12 @@ impl<B: GitBackend + ?Sized> Walker<'_, B> {
     }
 }
 
-/// Between lookups: whoever waits for the plan may have gone, and then it ends here.
-async fn rest() {
-    tokio::task::yield_now().await;
-}
+/// About what a commit takes while a fetch is planned: its headers, and its places in the walk.
+const COMMIT: u64 = 256;
 
-pub async fn plan_fetch<B: GitBackend + ?Sized>(b: &B, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {
-    let mut w = Walker { b, repo, commits: HashMap::new(), ahead: None };
+pub async fn plan_fetch<B: GitBackend + ?Sized>(b: &B, repo: &str, req: &FetchRequest, cost: &Cost) -> GitResult<FetchPlan> {
+    cost.step((req.wants.len() + req.haves.len() + req.client_shallow.len()) as u64, Holds::Rest(0)).await?;
+    let mut w = Walker { b, cost, repo, commits: HashMap::new(), ahead: HashMap::new() };
     let mut objects = Vec::new();
     let mut sent = HashSet::new();
     let mut commit_wants = Vec::new();
@@ -111,7 +112,6 @@ pub async fn plan_fetch<B: GitBackend + ?Sized>(b: &B, repo: &str, req: &FetchRe
             haves.push(h);
         }
     }
-    w.ahead = Some(LINE.0);
     let client_shallow: HashSet<ObjectId> = b.kinds(repo, &req.client_shallow).await?.into_keys().collect();
 
     let mut flags: HashMap<ObjectId, u8> = HashMap::new();
@@ -253,20 +253,29 @@ pub async fn plan_fetch<B: GitBackend + ?Sized>(b: &B, repo: &str, req: &FetchRe
         }
     }
     if req.filter != Some(Filter::TreeNone) {
-        for (c, _) in parents_first(send.iter().map(|c| (*c, w.commits[c].parents.clone())).collect()) {
-            let info = w.commits[&c].clone();
-            let mut bases = Vec::new();
-            for p in &info.parents {
-                if available.contains(p)
-                    && let Some(pi) = w.commit(*p).await?
-                {
-                    bases.push(pi.tree);
+        let order = parents_first(send.iter().map(|c| (*c, w.commits[c].parents.clone())).collect());
+        let mut trees = Trees { b, cost, repo, read: HashMap::new(), bytes: 0 };
+        for some in order.chunks(TOGETHER) {
+            let mut roots = Vec::with_capacity(some.len());
+            for (c, _) in some {
+                let info = w.commits[c].clone();
+                let mut bases = Vec::new();
+                for p in &info.parents {
+                    if available.contains(p)
+                        && let Some(pi) = w.commit(*p).await?
+                    {
+                        bases.push(pi.tree);
+                    }
                 }
+                roots.push((info.tree, bases));
             }
-            add_tree(b, repo, info.tree, bases, req.filter, &mut sent, &mut objects).await?;
+            trees.read_together(&roots, &sent).await?;
+            for (tree, bases) in roots {
+                trees.add(tree, bases, req.filter, &mut sent, &mut objects).await?;
+            }
         }
         for t in tree_wants {
-            add_tree(b, repo, t, Vec::new(), req.filter, &mut sent, &mut objects).await?;
+            trees.add(t, Vec::new(), req.filter, &mut sent, &mut objects).await?;
         }
     }
     plan.objects = objects;
@@ -290,68 +299,115 @@ fn mark_down(flags: &mut HashMap<ObjectId, u8>, commits: &HashMap<ObjectId, Comm
     }
 }
 
-async fn add_tree<B: GitBackend + ?Sized>(
-    b: &B,
-    repo: &str,
-    root: ObjectId,
-    bases: Vec<ObjectId>,
-    filter: Option<Filter>,
-    sent: &mut HashSet<ObjectId>,
-    objects: &mut Vec<ObjectId>,
-) -> GitResult<()> {
-    let mut stack = vec![(root, bases)];
-    while let Some((tree, bases)) = stack.pop() {
-        if bases.contains(&tree) || !sent.insert(tree) {
-            continue;
+/// So many commits have their folders read together, and at most so many bytes of them.
+const TOGETHER: usize = 64;
+const TOGETHER_BYTES: u64 = 16 << 20;
+
+/// A folder, and the ones at its place in the parents.
+type Tree = (ObjectId, Vec<ObjectId>);
+
+struct Trees<'a, B: ?Sized> {
+    b: &'a B,
+    cost: &'a Cost,
+    repo: &'a str,
+    /// Read ahead for the commits that come next.
+    read: HashMap<ObjectId, bytes::Bytes>,
+    bytes: u64,
+}
+
+/// By name, what's there in the parents' folders.
+type Bases = HashMap<Vec<u8>, Vec<(bool, ObjectId)>>;
+
+impl<B: GitBackend + ?Sized> Trees<'_, B> {
+    /// Reads what [`Trees::add`] will want for `roots`, a depth of folders at a time. It's only a guess: what isn't there then is read by
+    /// itself.
+    async fn read_together(&mut self, roots: &[Tree], sent: &HashSet<ObjectId>) -> GitResult<()> {
+        (self.read, self.bytes) = (HashMap::new(), 0);
+        let (mut level, mut seen) = (roots.to_vec(), HashSet::new());
+        while !level.is_empty() && self.bytes < TOGETHER_BYTES {
+            level.retain(|(tree, bases)| !bases.contains(tree) && !sent.contains(tree) && seen.insert(*tree));
+            let mut ids: Vec<ObjectId> = level.iter().flat_map(|(tree, bases)| std::iter::once(tree).chain(bases)).filter(|id| !self.read.contains_key(id)).copied().collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let trees = self.b.trees(self.repo, &ids, TOGETHER_BYTES - self.bytes).await?;
+            self.bytes += trees.values().map(|t| t.len() as u64).sum::<u64>();
+            self.read.extend(trees);
+            self.cost.step(ids.len() as u64, Holds::Rest(set_bytes::<ObjectId>(sent.capacity()) + self.bytes)).await?;
+            let mut next = Vec::new();
+            for (tree, bases) in &level {
+                let Some(data) = self.read.get(tree) else { continue };
+                let there = bases.iter().filter_map(|b| self.read.get(b)).flat_map(|d| tree_entries(d).flatten());
+                let mut at: HashMap<&[u8], Vec<ObjectId>> = HashMap::new();
+                for e in there.filter(|e| e.is_tree()) {
+                    at.entry(e.name).or_default().push(e.oid);
+                }
+                next.extend(tree_entries(data).flatten().filter(|e| e.is_tree()).map(|e| (e.oid, at.get(e.name).cloned().unwrap_or_default())));
+            }
+            level = next;
         }
-        objects.push(tree);
-        let data = read_tree(b, repo, tree).await?;
-        rest().await;
-        // name -> ids at that name in the parents' trees
-        let mut base_entries: HashMap<Vec<u8>, Vec<(bool, ObjectId)>> = HashMap::new();
-        for base in &bases {
-            if let Some(bd) = b.read_object(repo, base).await?.filter(|o| o.kind == Kind::Tree) {
-                for e in tree_entries(&bd.data) {
-                    let e = e.map_err(|e| GitError::Internal(anyhow::anyhow!("{base}: {e}")))?;
-                    base_entries.entry(e.name.to_vec()).or_default().push((e.is_tree(), e.oid));
+        Ok(())
+    }
+
+    /// Whatever is in `root` and isn't at its place in one of `bases`.
+    async fn add(&self, root: ObjectId, bases: Vec<ObjectId>, filter: Option<Filter>, sent: &mut HashSet<ObjectId>, objects: &mut Vec<ObjectId>) -> GitResult<()> {
+        let mut stack = vec![(root, bases)];
+        while let Some((tree, bases)) = stack.pop() {
+            if bases.contains(&tree) || !sent.insert(tree) {
+                continue;
+            }
+            objects.push(tree);
+            let mut alone = 0;
+            let data = self.tree(tree, &mut alone).await?.ok_or_else(|| GitError::Internal(anyhow::anyhow!("missing tree {tree}")))?;
+            let mut base_entries = Bases::new();
+            for base in &bases {
+                if let Some(bd) = self.tree(*base, &mut alone).await? {
+                    for e in tree_entries(&bd) {
+                        let e = e.map_err(|e| GitError::Internal(anyhow::anyhow!("{base}: {e}")))?;
+                        base_entries.entry(e.name.to_vec()).or_default().push((e.is_tree(), e.oid));
+                    }
+                }
+            }
+            let holds = set_bytes::<ObjectId>(sent.capacity()) + (objects.capacity() * size_of::<ObjectId>()) as u64 + self.bytes;
+            self.cost.step(alone, Holds::Rest(holds)).await?;
+            let mut sizes = HashMap::new();
+            if let Some(Filter::BlobLimit(_)) = filter {
+                let files: Vec<ObjectId> = tree_entries(&data).filter_map(Result::ok).filter(|e| !e.is_tree() && !e.is_gitlink()).map(|e| e.oid).filter(|id| !sent.contains(id)).collect();
+                sizes = self.b.blob_sizes(self.repo, &files).await?;
+                self.cost.step(files.len() as u64, Holds::Rest(holds)).await?;
+            }
+            for e in tree_entries(&data) {
+                let e = e.map_err(|e| GitError::Internal(anyhow::anyhow!("{tree}: {e}")))?;
+                if e.is_gitlink() {
+                    continue;
+                }
+                let matches = base_entries.get(e.name).map(Vec::as_slice).unwrap_or(&[]);
+                if matches.iter().any(|(_, id)| *id == e.oid) {
+                    continue;
+                }
+                if e.is_tree() {
+                    let sub = matches.iter().filter(|(t, _)| *t).map(|(_, id)| *id).collect();
+                    stack.push((e.oid, sub));
+                    continue;
+                }
+                match filter {
+                    Some(Filter::BlobNone) => continue,
+                    Some(Filter::BlobLimit(n)) if sizes.get(&e.oid).is_none_or(|s| *s > n) => continue,
+                    _ => {}
+                }
+                if sent.insert(e.oid) {
+                    objects.push(e.oid);
                 }
             }
         }
-        let mut sizes = HashMap::new();
-        if let Some(Filter::BlobLimit(_)) = filter {
-            let files: Vec<ObjectId> = tree_entries(&data).filter_map(Result::ok).filter(|e| !e.is_tree() && !e.is_gitlink()).map(|e| e.oid).filter(|id| !sent.contains(id)).collect();
-            sizes = b.blob_sizes(repo, &files).await?;
-        }
-        for e in tree_entries(&data) {
-            let e = e.map_err(|e| GitError::Internal(anyhow::anyhow!("{tree}: {e}")))?;
-            if e.is_gitlink() {
-                continue;
-            }
-            let matches = base_entries.get(e.name).map(Vec::as_slice).unwrap_or(&[]);
-            if matches.iter().any(|(_, id)| *id == e.oid) {
-                continue;
-            }
-            if e.is_tree() {
-                let sub = matches.iter().filter(|(t, _)| *t).map(|(_, id)| *id).collect();
-                stack.push((e.oid, sub));
-                continue;
-            }
-            match filter {
-                Some(Filter::BlobNone) => continue,
-                Some(Filter::BlobLimit(n)) if sizes.get(&e.oid).is_none_or(|s| *s > n) => continue,
-                _ => {}
-            }
-            if sent.insert(e.oid) {
-                objects.push(e.oid);
-            }
-        }
+        Ok(())
     }
-    Ok(())
-}
 
-async fn read_tree<B: GitBackend + ?Sized>(b: &B, repo: &str, id: ObjectId) -> GitResult<bytes::Bytes> {
-    match b.read_object(repo, &id).await? {
-        Some(o) if o.kind == Kind::Tree => Ok(o.data),
-        _ => Err(GitError::Internal(anyhow::anyhow!("missing tree {id}"))),
+    /// A folder, if it's one of the repo's: read ahead, or `alone`.
+    async fn tree(&self, id: ObjectId, alone: &mut u64) -> GitResult<Option<bytes::Bytes>> {
+        if let Some(data) = self.read.get(&id) {
+            return Ok(Some(data.clone()));
+        }
+        *alone += 1;
+        Ok(self.b.read_object(self.repo, &id).await?.filter(|o| o.kind == Kind::Tree).map(|o| o.data))
     }
 }

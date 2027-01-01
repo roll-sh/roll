@@ -127,7 +127,7 @@ impl Writer {
             }
             let objects = code
                 .store
-                .objects_for_fetch(&r.id, &[tip], &[base.tip])
+                .objects_for_fetch(&r.id, &[tip], &[base.tip], &())
                 .await?
                 .into_iter()
                 .map(|(oid, _)| oid)
@@ -138,9 +138,9 @@ impl Writer {
             })
         } else {
             code.store
-                .clone_plan(&r.id, &[tip], None, true, true)
+                .clone_plan(&r.id, &[tip], code_store::Part::whole(MAX_IDS), &())
                 .await?
-                .context("no default branch plan")?
+                .context("checkout pack limit")?
         };
         ensure!((1..=MAX_IDS).contains(&plan.objects.len()), "checkout pack limit");
         let (file, index, d) = code.checkout_pack(&r.id, &plan).await?;

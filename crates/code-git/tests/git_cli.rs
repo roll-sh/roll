@@ -309,3 +309,32 @@ async fn a_branch_from_below_a_shallow_boundary_brings_its_history() {
     git(home, &s, &["fsck", "--strict"]);
     assert_eq!(git(home, &s, &["cat-file", "-t", &below]).trim(), "commit");
 }
+
+/// A pull into a clone without files brings what git's own list has, and reads the folders of many commits together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_without_files_reads_folders_together() {
+    let mem = Mem::with_repo("r");
+    let url = format!("{}/r.git", serve(mem.clone()).await);
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, w) = (tmp.path(), tmp.path().join("w"));
+    git(home, home, &["init", "-q", "w"]);
+    for i in 0..60 {
+        write(&w, &format!("a/b{}/c{}/f.txt", i % 3, i % 7), format!("{i}\n"));
+        git(home, &w, &["add", "-A"]);
+        git(home, &w, &["commit", "-qm", &i.to_string()]);
+    }
+    git(home, &w, &["push", "-q", &url, "HEAD:refs/heads/main"]);
+    let id = |rev: &str| code_git::ObjectId::from_hex(git(home, &w, &["rev-parse", rev]).trim().as_bytes()).unwrap();
+    let req = code_git::FetchRequest { wants: vec![id("HEAD")], haves: vec![id("HEAD~50")], filter: Some(code_git::Filter::BlobNone), ..Default::default() };
+    let before = mem.alone.load(std::sync::atomic::Ordering::Relaxed);
+    let plan = code_git::walk::plan_fetch(&*mem, "r", &req, &code_git::Cost::unlimited()).await.unwrap();
+    let alone = mem.alone.load(std::sync::atomic::Ordering::Relaxed) - before;
+    // (The tip, and a few lines of commits. Each commit has a folder or four of its own.)
+    assert!(alone <= 12, "{alone} read by themselves");
+    let mut has: Vec<String> = plan.objects.iter().map(|o| o.to_string()).collect();
+    let list = git(home, &w, &["rev-list", "--objects", "--filter=blob:none", "HEAD", "^HEAD~50"]);
+    let mut wants: Vec<String> = list.lines().map(|l| l.split(' ').next().unwrap().to_string()).collect();
+    has.sort_unstable();
+    wants.sort_unstable();
+    assert_eq!(has, wants);
+}

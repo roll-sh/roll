@@ -46,7 +46,7 @@ impl Store {
         let mut queue: BinaryHeap<(u64, Reverse<ChangesetId>, u8)> = BinaryHeap::new();
         // Queued entries that aren't shared history: the walk ends when none are left.
         let mut live = 0usize;
-        let mut ahead = 8;
+        let mut ahead = crate::Ahead::default();
         for (id, f) in [(*a, A), (*b, B)] {
             let g = self.meta_or_404(repo, &id)?.generation;
             let now = reached.entry(id).or_default();
