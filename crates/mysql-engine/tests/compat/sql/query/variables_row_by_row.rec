@@ -595,6 +595,111 @@
   warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
   warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
   warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 5063e08f s1 CREATE TABLE r (id INT PRIMARY KEY, g INT, n INT)
+  ok 0
+>>> 2434b31f s1 INSERT INTO r SELECT t.id, v.g, v.r FROM t JOIN (SELECT id, g, @j1 := @j1 + 1 r FROM t, (SELECT @j1 
+  ok 5 Records: 5  Duplicates: 0  Warnings: 2
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 9406bd66 s1 SELECT * FROM r ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# g long(11) charset 63 from test.r
+# n long(11) charset 63 from test.r
+  = id | g | n
+  1 | 1 | 3
+  2 | 1 | 2
+  3 | 2 | 4
+  4 | 2 | 5
+  5 | 1 | 1
+  rows 5
+>>> 7c4ad602 s1 SET @n = 0, @p = NULL
+  ok 0
+>>> 9526c070 s1 UPDATE r JOIN (SELECT id, @n := IF(@p = g, @n + 1, 1) n, @p := g FROM t ORDER BY g, x) v ON v.id = r
+  ok 4 Rows matched: 5  Changed: 4  Warnings: 2
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 9506bef9 s1 SELECT * FROM r ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# g long(11) charset 63 from test.r
+# n long(11) charset 63 from test.r
+  = id | g | n
+  1 | 1 | 1
+  2 | 1 | 2
+  3 | 2 | 2
+  4 | 2 | 1
+  5 | 1 | 3
+  rows 5
+>>> 6d9ec0f4 s1 SET @n = 0
+  ok 0
+>>> 71aa1c7b s1 UPDATE r, (SELECT id, @n := @n + 1 n FROM t ORDER BY x DESC) v SET r.n = v.n * 10 WHERE v.id = r.id 
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 9206ba40 s1 SELECT * FROM r ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# g long(11) charset 63 from test.r
+# n long(11) charset 63 from test.r
+  = id | g | n
+  1 | 1 | 30
+  2 | 1 | 20
+  3 | 2 | 2
+  4 | 2 | 1
+  5 | 1 | 10
+  rows 5
+>>> 3eff774c s1 REPLACE INTO r WITH v AS (SELECT id, g, @j2 := IFNULL(@j2, 0) + 1 n FROM t ORDER BY x) SELECT t.id, 
+  ok 8 Records: 5  Duplicates: 3  Warnings: 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 9306bbd3 s1 SELECT * FROM r ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# g long(11) charset 63 from test.r
+# n long(11) charset 63 from test.r
+  = id | g | n
+  1 | 1 | 3
+  2 | 1 | 4
+  3 | 2 | 2
+  4 | 2 | 1
+  5 | 1 | 5
+  rows 5
+>>> 833e4b2b s1 UPDATE r JOIN (SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY x) n FROM t) v USING (id) SET r
+  ok 3 Rows matched: 5  Changed: 3  Warnings: 0
+>>> 9806c3b2 s1 SELECT * FROM r ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# g long(11) charset 63 from test.r
+# n long(11) charset 63 from test.r
+  = id | g | n
+  1 | 1 | 1
+  2 | 1 | 2
+  3 | 2 | 2
+  4 | 2 | 1
+  5 | 1 | 3
+  rows 5
+>>> cbac8e7f s1 DROP TABLE r
+  ok 0
+>>> 057b4a80 s1 SET @big = 18446744073709551615, @o = 0
+  ok 0
+>>> bf9e33af s1 INSERT INTO w (k, id, a, b) SELECT 24, id, COALESCE(@big, x), @big := 18446744073709551615.0 FROM t
+  ok 5 Records: 5  Duplicates: 0  Warnings: 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 603de0d5 s1 INSERT IGNORE INTO w (k, id, a, b) SELECT 25, id, @o, @o := u * 10000000000000000000.0 FROM t WHERE 
+  ok 3 Records: 3  Duplicates: 0  Warnings: 3
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1292 Truncated incorrect DECIMAL value: '50000000000000000000.0'
+  warning 1292 Truncated incorrect DECIMAL value: '30000000000000000000.0'
+>>> 736a8547 s1 SELECT id, a, b FROM w ORDER BY k, id
+# id long(11) charset 63 from test.w
+# a var_string(320) charset 255 from test.w
+# b var_string(320) charset 255 from test.w
+  = id | a | b
+  1 | 18446744073709551615 | 18446744073709551615.0
+  2 | 18446744073709551615.0 | 18446744073709551615.0
+  3 | 18446744073709551615.0 | 18446744073709551615.0
+  4 | 18446744073709551615.0 | 18446744073709551615.0
+  5 | 18446744073709551615.0 | 18446744073709551615.0
+  1 | 0 | 50000000000000000000.0
+  2 | 9223372036854775807 | 30000000000000000000.0
+  3 | 9223372036854775807 | 90000000000000000000.0
+  rows 8
+>>> 393e9da8 s1 DELETE FROM w
+  ok 8
 >>> 54e378f1 s1 SELECT id, @c FROM n WHERE (@c := id) % 90 = 1 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
 # @c double(23,31) charset 63 binary
@@ -628,7 +733,7 @@
 >>> 625b529f s1 INSERT INTO w (k, id, a) SELECT 20, id, @c FROM t WHERE (@c := id) > 1 ORDER BY x
   ok 4 Records: 4  Duplicates: 0  Warnings: 1
   warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
->>> 736a8547 s1 SELECT id, a, b FROM w ORDER BY k, id
+>>> 746a86da s1 SELECT id, a, b FROM w ORDER BY k, id
 # id long(11) charset 63 from test.w
 # a var_string(320) charset 255 from test.w
 # b var_string(320) charset 255 from test.w
@@ -648,7 +753,7 @@
   4 | 5 | \N
   5 | 5 | \N
   rows 14
->>> 393e9da8 s1 DELETE FROM w
+>>> 3a3e9f3b s1 DELETE FROM w
   ok 14
 >>> 0f678b25 s1 SELECT id, @c FROM t HAVING (@c := id) > 0 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
@@ -712,7 +817,7 @@
   4 | 3 | 4
   5 | 4 | 5
   rows 5
->>> 6d9ec0f4 s1 SET @n = 0
+>>> 6c9ebf61 s1 SET @n = 0
   ok 0
 >>> 02f6ff62 s1 UPDATE t SET i = 100 WHERE (@n := @n + 1) < 3
   ok 2 Rows matched: 2  Changed: 2  Warnings: 1
@@ -751,7 +856,7 @@
   warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
   warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
   warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
->>> 746a86da s1 SELECT id, a, b FROM w ORDER BY k, id
+>>> 756a886d s1 SELECT id, a, b FROM w ORDER BY k, id
 # id long(11) charset 63 from test.w
 # a var_string(320) charset 255 from test.w
 # b var_string(320) charset 255 from test.w
@@ -760,7 +865,7 @@
   2 | 2.5 | 5
   3 | 6 | 6
   rows 3
->>> 3a3e9f3b s1 DELETE FROM w
+>>> ab80bd69 s1 DELETE FROM w
   ok 3
 >>> 6973254e s1 CREATE TABLE c (id INT, a DECIMAL(10,3), b INT) SELECT id, @u2 := IFNULL(@u2, 0) + x a, @u2 b FROM t
   ok 5 Records: 5  Duplicates: 0  Warnings: 1

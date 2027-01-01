@@ -246,7 +246,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 40444 of 43854 answers right (2910 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 40493 of 43903 answers right (2910 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -518,6 +518,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/group_by_queries | 13 | 13 | 8 |
 | query/groups | 24 | 25 | 12 |
 | query/joins | 35 | 35 | 1 |
+| query/like_by_collation | 30 | 30 | 0 |
 | query/lists_and_loops | 346 | 377 | 24 |
 | query/made_once | 56 | 60 | 14 |
 | query/order | 32 | 32 | 2 |
@@ -530,7 +531,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/stops_early | 135 | 140 | 4 |
 | query/subqueries | 40 | 40 | 8 |
 | query/texts_as_keys | 720 | 735 | 119 |
-| query/variables_row_by_row | 143 | 144 | 1 |
+| query/variables_row_by_row | 162 | 163 | 1 |
 | query/with_changes | 23 | 23 | 1 |
 | query/without_a_key | 19 | 19 | 6 |
 | review/random_finds | 23 | 83 | 1 |

@@ -119,8 +119,8 @@ pub fn as_begun(v: Value, ty: &Type, env: &mut Env) -> Result<Value> {
                 Value::Real(r) => *r as i64 as i128,
                 v => to_i128(v, &its, env)?,
             };
-            // (One that is too large is the end of its type, but a BIGINT UNSIGNED is taken bit by bit.)
-            let most = if ty.unsigned || matches!(v, Value::UInt(_)) { u64::MAX as i128 } else { i64::MAX as i128 };
+            // (One that is too large is the end of its type, but a BIGINT UNSIGNED is taken bit by bit, and a text that says one.)
+            let most = if ty.unsigned || matches!(v, Value::UInt(_) | Value::Bytes(_)) { u64::MAX as i128 } else { i64::MAX as i128 };
             let n = n.clamp(i64::MIN as i128, most);
             if ty.unsigned { Value::UInt(n as u64) } else { Value::Int(n as i64) }
         }
