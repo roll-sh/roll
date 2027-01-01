@@ -1061,6 +1061,8 @@ pub struct Binder<'b, 'a> {
     /// Binding a function's body as it is made: a parse tree's names are asked for now, and not again.
     pub creating: bool,
     bound_names: std::cell::OnceCell<Box<BoundNames>>,
+    /// `read_literals_as`.
+    read_as: Option<Box<crate::types::text::FormatCtx>>,
     pub cat: Arc<Catalog>,
     pub params: Vec<DataType>,
     unknown_params: Vec<UnknownParam>,
@@ -1545,6 +1547,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             path: None,
             creating: false,
             bound_names: std::cell::OnceCell::new(),
+            read_as: None,
             params,
             unknown_params: Vec::new(),
             param_domains: Vec::new(),
@@ -2266,7 +2269,17 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// The names a reg* literal in it is read with.
     fn literal_fmt(&self) -> &crate::types::text::FormatCtx {
-        if self.bound_before { &self.bound_names().fmt } else { self.ctx.fmt() }
+        match &self.read_as {
+            _ if self.bound_before => &self.bound_names().fmt,
+            Some(f) => f,
+            None => self.ctx.fmt(),
+        }
+    }
+
+    /// The statement's literals are read with the clock and the settings `then`, which it was analyzed with first (None: with these):
+    /// PostgreSQL has their values since. The names in them are looked up now.
+    pub(crate) fn read_literals_as(&mut self, then: Option<&crate::types::text::FormatCtx>) {
+        self.read_as = then.map(|f| Box::new(crate::types::text::FormatCtx { names: self.ctx.fmt().names.clone(), ..f.clone() }));
     }
 
     fn bound_names(&self) -> &BoundNames {
@@ -2982,6 +2995,8 @@ impl<'b, 'a> Binder<'b, 'a> {
         // (Whoever made it had the rights on the schemas it names, and nobody is asked again.)
         let bound_before = self.bound_before;
         self.bound_before |= stored;
+        // (Nor are its literals the statement's: a function's body is parsed by each planning.)
+        let read_as = self.read_as.take();
         let text_at = std::mem::take(&mut self.text_at);
         // (A stored definition has no part in the statement that uses it, whoever binds it.)
         let reach = stored.then(|| self.leave_statement());
@@ -2993,6 +3008,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
         let mut mode = std::mem::replace(&mut self.mode, outer);
         self.bound_before = bound_before;
+        self.read_as = read_as;
         self.following = following;
         self.text_at = text_at;
         drop(sealed);

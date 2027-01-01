@@ -42,6 +42,12 @@ thread_local! {
     static FN_PLANS: RefCell<HashMap<(u64, u32, usize), (u64, Rc<Compiled>)>> = RefCell::new(HashMap::new());
 }
 
+/// DISCARD PLANS and ALL: this session's functions plan what they run again, their literals read by the settings of then.
+pub fn forget_plans() {
+    PLANS.with(|p| p.borrow_mut().clear());
+    FN_PLANS.with(|p| p.borrow_mut().clear());
+}
+
 /// The first use of PL/pgSQL in a session loads it, which reserves the `plpgsql.` prefix:
 /// placeholders set under it before go, with a WARNING each.
 pub(crate) fn mark_loaded(ctx: &ExecCtx) {
@@ -2761,8 +2767,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     self.with_plans(e.id, |p| (p.custom, p.custom_cost) = (p.custom - 1, cost));
                 }
                 if rounds.again(&self.cx())? {
-                    PLANS.with(|p| p.borrow_mut().clear());
-                    FN_PLANS.with(|p| p.borrow_mut().clear());
+                    forget_plans();
                 }
                 continue;
             }

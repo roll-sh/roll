@@ -51738,3 +51738,6 @@ It is set before anything asks (`set_given_memory`, first in `roll-engine`'s `pr
 **A constant's cast is folded only if it is immutable** (`fold_cast`, `expr::cast_folds`, a364, 2027-01-01; found by a372). It was worked out at bind, so a PL/pgSQL function, a column's default, a view or a prepared statement kept what the clock, TimeZone,
 DateStyle, IntervalStyle, lc_monetary or the search path had made of it. Now it is left to run, as eval_const_expressions leaves a stable call (`volcast.py` compared 6,480 pairs of types). A literal of unknown type is still read as it is parsed. Estimates work such a cast out
 (`costs::Est::constant`, `custom::estimate_casts`). Test: golden a364_stable_casts.
+
+**A prepared statement's literals are its preparation's** (`PlanUses::literals`, a364, 2027-01-01). If a literal is read by the clock or a setting (`datetime::read_by_session`), the statement keeps the `FormatCtx` of its first analysis, and its custom plans read
+their literals with that; not those of a function's body merged into it, a view's or a rule's (`with_mode` takes it away: each planning parses those). It goes where 18.6 analyzes again: the catalog's version it was bound at no longer holds, another path, DISCARD PLANS and ALL (`Session::reset_plans`, which also forgets the session's PL/pgSQL plans). Test: golden a364_prepared_literals.

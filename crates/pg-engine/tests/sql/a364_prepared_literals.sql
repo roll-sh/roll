@@ -1,0 +1,66 @@
+-- A literal is part of the statement: its value is the one of its preparation, with the settings of then, for all executions.
+SET TIME ZONE 'UTC';
+CREATE TABLE a364_l (n int, at timestamptz);
+PREPARE a364_p(int) AS INSERT INTO a364_l VALUES ($1, 'now');
+PREPARE a364_z(int) AS SELECT $1, '2026-06-01 12:00'::timestamptz = '2026-06-01 12:00+00';
+SELECT pg_sleep(.002);
+EXECUTE a364_p(1);
+SELECT pg_sleep(.002);
+EXECUTE a364_p(2);
+SELECT pg_sleep(.002);
+EXECUTE a364_p(3);
+EXECUTE a364_p(4);
+EXECUTE a364_p(5);
+EXECUTE a364_p(6);
+SELECT pg_sleep(.002);
+EXECUTE a364_p(7);
+SELECT count(*), count(DISTINCT at), max(at) < now() FROM a364_l;
+EXECUTE a364_z(1);
+SET TIME ZONE 'America/New_York';
+EXECUTE a364_z(2);
+-- Until it is analyzed again.
+DISCARD PLANS;
+EXECUTE a364_z(3);
+SELECT pg_sleep(.002);
+EXECUTE a364_p(8);
+SELECT count(DISTINCT at) FROM a364_l;
+ALTER TABLE a364_l ADD x int;
+SELECT pg_sleep(.002);
+EXECUTE a364_p(9);
+EXECUTE a364_p(10);
+SELECT count(DISTINCT at) FROM a364_l;
+-- The body of a function merged into the statement is no part of it: each planning reads its literals.
+RESET ALL;
+SET TIME ZONE 'UTC';
+CREATE FUNCTION a364_noon(a int) RETURNS timestamptz LANGUAGE sql STABLE AS $$ SELECT '2026-06-01 12:00'::timestamptz + a * interval '0' $$;
+CREATE VIEW a364_v AS SELECT a364_noon(0) AS at, '2026-06-01 12:00'::timestamptz AS own;
+PREPARE a364_f(int) AS SELECT extract(hour FROM a364_noon($1) AT TIME ZONE 'UTC') AS body, extract(hour FROM '2026-06-01 12:00'::timestamptz AT TIME ZONE 'UTC') AS own;
+PREPARE a364_g(int) AS SELECT $1, extract(hour FROM at AT TIME ZONE 'UTC') AS body, extract(hour FROM own AT TIME ZONE 'UTC') AS own FROM a364_v;
+EXECUTE a364_f(1);
+EXECUTE a364_g(1);
+SET TIME ZONE 'Asia/Tokyo';
+EXECUTE a364_f(1);
+EXECUTE a364_g(1);
+DROP VIEW a364_v;
+DROP FUNCTION a364_noon(int);
+-- A rule's action has the statement's own literals in it, as they were read.
+CREATE TABLE a364_to (n int, at timestamptz, by_rule timestamptz);
+CREATE RULE r AS ON INSERT TO a364_l DO ALSO INSERT INTO a364_to VALUES (NEW.n, NEW.at, '2026-06-01 12:00');
+SET TIME ZONE 'UTC';
+PREPARE a364_r(int) AS INSERT INTO a364_l (n, at) VALUES ($1, '2026-06-01 12:00');
+EXECUTE a364_r(1);
+SET TIME ZONE 'Asia/Tokyo';
+EXECUTE a364_r(2);
+SELECT n, at AT TIME ZONE 'UTC' AS at, by_rule AT TIME ZONE 'UTC' AS by_rule FROM a364_to ORDER BY n;
+DROP RULE r ON a364_l;
+DROP TABLE a364_to;
+-- So is a function's for the next client of a pooled connection.
+CREATE FUNCTION a364_read() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN RETURN '2026-06-01 12:00'::timestamptz = '2026-06-01 12:00+00'; END $$;
+SELECT a364_read();
+DISCARD ALL;
+SET TIME ZONE 'UTC';
+SELECT a364_read();
+DROP FUNCTION a364_read();
+RESET ALL;
+DEALLOCATE ALL;
+DROP TABLE a364_l;
