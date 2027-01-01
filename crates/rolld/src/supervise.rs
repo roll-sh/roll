@@ -114,8 +114,8 @@ pub struct SuperviseArgs {
     #[arg(long, env = "ROLL_SWAP_READY_TIMEOUT", default_value_t = 180)]
     ready_timeout_s: u64,
     /// No second child unless this much memory is free (MiB), and at least what the serving one
-    /// holds: the container's (cgroup) or the instance's, whichever is less. 0: no check. A
-    /// rollback's start isn't checked.
+    /// holds of its own and a little more ([`second_needs`]): the container's (cgroup) or the
+    /// instance's, whichever is less. 0: no check. A rollback's start isn't checked.
     #[arg(long, env = "ROLL_SWAP_MIN_MEMORY_MB", default_value_t = 0)]
     min_memory_mb: u64,
     /// A child that dies after serving this long (seconds) is started again in place. Sooner, the
@@ -500,11 +500,6 @@ fn cached(stat: &str, prefix: &str) -> u64 {
     ["inactive_file", "active_file"].iter().filter_map(|k| field(stat, &format!("{prefix}{k}"))).sum()
 }
 
-/// MiB of memory free for another process.
-fn free_memory_mb() -> Option<u64> {
-    memory().map(|(free, _)| free >> 20)
-}
-
 /// Bytes of memory free for another process: the instance's (`MemAvailable`) or, when the container
 /// has a hard limit, what's left under it (its reclaimable page cache counted as free), whichever is
 /// less. None where the kernel doesn't say (not Linux). And the same without what of the files' part isn't on disk yet, which
@@ -537,9 +532,25 @@ pub fn free_memory() -> Option<(usize, usize)> {
     memory().map(|(free, now)| (free as usize, now as usize))
 }
 
-/// Bytes this process holds.
-pub fn own_memory() -> Option<usize> {
-    rss_mb(std::process::id()).map(|mb| (mb << 20) as usize)
+/// Bytes of its own process `pid` holds: what the kernel can't take back. The pages of its program are files', which count as free
+/// ([`memory`]), and the next build has its own. Where the kernel doesn't tell them apart: all it holds.
+pub fn own_memory(pid: u32) -> Option<u64> {
+    own_in(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
+}
+
+fn own_in(status: &str) -> Option<u64> {
+    let kb = field(status, "RssAnon").map(|anon| anon + field(status, "RssShmem").unwrap_or(0)).or_else(|| field(status, "VmRSS"))?;
+    Some(kb << 10)
+}
+
+/// Beside what the serving process holds of its own, for what differs in the next one.
+const BESIDE: u64 = 64 << 20;
+
+/// Bytes a second process needs free beside one that holds `own`: `least`, or as much as that one. It's for what the second takes until the
+/// first has gone: measured on nodes of 4 GB under load that was 89 MB while it waited, and while it took over at most two thirds
+/// of what the first had held, 200 MB of files for its program, and 50 MB more for both together than for the first alone.
+pub fn second_needs(least: u64, own: u64) -> u64 {
+    least.max(own + BESIDE)
 }
 
 /// What another rolld of the supervisor's holds that runs beside this one: the next, or the one before.
@@ -1206,11 +1217,17 @@ impl Supervisor {
         }
         let slot = self.free_slot().expect("room");
         if !f.urgent && self.ctx.args.min_memory_mb > 0 {
-            let need = self.current.proc.id().and_then(rss_mb).unwrap_or(0).max(self.ctx.args.min_memory_mb);
-            if let Some(mb) = free_memory_mb().filter(|mb| *mb < need) {
-                let error = format!("{mb} MiB of memory available, {need} needed for a second process");
-                warn!(tag = %f.tag, %error, "supervise: not starting a new build");
-                return self.fail(f.tag, error);
+            if let Some((free, _)) = memory() {
+                // (If it can't be told, all that isn't free may be its.)
+                let own = self.current.proc.id().and_then(own_memory).unwrap_or_else(|| (total_memory_mb().unwrap_or(0) << 20).saturating_sub(free));
+                let needed = second_needs(self.ctx.args.min_memory_mb << 20, own);
+                let (free_mb, needed_mb, own_mb) = (free >> 20, needed >> 20, own >> 20);
+                if free < needed {
+                    let error = format!("{free_mb} MiB of memory available, {needed_mb} needed for a second process beside one that holds {own_mb}");
+                    warn!(tag = %f.tag, free_mb, needed_mb, own_mb, %error, "supervise: not starting a new build");
+                    return self.fail(f.tag, error);
+                }
+                info!(tag = %f.tag, free_mb, needed_mb, own_mb, "supervise: there is memory for a second process");
             }
         }
         match spawn(&self.ctx, &mut self.slots, &release, slot, true).await {
@@ -1316,6 +1333,25 @@ mod tests {
         let stat = "anon 340000000\nfile 400000100\nshmem 100\ninactive_file 100000000\nactive_file 300000000\n";
         assert_eq!(cached(stat, ""), 400_000_000);
         assert_eq!(cached("active_file 1\ntotal_inactive_file 2\ntotal_active_file 3\n", "total_"), 5);
+    }
+
+    /// What the program's file has of the serving process' memory isn't asked for again: it counts as free, and the second has its own.
+    #[test]
+    fn a_second_process_needs_what_the_first_holds_of_its_own() {
+        const MB: u64 = 1 << 20;
+        let status = "Name:\trolld\nVmRSS:\t 1169408 kB\nRssAnon:\t  921600 kB\nRssFile:\t  245760 kB\nRssShmem:\t    2048 kB\n";
+        assert_eq!(own_in(status), Some(902 * MB));
+        assert_eq!(own_in("Name:\trolld\nVmRSS:\t 1169408 kB\n"), Some(1_142 * MB), "all of it, where the kernel says no more");
+        assert_eq!(own_in("Name:\trolld\n"), None);
+        assert_eq!(second_needs(1_024 * MB, 902 * MB), 1_024 * MB);
+        assert_eq!(second_needs(1_024 * MB, 1_350 * MB), 1_414 * MB);
+        #[cfg(target_os = "linux")]
+        {
+            let held = vec![1u8; 32 << 20];
+            assert!(own_memory(std::process::id()).unwrap() >= held.len() as u64);
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            assert!(own_in(&status).unwrap() < field(&status, "VmRSS").unwrap() << 10, "without this program's file: {status}");
+        }
     }
 
     fn d(serve: &str, next: Option<&str>) -> Desired {

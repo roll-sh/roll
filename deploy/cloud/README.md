@@ -789,8 +789,8 @@ mailed (["Alerts"](#alerts)). `supervise` itself only changes when tasks are rep
 A deploy replaces the tasks instead when the new image's base differs from the tasks' (OS
 packages, node, `entrypoint.sh`, `health.sh`, the image's environment), when its swap protocol
 does (`supervise::PROTOCOL`), when a node hasn't the memory for a second process (`ROLL_SWAP_MIN_MEMORY_MB`,
-and at least what the serving one holds, of what's free under the container's limit or on the
-instance), when scaling can't be held, with `SWAP=never`, or on a stack from before swaps. Changes
+and at least what the serving one holds without its program's file, and 64 MB more, of what's free under the
+container's limit or on the instance), when scaling can't be held, with `SWAP=never`, or on a stack from before swaps. Changes
 to the task definition or the stack go through stack updates, as before. `deploy.sh status` shows
 what each node serves and stages, and `GET /v1/info` the commit. `deploy.sh rollback` with nothing
 recorded only puts back a record a deploy left half-done.

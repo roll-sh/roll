@@ -395,7 +395,7 @@ The caches don't shrink: they are bounded, not elastic.
 1.3 GB beside the other products', and while a release swaps rolld for the next one there are two of these. So before roll mysql's memory is given away, rolld looks at how much of the node is
 free, and keeps back
 
-- **room for a second rolld**: 1 GB, or what this one holds if that's more, and 128 MB for what is given away when nothing is free. The supervisor asks for just that before it starts a release beside this one, so the databases are never in its way.
+- **room for a second rolld**: 1 GB, or what this one holds of its own (without its program's file) and 64 MB if that's more, and 128 MB for what is given away when nothing is free. The supervisor asks for just that before it starts a release beside this one, so the databases are never in its way.
   While a second one runs it's what that one still lacks of 1 GB, and 256 MB. Where no supervisor is, it's 256 MB;
 - **what never asks**: the caches, sleeping sessions, the log, and what writes tables, up to their bounds. That is work that frees memory, so it mustn't wait for any.
 

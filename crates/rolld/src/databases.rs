@@ -91,8 +91,8 @@ impl Room {
 /// megabytes, as dumps have them.
 const MYSQL_LEAST: usize = 32 << 20;
 
-/// What stays free beside both products, so that a release can start a second rolld: that much, or what this one holds if that is more. It's what the
-/// supervisor asks for then ([`crate::supervise`]). What a budget gives away when nothing is free comes on top.
+/// What stays free beside both products, so that a release can start a second rolld: that much, or what this one holds of its own and a little more. It's what the
+/// supervisor asks for then ([`crate::supervise::second_needs`]). What a budget gives away when nothing is free comes on top.
 const SECOND: usize = 1 << 30;
 /// And so much beside that, or where there never is one.
 const SPARE: usize = 256 << 20;
@@ -107,7 +107,7 @@ fn free(swaps: bool, rest: impl Fn() -> usize + Send + Sync + 'static) -> Arc<bu
             _ if !swaps => SPARE,
             // (It has only just begun, and takes the rest soon.)
             Some(holds) => SPARE + SECOND.saturating_sub(holds),
-            None => SECOND.max(crate::supervise::own_memory().unwrap_or(0)) + 2 * budget::FLOOR,
+            None => crate::supervise::second_needs(SECOND as u64, crate::supervise::own_memory(std::process::id()).unwrap_or(0)) as usize + 2 * budget::FLOOR,
         };
         // (Files that aren't on disk yet may lie in what stays for the second: they're there before it is.)
         let (free, now) = crate::supervise::free_memory()?;
