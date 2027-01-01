@@ -51795,3 +51795,11 @@ rows; REFRESH .. CONCURRENTLY compares in memory; a CREATE TABLE AS whose insert
 - `avg_width` is of the whole value as before, where 18.6 counts 18 bytes for one out of line and a compressed one's size: taking those turned joins and sorts of wide values to plans that cost us 2 to 5 times as much, for we carry the value, not a pointer (commit 3150873e2e, never landed).
 - Statistics on several columns hold a wide value's hash instead of the value: it counts in ndistinct, and MCV and dependencies leave it out as before.
 Tests: golden a364_analyze_wide (18.6's), `tests/analyze_sample.rs` (the same statistics with next to no memory). **Open:** the common elements of an array column with arrays of very different lengths, and a long numeric's width (2 bytes), differ from 18.6 as before.
+
+**Which INSERTs and UPDATEs sent as text run a kept plan** (`session/litplan.rs`, `typed_literals`; a373, 2027-01-01). Before, a number did only in a column of exactly its own type: `5` in an int column, not
+in a bigint, smallint, float or numeric(p,s) one; nor did an INSERT of several rows, one with ON CONFLICT, a literal with a cast, or an array's text. Each was bound and planned again every time, at two to three
+times the instructions. Now a literal stored in a column is a parameter of the column's type, with its length. The guard is `same_plan`, as before, and checked builds compare at every use. Each number of rows is a
+shape of its own; a session keeps 256 shapes, and large plans (over 32 parameters) with 2,048 parameters together at most (`LitPlans::room`): without room a large statement
+is planned each time, as before, and one not used for 2,048 queries makes room. Sessions share only plans with 64 or fewer. A statement with ten parameters or more never kept a plan before, a wide row neither: `same_plan`
+found `$1` in `$10` (`with_values`). **Still bound and planned each time:** a statement whose structure is new (its alias, its columns), a number for a domain over another number type, ARRAY[..] of literals, a cast
+with a length or to another type than the column's, a partitioned table, row security.
