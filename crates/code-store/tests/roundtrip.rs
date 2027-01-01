@@ -430,3 +430,23 @@ async fn a_whole_clone_is_planned_in_few_questions() {
         }
     }
 }
+
+/// Where a branch was before, for whoever pushes to it from there: all of the last ones, and further back one for each distance twice as far.
+#[tokio::test]
+async fn a_branch_says_where_it_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let w = tmp.path().join("work");
+    std::fs::create_dir_all(&w).unwrap();
+    git(&w, &["init", "-q", "-b", "main"]);
+    let stream: String = (1..=1500).map(|m| format!("commit refs/heads/main\nmark :{m}\ncommitter A <a@x.dev> {} +0000\ndata 1\nm\nM 644 inline a.txt\ndata <<END\n{m}\nEND\n\n", 1_700_000_000 + m)).collect();
+    git_stdin(&w, &["fast-import", "--quiet"], stream.as_bytes());
+    let store = store(&tmp.path().join("store"));
+    store.create_repo(REPO).unwrap();
+    store.import_git(REPO, all_objects(&w).into_iter().map(|(_, k, d)| (k, d)).collect()).await.unwrap();
+    let line: Vec<Oid> = git(&w, &["rev-list", "main"]).lines().map(|l| l.parse().unwrap()).collect();
+    let passed = store.passed(REPO, &store.changeset_of_git(REPO, &line[0]).unwrap().unwrap()).unwrap();
+    let far: Vec<usize> = passed.iter().map(|id| line.iter().position(|l| l == id).expect("on the branch")).collect();
+    assert!(far.len() < 256 + 12 && (1..256).all(|n| far.contains(&n)), "{far:?}");
+    let last = far.iter().copied().max().unwrap();
+    assert!(last * 2 + 2 >= line.len() && (256..last).all(|had| far.iter().any(|n| (had..=had * 4).contains(n))), "{far:?}");
+}

@@ -337,6 +337,14 @@ impl GitBackend for GitAdapter {
         Ok(RefList { head: Some(code_store::full_ref(&r.default_branch)), refs })
     }
 
+    /// Where the default branch was.
+    async fn passed(&self, repo: &str) -> GitResult<Vec<ObjectId>> {
+        let r = self.repo(repo)?;
+        let Some(tip) = self.code.store.get_ref(&r.id, &code_store::full_ref(&r.default_branch)).map_err(internal)? else { return Ok(Vec::new()) };
+        let passed = self.code.store.passed(&r.id, &tip).map_err(internal)?;
+        Ok(passed.iter().map(to_git).collect())
+    }
+
     async fn read_object(&self, repo: &str, oid: &ObjectId) -> GitResult<Option<Object>> {
         let r = self.repo(repo)?;
         let obj = self.code.store.git_object(&r.id, &to_store(oid)).await.map_err(internal)?;

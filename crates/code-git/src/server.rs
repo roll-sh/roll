@@ -307,7 +307,9 @@ async fn get_handler(
             caps.push_str(&format!(" symref=HEAD:{h}"));
         }
         caps.push_str(&format!(" object-format=sha1 agent={}", s.config.agent));
-        advertise_v0(&mut b, &refs, &caps, upload);
+        // (A push goes on without them: it only sends more.)
+        let passed = if upload { Vec::new() } else { s.backend.passed(&repo).await.unwrap_or_default() };
+        advertise_v0(&mut b, &refs, &passed, &caps, upload);
     }
     let ct = if upload { "application/x-git-upload-pack-advertisement" } else { "application/x-git-receive-pack-advertisement" };
     // (It may wait for memory: not with its place to start.)
@@ -320,7 +322,7 @@ async fn get_handler(
     }
 }
 
-fn advertise_v0(b: &mut BytesMut, refs: &RefList, caps: &str, upload: bool) {
+fn advertise_v0(b: &mut BytesMut, refs: &RefList, passed: &[ObjectId], caps: &str, upload: bool) {
     let mut lines: Vec<(ObjectId, String)> = Vec::new();
     if upload && let Some(oid) = refs.head_oid() {
         lines.push((oid, "HEAD".into()));
@@ -333,6 +335,7 @@ fn advertise_v0(b: &mut BytesMut, refs: &RefList, caps: &str, upload: bool) {
             lines.push((p, format!("{}^{{}}", r.name)));
         }
     }
+    lines.extend(passed.iter().map(|id| (*id, ".have".into())));
     if lines.is_empty() {
         lines.push((ObjectId::ZERO, "capabilities^{}".into()));
     }

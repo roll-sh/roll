@@ -764,6 +764,10 @@ That ref is never stored, so there's nothing to fetch first, and the push lands 
 base the agent had. A push to any other branch updates that branch and creates or revises its
 change; deleting the branch closes the change.
 
+Whoever is about to push also hears of commits the default branch was at before (`.have` lines, `Store::passed`): the last 255 by
+first parents, and then one for each distance twice as far. They all come before its tip as it is now. So git sends only what's new
+also from a clone of an older default branch. It doesn't help a clone that has only an old branch of its own: that one still sends more.
+
 ### Serving clones
 
 Upload-pack starts the pack section before planning when the protocol permits. Protocol v2

@@ -225,6 +225,12 @@ pub trait GitBackend: Send + Sync {
 
     async fn refs(&self, repo: &str) -> GitResult<RefList>;
 
+    /// Commits the repo has that no ref may name any more, for whoever pushes: git leaves out what comes before those it has too. A client
+    /// that fetched a branch which has moved since would send the whole history otherwise.
+    async fn passed(&self, _repo: &str) -> GitResult<Vec<ObjectId>> {
+        Ok(Vec::new())
+    }
+
     /// An object by id, or `None` if the repository doesn't have it.
     async fn read_object(&self, repo: &str, oid: &ObjectId) -> GitResult<Option<Object>>;
 
