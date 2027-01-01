@@ -762,7 +762,7 @@ impl Cluster {
                     let (mut c, mut n) = (hyper_util::rt::TokioIo::new(c), inner.attach(&to_url, hyper_util::rt::TokioIo::new(n)));
                     // (The cluster is left when nobody has it any more, not when the last of these ends.)
                     drop(inner);
-                    if let Err(e) = tokio::io::copy_bidirectional(&mut c, &mut n).await {
+                    if let Err(e) = roll_net::both_ways::both_ways(&mut c, &mut n).await {
                         tracing::debug!(to = %to_id, error = %e, "forwarded upgrade ended");
                     }
                 }
