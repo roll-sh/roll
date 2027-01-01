@@ -417,7 +417,9 @@ impl TasksNode {
             },
             Some(_) if !beat.is_due() => {}
             Some(f) => {
-                let check = last_check.elapsed() >= self.cfg.check_every;
+                // (After a long wait so much may have come that the log was pruned past this copy already. An entry
+                // that is gone looks like one that isn't there yet.)
+                let check = last_check.elapsed() >= self.cfg.check_every || beat.wait >= self.cfg.follow_every * 4;
                 if check {
                     *last_check = Instant::now();
                 }

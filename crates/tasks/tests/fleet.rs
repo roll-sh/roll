@@ -142,6 +142,8 @@ struct Fleet {
     leases: Leases,
     objects: Arc<dyn ObjectStore>,
     prefix: String,
+    /// What a test wants otherwise.
+    tune: fn(&mut NodeConfig),
     /// The list of servers, as the system database has it for every node.
     servers: Arc<Servers>,
     dir: tempfile::TempDir,
@@ -152,7 +154,7 @@ impl Fleet {
     async fn start_on(objects: Arc<dyn ObjectStore>, prefix: String, leases: Leases) -> Fleet {
         let dir = tempfile::tempdir().unwrap();
         let servers = Arc::new(Servers::sqlite(&dir.path().join("servers.db")).unwrap());
-        Fleet { nodes: Vec::new(), leases, objects, prefix, servers, dir }
+        Fleet { nodes: Vec::new(), leases, objects, prefix, tune: |_| {}, servers, dir }
     }
 
     async fn start(kind: Kind, name: &str, n: usize) -> Option<Fleet> {
@@ -213,6 +215,7 @@ impl Fleet {
         cfg.check_every = Duration::from_millis(500);
         cfg.open_wait = Duration::from_secs(3);
         cfg.ride = Duration::from_secs(10);
+        (self.tune)(&mut cfg);
         let tasks = TasksNode::start(cluster.clone(), cfg).await.unwrap();
         let router = tasks
             .api_routes()
@@ -643,4 +646,41 @@ async fn a_standby_looks_less_often_while_nothing_comes() {
     let asked = objects.next.load(Ordering::Relaxed) - before;
     assert!(asked >= 10, "{asked} times in a second");
     assert!(quiet().await <= 7);
+}
+
+/// While a standby waits longest, so much comes that the log is pruned past its copy. It notices at its next look, not only at the next
+/// of its occasional checks, and copies the cell again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_that_the_log_was_pruned_past_copies_it_again() {
+    let (objects, prefix) = bucket();
+    let mut f = Fleet::start_on(objects, prefix, Leases::Memory(MemoryStore::new())).await;
+    f.tune = |cfg| {
+        cfg.follow_every = Duration::from_millis(500);
+        cfg.follow_most = Duration::from_secs(5);
+        cfg.check_every = Duration::from_secs(3600);
+        cfg.log.snapshot_bytes = 200_000;
+    };
+    f.add().await;
+    f.add().await;
+    f.settle().await;
+    f.standby_caught_up().await;
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    let leader = f.leader().unwrap();
+    let standby = 1 - leader;
+    let recv = Receiver::start().await;
+    let began = f.nodes[standby].tasks.status().following.unwrap();
+    // Until what it needs next is gone. (Its next look may come before that: then it's the one after the next.)
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        for _ in 0..20 {
+            publish(&f.nodes[leader].base, json!({"url": recv.url("/much"), "body": "x".repeat(20_000), "delay": "1h"})).await;
+        }
+        let (pruned, follows) = (f.nodes[leader].tasks.log_stats().unwrap().pruned, f.nodes[standby].tasks.status().following);
+        if follows.is_some_and(|s| pruned > s) {
+            break;
+        }
+        assert!(Instant::now() < until, "the log was never pruned past the standby: {pruned}, {follows:?}, from {began} on");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    f.standby_caught_up().await;
 }
