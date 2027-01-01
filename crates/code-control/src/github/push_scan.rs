@@ -567,7 +567,7 @@ fn new_commits(store: &code_store::Store, repo: &str, head: ChangesetId, main: O
     };
     let (mut own, mut left, mut over) = (Vec::new(), None, false);
     let (mut queue, mut seen) = (BinaryHeap::from([(generation(&head)?, head)]), HashSet::from([head]));
-    let mut ahead = 8;
+    let mut ahead = code_store::Ahead::default();
     while let Some((g, c)) = queue.pop() {
         if has(&c)? {
             // (The newest that it has: they come by generation.)

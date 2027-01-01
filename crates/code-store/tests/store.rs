@@ -358,11 +358,19 @@ async fn a_diff_of_many_files_reads_them_together() {
     };
     let node = slow();
     let files = node.compare(REPO, &was, &now).unwrap();
+    // (Against one after another in the same run: a busy machine is slow with both.)
+    let small: Vec<_> = files.iter().filter(|d| d.path.as_str().starts_with("src/f")).cloned().collect();
     let started = std::time::Instant::now();
-    let patches = node.unified_diffs(REPO, &files, 1 << 20, ()).await.unwrap();
+    node.unified_diffs(REPO, &small, 1 << 20, ()).await.unwrap();
     let took = started.elapsed();
-    println!("100 changed files at {READ:?} a read: {took:?}");
-    assert!(took < READ * 60, "200 reads took {took:?}");
+    let (other, started) = (slow(), std::time::Instant::now());
+    for d in &small {
+        other.unified_diff(REPO, d).await.unwrap();
+    }
+    let alone = started.elapsed();
+    println!("100 changed files at {READ:?} a read: {took:?}, one after another {alone:?}");
+    assert!(small.len() == 100 && took * 3 < alone, "200 reads took {took:?}, one after another {alone:?}");
+    let patches = node.unified_diffs(REPO, &files, 1 << 20, ()).await.unwrap();
     assert_eq!(patches.len(), files.len());
     for (d, p) in files.iter().zip(&patches) {
         match d.path.as_str() {
@@ -393,7 +401,7 @@ async fn a_diff_of_many_files_reads_them_together() {
     let took = started.elapsed();
     println!("15 edited moves at {READ:?} a read: {took:?}");
     assert_eq!(pairs.len(), 15);
-    assert!(took < READ * 15, "30 reads took {took:?}");
+    assert!(took < alone / 10, "30 reads took {took:?}, 200 one after another {alone:?}");
 }
 
 /// A node that has read nothing yet asks once for a page of history, however long it is.

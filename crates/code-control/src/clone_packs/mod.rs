@@ -158,11 +158,11 @@ impl Code {
                     return Ok(Some(Duration::from_millis(wait as u64)));
                 }
             }
-            let Some(plan) = self.store.clone_plan(repo, &tips, None, true, true).await? else { return Ok(None) };
+            let Some(plan) = self.store.clone_plan(repo, &tips, code_store::Part::whole(MAX_IDS), &()).await? else { return Ok(None) };
             if !(128..=MAX_IDS).contains(&plan.objects.len()) {
                 return Ok(None);
             }
-            let Some(snapshot) = self.store.clone_plan(repo, &[head], Some(1), true, true).await? else { return Ok(None) };
+            let Some(snapshot) = self.store.clone_plan(repo, &[head], code_store::Part { depth: Some(1), ..code_store::Part::whole(MAX_IDS) }, &()).await? else { return Ok(None) };
             let id = crate::new_id(&now_ms().to_string());
             let path = format!("{root}/{id}");
             let (full, default, snapshot) = self.build_packs(repo, &path, &tips, &plan, &snapshot, old.as_ref()).await?;
