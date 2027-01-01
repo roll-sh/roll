@@ -25,6 +25,12 @@ const AT_ONCE: usize = 64;
 /// meet it when it goes on, whatever its clocks say then. One that an index covers it has met.
 const FENCES: i64 = 30;
 
+/// When the quarantine begins of what a pass finds now. Not when the pass began: what somebody let go of before it read their
+/// manifest would go that much earlier. (`now`: when it began. Without a quarantine it goes in the same pass.)
+fn found(now: i64, quarantine: i64) -> i64 {
+    if quarantine == 0 { now } else { now.max(now_ms()) }
+}
+
 /// Sorted, so that a pass that changes nothing writes nothing.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Book {
@@ -112,7 +118,7 @@ impl Side {
             !r.is_empty()
         });
         if !new.is_empty() {
-            self.unneeded.entry(now).or_default().extend(&new);
+            self.unneeded.entry(found(now, quarantine)).or_default().extend(&new);
         }
         let later = self.unneeded.split_off(&(now - quarantine / 2 + 1));
         for (since, r) in std::mem::replace(&mut self.unneeded, later) {
@@ -144,6 +150,12 @@ impl Book {
         let Some((id, ..)) = parse_key(&key) else { return };
         let d = self.dropped.entry(id.into()).or_default().entry(key[TENANTS.len() + id.len() + 1..].into()).or_insert(at);
         *d = at.max(*d);
+    }
+
+    /// When somebody let go of it, if it waits for its turn.
+    fn dropped_at(&self, key: &str) -> Option<i64> {
+        let (id, ..) = parse_key(key)?;
+        self.dropped.get(id)?.get(&key[TENANTS.len() + id.len() + 1..]).copied()
     }
 
     /// When a pass has something to do that it hasn't now.
@@ -759,8 +771,16 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             let own = listed.iter().map(|(k, _)| k).filter(|k| parse_key(k).is_some_and(|k| k.1 == "o" || k.1 == "h"));
             let (stay, go): (Vec<&String>, Vec<&String>) = own.partition(|k| needs.contains(*k));
             if !go.is_empty() {
-                book.look(&id, now, false);
-                doomed.keys.extend(go.into_iter().cloned());
+                // Each has its own turn, as above: a branch may have let go of it a moment ago, and it may name others. What nobody
+                // noted gets one now.
+                let (since, mut last) = (found(now, quarantine), now);
+                for k in go.into_iter().filter(|k| !doomed.keys.contains(*k)) {
+                    if book.dropped_at(k).is_none() {
+                        book.drop(k.clone(), since);
+                    }
+                    last = last.max(book.dropped_at(k).unwrap_or(since) + quarantine);
+                }
+                book.look(&id, last, false);
             } else if stay.is_empty() && children.is_empty() {
                 // Notes of branches that are gone as well.
                 let mut rest: Vec<String> = listed.into_iter().map(|(k, _)| k).filter(|k| *k != manifest_key(&id)).collect();
@@ -772,6 +792,9 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             continue;
         }
         manifests.agree(&id, &m).await?;
+        // For all of this tenant, and it's looked at again a quarantine after it: what it let go of is due by then, or it would be found
+        // once more and wait anew.
+        let since = found(now, quarantine);
         if list {
             // What was under way when its owner died is named by now, or never will be.
             let listed = objects.list(&format!("{TENANTS}{id}/")).await?;
@@ -787,27 +810,27 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             }
             let young = listed.iter().any(|(k, _)| made_ms(k).is_some_and(|at| at > old) && !needs.contains(k));
             for (k, _) in listed.into_iter().filter(|(k, _)| made_ms(k).is_some_and(|at| at <= old) && !needs.contains(k)) {
-                book.drop(k, now);
+                book.drop(k, since);
             }
             if young {
-                book.look(&id, now + quarantine.max(1), true);
+                book.look(&id, since + quarantine.max(1), true);
             }
         }
         // An owner that writes to a log sees to its history itself when it next stores a state.
         if m.run.is_none() && m.expires_ms().is_some_and(|at| at <= now) && m.trim(now) {
             for k in std::mem::take(&mut m.dropped) {
-                book.drop(k, now);
+                book.drop(k, since);
             }
             m.made = (tuning().random)();
             shorter.push((id.clone(), m.clone(), version));
             // It may not come to that, or nobody hear of it: see again.
-            book.look(&id, now + quarantine.max(1), false);
+            book.look(&id, since + quarantine.max(1), false);
             book.shorter.insert(id.clone());
         } else if was_shorter && m.run.is_none() {
             stores.push((id.clone(), m.weight(&id)?.0));
         }
         if let Some(at) = m.expires_ms() {
-            book.look(&id, if m.run.is_some() { at.max(now + quarantine) } else { at }.max(now + 1), false);
+            book.look(&id, if m.run.is_some() { at.max(since + quarantine) } else { at }.max(now + 1), false);
         }
     }
 
