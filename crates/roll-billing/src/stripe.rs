@@ -27,6 +27,8 @@ pub struct Checkout {
     pub account: String,
     pub success_url: String,
     pub cancel_url: String,
+    /// roll's terms, which the buyer agrees to before paying.
+    pub terms_url: String,
 }
 
 /// A month's overage, added to the customer's next invoice.
@@ -38,6 +40,17 @@ pub struct InvoiceItem {
     pub account: String,
     pub period: String,
     /// One per account and period: Stripe answers a repeat with the first item.
+    pub idempotency_key: String,
+}
+
+/// The last invoice of a subscription that ended: what the customer still owes for usage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalInvoice {
+    pub customer: String,
+    pub account: String,
+    /// What the subscription was paid with; without it Stripe emails the invoice.
+    pub payment_method: Option<String>,
+    /// One per ended subscription.
     pub idempotency_key: String,
 }
 
@@ -55,6 +68,9 @@ pub trait Stripe: Send + Sync {
     async fn portal(&self, customer: &str, return_url: &str) -> Result<String, StripeError>;
     /// The invoice item's id.
     async fn invoice_item(&self, item: &InvoiceItem) -> Result<String, StripeError>;
+    /// Charges the customer's invoice items that no subscription will any more: the invoice's id,
+    /// or `None` with nothing waiting.
+    async fn final_invoice(&self, i: &FinalInvoice) -> Result<Option<String>, StripeError>;
 }
 
 /// `ROLL_STRIPE_*`: both secrets or neither, and the paid plans' prices.
@@ -64,6 +80,9 @@ pub struct StripeConfig {
     pub webhook_secret: String,
     /// Plan id → Stripe price id (`ROLL_STRIPE_PRICE_PRO`, `_TEAM`, `_SCALE`).
     pub prices: BTreeMap<String, String>,
+    /// The billing portal's configuration (`ROLL_STRIPE_PORTAL`, `bpc_…`); without it, the
+    /// Stripe account's default.
+    pub portal: Option<String>,
     /// `https://api.stripe.com`, or `ROLL_STRIPE_API_URL`.
     pub api_url: String,
 }
@@ -107,6 +126,7 @@ impl StripeConfig {
                     secret_key,
                     webhook_secret,
                     prices,
+                    portal: val("ROLL_STRIPE_PORTAL"),
                     // A stand-in only for local development (docs/billing.md, "Local
                     // development"): the operator's setting, never a tenant's.
                     api_url: val("ROLL_STRIPE_API_URL")
@@ -158,9 +178,17 @@ pub fn sign(secret: &str, body: &[u8], t: i64) -> String {
 
 const MAX_BODY: usize = 1 << 20;
 
+/// roll's mark on Checkout's page, which Stripe fetches.
+const ICON: &str = "https://roll.sh/apple-touch-icon.png";
+
+/// The version of Stripe's API these calls are written for, whatever the account's default is.
+/// The webhook endpoint is made with the same one (docs/billing.md, "Turning it on").
+pub const API_VERSION: &str = "2026-12-16.endive";
+
 /// Stripe's API, form-encoded, with the secret key as bearer.
 pub struct Http {
     secret_key: String,
+    portal: Option<String>,
     api_url: String,
     http: reqwest::Client,
 }
@@ -175,6 +203,7 @@ impl Http {
             .map_err(|e| e.to_string())?;
         Ok(Http {
             secret_key: c.secret_key.clone(),
+            portal: c.portal.clone(),
             api_url: c.api_url.trim_end_matches('/').to_string(),
             http,
         })
@@ -192,12 +221,16 @@ impl Http {
         let mut req = self
             .http
             .post(format!("{}{path}", self.api_url))
-            .bearer_auth(&self.secret_key)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(body);
         if let Some(k) = idempotency_key {
             req = req.header("idempotency-key", k);
         }
+        self.send(req).await
+    }
+
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<Value, StripeError> {
+        let req = req.bearer_auth(&self.secret_key).header("stripe-version", API_VERSION);
         let failed =
             |e: reqwest::Error| StripeError(format!("Stripe is unreachable: {}", e.without_url()));
         let mut resp = req.send().await.map_err(failed)?;
@@ -256,6 +289,29 @@ impl Stripe for Http {
             ("success_url", c.success_url.clone()),
             ("cancel_url", c.cancel_url.clone()),
             ("client_reference_id", c.account.clone()),
+            // No list of ways to pay: Stripe shows every one that's on and works for the buyer
+            // (`scripts/stripe-setup.mjs` turns them on).
+            // In dollars, as the prices and the overage are: not in the buyer's own currency with
+            // Stripe's conversion fee on top.
+            ("adaptive_pricing[enabled]", "false".into()),
+            ("branding_settings[display_name]", "roll".into()),
+            ("branding_settings[icon][type]", "url".into()),
+            ("branding_settings[icon][url]", ICON.into()),
+            ("branding_settings[background_color]", "#000000".into()),
+            ("branding_settings[button_color]", "#000000".into()),
+            ("branding_settings[border_style]", "rounded".into()),
+            // Paid plans are for businesses (the terms, "Paying for roll"): the buyer names theirs,
+            // gives its VAT number if it has one, and agrees to the terms.
+            ("name_collection[business][enabled]", "true".into()),
+            ("tax_id_collection[enabled]", "true".into()),
+            ("billing_address_collection", "required".into()),
+            ("customer_update[name]", "auto".into()),
+            ("customer_update[address]", "auto".into()),
+            ("consent_collection[terms_of_service]", "required".into()),
+            (
+                "custom_text[terms_of_service_acceptance][message]",
+                format!("I'm buying this for a business, and I agree to [roll's terms]({}).", c.terms_url),
+            ),
             (
                 "subscription_data[metadata][roll_account]",
                 c.account.clone(),
@@ -266,16 +322,11 @@ impl Stripe for Http {
     }
 
     async fn portal(&self, customer: &str, return_url: &str) -> Result<String, StripeError> {
-        let v = self
-            .post(
-                "/v1/billing_portal/sessions",
-                &[
-                    ("customer", customer.to_string()),
-                    ("return_url", return_url.to_string()),
-                ],
-                None,
-            )
-            .await?;
+        let mut form = vec![("customer", customer.to_string()), ("return_url", return_url.to_string())];
+        if let Some(c) = &self.portal {
+            form.push(("configuration", c.clone()));
+        }
+        let v = self.post("/v1/billing_portal/sessions", &form, None).await?;
         Self::field(&v, "url")
     }
 
@@ -292,6 +343,30 @@ impl Stripe for Http {
             .post("/v1/invoiceitems", &form, Some(&i.idempotency_key))
             .await?;
         Self::field(&v, "id")
+    }
+
+    async fn final_invoice(&self, i: &FinalInvoice) -> Result<Option<String>, StripeError> {
+        // Asked first: Stripe makes an empty invoice when nothing waits.
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([("customer", i.customer.as_str()), ("pending", "true"), ("limit", "1")])
+            .finish();
+        let waiting = self.send(self.http.get(format!("{}/v1/invoiceitems?{query}", self.api_url))).await?;
+        if waiting["data"].as_array().is_none_or(Vec::is_empty) {
+            return Ok(None);
+        }
+        let mut form = vec![
+            ("customer", i.customer.clone()),
+            ("currency", "usd".into()),
+            ("auto_advance", "true".into()),
+            ("pending_invoice_items_behavior", "include".into()),
+            ("metadata[roll_account]", i.account.clone()),
+        ];
+        match &i.payment_method {
+            Some(pm) => form.extend([("collection_method", "charge_automatically".into()), ("default_payment_method", pm.clone())]),
+            None => form.extend([("collection_method", "send_invoice".into()), ("days_until_due", "14".into())]),
+        }
+        let v = self.post("/v1/invoices", &form, Some(&i.idempotency_key)).await?;
+        Self::field(&v, "id").map(Some)
     }
 }
 
