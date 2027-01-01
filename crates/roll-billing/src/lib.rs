@@ -354,6 +354,9 @@ impl Billing {
         db.ensure_schema(store::SCHEMA)?;
         db.add_column("billing_accounts", "internal", "INTEGER")?;
         db.add_column("billing_accounts", "ci_vcpus", "INTEGER")?;
+        for c in ["ended_subscription", "ended_plan", "ended_period", "ended_payment_method"] {
+            db.add_column("billing_accounts", c, "TEXT")?;
+        }
         db.add_column("billing_settled", "ci_free_nanos", "INTEGER")?;
         db.add_column("billing_usage", "asleep_gb_ms", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("billing_settled", "asleep_free_gb", "INTEGER NOT NULL DEFAULT 0")?;
@@ -487,6 +490,17 @@ impl Billing {
             included,
             cap,
             internal: None,
+        }
+    }
+
+    /// The terms `period` is charged on: a month whose subscription ended in it (or after it) is
+    /// that plan's, so ending a plan doesn't make what was used on it free.
+    fn terms_in(&self, a: &store::AccountRow, period: &str) -> Terms {
+        match (&a.ended_plan, &a.ended_period) {
+            (Some(plan), Some(ended)) if a.stripe_subscription.is_none() && period <= ended.as_str() => {
+                self.terms(&store::AccountRow { plan: plan.clone(), ..a.clone() })
+            }
+            _ => self.terms(a),
         }
     }
 
@@ -818,7 +832,7 @@ impl Billing {
         let due = self.db.read(|c| store::unsettled(c, &ripe))?;
         for (account, period) in due {
             // The terms are read first: whether it's roll's own is the directory's, not this write's.
-            let t = self.terms_of(&account)?;
+            let t = self.terms_in(&self.account_or_free(&account)?, &period);
             self.db.write(|c| {
                 if store::settled(c, &account, &period)?.is_some() {
                     return Ok(());
@@ -863,6 +877,39 @@ impl Billing {
                 }
             }
         }
+        self.final_invoices(&ripe).await
+    }
+
+    /// What's owed from a subscription that ended has no next invoice to go on: once its last
+    /// month is settled (and its overage is at Stripe), it's invoiced by itself, once.
+    async fn final_invoices(&self, ripe: &str) -> Result<()> {
+        for a in self.db.read(|c| store::ended(c, ripe))? {
+            if self.db.read(store::pending_invoices)?.iter().any(|(id, ..)| *id == a.id) {
+                continue;
+            }
+            let sub = a.ended_subscription.clone().unwrap_or_default();
+            if let Some(customer) = a.stripe_customer.clone() {
+                let i = stripe::FinalInvoice {
+                    customer,
+                    account: a.id.clone(),
+                    payment_method: a.ended_payment_method.clone(),
+                    idempotency_key: format!("roll-final-{sub}"),
+                };
+                match self.cfg.stripe.api.final_invoice(&i).await {
+                    Ok(invoice) => tracing::info!(account = %a.id, invoice, "billing: a subscription that ended is settled"),
+                    Err(e) => {
+                        tracing::warn!(account = %a.id, error = %e, "billing: invoicing what's owed from a subscription that ended");
+                        continue;
+                    }
+                }
+            }
+            self.db.write(|c| {
+                c.execute(
+                    "UPDATE billing_accounts SET ended_plan = NULL, ended_period = NULL, ended_payment_method = NULL WHERE id = ? AND ended_subscription = ? AND stripe_subscription IS NULL",
+                    code_sql::params![a.id, sub],
+                )
+            })?;
+        }
         Ok(())
     }
 
@@ -881,7 +928,7 @@ impl Billing {
             )));
         }
         let a = self.account_or_free(account)?;
-        let t = self.terms(&a);
+        let t = self.terms_in(&a, period);
         let (lines, settled, live, plan_free) = self.db.read(|c| {
             let settled = store::settled(c, account, period)?;
             let free = settled.as_ref().map_or(t.free(), |s| s.free);
@@ -1253,6 +1300,7 @@ impl Billing {
                 account: account.into(),
                 success_url: format!("{page}?checkout=done"),
                 cancel_url: page.to_string(),
+                terms_url: format!("{}/legal/terms", self.cfg.web_url),
             })
             .await
             .map_err(|e| Error::Upstream(e.0))?;
@@ -1318,25 +1366,42 @@ impl Billing {
             let Some(account) = account else { return Ok(None) };
             let set = |sql: &str, p: &[&dyn code_sql::ToValue]| -> code_sql::Result<usize> { c.execute(sql, p) };
             match kind {
-                "customer.subscription.created" | "customer.subscription.updated" => {
-                    let status = obj["status"].as_str().unwrap_or("");
-                    let plan = obj["items"]["data"][0]["price"]["id"].as_str().and_then(plan_of_price);
+                "customer.subscription.created" | "customer.subscription.updated" | "customer.subscription.deleted" => {
+                    let a = store::account(c, &account)?.unwrap_or_default();
                     let sub = obj["id"].as_str().unwrap_or("");
+                    // Stripe's events come in any order: one of a subscription that already ended
+                    // says nothing new.
+                    if a.ended_subscription.as_deref() == Some(sub) {
+                        return Ok(None);
+                    }
+                    let another = a.stripe_subscription.as_deref().is_some_and(|s| s != sub);
+                    let status = if kind == "customer.subscription.deleted" { "canceled" } else { obj["status"].as_str().unwrap_or("") };
+                    let plan = obj["items"]["data"][0]["price"]["id"].as_str().and_then(plan_of_price);
                     match (status, plan) {
                         ("active" | "trialing", Some(p)) => {
-                            set("UPDATE billing_accounts SET plan = ?, stripe_subscription = ?, stripe_customer = COALESCE(stripe_customer, ?), updated_at = ? WHERE id = ?", &[&p, &sub, &customer, &now, &account])?;
+                            if another {
+                                tracing::error!(account, subscription = sub, had = a.stripe_subscription, "billing: an account has two subscriptions: cancel and refund one in Stripe");
+                            }
+                            set("UPDATE billing_accounts SET plan = ?, stripe_subscription = ?, stripe_customer = COALESCE(stripe_customer, ?), ended_plan = NULL, ended_period = NULL, ended_payment_method = NULL, updated_at = ? WHERE id = ?", &[&p, &sub, &customer, &now, &account])?;
                         }
+                        ("active" | "trialing", None) => {
+                            tracing::error!(account, subscription = sub, "billing: a subscription to a price that is no plan's (ROLL_STRIPE_PRICE_*)");
+                        }
+                        // The account's plan is another subscription's: this one's end isn't its.
+                        _ if another => {}
                         ("past_due" | "unpaid", _) => {
                             set("UPDATE billing_accounts SET past_due_since = COALESCE(past_due_since, ?), updated_at = ? WHERE id = ?", &[&now, &now, &account])?;
                         }
                         ("canceled" | "incomplete_expired", _) => {
-                            set("UPDATE billing_accounts SET plan = 'free', stripe_subscription = NULL, updated_at = ? WHERE id = ?", &[&now, &account])?;
+                            // The month it ended in stays its plan's until it's settled (`terms_in`).
+                            let ended = obj["ended_at"].as_i64().map_or(now, |s| s.saturating_mul(1000));
+                            let had = a.stripe_subscription.as_ref().map(|_| a.plan.clone());
+                            let month = had.as_ref().map(|_| period_of(ended));
+                            let paid_with = obj["default_payment_method"].as_str().filter(|_| had.is_some());
+                            set("UPDATE billing_accounts SET plan = 'free', stripe_subscription = NULL, ended_subscription = ?, ended_plan = ?, ended_period = ?, ended_payment_method = ?, updated_at = ? WHERE id = ?", &[&sub, &had, &month, &paid_with, &now, &account])?;
                         }
                         _ => {}
                     }
-                }
-                "customer.subscription.deleted" => {
-                    set("UPDATE billing_accounts SET plan = 'free', stripe_subscription = NULL, updated_at = ? WHERE id = ?", &[&now, &account])?;
                 }
                 "invoice.paid" => {
                     let paid = obj["amount_paid"].as_i64().unwrap_or(0) > 0;

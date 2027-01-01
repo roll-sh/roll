@@ -82,7 +82,7 @@ impl Shape<'_> {
     fn body(self, sql: &str, old: bool) -> Option<Function> {
         let Shape::Body(f) = self else { return None };
         let uses = if old { Default::default() } else { Arc::new(Decisions::recording()) };
-        Some(Function { body: sql.to_string(), uses, ..f.clone() })
+        Some(Function { body: sql.into(), uses, ..f.clone() })
     }
 
     /// Its statements, or its expression, as older builds read them.
@@ -949,7 +949,7 @@ impl Upgrade<'_, '_> {
                             left.extend([a.transfn, a.finalfn, a.combinefn, a.mtransfn, a.minvtransfn, a.mfinalfn].map(|p| (PROC, p)));
                         }
                         left.extend(f.ret_domain.map(|d| (TYPE, d)));
-                        let body = f.sql_body.is_some().then(|| Def { sql: f.body.clone(), uses: f.uses.clone() });
+                        let body = f.sql_body.is_some().then(|| Def { sql: f.body.to_string(), uses: f.uses.clone() });
                         for d in body.into_iter().chain(f.defaults.iter().flatten().cloned()) {
                             found.push((f.owner, Self::named(&self.cat, "function", f.schema, &f.name), None, d));
                         }
@@ -1859,11 +1859,11 @@ impl Upgrade<'_, '_> {
             self.cat.publications.insert(n.oid, Arc::new(n));
         }
         for f in self.cat.functions.values().filter(|f| f.sql_body.is_some()).cloned().collect::<Vec<_>>() {
-            let mut def = Def { sql: f.body.clone(), uses: f.uses.clone() };
+            let mut def = Def { sql: f.body.to_string(), uses: f.uses.clone() };
             self.one(f.owner, f.oid, &|cat| Self::named(cat, "function", f.schema, &f.name), Shape::Body(&f), &mut def)?;
             // (Its defaults may have come since.)
             let mut n = self.cat.functions.get(&f.oid).map_or_else(|| (*f).clone(), |f| (**f).clone());
-            (n.uses, n.body) = (def.uses, def.sql);
+            (n.uses, n.body) = (def.uses, def.sql.into());
             self.cat.functions.insert(n.oid, Arc::new(n));
         }
         Ok(())

@@ -1,0 +1,159 @@
+> CREATE SCHEMA a365_cl
+-- CREATE SCHEMA
+
+> SET search_path = a365_cl
+-- SET
+
+> CREATE TABLE t(k int, a int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 1), (2, NULL), (3, 4)
+-- INSERT 0 3
+
+> CREATE TABLE o(k int, b int)
+-- CREATE TABLE
+
+> INSERT INTO o VALUES (1, 10), (4, 40)
+-- INSERT 0 2
+
+> ANALYZE t
+-- ANALYZE
+
+> ANALYZE o
+-- ANALYZE
+
+> CREATE FUNCTION lo(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN coalesce($1, 5); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f(int) RETURNS int LANGUAGE sql STRICT STABLE AS 'SELECT lo($1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fv(int) RETURNS int LANGUAGE sql STRICT VOLATILE AS 'SELECT coalesce($1, 5)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fl(int) RETURNS int LANGUAGE sql STRICT STABLE AS 'SELECT coalesce($1, 5) LIMIT 1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fo(int, OUT x int, OUT y int) LANGUAGE sql STRICT STABLE AS 'SELECT lo($1), 7'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ft(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT b FROM o WHERE k = $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fs(int) RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT b FROM o WHERE k >= $1 ORDER BY b'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fsn(int) RETURNS SETOF o LANGUAGE sql STABLE STRICT AS 'SELECT * FROM o WHERE k >= $1 ORDER BY b'
+-- CREATE FUNCTION
+
+> SELECT k, v FROM t, LATERAL f(a) v FOR UPDATE OF t
+k:int4 | v:int4
+1 | 1
+2 | NULL
+3 | 4
+-- SELECT 3
+
+> SELECT k, v FROM t, LATERAL f(a) v FOR UPDATE
+k:int4 | v:int4
+1 | 1
+2 | NULL
+3 | 4
+-- SELECT 3
+
+> SELECT k, v FROM t, LATERAL fv(a) v FOR UPDATE
+k:int4 | v:int4
+1 | 1
+2 | NULL
+3 | 4
+-- SELECT 3
+
+> SELECT k, v FROM t, LATERAL fl(a) v FOR SHARE OF t
+k:int4 | v:int4
+1 | 1
+2 | NULL
+3 | 4
+-- SELECT 3
+
+> SELECT k, x, y FROM t, LATERAL fo(a) FOR UPDATE
+k:int4 | x:int4 | y:int4
+1 | 1 | 7
+2 | NULL | NULL
+3 | 4 | 7
+-- SELECT 3
+
+> SELECT k, v FROM t LEFT JOIN LATERAL f(a) v ON k > 1 FOR UPDATE OF t
+k:int4 | v:int4
+1 | NULL
+2 | NULL
+3 | 4
+-- SELECT 3
+
+> SELECT k, v FROM t, LATERAL f(a) v ORDER BY k DESC LIMIT 2 FOR UPDATE
+k:int4 | v:int4
+3 | 4
+2 | NULL
+-- SELECT 2
+
+> SELECT k, v FROM t, LATERAL ft(k) v FOR UPDATE
+k:int4 | v:int4
+1 | 10
+2 | NULL
+3 | NULL
+-- SELECT 3
+
+> SELECT t.k, v FROM t, LATERAL fs(t.k) v FOR UPDATE OF t
+k:int4 | v:int4
+1 | 10
+1 | 40
+2 | 40
+3 | 40
+-- SELECT 4
+
+> SELECT t.k, v.* FROM t, LATERAL fsn(t.a) v FOR UPDATE OF t
+k:int4 | k:int4 | b:int4
+1 | 1 | 10
+1 | 4 | 40
+3 | 4 | 40
+-- SELECT 3
+
+> SELECT * FROM ft(1) FOR UPDATE
+ft:int4
+10
+-- SELECT 1
+
+> SELECT * FROM fs(1) FOR UPDATE
+fs:int4
+10
+40
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT k, v FROM t, LATERAL f(a) v FOR UPDATE OF t
+QUERY PLAN:text
+LockRows
+  ->  Nested Loop
+        ->  Seq Scan on t
+        ->  Function Scan on f v
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT k, v FROM t, LATERAL ft(k) v FOR UPDATE
+QUERY PLAN:text
+LockRows
+  ->  Nested Loop
+        ->  Seq Scan on t
+        ->  Function Scan on ft v
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT t.k, v FROM t, LATERAL fs(t.k) v FOR UPDATE
+QUERY PLAN:text
+LockRows
+  ->  Nested Loop
+        ->  Seq Scan on t
+        ->  Function Scan on fs v
+-- EXPLAIN
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_cl CASCADE
+-- DROP SCHEMA
+

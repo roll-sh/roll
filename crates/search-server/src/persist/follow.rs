@@ -89,6 +89,11 @@ pub struct FollowConfig {
     pub max_indices: usize,
     /// Follower indices of one cluster looked at at once.
     pub concurrency: usize,
+    /// How long a follower goes by its leader's word that there is nothing new
+    /// ([`FollowCheck::Granted`]'s `mark`) before it looks for itself.
+    pub full_look: Duration,
+    /// How often, at most, a node says that its leaders have something new.
+    pub raise_every: Duration,
 }
 
 impl Default for FollowConfig {
@@ -101,6 +106,8 @@ impl Default for FollowConfig {
             check_ttl: Duration::from_secs(10),
             max_indices: 64,
             concurrency: 4,
+            full_look: Duration::from_secs(600),
+            raise_every: Duration::from_secs(30),
         }
     }
 }
@@ -108,6 +115,10 @@ impl Default for FollowConfig {
 /// How long the leader's owner is left alone after it was asked for its adoption record,
 /// doubling from the first to the second.
 const POKE_BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
+
+/// How many files its leader's node may log until a follower looks again, whatever its leader says:
+/// a look reads through all of them, everybody's, before it comes to what its leader wrote.
+const FILES_BETWEEN: u64 = 600;
 
 /// A following shard's tail, in memory.
 pub(super) struct FollowShard {
@@ -253,6 +264,38 @@ pub(super) struct FollowIndex {
     /// When the leader's owner was last asked for its adoption record, and how long to leave
     /// it alone.
     poked: Mutex<Option<(Instant, Duration)>>,
+    /// The leader's mark before the last look that left nothing open, and until when it may
+    /// stand for a look.
+    settled: Mutex<Option<(String, Instant)>>,
+    /// Where its shards stood in their leader's open WAL ranges after that look, and when.
+    stood: Mutex<Option<(Instant, HashMap<u32, Stand>)>>,
+}
+
+/// A place in an open WAL range: the node, where the range starts, the last file passed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stand {
+    node: String,
+    from: u64,
+    file: u64,
+}
+
+/// How many files the node behind `now` logged since `before`. None: it can't be told, they aren't
+/// of the same ranges.
+fn logged_since(before: &HashMap<u32, Stand>, now: &HashMap<u32, Stand>) -> Option<u64> {
+    let mut most = 0;
+    for (n, s) in now {
+        let b = before.get(n).filter(|b| (&b.node, b.from) == (&s.node, s.from))?;
+        most = most.max(s.file.saturating_sub(b.file));
+    }
+    Some(most)
+}
+
+/// How long until [`FILES_BETWEEN`] more files, going by `files` in `over`; `most` at most.
+fn until_too_many(files: u64, over: Duration, most: Duration) -> Duration {
+    match files {
+        0 => most,
+        n => most.min(over.mul_f64(FILES_BETWEEN as f64 / n as f64)),
+    }
 }
 
 /// What a follower index kept of its leader's cluster state.
@@ -262,6 +305,14 @@ struct LeaderSeen {
     history: Option<String>,
     /// The leader index in it (`None`: it isn't there).
     index: Option<Arc<IndexMeta>>,
+}
+
+/// How long index `uuid` may go by its leader's mark from `now_ms` on: until its own moment in
+/// every `period`, so that the followers of a node don't all look in the same second.
+fn until_full_look(uuid: &str, period: Duration, now_ms: u64) -> Duration {
+    let period = (period.as_millis() as u64).max(1);
+    let own = uuid.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) % period;
+    Duration::from_millis(period - (now_ms % period + period - own) % period)
 }
 
 fn es(e: anyhow::Error) -> EsError {
@@ -356,6 +407,11 @@ impl ClusterData {
     /// The loaded cluster this stores (once, at its load).
     pub fn bind(&self, cluster: &Arc<Cluster>) {
         let _ = self.bound.set(Arc::downgrade(cluster));
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let _ = self.rt.set(rt);
+        }
+        // What was logged while it loaded.
+        self.notify_followers();
     }
 
     pub fn set_follow_config(&self, cfg: FollowConfig) {
@@ -395,7 +451,7 @@ impl ClusterData {
     pub async fn follow_settle(&self, cluster: &Cluster, only: Option<&str>) -> EsResult<()> {
         let st = cluster.state();
         let uuids: Vec<String> = ccr::followers(&st).into_iter().map(|(idx, _)| idx.uuid.clone()).filter(|u| only.is_none_or(|o| o == u)).collect();
-        self.settle_many(cluster, uuids).await
+        self.settle_many(cluster, uuids, false).await
     }
 
     /// One round of the follow task: the follower indices whose look is due.
@@ -403,7 +459,7 @@ impl ClusterData {
         let st = cluster.state();
         let now = Instant::now();
         let uuids: Vec<String> = ccr::followers(&st).into_iter().map(|(idx, _)| idx.uuid.clone()).filter(|u| self.follow_index(u).pace.lock().0.is_none_or(|due| due <= now)).collect();
-        self.settle_many(cluster, uuids).await
+        self.settle_many(cluster, uuids, true).await
     }
 
     /// How long the follow task sleeps: until the first follower index is due, a poll at least.
@@ -419,8 +475,9 @@ impl ClusterData {
         notified.map_or(polled, |n| n.min(polled))
     }
 
-    /// Settles follower indices `uuids`, [`FollowConfig::concurrency`] at once.
-    async fn settle_many(&self, cluster: &Cluster, uuids: Vec<String>) -> EsResult<()> {
+    /// Settles follower indices `uuids`, [`FollowConfig::concurrency`] at once. `by_mark`: one
+    /// whose leader says it wrote nothing new needn't look.
+    async fn settle_many(&self, cluster: &Cluster, uuids: Vec<String>, by_mark: bool) -> EsResult<()> {
         use futures::StreamExt;
         if self.closed.load(Ordering::SeqCst) {
             return Err(PersistError::Lost(super::Unloaded.to_string()).to_es(&self.cluster));
@@ -429,7 +486,7 @@ impl ClusterData {
         // spawned request future.)
         let mut futs = Vec::with_capacity(uuids.len());
         for u in &uuids {
-            futs.push(self.settle_paced(cluster, u));
+            futs.push(self.settle_paced(cluster, u, by_mark));
         }
         let results: Vec<EsResult<bool>> = futures::stream::iter(futs).buffer_unordered(self.follow_config().concurrency.max(1)).collect().await;
         // Follow state of indices that are gone.
@@ -443,8 +500,8 @@ impl ClusterData {
 
     /// [`ClusterData::settle_index`], then when the follow task looks at the index next: after
     /// a poll when this look moved something, twice as late as last time when it didn't.
-    async fn settle_paced(&self, cluster: &Cluster, uuid: &str) -> EsResult<bool> {
-        let r = Box::pin(self.settle_index(cluster, uuid)).await;
+    async fn settle_paced(&self, cluster: &Cluster, uuid: &str, by_mark: bool) -> EsResult<bool> {
+        let r = Box::pin(self.settle_index(cluster, uuid, by_mark)).await;
         let cfg = self.follow_config();
         let fi = self.follow_index(uuid);
         *fi.looked.lock() = Some(Instant::now());
@@ -465,7 +522,7 @@ impl ClusterData {
     }
 
     /// Brings one follower index to what its record says. Returns whether anything moved.
-    async fn settle_index(&self, cluster: &Cluster, uuid: &str) -> EsResult<bool> {
+    async fn settle_index(&self, cluster: &Cluster, uuid: &str, by_mark: bool) -> EsResult<bool> {
         let fi = self.follow_index(uuid);
         let _g = fi.lock.lock().await;
         // This instance's follow task began here (a load, a follow): what stats count from.
@@ -493,7 +550,7 @@ impl ClusterData {
                     },
                 };
             }
-            let pass = match self.follow_pass(cluster, &fi, &idx, &rec).await {
+            let pass = match self.follow_pass(cluster, &fi, &idx, &rec, by_mark && !moved).await {
                 Ok(p) => p,
                 Err(e) => {
                     // A read that failed is tried again by the next look (Elasticsearch's
@@ -557,12 +614,11 @@ impl ClusterData {
     }
 
     /// One look at the leader of a following index: a rebase when a shard's base moved, else
-    /// the tail.
-    async fn follow_pass(&self, cluster: &Cluster, fi: &FollowIndex, idx: &Arc<IndexMeta>, rec: &FollowRecord) -> anyhow::Result<Pass> {
-        self.follow_looks.fetch_add(1, Ordering::Relaxed);
+    /// the tail. With `by_mark` none if the leader says it has nothing new since the last one.
+    async fn follow_pass(&self, cluster: &Cluster, fi: &FollowIndex, idx: &Arc<IndexMeta>, rec: &FollowRecord, by_mark: bool) -> anyhow::Result<Pass> {
         // The grant gates everything: bootstraps and rebases, not only batches.
-        let leader = match self.follow_check(cluster, fi, rec).await {
-            FollowCheck::Granted { leader } => leader,
+        let (leader, mark) = match self.follow_check(cluster, fi, rec).await {
+            FollowCheck::Granted { leader, mark } => (leader, mark),
             FollowCheck::Gone => return Ok(Pass::LeaderGone("index_not_found_exception: the leader cluster was deleted".into())),
             FollowCheck::Denied(why) => return Ok(Pass::Denied(format!("security_exception: {why}"))),
             FollowCheck::Unknown(why) => {
@@ -571,6 +627,17 @@ impl ClusterData {
                 anyhow::bail!("whether the leader may still be followed can't be told now: {why}");
             }
         };
+        // Told of something new, or by a mark it doesn't know, it looks.
+        let nothing_new = by_mark && !fi.woken.load(Ordering::Relaxed) && fi.settled.lock().as_ref().is_some_and(|(m, until)| mark.as_ref() == Some(m) && Instant::now() < *until);
+        if nothing_new {
+            for t in fi.tallies.lock().values_mut() {
+                t.last_read = Some(Instant::now());
+            }
+            self.checkpoint_due(fi, &idx.uuid, idx.number_of_shards()).await?;
+            return Ok(Pass::Done);
+        }
+        *fi.settled.lock() = None;
+        self.follow_looks.fetch_add(1, Ordering::Relaxed);
         let store = &self.store;
         let view = store.look_at_leader(&leader, &rec.leader_index_uuid).await?;
         if view.gone() {
@@ -600,6 +667,8 @@ impl ClusterData {
         // Which shards' bases moved.
         let mut rebase: Vec<(u32, Version, ShardManifest)> = Vec::new();
         let mut deleted = false;
+        // Something this look sees and can't take yet: the next one looks again.
+        let mut open = !view.has_adoption();
         let shards = idx.number_of_shards();
         for n in 0..shards {
             let base = self.shard_state(&idx.uuid, n).and_then(|s| s.follow.lock().as_ref().map(|f| f.base));
@@ -609,12 +678,15 @@ impl ClusterData {
                     // A commit point of another history than the trusted state's (a reset under
                     // way: shards first, state last) isn't the leader's history yet.
                     if m.history.is_some() && m.history != history {
+                        open = true;
                         continue;
                     }
                     rebase.push((n, v, m));
                 }
                 LeaderShard::Deleted => deleted = true,
-                LeaderShard::At(_) | LeaderShard::Untrusted | LeaderShard::Absent => {}
+                LeaderShard::Untrusted => open = true,
+                // (One that has no commit point yet: the first is something new.)
+                LeaderShard::At(_) | LeaderShard::Absent => {}
             }
         }
         // The tails of the shards that stay on their base (read before the look is confirmed).
@@ -654,7 +726,9 @@ impl ClusterData {
                     }
                 }
                 drop(tallies);
-                tails.push((n, st, read?));
+                let batch = read?;
+                open |= batch.waiting.is_some();
+                tails.push((n, st, batch));
             }
         }
         // The leader saves a mapping before it logs an operation that needs it, and this look
@@ -727,11 +801,36 @@ impl ClusterData {
             held = held.or(a.held);
         }
         self.checkpoint_due(fi, &idx.uuid, shards).await?;
+        if held.is_none() && !again && !open {
+            // (The mark from before the look: what came during it has another.)
+            let now = Instant::now();
+            let stand = self.stand(&idx.uuid, shards);
+            let before = fi.stood.lock().replace((now, stand.clone()));
+            let own = until_full_look(&idx.uuid, cfg.full_look, unix_ms());
+            let wait = match before.and_then(|(at, b)| Some((now - at, logged_since(&b, &stand)?))) {
+                Some((over, files)) => until_too_many(files, over, own),
+                // The next look tells.
+                None => own.min(cfg.idle_poll * 2),
+            };
+            *fi.settled.lock() = mark.map(|m| (m, now + wait));
+        }
         Ok(match held {
             Some(why) => Pass::Held(why),
             None if again => Pass::Again,
             None => Pass::Done,
         })
+    }
+
+    /// Where the shards of follower index `uuid` stand in their leader's open ranges.
+    fn stand(&self, uuid: &str, shards: u32) -> HashMap<u32, Stand> {
+        let of = |n: u32| {
+            let st = self.shard_state(uuid, n)?;
+            let g = st.follow.lock();
+            let f = g.as_ref()?;
+            let (i, src) = f.wal.iter().enumerate().rfind(|(_, s)| s.to.is_none())?;
+            Some((n, Stand { node: src.node.clone(), from: src.from, file: f.progress.cursor.get(i).copied().flatten().unwrap_or(src.from) }))
+        };
+        (0..shards).filter_map(of).collect()
     }
 
     /// Asks the leader's owner, as the link, to say what its tenure adopted (best effort: a
@@ -1072,7 +1171,7 @@ impl ClusterData {
     /// the mapping they were written with.
     async fn drain_tenure(&self, cluster: &Cluster, fi: &FollowIndex, idx: &IndexMeta, rec: &FollowRecord) -> anyhow::Result<Option<Option<u64>>> {
         let leader = match Self::ask_follow_check(cluster, rec).await {
-            FollowCheck::Granted { leader } => leader,
+            FollowCheck::Granted { leader, .. } => leader,
             FollowCheck::Gone | FollowCheck::Denied(_) => return Ok(None),
             FollowCheck::Unknown(why) => anyhow::bail!("whether the leader may still be read can't be told now: {why}"),
         };
@@ -1299,34 +1398,41 @@ impl ClusterData {
         }
     }
 
-    /// As a leader: notes a write of index `index_uuid` at `lsn` (its followers are told once it
-    /// is in object storage, [`ClusterData::notify_followers`]). Nothing for an index without
-    /// followers.
+    /// As a leader: notes an operation of index `index_uuid` logged at `lsn`, for its followers to be
+    /// told once it's in object storage. Whoever wrote it: a request, a task that goes on after its
+    /// answer, or the node itself. Nothing for an index without followers.
     pub(super) fn note_followed_write(&self, index_uuid: &str, lsn: u64) {
-        if !self.any_followed.load(Ordering::Relaxed) || !self.followed.lock().contains(index_uuid) {
+        if !self.any_followed.load(Ordering::SeqCst) || !self.followed.lock().contains(index_uuid) {
             return;
         }
-        let mut n = self.to_notify.lock();
-        if !n.0.contains(index_uuid) {
-            n.0.insert(index_uuid.to_string());
+        {
+            let mut n = self.to_notify.lock();
+            if !n.0.contains(index_uuid) {
+                n.0.insert(index_uuid.to_string());
+            }
+            n.1 = n.1.max(lsn);
         }
-        n.1 = n.1.max(lsn);
+        self.notify_followers();
     }
 
-    /// As a leader, after a request: the indices with followers are those its grants name now,
-    /// and the followers of indices written since they were last told are told once those
+    /// As a leader: the followers of indices written since they were last told are told once those
     /// writes are in object storage (at the WAL's own pace: telling adds no upload). One task
     /// tells them, a message per follower cluster and index per shipped batch.
-    pub(super) fn notify_followers(self: &Arc<Self>, cluster: &Arc<Cluster>) {
-        let Some(grants) = cluster.config.follow_grants.clone() else { return };
-        let leader = links::local_ref(cluster).to_string();
-        self.refresh_followed(cluster);
+    fn notify_followers(&self) {
         if self.to_notify.lock().0.is_empty() || self.notifier.swap(true, Ordering::SeqCst) {
             return;
         }
-        let me = self.clone();
+        let (Some(me), Some(rt), Some(cluster)) = (self.me.upgrade(), self.rt.get(), self.bound.get().and_then(Weak::upgrade)) else {
+            self.notifier.store(false, Ordering::SeqCst);
+            return;
+        };
+        let Some(grants) = cluster.config.follow_grants.clone() else {
+            self.notifier.store(false, Ordering::SeqCst);
+            return;
+        };
+        let leader = links::local_ref(&cluster).to_string();
         let guard = TaskGuard::new(&self.tasks);
-        tokio::spawn(async move {
+        rt.spawn(async move {
             let _guard = guard;
             loop {
                 let (written, lsn) = std::mem::take(&mut *me.to_notify.lock());
@@ -1363,10 +1469,26 @@ impl ClusterData {
     pub(super) fn refresh_followed(&self, cluster: &Cluster) {
         let Some(grants) = cluster.config.follow_grants.as_ref() else { return };
         let held = grants.held(links::local_ref(cluster));
-        let mut f = self.followed.lock();
-        if held.iter().any(|g| !f.contains(&g.index_uuid)) || f.iter().any(|u| !held.iter().any(|g| &g.index_uuid == u)) {
+        let new: Vec<String> = {
+            let mut f = self.followed.lock();
+            let new: Vec<String> = held.iter().map(|g| &g.index_uuid).filter(|u| !f.contains(*u)).cloned().collect();
+            if new.is_empty() && f.iter().all(|u| held.iter().any(|g| &g.index_uuid == u)) {
+                return;
+            }
             *f = Arc::new(held.iter().map(|g| g.index_uuid.clone()).collect());
-            self.any_followed.store(!f.is_empty(), Ordering::Relaxed);
+            self.any_followed.store(!f.is_empty(), Ordering::SeqCst);
+            new
+        };
+        // What was logged before it had a follower wasn't noted, and may ship after that one's first look. (An operation raises
+        // `last_lsn` before it looks whether its index is followed: it's in here, or noted by itself.)
+        let lsn = self.last_lsn.load(Ordering::SeqCst);
+        if lsn > 0 && !new.is_empty() {
+            {
+                let mut n = self.to_notify.lock();
+                n.0.extend(new);
+                n.1 = n.1.max(lsn);
+            }
+            self.notify_followers();
         }
     }
 
@@ -1578,5 +1700,43 @@ impl FollowStorage for ClusterData {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_follower_looks_at_its_own_moment_of_a_period() {
+        let period = Duration::from_secs(600);
+        let mut moments = std::collections::BTreeSet::new();
+        for i in 0..1000 {
+            let uuid = format!("index-{i}");
+            let now = 1_798_761_600_000 + i * 977;
+            let wait = until_full_look(&uuid, period, now);
+            assert!(!wait.is_zero() && wait <= period);
+            let at = now + wait.as_millis() as u64;
+            assert_eq!(until_full_look(&uuid, period, at), period, "then a period later");
+            moments.insert(at % 600_000 / 6_000);
+        }
+        assert!(moments.len() > 90, "in {} of a period's 100 parts", moments.len());
+        assert!(!until_full_look("a", Duration::ZERO, 5).is_zero());
+    }
+
+    #[test]
+    fn a_follower_looks_before_it_has_too_much_to_read_through() {
+        let most = Duration::from_secs(600);
+        let at = |n: u32, from: u64, file: u64| HashMap::from([(n, Stand { node: "a".into(), from, file })]);
+        assert_eq!(logged_since(&at(0, 5, 10), &at(0, 5, 40)), Some(30));
+        assert_eq!(logged_since(&at(0, 5, 10), &HashMap::new()), Some(0), "it holds no open range");
+        assert_eq!(logged_since(&at(0, 5, 10), &at(0, 9, 40)), None, "another range");
+        assert_eq!(logged_since(&HashMap::new(), &at(0, 5, 10)), None);
+        assert_eq!(until_too_many(0, Duration::from_secs(30), most), most);
+        // 20 a second: as often as without a mark. One a minute: nobody minds.
+        assert_eq!(until_too_many(600, Duration::from_secs(30), most), Duration::from_secs(30));
+        assert_eq!(until_too_many(1, Duration::from_secs(60), most), most);
+        // Two a second over any time: every five minutes.
+        assert_eq!(until_too_many(1200, Duration::from_secs(600), most), Duration::from_secs(300));
     }
 }

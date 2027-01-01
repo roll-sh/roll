@@ -1495,3 +1495,84 @@ async fn a_signed_out_account_reaches_whoever_connected_it() {
     assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
     until(vec![]).await;
 }
+
+/// docs/code/gateway.md, "In an organization": an org's sandbox joins the gateway of the person who
+/// uses theirs in it as it connects: a key from the person's machine, sealed to the sandbox, at the
+/// gateway's address. That key is taken there though the address is off for the person's own keys,
+/// and refused the moment they stop sharing, whoever holds it; then the sandbox forgets its endpoint,
+/// as it next connects when it was away. An org's own gateway wins over anyone's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_orgs_sandbox_runs_on_the_gateway_of_who_runs_it() {
+    let w = world().await;
+    let (ana, _, reach) = people(&w);
+    let acme = w.a.code.owner_or_404("acme").unwrap().id;
+    reach.set_role("ana", &ana, &acme, true);
+    let (s, v) = w.a.req("POST", "/v1/code/agents/ana/machines", Some(json!({ "name": "studio" })), Some(ADMIN)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (host, host_token) = (v["machine"]["id"].as_str().unwrap().to_string(), v["token"].as_str().unwrap().to_string());
+    let mut h = connect(&w.url, &host_token, hello_hosting(1)).await;
+    let (base, share) = ("/v1/code/agents/ana/gateway", "/v1/code/agents/ana/gateway/shares/acme");
+    let as_ana = async |method: &str, path: &str, body: Option<Value>| as_person(&w.a, "ana", &ana, method, path, body).await;
+    assert_eq!(as_ana("PUT", share, Some(json!({}))).await.0, StatusCode::NOT_FOUND, "nothing to share yet");
+    assert_eq!(as_ana("PUT", base, Some(plan(&host, "http://gw.tailnet:8790"))).await.0, StatusCode::OK);
+    assert_eq!(as_ana("PUT", share, Some(json!({}))).await.0, StatusCode::OK);
+
+    let (sandbox, token) = w.machine("build-1").await;
+    let info = json!({ "size": "small", "status": "running" });
+    w.a.code.db.sql().execute("UPDATE agent_machines SET sandbox = ? WHERE id = ?", code_sql::params![info.to_string(), sandbox]).unwrap();
+    let mut b = connect(&w.url, &token, hello(3)).await;
+    let (id, c) = command(&mut h).await;
+    let Command::GatewayClientIssue { name, machine: None, seal_key: to, public: false, .. } = c else { panic!("not the sandbox's key: {c:?}") };
+    assert_eq!((name.as_str(), to), ("build-1 (acme)", seal_key(3)));
+    let key = roll_auth::credentials::new_secret("rgk_");
+    let hash = { use roll_crypto::sha2::Digest; hex::encode(roll_crypto::sha2::Sha256::digest(key.as_bytes())) };
+    let client = GatewayClient { id: "gwc_00000000000000c1".into(), name, ..Default::default() };
+    h.send(&DaemonFrame::Reply { id, result: Reply::GatewayClient(IssuedClient { client, sealed: sealed_box("SHARED"), key_hash: Some(hash) }) }).await;
+    let (id, c) = command(&mut b).await;
+    let Command::EndpointSet { endpoint, key: sent } = c else { panic!("not endpoint.set: {c:?}") };
+    let host_name = endpoint.base_url.strip_prefix("http://").unwrap().to_string();
+    assert!(host_name.starts_with("ana-") && host_name.ends_with(".gateway.localhost"), "{endpoint:?}");
+    assert_eq!(sent, KeyChange::Set { sealed: sealed_box("SHARED") });
+    b.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (_, v) = as_ana("GET", "/v1/code/agents/ana/gateway/shares", None).await;
+        if v["shares"][0]["machines"][0]["joined"] == true {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{v}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Its key at the address, which ana never turned on for their own.
+    let port = w.url.rsplit(':').next().unwrap().to_string();
+    let http = reqwest::Client::builder().resolve(&host_name, format!("127.0.0.1:{port}").parse().unwrap()).build().unwrap();
+    let ask = || http.post(format!("http://{host_name}:{port}/v1/messages")).bearer_auth(&key).body("{}").send();
+    let call = tokio::spawn(ask());
+    let stream = match h.recv_any().await {
+        Err(TunnelFrame::Open { stream, .. }) => stream,
+        other => panic!("expected the stream's open, got {other:?}"),
+    };
+    h.send_tunnel(&TunnelFrame::Opened { stream }).await;
+    read_request(&mut h, stream).await;
+    h.send_tunnel(&TunnelFrame::Data { stream, bytes: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_vec() }).await;
+    assert_eq!(call.await.unwrap().unwrap().status(), 200);
+
+    // Off while the sandbox is away: the key is refused at once, and it forgets its endpoint as it
+    // comes back.
+    drop(b);
+    assert_eq!(as_ana("DELETE", share, None).await.0, StatusCode::NO_CONTENT);
+    assert_ne!(ask().await.unwrap().status(), 200);
+    let (id, c) = next_command(&mut h).await;
+    assert!(matches!(&c, Command::GatewayClientRevoke { client } if client == "gwc_00000000000000c1"), "{c:?}");
+    h.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    let mut b = connect(&w.url, &token, hello(3)).await;
+    let (id, c) = next_command(&mut b).await;
+    assert!(matches!(&c, Command::EndpointRemove { endpoint } if endpoint == "roll-gateway"), "{c:?}");
+    b.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+
+    // acme's own gateway: ana's isn't used beside it.
+    let (own, _) = w.machine("own").await;
+    assert_eq!(w.req("PUT", "/v1/code/agents/acme/gateway", Some(plan(&own, "http://gw.tailnet:8790")), &w.owner).await.0, StatusCode::OK);
+    assert_eq!(as_ana("PUT", share, Some(json!({}))).await.0, StatusCode::CONFLICT);
+}

@@ -83,7 +83,12 @@ pub fn opts() -> LexOpts {
 
 /// Run `f` with the scanner reading strings the standard way (text the engine wrote itself).
 pub fn with_standard<T>(f: impl FnOnce() -> T) -> T {
-    let _g = crate::scoped::set(&OPTS, LexOpts::default(), "scs::OPTS");
+    with(LexOpts::default(), f)
+}
+
+/// Run `f` with the scanner reading strings by `o`.
+pub fn with<T>(o: LexOpts, f: impl FnOnce() -> T) -> T {
+    let _g = crate::scoped::set(&OPTS, o, "scs::OPTS");
     f()
 }
 

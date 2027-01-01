@@ -1,0 +1,56 @@
+-- A constant's cast that goes by the clock, a setting or the catalog is made by each run, not once for the plan: in a function, in a
+-- column's default as old dumps write it, in a prepared statement.
+CREATE TABLE a364_n (i int, at timestamptz DEFAULT ('now'::text)::timestamptz, d date DEFAULT ('now'::text)::date, own timestamptz DEFAULT now());
+CREATE FUNCTION a364_now() RETURNS timestamptz LANGUAGE plpgsql AS $$ DECLARE v timestamptz := 'now'::text::timestamptz; BEGIN IF v <> ('no' || 'w')::timestamptz THEN RETURN NULL; END IF; RETURN v; END $$;
+CREATE FUNCTION a364_shown() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN concat_ws(' | ', '2026-06-01 12:00'::text::timestamptz, (date '2026-06-01')::timestamptz, ('2026-06-01 12:00+00'::timestamptz)::text, (interval '1 day 2 hours')::text, (date '2026-06-01')::text); END $$;
+CREATE FUNCTION a364_named() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'a364_n'::text::regclass::oid = 'a364_s.a364_n'::text::regclass::oid; END $$;
+CREATE FUNCTION a364_trigger() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.at := ('now'::text)::timestamptz; RETURN NEW; END $$;
+PREPARE a364_i(int) AS INSERT INTO a364_n (i) VALUES ($1);
+DO $$ BEGIN FOR i IN 1..8 LOOP PERFORM a364_now(); COMMIT; PERFORM pg_sleep(.002); END LOOP; END $$;
+SELECT a364_now() = now();
+EXECUTE a364_i(1);
+SELECT pg_sleep(.002);
+EXECUTE a364_i(2);
+SELECT pg_sleep(.002);
+EXECUTE a364_i(3);
+SELECT pg_sleep(.002);
+EXECUTE a364_i(4);
+SELECT pg_sleep(.002);
+EXECUTE a364_i(5);
+SELECT pg_sleep(.002);
+EXECUTE a364_i(6);
+SELECT pg_sleep(.002);
+EXECUTE a364_i(7);
+SELECT pg_sleep(.002);
+EXECUTE a364_i(8);
+SELECT count(*), count(DISTINCT at), count(*) FILTER (WHERE at = own AND d = own::date) FROM a364_n;
+CREATE TRIGGER t BEFORE INSERT ON a364_n FOR EACH ROW EXECUTE FUNCTION a364_trigger();
+EXECUTE a364_i(11);
+SELECT pg_sleep(.002);
+EXECUTE a364_i(12);
+SELECT count(DISTINCT at), count(*) FILTER (WHERE at = own) FROM a364_n WHERE i > 10;
+SET TIME ZONE 'UTC';
+SELECT a364_shown();
+SELECT a364_shown();
+SET TIME ZONE 'America/New_York';
+SET IntervalStyle = iso_8601;
+SET DateStyle = german;
+SELECT a364_shown();
+RESET ALL;
+-- A name is looked up by the path of the run.
+CREATE SCHEMA a364_s;
+CREATE TABLE a364_s.a364_n (i int);
+SELECT a364_named();
+SELECT a364_named();
+SET search_path = a364_s, public;
+SELECT a364_named();
+RESET search_path;
+-- As the plan shows it.
+SET TIME ZONE 'UTC';
+EXPLAIN (VERBOSE, COSTS OFF) SELECT 'now'::text::timestamptz, (date '2026-06-01')::timestamptz, (interval '1 day')::text, 'integer'::text::regtype, 'pg_class'::regclass::text, '{1,2}'::text::int[], 1::bigint::money;
+EXPLAIN (COSTS OFF) SELECT * FROM a364_n WHERE at > 'today'::text::timestamptz AND d = ('now'::text)::date;
+RESET ALL;
+DEALLOCATE ALL;
+DROP TABLE a364_n;
+DROP SCHEMA a364_s CASCADE;
+DROP FUNCTION a364_now(), a364_shown(), a364_named(), a364_trigger();

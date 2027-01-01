@@ -115,6 +115,16 @@ pub enum Holder {
     Other { id: String, url: Option<String>, live: bool, left: Duration },
 }
 
+/// A lease's record, and whether it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseState {
+    /// The node it names (empty once released, on backends that forget the releaser).
+    pub node: String,
+    pub epoch: i64,
+    /// False once it's released, expired, or its holder is gone: a node may take it.
+    pub runs: bool,
+}
+
 /// Membership and leases for one node: each node has a backend value of its own, bound to its
 /// registration by [`Backend::join`].
 pub trait Backend: Send + Sync + 'static {
@@ -156,6 +166,8 @@ pub trait Backend: Send + Sync + 'static {
     /// backends that forget the releaser) and its epoch. For diagnostics and tests; a record
     /// doesn't mean the lease is held.
     fn holder(&self, key: &str) -> Result<Option<(String, i64)>>;
+    /// [`Backend::holder`] and whether [`Backend::lookup`] finds somebody, of one record.
+    fn state(&self, key: &str) -> Result<Option<LeaseState>>;
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 
 mod common;
 
-use roll_cluster::backend::{Backend, Confirmed, Holder, Member, Registration, Timing};
+use roll_cluster::backend::{Backend, Confirmed, Holder, LeaseState, Member, Registration, Timing};
 use roll_cluster::{Cluster, Ownership, Route, placement};
 use common::*;
 use parking_lot::Mutex;
@@ -577,6 +577,9 @@ impl Backend for Counts {
     }
     fn holder(&self, key: &str) -> roll_cluster::Result<Option<(String, i64)>> {
         self.0.holder(key)
+    }
+    fn state(&self, key: &str) -> roll_cluster::Result<Option<LeaseState>> {
+        self.0.state(key)
     }
 }
 

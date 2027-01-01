@@ -1535,8 +1535,8 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
         code.wake_held(&o.id)?;
         // Its gateway keys' daily tokens follow its monthly budget.
         if let Some(r) = super::gateway::running(&code, &o.id) {
-            let (code, owner_id) = (code.clone(), o.id.clone());
-            tokio::spawn(async move { super::gateway::sync_limits(&code, &owner_id, &r.host).await });
+            let code = code.clone();
+            tokio::spawn(async move { super::gateway::sync_limits(&code, &r.owner_id, &r.host).await });
         }
     }
     let bot = super::bot_by_id(code.db.sql(), &b.id)?.ok_or_else(|| Error::NotFound(format!("bot {}", b.id)))?;

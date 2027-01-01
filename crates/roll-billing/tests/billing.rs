@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, post, put};
 use roll_billing::machines::{self, Interval, MachinesConfig};
 use roll_billing::money::{NANOS_PER_USD, usd};
-use roll_billing::stripe::{self, Checkout, InvoiceItem, Stripe, StripeError};
+use roll_billing::stripe::{self, Checkout, FinalInvoice, InvoiceItem, Stripe, StripeError};
 use roll_billing::{
     Alone, Billing, Config, DAY_MS, Directory, Internal, StripeSetup, period_start_ms,
 };
@@ -60,6 +60,10 @@ impl Stripe for FakeStripe {
     async fn invoice_item(&self, item: &InvoiceItem) -> Result<String, StripeError> {
         self.items.lock().unwrap().push(item.clone());
         Ok(format!("ii_{}", self.next()))
+    }
+    async fn final_invoice(&self, i: &FinalInvoice) -> Result<Option<String>, StripeError> {
+        self.calls.lock().unwrap().push(format!("final {} {} {}", i.customer, i.payment_method.as_deref().unwrap_or("by email"), i.idempotency_key));
+        Ok(Some(format!("in_{}", self.next())))
     }
 }
 
@@ -341,6 +345,10 @@ impl World {
 
     fn statement(&self, account: &str, period: &str) -> Value {
         self.b.statement(account, period).unwrap()
+    }
+
+    fn calls_to_stripe(&self, what: &str) -> Vec<String> {
+        self.stripe.calls.lock().unwrap().iter().filter(|c| c.starts_with(what)).cloned().collect()
     }
 
     fn calls(&self) -> Vec<String> {
@@ -1374,6 +1382,47 @@ async fn overage_is_invoiced_once_and_equals_the_statement() {
     );
     assert_eq!(w.stripe.items.lock().unwrap().len(), 1);
     let _ = NANOS_PER_USD;
+}
+
+/// Ending a plan doesn't make what was used on it free: its last month is charged as the plan's, on
+/// an invoice of its own, and events of the subscription that come late don't bring it back.
+#[tokio::test]
+async fn a_plan_that_ends_is_charged_for_its_last_month_once() {
+    let w = world().await;
+    let send = async |id: &str, kind: &str, object: Value| {
+        let body = event(id, kind, object);
+        assert_eq!(hook(&w, &body, Some(stripe::sign(WEBHOOK_SECRET, &body, w.b.now() / 1000))).await, 200, "{id}");
+    };
+    let dec = at("2026-12", 0);
+    w.b.set_now(Some(dec + 9 * DAY_MS));
+    send("evt_a", "customer.subscription.created", subscription("org_acme", "price_pro", "active")).await;
+    // $23.66 of usage by the 30th: $3.66 past what Pro includes.
+    w.feed(vec![
+        iv(1, "org_acme", "v1", "vm", 2, 4, 8, "running", false, 1, dec, MONTH),
+        iv(2, "org_acme", "v2", "vm", 2, 4, 8, "running", false, 1, dec, MONTH),
+    ]);
+    w.b.tick().await.unwrap();
+    let on_pro = w.statement("org_acme", "2026-12");
+    assert_ne!(on_pro["overage_due_usd"], "0.000000000");
+    w.b.set_now(Some(dec + 30 * DAY_MS));
+    let mut gone = subscription("org_acme", "price_pro", "canceled");
+    gone["ended_at"] = json!((dec + 30 * DAY_MS) / 1000);
+    gone["default_payment_method"] = json!("pm_1");
+    send("evt_b", "customer.subscription.deleted", gone).await;
+    send("evt_c", "customer.subscription.updated", subscription("org_acme", "price_pro", "active")).await;
+    let s = w.b.summary("org_acme").unwrap();
+    assert_eq!((s["plan"].as_str(), s["subscribed"].as_bool()), (Some("free"), Some(false)), "{s}");
+    let open = w.statement("org_acme", "2026-12");
+    assert_eq!((&open["plan"], &open["overage_due_usd"]), (&json!("pro"), &on_pro["overage_due_usd"]), "said before it's charged");
+    w.b.set_now(Some(at("2027-01", 2 * HOUR)));
+    w.b.tick().await.unwrap();
+    w.b.tick().await.unwrap();
+    let items = w.stripe.items.lock().unwrap().clone();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].cents * 10_000_000, roll_billing::money::parse_usd(on_pro["overage_due_usd"].as_str().unwrap()).unwrap());
+    let finals: Vec<String> = w.calls_to_stripe("final");
+    assert_eq!(finals, ["final cus_9 pm_1 roll-final-sub_1"]);
+    assert_eq!(w.statement("org_acme", "2027-01")["plan"], "free");
 }
 
 #[tokio::test]

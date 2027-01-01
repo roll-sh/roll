@@ -473,7 +473,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
         while Arc::strong_count(&unknown) > 1 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let _ = tokio::time::timeout(WRITTEN_WITHIN, taken.all_of(&unwritten)).await;
+        let _ = tokio::time::timeout(WRITTEN_WITHIN, taken.all_of(&unwritten, GOODBYE)).await;
     };
     let (mut answered, mut late) = (false, false);
     tokio::select! {
@@ -485,7 +485,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
     drop(session);
     if late {
         // Its client is slow, or takes nothing. It has a while more, and the stream doesn't wait for that.
-        let _ = cut.or(tokio::time::timeout(LAST_GOODBYE, taken.all_of(&unwritten))).await;
+        let _ = cut.or(tokio::time::timeout(LAST_GOODBYE, taken.all_of(&unwritten, LAST_PAUSE))).await;
     }
     if !answered {
         writer.abort();
@@ -501,16 +501,16 @@ struct Taken {
 }
 
 impl Taken {
-    /// Resolves once nothing is `unwritten` any more, or an answer has waited for the client for [`GOODBYE`] and it took
-    /// nothing at all meanwhile.
-    async fn all_of(&self, unwritten: &Arc<()>) {
+    /// Resolves once nothing is `unwritten` any more, or an answer has waited for the client for so long as `pause` and
+    /// it took nothing at all meanwhile.
+    async fn all_of(&self, unwritten: &Arc<()>, pause: Duration) {
         let (mut had, mut since) = (self.bytes.load(Relaxed), tokio::time::Instant::now());
         while Arc::strong_count(unwritten) > 1 {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let has = self.bytes.load(Relaxed);
             if has != had || !self.waits.load(Relaxed) {
                 (had, since) = (has, tokio::time::Instant::now());
-            } else if since.elapsed() >= GOODBYE {
+            } else if since.elapsed() >= pause {
                 return;
             }
         }
@@ -544,8 +544,11 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Counted<W> {
 const WRITTEN_WITHIN: Duration = Duration::from_secs(5);
 /// and only so long if it takes nothing at all.
 const GOODBYE: Duration = Duration::from_secs(1);
-/// And so long it may still take some of them after that.
+/// And so long it may still take some of them after that (or until this node is gone: one that stops gives its clients some 10 s),
 const LAST_GOODBYE: Duration = Duration::from_secs(30);
+/// with pauses as long as this. (Through a node that passes the connection on, what a client takes shows here a MB or two at a time: of one
+/// that reads 0.3 MB/s, every five seconds. The socket's count of what isn't acknowledged says no more.)
+const LAST_PAUSE: Duration = Duration::from_secs(10);
 
 /// How long a connection stays for its answers when its stream moves to another node. (Longer for a
 /// produce.)

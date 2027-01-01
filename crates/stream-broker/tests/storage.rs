@@ -169,20 +169,19 @@ async fn retention_by_time_and_by_size() {
         produce(&mut c, "by-time", batch_of(i * 5, 5, Some(old))).await;
         produce(&mut c, "by-size", batch_of(i * 5, 5, None)).await;
     }
-    // Fresh data keeps the newest segment.
-    produce(&mut c, "by-time", batch_of(150, 5, None)).await;
     let stream = tb.broker.find_stream("test").unwrap();
     let log = |t: &str| stream.topic(t).unwrap().partition(0).unwrap().loaded().unwrap();
-    eventually("time retention", || log("by-time").log_start() >= 140).await;
+    // All of it is too old. (In steps: what isn't uploaded yet of the newest segment goes a pass later.)
+    eventually("time retention", || log("by-time").log_start() == 150).await;
+    // Fresh data stays.
+    produce(&mut c, "by-time", batch_of(150, 5, None)).await;
     eventually("size retention", || log("by-size").log_start() > 0).await;
     let st = log("by-size").stats();
     assert!(st.local_bytes.max(st.remote_bytes) <= 8192 + 2 * 2048, "{st:?}");
 
     let p = fetch(&mut c, "by-time", 0).await;
-    assert_eq!(p.error_code, ResponseError::OffsetOutOfRange.code());
-    assert_eq!(p.log_start_offset, log("by-time").log_start());
-    let values = read_all(&mut c, "by-time", p.log_start_offset).await;
-    assert!(values.contains(&format!("value-{:06}-{}", 154, "x".repeat(40))));
+    assert_eq!((p.error_code, p.log_start_offset), (ResponseError::OffsetOutOfRange.code(), 150));
+    assert_eq!(read_all(&mut c, "by-time", 150).await, expected(155)[150..]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
