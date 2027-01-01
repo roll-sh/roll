@@ -469,13 +469,13 @@ impl Search {
                     StorageConfig::S3 { region, .. } => region.clone(),
                     StorageConfig::Local(_) => std::env::var("AWS_REGION").ok(),
                 };
-                Some(search_store::Objects::new(&StorageConfig::S3 { bucket: bucket.to_string(), region, endpoint: None, prefix: Some("search-wal".into()) })?)
+                Some(search_store::Objects::new_durable(&StorageConfig::S3 { bucket: bucket.to_string(), region, endpoint: None, prefix: Some("search-wal".into()) })?)
             }
             None => None,
         };
         let objects = match &args.search_storage_dir {
-            Some(dir) => search_store::Objects::new(&StorageConfig::Local(dir.clone()))?,
-            None => search_store::Objects::new(storage)?,
+            Some(dir) => search_store::Objects::new_durable(&StorageConfig::Local(dir.clone()))?,
+            None => search_store::Objects::new_durable(storage)?,
         };
         let control = Control::open(cfg, objects, wal).await?;
         if let Some(c) = &fleet {
