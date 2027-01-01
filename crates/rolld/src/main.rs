@@ -981,6 +981,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             nosql: nosql.as_ref().map(|n| n.control.clone()),
             databases: databases.as_ref(),
             streams: streams.as_ref().map(|s| s.broker.clone()),
+            queues: queues.as_ref().map(|q| q.broker.clone()),
             code: code.as_ref().map(|c| &c.code),
             secrets: secrets_envs.clone(),
             search: search.as_ref().map(|s| s.control.clone()),
@@ -1152,7 +1153,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     apps_secrets.set_people(accounts.clone(), access.clone());
     // roll code bots' turns act as their people (crate::platform).
     let platform_accounts = accounts.clone();
-    let people = secrets::People { accounts, code: code.as_ref().map(|c| c.code.clone()), search: search.as_ref().map(|s| s.control.clone()), workspace: std::sync::Arc::downgrade(&workspace) };
+    let people = secrets::People { accounts, code: code.as_ref().map(|c| c.code.clone()), search: search.as_ref().map(|s| s.control.clone()), queues: queues.as_ref().map(|q| q.broker.clone()), workspace: std::sync::Arc::downgrade(&workspace) };
     workspace.set_owners(std::sync::Arc::new(people.clone()));
     // Orgs (docs/orgs.md): each has a roll code owner of its name, and roll code reads what a
     // person reaches of their orgs on every request.
@@ -1174,10 +1175,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 }
             };
             // The workspace's database is blocking: off the runtime's worker where there is one.
-            match tokio::runtime::Handle::try_current() {
-                Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(go),
-                _ => go(),
-            }
+            steps::aside(go);
         }));
         // A repo left `creating` (its tell lost) is asked about by the workspace's sweep.
         let code_weak = std::sync::Arc::downgrade(&c.code);

@@ -1,0 +1,68 @@
+# roll
+
+> roll is a cloud for software that coding agents write. Each agent gets a sandbox to work in, a computer of its own, and what it builds runs on roll too: websites and apps, Redis, search and secrets. People can do all of it by hand as well.
+
+The name is written roll, in lowercase. Its website is https://roll.sh, and it's made by Mindroot Ltd.
+
+Every page below but the legal ones is there as plain text too: add .md to its address (https://roll.sh/products/redis.md), or ask for it with "Accept: text/markdown". All of them in one file: https://roll.sh/llms-full.txt
+
+## Set somebody up
+
+- [SKILL.md](https://roll.sh/SKILL.md): the steps for a coding agent, signing up included. The sentence to give one: "Read https://roll.sh/SKILL.md and set me up on roll."
+- MCP server, with sign-in in the browser: https://api.roll.sh/v1/mcp?tools=search
+- Source code: https://github.com/roll-sh/roll
+
+## Questions
+
+### What does roll cost?
+
+You can start for free, with 20 hours of a sandbox and $10 of apps every month. Pro is $20 a month, and you get that $20 back as usage. On Pro, a sandbox with 2 vCPUs and 4 GB of memory costs $4.82 a month if it never sleeps.
+
+### What happens when nobody uses it?
+
+It goes to sleep, and the next visit wakes it up. An app costs nothing while it sleeps. A sleeping sandbox is free up to 16 GB of disk on the free plan and 40 GB on Pro. Redis and search keep your data, so you only pay for storing it.
+
+### Which coding agents work with roll?
+
+Claude Code, Codex, Cursor and any other agent that can run commands or connect over MCP. In a sandbox on roll you can run Claude Code and Codex with the plan you already pay for.
+
+### What can I use today?
+
+Redis, Search, Apps, Previews, Code, Agents, Secrets, Access & MCP and Gateway. Postgres, NoSQL, Storage, Streams, Queues and Tasks aren’t open yet: we’re trying them out ourselves first.
+
+### Is roll open source?
+
+Yes. All of its code is on GitHub at github.com/roll-sh/roll, under the Apache 2.0 license.
+
+### How do I start?
+
+Paste this into your coding agent: “Read https://roll.sh/SKILL.md and set me up on roll.” It signs you up, asks what you want and builds it. Or sign in at roll.sh and do it yourself.
+
+## Products you can use
+
+- [Redis](https://roll.sh/products/redis): Redis for your app. It works with the Redis clients you have, keeps your data when it restarts, and costs only its storage while nobody uses it. Works with: Redis and Valkey clients, RESP2 and RESP3. Used instead of: ElastiCache, Upstash, Redis Cloud.
+- [Search](https://roll.sh/products/search): A search box for your shop, app or docs that understands typos. The Elasticsearch and OpenSearch clients work, and it sleeps when nobody searches. Works with: Elasticsearch 9, OpenSearch 3.9. Used instead of: Elasticsearch, OpenSearch, Algolia.
+- [Apps](https://roll.sh/products/apps): Puts your website, API or worker online with one command, from a folder, a repository or a Dockerfile. An app nobody visits costs nothing. Works with: A folder, a repo, a Dockerfile or an image. Used instead of: Heroku, Railway, Fly.io.
+- [Previews](https://roll.sh/products/previews): Every pull request gets your app at its own address, with the change in it and a copy of your data. People leave notes on the page and sign it off. Works with: From a pull request, a branch or your folder. Used instead of: a shared staging environment.
+- [Code](https://roll.sh/products/code): Git hosting for dozens of agents at once. Changes land one after another, only once they’re tested, and everything can be mirrored to GitHub. Works with: git smart HTTP v2, GitHub mirror. Used instead of: a git host plus a separate merge queue.
+- [Agents](https://roll.sh/products/agents): Run Claude Code, Codex and other coding agents in cloud sandboxes or on your own computers, with the plans you have, and watch them from one place. Works with: Claude Code, Codex and ACP agents. Used instead of: agents in a dozen terminal tabs.
+- [Secrets](https://roll.sh/products/secrets): Keys and environment variables in one place, for each environment. You choose who may see them, every look is written down, and no .env file goes around. Works with: roll run, 6 SDKs, Terraform, Kubernetes. Used instead of: Doppler, Infisical, Vault, .env files.
+- [Access & MCP](https://roll.sh/products/access): Connect Claude Code, Cursor, Codex or any MCP client with one yes. Let it work alone, ask you before the big things, or only look. Works with: Claude Code, Cursor, VS Code, Codex and any MCP client. Used instead of: a pile of all-powerful API keys.
+- [Gateway](https://roll.sh/products/gateway): Put your Claude, ChatGPT and other AI plans in one place and point every coding agent at it. When one plan hits its limit, the next takes over. Works with: Messages, Responses, Chat Completions. Used instead of: LiteLLM, keys on every laptop.
+
+## Products that aren't open yet
+
+- [Postgres](https://roll.sh/products/postgres): A Postgres database that sleeps when nobody is connected. Every agent can have its own copy of the data, and you can go back to any minute of the last week. Works with: Postgres 18. Used instead of: Amazon RDS, Neon, Supabase's database.
+- [NoSQL](https://roll.sh/products/nosql): For the things you have millions of, like messages and clicks. It works like Cassandra and ScyllaDB and takes the DynamoDB SDKs too. Works with: ScyllaDB 2026.3, Cassandra 5.0, DynamoDB. Used instead of: Cassandra, ScyllaDB, DynamoDB.
+- [Storage](https://roll.sh/products/storage): Keeps your photos and files. Your S3 tools work as they are, and a file you deleted or overwrote can be brought back for seven days. Works with: S3 API: aws-cli, boto3, rclone, mc. Used instead of: Amazon S3, Cloudflare R2, MinIO.
+- [Streams](https://roll.sh/products/streams): Write down what happened once, and every service reads it at its own pace. The clients and tools made for Kafka connect as they are. Works with: Kafka protocol, Kafka 4.1 tools. Used instead of: Kafka, Confluent, Amazon MSK.
+- [Queues](https://roll.sh/products/queues): Keeps your jobs in line and gives each one to a single worker. If a worker stops halfway, another one gets it. Code for RabbitMQ only needs a new address. Works with: RabbitMQ 4: AMQP, MQTT, STOMP. Used instead of: RabbitMQ, Amazon MQ, CloudAMQP, SQS.
+- [Tasks](https://roll.sh/products/tasks): Say when a job should run and roll calls your address then. It tries again when that fails, and a workflow goes on where it stopped. Works with: HTTP messages, schedules, workflows. Used instead of: a job queue, cron boxes, a workflow engine.
+
+## More
+
+- [All products: hosting, databases and agents · roll](https://roll.sh/products): Everything roll has: app hosting, databases, files, search, git, coding agents, secrets and more. See what each one is for, or say what you need.
+- [Desktop app for macOS, Windows and Linux · roll](https://roll.sh/download): Your projects and your coding agents in an app of their own. It tells you when an agent needs you.
+- [Terms of service · roll](https://roll.sh/legal/terms): What you and roll agree to when you use it.
+- [Privacy policy · roll](https://roll.sh/legal/privacy): What roll keeps about you, why, for how long, and your rights. Cookies too.
+- [Data processing terms · roll](https://roll.sh/legal/data-processing): For the personal data you keep in roll about other people, and who else handles it.

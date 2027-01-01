@@ -42,6 +42,8 @@ mimalloc.workspace = true
 mq-amqp.workspace = true
 kv-store = { path = "../kv-store" }
 budget = { path = "../budget" }
+# How long a request keeps its thread (logs.rs).
+steps.workspace = true
 roll-uploads = { path = "../roll-uploads" }
 mysql-control = { path = "../mysql-control" }
 mysql-engine = { path = "../mysql-engine" }

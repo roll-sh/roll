@@ -77,3 +77,7 @@ pub use session::Session;
 
 /// What `SELECT VERSION()` and the handshake say.
 pub const VERSION: &str = "8.4.13";
+
+/// What a statement waits for, as the process list says it, where that is counted by itself too ([`budget::cores::Took`]).
+const MEMORY: &str = "Waiting for memory";
+const TURN: &str = "Waiting for its turn";

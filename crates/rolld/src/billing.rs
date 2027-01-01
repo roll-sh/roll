@@ -102,7 +102,7 @@ pub fn start(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Wor
         code_sql::Target::Sqlite(p) => code_sql::Db::open_sqlite(p, code_sql::SqliteOptions { readers: 2, cache_kib: 2 << 10 })?,
         code_sql::Target::Postgres { url, schema } => {
             let pg = code_sql::PgOptions { max_connections: args.db_budget()?.billing, ca: args.code.code_db_ca.clone(), ..Default::default() };
-            tokio::task::block_in_place(|| code_sql::Db::connect(url, schema, pg))?
+            steps::aside(|| code_sql::Db::connect(url, schema, pg))?
         }
     };
     let machines: Option<Arc<dyn roll_billing::machines::MachinesApi>> = match roll_billing::machines::MachinesConfig::from_lookup(env) {
@@ -116,7 +116,7 @@ pub fn start(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Wor
         let text = std::fs::read_to_string(path.trim()).map_err(|e| anyhow::anyhow!("ROLL_BILLING_PLANS: {e}"))?;
         cfg.plans = roll_billing::plans::Plans::from_json(&text).map_err(anyhow::Error::msg)?;
     }
-    let billing = tokio::task::block_in_place(|| roll_billing::Billing::open(db, cfg, orgs.clone(), Arc::new(Leader(cluster))))?;
+    let billing = steps::aside(|| roll_billing::Billing::open(db, cfg, orgs.clone(), Arc::new(Leader(cluster))))?;
     billing.spawn(std::time::Duration::from_secs(30));
     tracing::info!(machines = %env("ROLL_MACHINES_API_KEY").is_some_and(|k| !k.trim().is_empty()), "billing on (Stripe)");
     Ok(Started { router: roll_billing::api::router(billing.clone()), billing: Some(billing), orgs })

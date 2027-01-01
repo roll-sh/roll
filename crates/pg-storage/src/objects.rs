@@ -430,6 +430,14 @@ impl Objects {
         Self::listed(self.store.list_with_offset(Some(&ObjPath::from(prefix.trim_end_matches('/'))), &ObjPath::from(after))).await
     }
 
+    /// The objects under `prefix` whose keys don't sort after `last`, as `(key, size)`: on S3, which
+    /// lists them in order, no pages past it are asked for.
+    pub async fn list_upto(&self, prefix: &str, last: &str) -> anyhow::Result<Vec<(String, u64)>> {
+        let (all, last) = (self.store.list(Some(&ObjPath::from(prefix.trim_end_matches('/')))), ObjPath::from(last));
+        let upto = move |m: &object_store::Result<object_store::ObjectMeta>| futures::future::ready(m.as_ref().map_or(true, |m| m.location <= last));
+        Self::listed(if self.seeks { all.take_while(upto).boxed() } else { all.filter(upto).boxed() }).await
+    }
+
     /// [`Objects::list`] for more keys than belong in memory: each goes to `f` with its size.
     pub async fn list_each(&self, prefix: &str, f: impl FnMut(&str, u64)) -> anyhow::Result<()> {
         Self::each(self.store.list(Some(&ObjPath::from(prefix.trim_end_matches('/')))), f).await

@@ -385,6 +385,8 @@ enum State {
     Ready(std::vec::IntoIter<Row>, #[allow(dead_code)] Option<Charge>),
     /// Rows of another query, each to be put in the base row from a slot on.
     Placed(Reader, usize),
+    /// Rows that have all slots already.
+    Whole(Reader),
     Sorted(Sorted),
     Groups(Box<Grouping>),
     /// One input whose rows go through.
@@ -501,7 +503,16 @@ impl Cursor {
             }
             Op::Aggregate { input, keys, aggregates, rollup, shown } => {
                 let mut groups = Grouping::new(keys, aggregates, *rollup, &cx.budget);
+                let scan = if let Op::Scan(s) = &input.op { Some(s) } else { None };
                 let mut input = self.input(input);
+                if let Some(s) = scan && keys.is_empty() && aggregates.iter().all(aggregate::counts) {
+                    let mut scan = ScanCursor::open(s.clone(), &self.base, cx, block).await?;
+                    if scan.is_counted(cx) {
+                        groups.add_rows(scan.count(cx).await?);
+                        return Ok(State::Groups(Box::new(groups)));
+                    }
+                    input.state = State::Scan(Box::new(scan));
+                }
                 while let Some(rows) = input.next(cx, block).await? {
                     cx.killer.check()?;
                     for r in rows {
@@ -537,14 +548,7 @@ impl Cursor {
             }
             Op::Window { input, windows } => {
                 let mut input = self.input(input);
-                let mut rows = List::new(&cx.budget);
-                while let Some(batch) = input.next(cx, block).await? {
-                    for r in batch {
-                        rows.push(r).await?;
-                    }
-                }
-                let rows = window::run(windows, rows.finish().await?, cx, block).await?;
-                Ok(State::Placed(Reader::new(rows), 0))
+                Ok(State::Whole(window::run(windows, &mut input, cx, block).await?))
             }
             Op::Distinct { input, .. } => Ok(State::Distinct(Some(self.input(input)), Box::new(Dedup::new(&cx.budget)))),
             Op::Sort { input, by, top } => {
@@ -652,6 +656,7 @@ impl Cursor {
                 let Some(rows) = rows.batch().await? else { return Ok(None) };
                 Ok(Some(self.placed(first, &rows)))
             }
+            (State::Whole(rows), _) => rows.batch().await,
             (State::Sorted(rows), Op::Sort { by, .. }) => rows.batch(by).await,
             (State::Groups(g), Op::Aggregate { aggregates, .. }) => {
                 g.batch(aggregates, cx).await

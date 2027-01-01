@@ -825,7 +825,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("cluster.db")), "splice").unwrap();
-        let member = tokio::task::block_in_place(|| roll_cluster::Cluster::join(Box::new(roll_cluster::Postgres::new(db)), cfg("member"))).unwrap();
+        let member = steps::aside(|| roll_cluster::Cluster::join(Box::new(roll_cluster::Postgres::new(db)), cfg("member"))).unwrap();
         let routes = splice_routes(&member, &products).unwrap().expect("mounted on a cluster node");
         // Mounted (a plain GET isn't an upgrade); the hop's signature and handlers are roll-edge's.
         let resp = routes.oneshot(axum::http::Request::get(roll_edge::splice::PATH).body(axum::body::Body::empty()).unwrap()).await.unwrap();

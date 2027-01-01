@@ -1,11 +1,11 @@
 ---
 name: roll
-description: Sign someone up to roll, connect to it and use it. Sandboxes to run commands in, app hosting, CI, Postgres, Redis, storage, queues, streams, search and secrets, from the command line. Use it when someone asks you to set them up on roll or connect to it, or to run, deploy or store something on it.
+description: Sign someone up to roll, connect to it and use it. Sandboxes to run commands in, app hosting, CI, Redis, search and secrets, from the command line. Use it when someone asks you to set them up on roll or connect to it, or to run, deploy or store something on it.
 ---
 
 # roll
 
-roll runs apps, databases, CI and sandboxes. You use it through its command line, `roll`, signed in
+roll runs apps, Redis, search, CI and sandboxes, and keeps secrets. You use it through its command line, `roll`, signed in
 as the person you work for. You can do all of the setup, an account included. They only read you a
 code from their mail, or press Allow once.
 
@@ -51,6 +51,11 @@ code from their mail, or press Allow once.
    **If it says roll is in beta and they're on the list**, that's all for now. Tell them roll emails
    them when they can come in, and that they can ask you again then. Don't try another address.
 
+   **If you can't run commands at all**, connect over MCP instead. roll's server is
+   `https://api.roll.sh/v1/mcp?tools=search` (streamable HTTP, signed in with OAuth). Add it to
+   yourself, or tell them where your app takes it. In the page that opens they sign in, or make their
+   account, and press Allow. Then look for roll's tools with `roll_find_tools`.
+
 That's the whole sign-in. Don't ask them to make a key, open a settings page or allow anything a
 second time. Commands remember who you are from here on.
 
@@ -61,7 +66,9 @@ fits, in a sentence or two. Wait for their yes: an app that's deployed can be re
 some things cost money (https://roll.sh/#pricing).
 
 - **Put the app online.** `roll up` in its folder deploys it and prints its address.
-- **Give it a database.** `roll db --help` and `roll redis --help`.
+- **Give it Redis or search.** `roll redis --help` and `roll search --help`. Postgres, NoSQL, storage,
+  streams, queues and tasks aren't open to everyone yet: when roll refuses one, say so, and keep the
+  one they have.
 - **Run its CI on roll.** See below.
 
 So that your next sessions know roll too, sandboxes included, `roll skill install` puts this file
@@ -95,7 +102,7 @@ start:
 | Read an app's logs | `roll logs` |
 | Build or test the folder you're in on a sandbox, once | `roll sandbox run --get dist -- npm run build` |
 | Keep a sandbox for a whole task | `roll sandbox create <name>`, `roll sandbox exec <name> -- <command>` |
-| Work with a database | `roll db --help`, `roll redis --help` |
+| Work with Redis or search | `roll redis --help`, `roll search --help` |
 | Run something with a project's secrets | `roll run -- <command>` |
 
 ### Sandboxes
@@ -130,6 +137,11 @@ agents on this computer. That's a connection of its own, so only do it when they
 - **It isn't allowed.** Say what you tried and what it needs. They can give you full access under
   Connections, https://roll.sh/dashboard/access. Don't try another way around it.
 - **You're signed out.** Do "Connect" again, from step 3.
+
+## Look something up
+
+https://roll.sh/llms.txt is roll in a page, with its prices. Every page on roll.sh is there as
+Markdown too: add `.md` to its address.
 
 ## Take care
 

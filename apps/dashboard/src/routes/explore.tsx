@@ -25,7 +25,7 @@ export const Route = createFileRoute("/explore")({
   },
   head: () => {
     const description = "What's moving on roll: the repositories gaining stars fastest, and the people behind them.";
-    return pageHead({ title: "Explore", description, og: { title: "Explore roll", description, type: "website" } });
+    return pageHead({ title: "Explore", description, canonical: "https://roll.sh/explore", og: { title: "Explore roll", description, type: "website" } });
   },
   component: Page,
   pendingComponent: ExploreSkeleton,

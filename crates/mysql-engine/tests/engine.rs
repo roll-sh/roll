@@ -1155,6 +1155,41 @@ async fn a_frame_that_moves_has_the_sum_of_its_rows() {
     }
 }
 
+/// A function whose value is known as the rows go by has the value it has from the whole partition, which LEAD asks for beside it: in
+/// memory and on disk, where many rows are equal in the order and where none are.
+#[tokio::test]
+async fn functions_say_the_same_of_rows_that_go_by() {
+    let (small, large) = (Server::with(|o| (o.statement_memory, o.statement_most) = (16 << 10, 1 << 20)).await, Server::start().await);
+    let (mut a, mut b) = (small.connect(Some("test")).await, large.connect(Some("test")).await);
+    for c in [&mut a, &mut b] {
+        c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT, r DOUBLE, f FLOAT, s VARCHAR(60), d DECIMAL(20,4), x INT)").await;
+        let rows = "WITH RECURSIVE q AS (SELECT 0 n UNION ALL SELECT n + 1 FROM q WHERE n < 399) SELECT n, IF(n < 250, 1, n % 7), IF(n % 20 = 0, NULL, n * 7919 % 450), n * 7919 % 451 / 7, n / 3, \
+                    REPEAT(CONCAT('someone.', n * 31 % 499), 3), n * 31 % 997 / 16, n DIV 150 FROM q";
+        assert_eq!(c.run(&format!("INSERT INTO t {rows}")).await, "ok 400");
+    }
+    let of = [
+        "SUM(n) OVER w, AVG(d) OVER w, COUNT(n) OVER w, COUNT(*) OVER w", "SUM(r) OVER w, MIN(s) OVER w, MAX(f) OVER w, STDDEV(n) OVER w", "MD5(JSON_ARRAYAGG(id) OVER w)", "ROW_NUMBER() OVER w, RANK() OVER w, DENSE_RANK() OVER w",
+        "LAG(s) OVER w, LAG(n, 3, -1) OVER w, LAG(d, 0) OVER w, LAG(id, 200, id) OVER w, LAG(f, 7, r) OVER w", "FIRST_VALUE(s) OVER w, FIRST_VALUE(n) OVER w, SUM(id) OVER w, RANK() OVER w, LAG(id, 2) OVER w",
+    ];
+    // (Where the order leaves rows equal, which of them comes first is the same each time.)
+    for over in ["ORDER BY id", "ORDER BY x", "ORDER BY n DESC, id", "", "PARTITION BY g", "PARTITION BY g ORDER BY n", "PARTITION BY x, g ORDER BY r DESC, s", "PARTITION BY id", "ORDER BY n ROWS UNBOUNDED PRECEDING",
+        "PARTITION BY g ORDER BY id ROWS UNBOUNDED PRECEDING", "PARTITION BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", "ORDER BY g RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"]
+    {
+        for of in of {
+            let sql = |more: &str| format!("SELECT id, {of}{more} FROM t WINDOW w AS ({over}) ORDER BY id");
+            let whole = sql(", LEAD(id) OVER w");
+            let is: Vec<String> = b.run(&whole).await.lines().map(|l| l.rsplit_once('|').map_or(l, |(l, _)| l).to_string()).collect();
+            assert_eq!(is.len(), 400, "{whole}: {is:?}");
+            for c in [&mut a, &mut b] {
+                let said = c.run(&sql("")).await;
+                let other = said.lines().zip(&is).find(|(x, y)| x != y);
+                assert!(said.lines().count() == 400 && other.is_none(), "{}: {other:?}", sql(""));
+            }
+            assert_eq!((small.work.used(), large.work.used()), ((0, 0), (0, 0)), "{}", sql(""));
+        }
+    }
+}
+
 /// Many rows in many partitions, and many in one: what doesn't fit in memory is on disk.
 #[tokio::test]
 async fn windows_over_more_rows_than_fit_in_memory() {
