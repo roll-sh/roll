@@ -30,8 +30,10 @@ fn is_manifest(key: &str) -> bool {
     key.ends_with("/manifest.json") || ((key.contains("/manifests/") || key.contains("/snapshots/")) && key.ends_with(".json"))
 }
 
-/// Delete segments and SSTables that nothing references. Run from one place per bucket.
-pub async fn collect_garbage(objects: &Objects, min_age: Duration, now_ms: i64) -> Result<GcStats> {
+/// Delete segments and SSTables that nothing references. Run from one place per bucket. `now`: the
+/// clock, in Unix ms.
+pub async fn collect_garbage(objects: &Objects, min_age: Duration, now: impl Fn() -> i64) -> Result<GcStats> {
+    let started = now();
     // Candidates first: anything a manifest written after this refers to is either listed
     // here and marked below, or newer and not a candidate.
     let mut candidates = objects.list("nosql/log/").await?;
@@ -58,13 +60,16 @@ pub async fn collect_garbage(objects: &Objects, min_age: Duration, now_ms: i64) 
         }
         st.manifests += 1;
     }
+    // What a manifest let go of while this pass read them counts from here, not from its start: the wait
+    // is whole however long a pass takes.
+    let read = now();
     let live = |key: &str| {
         keep.contains(key)
             || key.strip_prefix("nosql/log/").and_then(|k| k.split_once('/')).is_some_and(|(node, _)| {
                 after.get(node).is_some_and(|a| manifest::segment_seq(key).is_some_and(|s| s > *a))
             })
     };
-    let cutoff = now_ms - min_age.as_millis() as i64;
+    let cutoff = if min_age.is_zero() { read } else { started - min_age.as_millis() as i64 };
     let mut next = HashMap::new();
     let mut doomed = Vec::new();
     for (key, size) in candidates {
@@ -72,7 +77,7 @@ pub async fn collect_garbage(objects: &Objects, min_age: Duration, now_ms: i64) 
             continue;
         }
         st.unreferenced += 1;
-        let since = pending.remove(&key).unwrap_or(now_ms);
+        let since = pending.remove(&key).unwrap_or(read);
         if since <= cutoff {
             doomed.push((key, size));
         } else {

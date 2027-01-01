@@ -1519,3 +1519,17 @@ async fn a_replica_of_a_database_that_becomes_a_copy_is_one_or_the_other() {
         assert!(seen.iter().all(|s| s == &["own"] || s == &["copied", "later"]), "stopped at {turns}: {seen:?}");
     }
 }
+
+/// The wait before something goes is whole, however long the pass took that found it: it counts from
+/// when the manifests were read.
+#[tokio::test]
+async fn a_long_pass_doesnt_shorten_the_wait() {
+    const WAIT: Duration = Duration::from_millis(1500);
+    let o = pg_storage::pages::slow("/manifest.json", WAIT);
+    assert!(persist::create_manifest(&o, "main", &persist::Manifest::default()).await.unwrap());
+    o.put("redis/seg/gone/0000000000000001.zst", bytes::Bytes::from_static(b"x")).await.unwrap();
+    // (Every pass reads the manifest again, so each takes as long as the wait.)
+    for deleted in [0, 0, 1] {
+        assert_eq!(persist::collect_garbage(&o, WAIT, |_| None).await.unwrap().deleted, deleted);
+    }
+}

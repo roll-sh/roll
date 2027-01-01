@@ -1,5 +1,5 @@
 //! For tests: storage in memory that lists as S3 does, at most a thousand keys to a request, and
-//! counts those requests.
+//! counts those requests. It can take its time.
 
 use crate::Objects;
 use futures::StreamExt;
@@ -9,6 +9,7 @@ use object_store::path::Path;
 use object_store::{CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::time::Duration;
 
 /// Keys to a request.
 pub(crate) const PAGE: usize = 1000;
@@ -17,6 +18,8 @@ pub(crate) const PAGE: usize = 1000;
 struct Pages {
     inner: InMemory,
     asked: Arc<AtomicUsize>,
+    /// Keys with this in them take this long to read.
+    slow: Option<(&'static str, Duration)>,
 }
 
 impl std::fmt::Display for Pages {
@@ -29,7 +32,13 @@ impl std::fmt::Display for Pages {
 #[doc(hidden)]
 pub fn counted() -> (Objects, Arc<AtomicUsize>) {
     let asked = Arc::new(AtomicUsize::new(0));
-    (Objects::over(Arc::new(Pages { inner: InMemory::new(), asked: asked.clone() }), "pages"), asked)
+    (Objects::over(Arc::new(Pages { inner: InMemory::new(), asked: asked.clone(), slow: None }), "pages"), asked)
+}
+
+/// The storage, where reading an object with `part` in its key takes `time`.
+#[doc(hidden)]
+pub fn slow(part: &'static str, time: Duration) -> Objects {
+    Objects::over(Arc::new(Pages { inner: InMemory::new(), asked: Arc::default(), slow: Some((part, time)) }), "pages")
 }
 
 impl Pages {
@@ -57,6 +66,11 @@ impl ObjectStore for Pages {
         self.inner.put_multipart_opts(to, o).await
     }
     async fn get_opts(&self, from: &Path, o: GetOptions) -> Result<GetResult> {
+        if let Some((part, time)) = self.slow
+            && from.as_ref().contains(part)
+        {
+            tokio::time::sleep(time).await;
+        }
         self.inner.get_opts(from, o).await
     }
     fn delete_stream(&self, keys: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
