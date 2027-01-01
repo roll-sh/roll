@@ -64,6 +64,7 @@ export const ROWS: Record<Need, { label: string; key: string; roll: string }[]> 
     { key: "wake", label: "The first visit after that", roll: "Waits about 25 seconds." },
     { key: "where", label: "Where it runs", roll: "The United States, one place." },
     { key: "data", label: "Databases and disks", roll: "Redis and search. No Postgres and no disks yet, so files and tables live somewhere else." },
+    { key: "domain", label: "Your own domain", roll: "Not with HTTPS yet. An app answers at a name of its own under up.roll.site." },
     { key: "takes", label: "What you can put there", roll: "A folder, a repository, a Dockerfile or an image. Websites, APIs, workers and cron jobs." },
     { key: "undo", label: "Going back a version", roll: "Any of the last ten, without building again." },
     { key: "promise", label: "Uptime promise", roll: "None. roll is in beta." },
@@ -144,9 +145,9 @@ const appMove = (name: string, token: string, from: string, mind: string): Compa
     { title: `Look at what ${name} has`, body: "Run it in your app’s folder. Nothing is written yet, and it says what it can’t carry over.", run: `${token}\nroll apps import ${from}` },
     { title: "Write it down and put it online", body: "Your app is now in roll.toml and its settings are in old.env. Take any database out of roll.toml first.", run: `roll apps import ${from} --write --vars-out old.env\nroll up --all --dry-run\nroll up --all` },
     { title: "Bring the settings", body: "Set them on the app, then delete the file.", run: "roll apps vars --from-file old.env -s web\nrm old.env" },
-    { title: "Move the address last", body: `Add the DNS records it prints. When the domain is active here, take it off ${name}.`, run: "roll domains add www.example.com -s web\nroll domains verify www.example.com -s web" },
+    { title: "Open it at its new address", body: `It answers under up.roll.site, and you can change the name. Leave your own domain with ${name}: roll has no HTTPS for it yet.`, run: "roll domains list" },
   ],
-  mind,
+  mind: `Your own domain can’t come along yet: roll has no HTTPS for it, so an app that has to answer there should stay with ${name}. ${mind}`,
 });
 const KEEP_DATABASE = (where: string) => `Your database stays where it is, because roll has no Postgres yet: keep DATABASE_URL as it was${where}. An app that keeps files on a disk can’t move today.`;
 
@@ -175,11 +176,12 @@ export const RECORDS: Record<string, Compared> = {
       idle: "Eco sleeps after 30 minutes. Basic stays awake. The price is the same either way.",
       where: "The United States or Europe. Ten more places in Private Spaces.",
       data: "Postgres from $5 a month, a Redis-like store from $3, and a marketplace of add-ons.",
+      domain: "Yes, with a certificate that renews itself.",
       takes: "Code you push with Git, or a Docker image.",
       undo: "An earlier release, from the app’s history.",
       papers: "SOC 1, 2 and 3, ISO 27001, PCI and HIPAA.",
     },
-    has: ["Postgres", "Add-ons", "Europe", "Private networks", "SOC 2"],
+    has: ["Your own domain, with HTTPS", "Postgres", "Add-ons", "Europe", "Private networks", "SOC 2"],
     theirs: [
       { title: "Your app has a database", body: "Heroku Postgres is a command away, from $5 a month. roll has none yet." },
       { title: "People come all day", body: "A Basic dyno is $7 whatever happens. On roll an app that never sleeps uses up its free share in about two weeks." },
@@ -204,6 +206,7 @@ export const RECORDS: Record<string, Compared> = {
       { name: "Docker images", url: "https://devcenter.heroku.com/articles/container-registry-and-runtime" },
       { name: "Compliance", url: "https://www.heroku.com/compliance" },
       { name: "Heroku’s update on its future", url: "https://www.heroku.com/blog/an-update-on-heroku/" },
+      { name: "Certificates for your domain", url: "https://devcenter.heroku.com/articles/automated-certificate-management" },
     ],
   },
   vercel: {
@@ -215,11 +218,12 @@ export const RECORDS: Record<string, Compared> = {
       idle: "Nothing runs and nothing is charged.",
       where: "Pages from 126 places in 51 countries. Your code in any of 19 regions.",
       data: "Postgres and others from its marketplace, run by partners like Neon.",
+      domain: "Yes, with a certificate that renews itself.",
       takes: "Websites, functions and cron jobs. A server from a Dockerfile runs as a function, in beta.",
       undo: "The version before on Hobby, any version on Pro.",
       promise: "99.99% on Enterprise.",
     },
-    has: ["126 places", "19 regions", "An uptime promise", "Postgres partners"],
+    has: ["Your own domain, with HTTPS", "126 places", "19 regions", "An uptime promise", "Postgres partners"],
     theirs: [
       { title: "It’s a website", body: "Pages come from a place near each visitor, and nobody waits for it to wake up. On roll the first visitor can wait 25 seconds." },
       { title: "It’s made with Next.js", body: "Vercel makes Next.js." },
@@ -243,6 +247,7 @@ export const RECORDS: Record<string, Compared> = {
       { name: "How long a function may run", url: "https://vercel.com/docs/functions/limitations" },
       { name: "Containers", url: "https://vercel.com/docs/functions/runtimes/container" },
       { name: "Going back a version", url: "https://vercel.com/docs/instant-rollback" },
+      { name: "Certificates for your domain", url: "https://vercel.com/docs/domains/working-with-ssl" },
     ],
   },
   railway: {
@@ -257,11 +262,12 @@ export const RECORDS: Record<string, Compared> = {
       idle: "It stays on, unless you switch on Serverless. Then it sleeps after 5 to 10 minutes without outgoing traffic.",
       where: "California, Virginia, Amsterdam and Singapore.",
       data: "Postgres, MySQL, MongoDB and Redis, and disks for your services.",
+      domain: "Yes, with a certificate. Two for each service on Hobby, 20 on Pro.",
       undo: "An earlier deployment, from its menu.",
       promise: "A target of 99.99% on Pro.",
       papers: "SOC 2.",
     },
-    has: ["Postgres", "MySQL", "MongoDB", "Disks", "Private networks", "Four regions"],
+    has: ["Your own domain, with HTTPS", "Postgres", "MySQL", "MongoDB", "Disks", "Private networks", "Four regions"],
     theirs: [
       { title: "It’s more than one piece", body: "An app, its database and a worker in one project, with a private network between them. roll has neither the network nor the database yet." },
       { title: "It keeps files", body: "Railway has disks. An app on roll starts empty after every sleep." },
@@ -284,6 +290,7 @@ export const RECORDS: Record<string, Compared> = {
       { name: "Serverless", url: "https://docs.railway.com/deployments/serverless" },
       { name: "Regions", url: "https://docs.railway.com/deployments/regions" },
       { name: "Going back to a deployment", url: "https://docs.railway.com/deployments/deployment-actions" },
+      { name: "Your own domain", url: "https://docs.railway.com/networking/domains/working-with-domains" },
     ],
   },
   render: {
@@ -299,9 +306,10 @@ export const RECORDS: Record<string, Compared> = {
       wake: "Waits about a minute.",
       where: "Oregon, Ohio, Virginia, Frankfurt and Singapore.",
       data: "Postgres from $6 a month and a Redis-like store from $10. Disks at $0.25 a GB.",
+      domain: "Yes, with a certificate that renews itself. Two on Hobby, 15 on Pro, then $0.25 a month for each.",
       papers: "SOC 2 Type II and ISO 27001.",
     },
-    has: ["Postgres", "Disks", "Private networks", "Five regions", "SOC 2", "ISO 27001"],
+    has: ["Your own domain, with HTTPS", "Postgres", "Disks", "Private networks", "Five regions", "SOC 2", "ISO 27001"],
     theirs: [
       { title: "Your app has a database", body: "Postgres is $6 a month, and there’s a free one that ends after 30 days." },
       { title: "It has to stay awake", body: `$7 a month does it. The same size comes to ${awakeApp} on roll.` },
@@ -322,6 +330,7 @@ export const RECORDS: Record<string, Compared> = {
       { name: "Render’s prices", url: "https://render.com/pricing" },
       { name: "What’s free on Render", url: "https://render.com/docs/free" },
       { name: "Regions", url: "https://render.com/docs/regions" },
+      { name: "Your own domain", url: "https://render.com/docs/custom-domains" },
     ],
   },
   "fly-io": {
@@ -337,9 +346,10 @@ export const RECORDS: Record<string, Compared> = {
       wake: "Waits about 2 seconds, or a few hundred milliseconds if it was suspended.",
       where: "Ashburn, San Jose, Frankfurt, London, Tokyo and Singapore.",
       data: "Managed Postgres from $4 a month, and disks at $0.15 a GB a month.",
+      domain: "Yes, with a certificate from Let’s Encrypt.",
       takes: "Your source code, which it builds, or a Docker image.",
     },
-    has: ["Wakes in 2 seconds", "Six regions", "Postgres", "Disks", "Private networks"],
+    has: ["Your own domain, with HTTPS", "Wakes in 2 seconds", "Six regions", "Postgres", "Disks", "Private networks"],
     theirs: [
       { title: "People can’t wait", body: "Two seconds to start against roll’s 25." },
       { title: "They’re all over the world", body: "You can run the same app in London, Tokyo and San Jose." },
@@ -360,6 +370,7 @@ export const RECORDS: Record<string, Compared> = {
       { name: "Fly.io’s prices", url: "https://fly.io/docs/about/pricing/" },
       { name: "Autostop and autostart", url: "https://fly.io/docs/launch/autostop-autostart/" },
       { name: "Regions", url: "https://fly.io/docs/reference/regions/" },
+      { name: "Your own domain", url: "https://fly.io/docs/networking/custom-domain/" },
     ],
   },
   e2b: {
@@ -628,7 +639,7 @@ export const RECORDS: Record<string, Compared> = {
       { title: "A company depends on it", body: "There’s support, and 99.95% from Platinum." },
     ],
     ours: [
-      { title: "It mostly stands idle", body: "A test cluster on roll is asleep the minute nobody needs it." },
+      { title: "It mostly stands idle", body: "A test cluster on roll sleeps five minutes after its last search." },
       { title: "Everyone wants their own", body: "Copy a cluster with its data, for a person or an agent." },
       { title: "You want search by meaning", body: "The model for it is built in." },
     ],
@@ -789,7 +800,7 @@ export const RECORDS: Record<string, Compared> = {
     },
     questions: [
       { q: "Can I use my Claude plan with both?", a: "With roll you sign in to the plan once, and your agents use it through the gateway. LiteLLM passes on the sign-in each Claude Code has of its own. What a plan allows is between you and its provider." },
-      { q: "Where are my sign-ins and keys?", a: "On the computer or sandbox the gateway runs on. roll’s own servers never get them. With LiteLLM they’re on the server you run." },
+      { q: "Where are my sign-ins and keys?", a: "On the computer or sandbox the gateway runs on, and nowhere else at roll: the dashboard and its database never hold them. With LiteLLM they’re on the server you run." },
       beta("LiteLLM"),
     ],
     sources: [
