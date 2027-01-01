@@ -2683,7 +2683,10 @@ fn ensure(t: &Table, indexes: &[BoundIndex], ctx: &ExecCtx) -> Result<bool> {
         return Ok(true);
     }
     let modelled = lay_out(t, indexes, ctx)?;
-    packed::make_room(Some((ctx.sess.db.instance, t.oid)));
+    // (Each row of a table too large for it asks again.)
+    if modelled {
+        packed::make_room(Some((ctx.sess.db.instance, t.oid)));
+    }
     Ok(modelled)
 }
 

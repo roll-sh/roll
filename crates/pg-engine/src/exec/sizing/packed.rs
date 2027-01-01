@@ -415,6 +415,8 @@ impl Use {
     /// None: there is no bound.
     fn read() -> Option<Use> {
         #[cfg(test)]
+        tests::READINGS.set(tests::READINGS.get() + 1);
+        #[cfg(test)]
         if let n @ 1.. = tests::OWN.get() {
             return Some(Use { now: n, may: 1000 << 20 });
         }
@@ -469,6 +471,8 @@ const IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 /// What `make_room` remembers from look to look.
 struct Looked {
     at: Option<std::time::Instant>,
+    /// The time to the next look, if nothing came back (`Use::pause`).
+    pause: std::time::Duration,
     loads: u64,
     read: u64,
     /// Turns that began in the last `IDLE`, a second or more apart, and the last one before them.
@@ -478,7 +482,7 @@ struct Looked {
     minute: Option<(std::time::Instant, u64)>,
 }
 
-static LOOKED: parking_lot::Mutex<Looked> = parking_lot::Mutex::new(Looked { at: None, loads: 0, read: 0, turns: std::collections::VecDeque::new(), idle: 0, minute: None });
+static LOOKED: parking_lot::Mutex<Looked> = parking_lot::Mutex::new(Looked { at: None, pause: std::time::Duration::from_secs(1), loads: 0, read: 0, turns: std::collections::VecDeque::new(), idle: 0, minute: None });
 /// Bytes of leaves read back as `make_room` last looked.
 static READ: AtomicU64 = AtomicU64::new(0);
 /// So many may come back before the next look: 16 MB, less on a small server.
@@ -499,13 +503,14 @@ pub(super) fn make_room(mine: Option<(u64, u32)>) {
         }
         return;
     };
-    let pause = Use::read().map_or(std::time::Duration::from_secs(1), |u| {
-        STEP.store((u.may as u64 / 64).min(16 << 20), Relaxed);
-        u.pause()
-    });
     let (loads, read, at) = (LOADS.load(Relaxed), btsim::cell::READ.load(Relaxed), std::time::Instant::now());
-    if last.loads == loads && !fetched() && last.at.is_some_and(|l| at - l < pause) {
+    // (First: each row of a table too large to be laid out comes here, and to read what is in use takes some 20 microseconds.)
+    if last.loads == loads && !fetched() && last.at.is_some_and(|l| at - l < last.pause) {
         return;
+    }
+    if let Some(u) = Use::read() {
+        STEP.store((u.may as u64 / 64).min(16 << 20), Relaxed);
+        last.pause = u.pause();
     }
     (last.at, last.loads, last.read) = (Some(at), loads, read);
     READ.store(read, Relaxed);
@@ -906,6 +911,8 @@ mod tests {
     thread_local! {
         /// The memory the process has, for a test that says so.
         pub(super) static OWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How often this thread read what is in use.
+        pub(super) static READINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// What goes, in order: leaves of tables nobody uses, longest ago first and of several the largest; those not looked at lately of
@@ -1192,6 +1199,17 @@ mod tests {
             drop(way);
         }
         assert!(slow.is_empty(), "{slow:#?}");
+    }
+
+    /// What is in use is read from files of the system: not for each row that asks for room.
+    #[test]
+    fn rows_dont_each_read_the_memory_in_use() {
+        let began = std::time::Instant::now();
+        READINGS.set(0);
+        (0..20_000).for_each(|_| make_room(None));
+        // (A few with each look, at most four looks a second; more where other tests lay tables out meanwhile.)
+        let most = 2000 + 40 * began.elapsed().as_secs() as usize;
+        assert!(READINGS.get() < most, "{}", READINGS.get());
     }
 
     /// Who waits to lay a table out comes in turn. One that is cancelled meanwhile, at the front or not, leaves the line to those behind
