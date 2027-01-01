@@ -1,0 +1,674 @@
+> CREATE TABLE log (n serial, what text)
+-- CREATE TABLE
+
+> CREATE FUNCTION lim(k int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN 10; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION small(i int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1 < lim(0)'
+-- CREATE FUNCTION
+
+> CREATE DOMAIN pos AS int CHECK (VALUE > 0)
+-- CREATE DOMAIN
+
+> CREATE TABLE t (id serial, a int CHECK (small(a)), b pos, c text DEFAULT 'def', d int GENERATED ALWAYS AS (a * 2) STORED, CONSTRAINT ab CHECK (a <> b))
+-- CREATE TABLE
+
+> INSERT INTO t AS q1 (a, b) VALUES (1, 2)
+-- INSERT 0 1
+
+> INSERT INTO t AS q2 (a, b) VALUES (2, 3)
+-- INSERT 0 1
+
+> INSERT INTO t AS q3 (a, b) VALUES (3, 4)
+-- INSERT 0 1
+
+> INSERT INTO t AS q4 (a, b) VALUES (4, 4)
+ERROR 23514: new row for relation "t" violates check constraint "ab"
+DETAIL: Failing row contains (4, 4, 4, def, 8).
+OBJECTS: schema=public table=t constraint=ab
+
+> INSERT INTO t AS q5 (a, b) VALUES (11, 4)
+ERROR 23514: new row for relation "t" violates check constraint "t_a_check"
+DETAIL: Failing row contains (5, 11, 4, def, 22).
+OBJECTS: schema=public table=t constraint=t_a_check
+
+> INSERT INTO t AS q6 (a, b) VALUES (5, 0)
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> UPDATE t AS q7 SET a = a + 1 WHERE id = 1
+ERROR 23514: new row for relation "t" violates check constraint "ab"
+DETAIL: Failing row contains (1, 2, 2, def, 4).
+OBJECTS: schema=public table=t constraint=ab
+
+> UPDATE t AS q8 SET b = 0 WHERE id = 1
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> CREATE OR REPLACE FUNCTION lim(k int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN 20; END'
+-- CREATE FUNCTION
+
+> INSERT INTO t AS q9 (a, b) VALUES (11, 4)
+-- INSERT 0 1
+
+> CREATE OR REPLACE FUNCTION small(i int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1 < lim(0) - 15'
+-- CREATE FUNCTION
+
+> INSERT INTO t AS q10 (a, b) VALUES (6, 4)
+ERROR 23514: new row for relation "t" violates check constraint "t_a_check"
+DETAIL: Failing row contains (8, 6, 4, def, 12).
+OBJECTS: schema=public table=t constraint=t_a_check
+
+> INSERT INTO t AS q11 (a, b) VALUES (4, 5)
+-- INSERT 0 1
+
+> ALTER DOMAIN pos ADD CONSTRAINT top CHECK (VALUE < 7)
+-- ALTER DOMAIN
+
+> INSERT INTO t AS q12 (a, b) VALUES (4, 8)
+ERROR 23514: value for domain pos violates check constraint "top"
+OBJECTS: schema=public datatype=pos constraint=top
+
+> ALTER TABLE t ALTER c SET DEFAULT 'other'
+-- ALTER TABLE
+
+> INSERT INTO t AS q13 (a, b) VALUES (4, 6)
+-- INSERT 0 1
+
+> ALTER TABLE t DROP CONSTRAINT ab, ADD CONSTRAINT bc CHECK (c <> 'bad')
+-- ALTER TABLE
+
+> INSERT INTO t AS q14 (a, b) VALUES (4, 4)
+-- INSERT 0 1
+
+> INSERT INTO t AS q15 (a, b, c) VALUES (4, 4, 'bad')
+ERROR 23514: new row for relation "t" violates check constraint "bc"
+DETAIL: Failing row contains (13, 4, 4, bad, 8).
+OBJECTS: schema=public table=t constraint=bc
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO t AS q16 (a, b) VALUES (1, 1)
+-- INSERT 0 1
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> ALTER TABLE t ALTER c SET DEFAULT 'undone', ADD CONSTRAINT no CHECK (a <> 1) NOT VALID
+-- ALTER TABLE
+
+> INSERT INTO t AS q17 (a, b) VALUES (2, 1)
+-- INSERT 0 1
+
+> SAVEPOINT s2
+-- SAVEPOINT
+
+> INSERT INTO t AS q18 (a, b) VALUES (1, 1)
+ERROR 23514: new row for relation "t" violates check constraint "no"
+DETAIL: Failing row contains (16, 1, 1, undone, 2).
+OBJECTS: schema=public table=t constraint=no
+
+> ROLLBACK TO s
+-- ROLLBACK
+
+> INSERT INTO t AS q19 (a, b) VALUES (1, 1)
+-- INSERT 0 1
+
+> INSERT INTO t AS q20 (a, b) VALUES (1, 2)
+-- INSERT 0 1
+
+> ALTER TABLE t ALTER c SET DEFAULT 'kept'
+-- ALTER TABLE
+
+> INSERT INTO t AS q21 (a, b) VALUES (1, 3)
+-- INSERT 0 1
+
+> COMMIT
+-- COMMIT
+
+> INSERT INTO t AS q22 (a, b) VALUES (1, 4)
+-- INSERT 0 1
+
+> INSERT INTO t AS q23 (a, b) VALUES (1, 5)
+-- INSERT 0 1
+
+> SELECT id, a, b, c, d FROM t ORDER BY id
+id:int4 | a:int4 | b:int4 | c:text | d:int4
+1 | 1 | 2 | def | 2
+2 | 2 | 3 | def | 4
+3 | 3 | 4 | def | 6
+7 | 11 | 4 | def | 22
+9 | 4 | 5 | def | 8
+11 | 4 | 6 | other | 8
+12 | 4 | 4 | other | 8
+14 | 1 | 1 | other | 2
+17 | 1 | 1 | other | 2
+18 | 1 | 2 | other | 2
+19 | 1 | 3 | kept | 2
+20 | 1 | 4 | kept | 2
+21 | 1 | 5 | kept | 2
+-- SELECT 13
+
+> CREATE SCHEMA s1
+-- CREATE SCHEMA
+
+> CREATE SCHEMA s2
+-- CREATE SCHEMA
+
+> CREATE FUNCTION s1.v() RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''one''::text'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION s2.v() RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT ''two''::text'
+-- CREATE FUNCTION
+
+> SET search_path = public, s1
+-- SET
+
+> CREATE FUNCTION w() RETURNS text LANGUAGE sql STABLE AS 'SELECT v()'
+-- CREATE FUNCTION
+
+> CREATE TABLE p (n serial, x text DEFAULT w())
+-- CREATE TABLE
+
+> INSERT INTO p AS q1 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> INSERT INTO p AS q2 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> INSERT INTO p AS q3 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> SET search_path = public, s2
+-- SET
+
+> INSERT INTO p AS q4 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> INSERT INTO p AS q5 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> INSERT INTO p AS q6 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> BEGIN
+-- BEGIN
+
+> SET LOCAL search_path = public, s1
+-- SET
+
+> INSERT INTO p AS q7 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> COMMIT
+-- COMMIT
+
+> INSERT INTO p AS q8 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> RESET search_path
+-- RESET
+
+> SELECT x FROM p ORDER BY n
+x:text
+one
+one
+one
+two
+two
+two
+one
+two
+-- SELECT 8
+
+> CREATE ROLE kr_owner
+-- CREATE ROLE
+
+> CREATE ROLE kr_user
+-- CREATE ROLE
+
+> CREATE TABLE u (n serial, who text DEFAULT current_user, CONSTRAINT notme CHECK (who <> 'kr_user'))
+-- CREATE TABLE
+
+> GRANT ALL ON u TO PUBLIC
+-- GRANT
+
+> GRANT ALL ON SEQUENCE u_n_seq TO PUBLIC
+-- GRANT
+
+> CREATE FUNCTION put() RETURNS void LANGUAGE sql SECURITY DEFINER AS 'INSERT INTO u AS f VALUES (DEFAULT)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION put2() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS 'BEGIN INSERT INTO u AS g VALUES (DEFAULT); INSERT INTO u AS h VALUES (DEFAULT); END'
+-- CREATE FUNCTION
+
+> GRANT CREATE ON SCHEMA public TO kr_owner
+-- GRANT
+
+> ALTER FUNCTION put() OWNER TO kr_owner
+-- ALTER FUNCTION
+
+> ALTER FUNCTION put2() OWNER TO kr_owner
+-- ALTER FUNCTION
+
+> INSERT INTO u AS q1 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> INSERT INTO u AS q2 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> SELECT put()
+put:void
+NULL
+-- SELECT 1
+
+> SELECT put2()
+put2:void
+
+-- SELECT 1
+
+> SELECT put2()
+put2:void
+
+-- SELECT 1
+
+> INSERT INTO u AS q3 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> SET ROLE kr_user
+-- SET
+
+> INSERT INTO u AS q4 VALUES (DEFAULT)
+ERROR 23514: new row for relation "u" violates check constraint "notme"
+DETAIL: Failing row contains (9, kr_user).
+OBJECTS: schema=public table=u constraint=notme
+
+> SELECT put2()
+put2:void
+
+-- SELECT 1
+
+> SELECT put()
+put:void
+NULL
+-- SELECT 1
+
+> INSERT INTO u AS q5 VALUES (DEFAULT)
+ERROR 23514: new row for relation "u" violates check constraint "notme"
+DETAIL: Failing row contains (13, kr_user).
+OBJECTS: schema=public table=u constraint=notme
+
+> SET ROLE kr_owner
+-- SET
+
+> INSERT INTO u AS q6 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> RESET ROLE
+-- RESET
+
+> INSERT INTO u AS q7 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> SELECT n, CASE who WHEN 'kr_owner' THEN who ELSE 'another' END FROM u ORDER BY n
+n:int4 | case:text
+1 | another
+2 | another
+3 | kr_owner
+4 | kr_owner
+5 | kr_owner
+6 | kr_owner
+7 | kr_owner
+8 | another
+10 | kr_owner
+11 | kr_owner
+12 | kr_owner
+14 | kr_owner
+15 | another
+-- SELECT 13
+
+> CREATE FUNCTION twice(i int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN i * 2; END'
+-- CREATE FUNCTION
+
+> REVOKE ALL ON FUNCTION twice FROM PUBLIC
+-- REVOKE
+
+> GRANT EXECUTE ON FUNCTION twice TO kr_user
+-- GRANT
+
+> CREATE TABLE g (a int, b int GENERATED ALWAYS AS (twice(a)) STORED)
+-- CREATE TABLE
+
+> GRANT ALL ON g TO PUBLIC
+-- GRANT
+
+> SET ROLE kr_user
+-- SET
+
+> INSERT INTO g AS q1 VALUES (1)
+-- INSERT 0 1
+
+> INSERT INTO g AS q2 VALUES (2)
+-- INSERT 0 1
+
+> INSERT INTO g AS q3 VALUES (3)
+-- INSERT 0 1
+
+> RESET ROLE
+-- RESET
+
+> REVOKE EXECUTE ON FUNCTION twice FROM kr_user
+-- REVOKE
+
+> SET ROLE kr_user
+-- SET
+
+> INSERT INTO g AS q4 VALUES (4)
+ERROR 42501: permission denied for function twice
+
+> RESET ROLE
+-- RESET
+
+> GRANT EXECUTE ON FUNCTION twice TO kr_owner
+-- GRANT
+
+> GRANT kr_owner TO kr_user
+-- GRANT ROLE
+
+> SET ROLE kr_user
+-- SET
+
+> INSERT INTO g AS q5 VALUES (5)
+-- INSERT 0 1
+
+> RESET ROLE
+-- RESET
+
+> REVOKE kr_owner FROM kr_user
+-- REVOKE ROLE
+
+> SET ROLE kr_user
+-- SET
+
+> INSERT INTO g AS q6 VALUES (6)
+ERROR 42501: permission denied for function twice
+
+> RESET ROLE
+-- RESET
+
+> GRANT EXECUTE ON FUNCTION twice TO PUBLIC
+-- GRANT
+
+> SET ROLE kr_user
+-- SET
+
+> INSERT INTO g AS q7 VALUES (7)
+-- INSERT 0 1
+
+> INSERT INTO g AS q8 VALUES (8)
+-- INSERT 0 1
+
+> RESET ROLE
+-- RESET
+
+> ALTER TABLE g ENABLE ROW LEVEL SECURITY
+-- ALTER TABLE
+
+> CREATE POLICY pol ON g USING (true) WITH CHECK (a < 10)
+-- CREATE POLICY
+
+> SET ROLE kr_user
+-- SET
+
+> INSERT INTO g AS q9 VALUES (9)
+-- INSERT 0 1
+
+> INSERT INTO g AS q10 VALUES (10)
+ERROR 42501: new row violates row-level security policy for table "g"
+
+> SET row_security = off
+-- SET
+
+> INSERT INTO g AS q11 VALUES (1)
+ERROR 42501: query would be affected by row-level security policy for table "g"
+
+> RESET row_security
+-- RESET
+
+> RESET ROLE
+-- RESET
+
+> ALTER POLICY pol ON g WITH CHECK (a > 10)
+-- ALTER POLICY
+
+> SET ROLE kr_user
+-- SET
+
+> INSERT INTO g AS q12 VALUES (9)
+ERROR 42501: new row violates row-level security policy for table "g"
+
+> INSERT INTO g AS q13 VALUES (11)
+-- INSERT 0 1
+
+> RESET ROLE
+-- RESET
+
+> SELECT * FROM g ORDER BY a
+a:int4 | b:int4
+1 | 2
+2 | 4
+3 | 6
+5 | 10
+7 | 14
+8 | 16
+9 | 18
+11 | 22
+-- SELECT 8
+
+> CREATE SEQUENCE calls
+-- CREATE SEQUENCE
+
+> CREATE FUNCTION tick(k int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN nextval(''calls''); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION before(i int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1 > tick(0)'
+-- CREATE FUNCTION
+
+> CREATE TABLE k (a int, b text, CHECK (before(a)))
+-- CREATE TABLE
+
+> INSERT INTO k AS q1 VALUES (100, 'x'), (101, 'x')
+-- INSERT 0 2
+
+> INSERT INTO k AS q2 VALUES (100, 'x'), (101, 'x')
+-- INSERT 0 2
+
+> INSERT INTO k AS q3 VALUES (100, 'x'), (101, 'x')
+-- INSERT 0 2
+
+> INSERT INTO k AS q4 VALUES (100, 'x')
+-- INSERT 0 1
+
+> SELECT last_value FROM calls
+last_value:int8
+4
+-- SELECT 1
+
+> MERGE INTO k AS m1 USING (VALUES (1), (2)) v(i) ON false WHEN NOT MATCHED THEN INSERT VALUES (100 + i, 'm')
+-- MERGE 2
+
+> SELECT last_value FROM calls
+last_value:int8
+5
+-- SELECT 1
+
+> CREATE FUNCTION two() RETURNS void LANGUAGE plpgsql AS 'BEGIN INSERT INTO k AS f1 VALUES (100, ''f''); INSERT INTO k AS f2 VALUES (100, ''f''); END'
+-- CREATE FUNCTION
+
+> SELECT two()
+two:void
+
+-- SELECT 1
+
+> SELECT two()
+two:void
+
+-- SELECT 1
+
+> SELECT last_value FROM calls
+last_value:int8
+9
+-- SELECT 1
+
+> CREATE TABLE src (i int)
+-- CREATE TABLE
+
+> CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO k AS t1 VALUES (100, ''t''); RETURN NEW; END'
+-- CREATE FUNCTION
+
+> CREATE TRIGGER tr AFTER INSERT ON src FOR EACH ROW EXECUTE FUNCTION tr()
+-- CREATE TRIGGER
+
+> INSERT INTO src VALUES (1), (2)
+-- INSERT 0 2
+
+> SELECT last_value FROM calls
+last_value:int8
+11
+-- SELECT 1
+
+> WITH one AS (INSERT INTO k AS w1 VALUES (100, 'w')), two AS (INSERT INTO k AS w2 VALUES (100, 'w')) SELECT 1
+?column?:int4
+1
+-- SELECT 1
+
+> WITH one AS (INSERT INTO k AS w3 VALUES (100, 'w')), two AS (INSERT INTO k AS w4 VALUES (0, 'w')) SELECT 1
+ERROR 23514: new row for relation "k" violates check constraint "k_a_check"
+DETAIL: Failing row contains (0, w).
+OBJECTS: schema=public table=k constraint=k_a_check
+
+> SELECT b, count(*) FROM k GROUP BY b ORDER BY b
+b:text | count:int8
+f | 4
+m | 2
+t | 2
+w | 2
+x | 7
+-- SELECT 5
+
+> SELECT setval('calls', 200)
+setval:int8
+200
+-- SELECT 1
+
+> INSERT INTO k AS q5 VALUES (100, 'late')
+ERROR 23514: new row for relation "k" violates check constraint "k_a_check"
+DETAIL: Failing row contains (100, late).
+OBJECTS: schema=public table=k constraint=k_a_check
+
+> INSERT INTO k AS q6 VALUES (300, 'late')
+-- INSERT 0 1
+
+> CREATE TABLE conf (v int)
+-- CREATE TABLE
+
+> INSERT INTO conf VALUES (1)
+-- INSERT 0 1
+
+> CREATE FUNCTION cur() RETURNS int LANGUAGE sql STABLE AS 'SELECT max(v) FROM conf'
+-- CREATE FUNCTION
+
+> CREATE TABLE r (n serial, x int DEFAULT cur())
+-- CREATE TABLE
+
+> INSERT INTO r AS q1 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> INSERT INTO r AS q2 VALUES (DEFAULT)
+-- INSERT 0 1
+
+> CREATE FUNCTION pair() RETURNS void LANGUAGE plpgsql AS 'BEGIN INSERT INTO r AS a VALUES (DEFAULT); UPDATE conf SET v = v + 1; INSERT INTO r AS b VALUES (DEFAULT); END'
+-- CREATE FUNCTION
+
+> SELECT pair()
+pair:void
+
+-- SELECT 1
+
+> SELECT pair()
+pair:void
+
+-- SELECT 1
+
+> SELECT x FROM r ORDER BY n
+x:int4
+1
+1
+1
+2
+2
+3
+-- SELECT 6
+
+> CREATE FUNCTION says(i int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RAISE NOTICE ''says %'', i; RETURN i; END'
+-- CREATE FUNCTION
+
+> CREATE TABLE z (a int, b int DEFAULT says(5), CHECK (a > says(0)))
+-- CREATE TABLE
+
+> INSERT INTO z AS q1 (a) VALUES (1)
+NOTICE 00000: says 5
+CONTEXT: PL/pgSQL function says(integer) line 1 at RAISE
+NOTICE 00000: says 0
+CONTEXT: PL/pgSQL function says(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> INSERT INTO z AS q2 (a) VALUES (2)
+NOTICE 00000: says 5
+CONTEXT: PL/pgSQL function says(integer) line 1 at RAISE
+NOTICE 00000: says 0
+CONTEXT: PL/pgSQL function says(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> INSERT INTO z AS q3 (a) VALUES (3)
+NOTICE 00000: says 5
+CONTEXT: PL/pgSQL function says(integer) line 1 at RAISE
+NOTICE 00000: says 0
+CONTEXT: PL/pgSQL function says(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> DISCARD PLANS
+-- DISCARD PLANS
+
+> INSERT INTO z AS q5 (a) VALUES (5)
+NOTICE 00000: says 5
+CONTEXT: PL/pgSQL function says(integer) line 1 at RAISE
+NOTICE 00000: says 0
+CONTEXT: PL/pgSQL function says(integer) line 1 at RAISE
+-- INSERT 0 1
+
+> DROP TABLE z, r, conf, src, k, g, u, p, t, log
+-- DROP TABLE
+
+> DROP FUNCTION two, tr, before, tick, pair, cur, says, twice, put, put2, w, small, lim
+-- DROP FUNCTION
+
+> DROP SCHEMA s1, s2 CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to function s2.v()
+DETAIL: drop cascades to function s1.v()
+-- DROP SCHEMA
+
+> DROP SEQUENCE calls
+-- DROP SEQUENCE
+
+> DROP DOMAIN pos
+-- DROP DOMAIN
+
+> REVOKE ALL ON SCHEMA public FROM kr_owner
+-- REVOKE
+
+> DROP ROLE kr_owner, kr_user
+-- DROP ROLE
+
