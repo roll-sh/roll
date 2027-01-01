@@ -234,6 +234,25 @@ impl Store {
         Ok(trees)
     }
 
+    /// Commits that a branch at `tip` was at before, by first parents: the last [`PAGE`] of them, and one for each distance twice as far.
+    /// Whoever has the branch from a while ago has one of them that isn't much older.
+    pub fn passed(&self, repo: &str, tip: &ChangesetId) -> anyhow::Result<Vec<Oid>> {
+        let Some((commit, _)) = self.git_of(repo, tip)? else { return Ok(Vec::new()) };
+        let mut passed: Vec<Oid> = self.commit_line(repo, &commit, PAGE)?.into_iter().map(|(id, _)| id).filter(|id| *id != commit).collect();
+        let lookup = |id: &ChangesetId| self.meta_or_404(repo, id);
+        let mut at = lookup(tip)?;
+        let depth = at.depth;
+        let mut far = PAGE as u64;
+        while far <= depth {
+            // (Always the same ones as the branch goes on, until it's twice as far.)
+            let Some(older) = self.fp_ancestor_at(repo, at, (depth - far) / far * far, &lookup)? else { break };
+            passed.extend(self.git_of(repo, &older.id)?.map(|(id, _)| id));
+            at = older;
+            far *= 2;
+        }
+        Ok(passed)
+    }
+
     /// The changesets of those of `commits` that the repo has.
     pub(crate) fn changesets_of_git(&self, repo: &str, commits: &[Oid]) -> anyhow::Result<HashMap<Oid, ChangesetId>> {
         let rows = self.git_rows::<Vec<u8>>(repo, commits, "git_commits", "cs")?;
