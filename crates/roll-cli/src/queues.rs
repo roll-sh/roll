@@ -463,7 +463,7 @@ pub async fn run(api: &Api, json: bool, q: Queues) -> anyhow::Result<()> {
         Q::Url => {
             let v = api.get("/v1/queues/vhosts").await?;
             let url = list(&v)
-                .find(|x| x["name"] == vh)
+                .find(|x| x["name"] == vh || x["id"] == vh)
                 .with_context(|| format!("no vhost {vh:?} (see `roll queues vhosts`)"))?["amqp_url"]
                 .as_str()
                 .with_context(|| format!("vhost {vh:?} has no AMQP URL"))?

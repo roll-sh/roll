@@ -2008,7 +2008,7 @@ impl LinkProvider for Mysql {
     }
 }
 
-/// Queues (a roll queues vhost, by name): where clients reach it (live), and a user of its own
+/// Queues (a roll queues vhost, by its name or its id): where clients reach it (live), and a user of its own
 /// (managed or dynamic) made through `/v1/queues/users` with permissions on that vhost only. The
 /// vhost's own user can't be read back (`…/credentials` shows its password once, and every call
 /// makes a new one), so no credential is live. Option `permission`: `read` (consume), `write`
@@ -2020,10 +2020,15 @@ impl Queue {
     /// The vhost's AMQP URL as roll queues answers it (the admin's user in it: only its scheme,
     /// host, port, path and query are used, never edited into a link's value).
     fn amqp_url(&self, vhost: &str) -> roll_secrets::Result<url::Url> {
-        let list = self.0.call(Method::GET, "/v1/queues/vhosts", None)?;
-        let v = list.as_array().into_iter().flatten().find(|v| v["name"] == vhost).ok_or_else(|| Error::Link(format!("roll queues has no vhost {vhost}")))?;
+        let v = self.vhost(vhost)?;
         let u = v["amqp_url"].as_str().ok_or_else(|| Error::Link("the product didn't return amqp_url".into()))?;
         url::Url::parse(u).map_err(|_| Error::Link("the vhost's AMQP URL doesn't parse".into()))
+    }
+
+    fn vhost(&self, vhost: &str) -> roll_secrets::Result<Json> {
+        let list = self.0.call(Method::GET, "/v1/queues/vhosts", None)?;
+        let all = || list.as_array().into_iter().flatten();
+        all().find(|v| v["id"] == vhost).or_else(|| all().find(|v| v["name"] == vhost)).cloned().ok_or_else(|| Error::Link(format!("roll queues has no vhost {vhost}")))
     }
 
     /// RabbitMQ's `configure`, `write` and `read` patterns for `permission`. A pattern that
@@ -2083,7 +2088,11 @@ impl LinkProvider for Queue {
     }
     fn read(&self, r#ref: &str, field: &str, _: &Link) -> roll_secrets::Result<Value> {
         if field == "vhost" {
-            return Ok(Value::new(r#ref));
+            // What clients know it by is its name.
+            return match mq_core::vhost::reads_like_an_id(r#ref) {
+                true => Ok(Value::new(self.vhost(r#ref)?["name"].as_str().unwrap_or(r#ref))),
+                false => Ok(Value::new(r#ref)),
+            };
         }
         let u = self.amqp_url(r#ref)?;
         match field {
@@ -2506,6 +2515,7 @@ pub struct People {
     pub accounts: Arc<roll_accounts::Accounts>,
     pub code: Option<Arc<code_control::Code>>,
     pub search: Option<Arc<search_control::Control>>,
+    pub queues: Option<Arc<mq_core::Broker>>,
     /// The workspace, for an org's own resources (docs/orgs.md): weak, as the workspace holds
     /// this.
     pub workspace: std::sync::Weak<roll_workspace::Workspace>,
@@ -2680,7 +2690,20 @@ impl roll_workspace::Owners for People {
             roll_workspace::Kind::Search => self.search.as_ref()?.store.id_of(r#ref).ok().flatten(),
             // By its id only: an upstream's name can be registered again by someone else.
             roll_workspace::Kind::McpUpstream => r#ref.starts_with("mcpu_").then(|| r#ref.to_string()),
+            // By its name still, where that's good for it: nodes of the version before this one look for nothing else.
+            roll_workspace::Kind::Queue => self.refs(kind, r#ref).into_iter().next(),
             _ => Some(r#ref.to_string()),
+        }
+    }
+
+    /// A vhost's name and its id, or only its id if the name could have been somebody else's (`Broker::kept_vhost`).
+    fn refs(&self, kind: roll_workspace::Kind, r#ref: &str) -> Vec<String> {
+        let given = || vec![r#ref.to_string()];
+        let Some(b) = self.queues.as_ref().filter(|_| kind == roll_workspace::Kind::Queue) else { return given() };
+        match b.kept_vhost(r#ref) {
+            Some(v) => b.goes_by_name(&v).then(|| v.name.clone()).into_iter().chain(v.id).collect(),
+            None if b.vhost_exists(r#ref) => Vec::new(),
+            None => given(),
         }
     }
     /// A search cluster with an owner is a person's (a project's has none), live or kept for
@@ -5084,7 +5107,7 @@ mod tests {
     }
 
     impl Queues {
-        async fn start(people: Option<super::People>) -> Queues {
+        async fn start(mut people: Option<super::People>) -> Queues {
             let dir = tempfile::tempdir().unwrap();
             let broker = mq_core::Broker::start(mq_core::BrokerConfig::default(), mq_core::meta::MemMeta::new(), mq_core::log::MemStore::new()).await.unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5099,6 +5122,9 @@ mod tests {
             assert_eq!(send(&router, "POST", "/v1/queues/vhosts", Some(json!({ "name": "orders" }))).await.0, 201);
             let api = super::Api::default();
             api.set(router.clone());
+            if let Some(p) = &mut people {
+                p.queues = Some(broker.clone());
+            }
             let (secrets, ws, project) = secrets_on(dir.path(), api, roll_workspace::Kind::Queue, "orders", people);
             Queues { broker, queues: router, secrets, ws, project, _dir: dir }
         }
@@ -5255,7 +5281,7 @@ mod tests {
         let (_, invite, _) = accounts.invite("operator", "dev@example.com", false, None).unwrap();
         let mail = accounts.email_start("chal-test", "dev@example.com", Some(&invite), None, None).unwrap().unwrap();
         let (user, _) = accounts.email_verify("chal-test", mail.subject.split(' ').next().unwrap()).unwrap();
-        let q = Queues::start(Some(super::People { accounts: accounts.clone(), code: None, search: None, workspace: std::sync::Weak::new() })).await;
+        let q = Queues::start(Some(super::People { accounts: accounts.clone(), code: None, search: None, queues: None, workspace: std::sync::Weak::new() })).await;
         let mine = q.ws.create(&user, "side-project", "", None).unwrap().id;
         q.ws.place(roll_workspace::Scope::Member(&user), &mine, roll_workspace::Kind::Queue, "orders", 0.0, 0.0).unwrap();
         let path = format!("/v1/secrets/projects/{mine}/environments/production/secrets/AMQP_URL");
@@ -5266,6 +5292,24 @@ mod tests {
         accounts.update_user(&user, Some(true), None).unwrap();
         let (s, e) = send(&roll_secrets::router(q.secrets.clone()), "PUT", &path, Some(queue_link("url", "managed", json!({})))).await;
         assert!((200..300).contains(&s), "{s} {e}");
+
+        // A link with the vhost's id is one to the same, and what it gives an app is the vhost's name.
+        let id = q.broker.vhost_info("orders").unwrap().id.unwrap();
+        for (key, field, mode) in [("HOST", "vhost", "live"), ("AMQP_URL", "url", "managed")] {
+            q.ok("PUT", &format!("/environments/production/secrets/{key}"), Some(json!({ "link": { "kind": "queue", "ref": id, "field": field, "mode": mode } }))).await;
+        }
+        assert_eq!(q.ok("GET", "/environments/production/values", None).await["values"]["HOST"], "orders");
+        assert_eq!(q.ok("GET", "/links", None).await.as_array().unwrap().iter().filter(|t| t["kind"] == "queue").count(), 1);
+        // Put on a canvas by its id, it's kept by its name, and found by both.
+        assert_eq!(q.ws.place(roll_workspace::Scope::All, &q.project, roll_workspace::Kind::Queue, &id, 0.0, 0.0).unwrap().r#ref, "orders");
+        for r in ["orders", id.as_str()] {
+            assert!(q.ws.projects_of("queue", r).unwrap().contains(&q.project), "{r}");
+        }
+        // Once people make vhosts, a stranger's of that name isn't what the canvas and the link had.
+        q.broker.meta.put("vhost_ids", "opened", &json!({ "at": 1 })).await.unwrap();
+        q.broker.apply_change("vhost_ids", "opened").await.unwrap();
+        let (s, e) = q.call("PUT", "/environments/staging/secrets/AMQP_URL", Some(queue_link("url", "managed", json!({})))).await;
+        assert_eq!(s, 400, "{e}");
     }
 
 
