@@ -2493,6 +2493,7 @@ name = "code-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bytes",
  "code-sql",
  "diffy",
