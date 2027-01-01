@@ -201,7 +201,7 @@ expect:
   be done twice, give each message an id of your own and skip those you've had.
 - **It can be late.** The delay counts from when roll takes the message in, not from when you sent it. While another
   server takes over from one that failed, nothing is taken in and nothing is delivered. In our tests confirmed
-  messages came up to 12 seconds late when one server was killed, and up to 22 when two were, one after the other.
+  messages came up to 12 seconds late when one server was killed, and up to 23 when two were, one after the other.
   Many queues being declared and deleted in the same vhost delay it too: by up to 1.8 s with some 90 of them a second.
 
 `DelaySeconds` maps to an `x-delayed-message` exchange. Declare it once and bind the queue:
