@@ -56,8 +56,8 @@ CREATE TABLE IF NOT EXISTS org_payers (
 ) WITHOUT ROWID;
 ";
 
-/// The most affiliated orgs one org has, whatever its plan.
-pub const AFFILIATED_MAX: i64 = 50;
+/// The most affiliated orgs one org has, as a person's orgs ([`crate::orgs::ORGS_MAX`]): no plan has fewer.
+pub const AFFILIATED_MAX: i64 = crate::orgs::ORGS_MAX;
 /// The most asks an org has open at once.
 pub const ASKS_MAX: i64 = 20;
 /// How many of the other org's owners an ask is mailed to.
@@ -221,9 +221,6 @@ pub struct Affiliated {
     pub orgs: Vec<Affiliation>,
     /// Open asks, for its owners and admins.
     pub asks: Vec<AffiliationAsk>,
-    /// How many it can have on its plan, for its owners and admins.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub most: Option<i64>,
 }
 
 /// What asking, or changing a link, came to.
@@ -245,11 +242,8 @@ pub struct ShownAffiliation {
     pub public: bool,
 }
 
-/// What an org's plan says about affiliated orgs (rolld answers, from roll billing). Each is
-/// called outside the workspace's write.
+/// What billing says about affiliated orgs (rolld answers). Called outside the workspace's write.
 pub trait AffiliateRules: Send + Sync {
-    /// The most affiliated orgs `org` has on its plan.
-    fn most(&self, org: &str) -> std::result::Result<i64, Refusal>;
     /// Whether another org may start paying for `org`: a refusal when it has a plan of its own.
     fn may_be_paid_for(&self, org: &str) -> std::result::Result<(), Refusal>;
 }
@@ -338,8 +332,8 @@ pub(crate) fn forget_deleted(c: &Conn<'_>, now: i64, actor: &Actor, org: &str) -
     Ok(())
 }
 
-/// Whether `child` may be affiliated with `parent` at all, `most` at most under it.
-fn may_link(c: &Conn<'_>, parent: &str, child: &str, most: i64) -> Result<()> {
+/// Whether `child` may be affiliated with `parent` at all.
+fn may_link(c: &Conn<'_>, parent: &str, child: &str) -> Result<()> {
     if parent == child {
         return Err(Error::BadRequest("an org isn't affiliated with itself".into()));
     }
@@ -353,15 +347,11 @@ fn may_link(c: &Conn<'_>, parent: &str, child: &str, most: i64) -> Result<()> {
     if children(c, child)? > 0 {
         return Err(Error::Conflict(format!("{k} has affiliated orgs of its own, so it isn't affiliated with another")));
     }
-    let n = children(c, parent)?;
-    if n >= most.min(AFFILIATED_MAX) {
-        return Err(too_many(&p, most));
-    }
-    Ok(())
+    room(c, parent)
 }
 
-fn too_many(name: &str, most: i64) -> Error {
-    if most >= AFFILIATED_MAX { Error::Limit(format!("an org has at most {AFFILIATED_MAX} affiliated orgs")) } else { Error::Refused(Refusal { status: 409, code: "plan_limit".into(), message: format!("{name}'s plan has room for {most} affiliated orgs: a bigger plan has up to {AFFILIATED_MAX}") }) }
+fn room(c: &Conn<'_>, parent: &str) -> Result<()> {
+    if children(c, parent)? >= AFFILIATED_MAX { Err(Error::Limit(format!("an org has at most {AFFILIATED_MAX} affiliated orgs"))) } else { Ok(()) }
 }
 
 /// `child` keeps an owner of its own who can sign in once `parent`'s people have less access there:
@@ -518,13 +508,9 @@ impl Ask {
 }
 
 impl Workspace {
-    /// What plans say about affiliated orgs (set once, by rolld).
+    /// What billing says about affiliated orgs (set once, by rolld).
     pub fn set_affiliate_rules(&self, rules: std::sync::Arc<dyn AffiliateRules>) {
         let _ = self.affiliate_rules.set(rules);
-    }
-
-    fn most_affiliated(&self, org: &str) -> Result<i64> {
-        self.affiliate_rules.get().map_or(Ok(AFFILIATED_MAX), |r| r.most(org).map_err(Error::Refused))
     }
 
     /// Who `org` is affiliated with, which orgs are affiliated with it, and the open asks.
@@ -556,9 +542,7 @@ impl Workspace {
         })?;
         let admin = actor.allowed(&id, Action::Admin);
         let asks = if admin { asks.into_iter().map(|a| self.shown_ask(a, &id)).collect::<Result<Vec<_>>>()? } else { Vec::new() };
-        // An affiliated org has none of its own.
-        let most = if admin && parent.is_none() { Some(self.most_affiliated(&id)?) } else { None };
-        Ok(Affiliated { parent, orgs, asks, most })
+        Ok(Affiliated { parent, orgs, asks })
     }
 
     /// `a` as org `org`, one of its two, sees it.
@@ -584,16 +568,15 @@ impl Workspace {
         if !actor.allowed(&parent, Action::Admin) {
             return Err(Error::Forbidden("only the org's owners and admins make an org affiliated with it".into()));
         }
-        let most = self.most_affiliated(&parent)?;
         self.db.read(|c| {
             if let Some(l) = link(c, &parent)? {
                 return Err(Error::Conflict(format!("{} is affiliated with {} itself, so nothing is affiliated with it", name_of(c, &parent)?, name_of(c, &l.parent)?)));
             }
-            if children(c, &parent)? >= most.min(AFFILIATED_MAX) { Err(too_many(&name_of(c, &parent)?, most)) } else { Ok(()) }
+            room(c, &parent)
         })?;
         let maker_owns = terms.access == AffiliateAccess::None;
         self.make_org(actor, maker, maker_owns, name, display_name, |c, now, id| {
-            may_link(c, &parent, id, most)?;
+            may_link(c, &parent, id)?;
             apply(c, now, actor, &parent, id, terms, &HashSet::new())
         })
     }
@@ -623,7 +606,6 @@ impl Workspace {
         let want = change.on(old.unwrap_or(AffiliateTerms { public: true, ..Default::default() }));
         let more = want.beyond(was);
         let asks = (old.is_none() || more != AffiliateTerms::default()) && !owns(&other);
-        let most = if old.is_none() { self.most_affiliated(parent)? } else { AFFILIATED_MAX };
         if more.pays {
             self.may_be_paid_for(child)?;
         }
@@ -634,7 +616,7 @@ impl Workspace {
                 return Err(Error::Conflict("somebody else just changed this: look again".into()));
             }
             if old.is_none() {
-                may_link(c, parent, child, most)?;
+                may_link(c, parent, child)?;
             }
             if !asks {
                 c.execute("DELETE FROM org_affiliation_asks WHERE parent_id = ? AND child_id = ? AND state = 'pending'", [parent, child])?;
@@ -753,7 +735,6 @@ impl Workspace {
         if !self.inviter(&a.by).is_some_and(|i| i.may_grant(asker, OrgRole::Owner.rules_role(), None)) {
             return Err(Error::Forbidden("whoever asked isn't an owner there any more: they ask again".into()));
         }
-        let most = self.most_affiliated(&a.parent)?;
         if a.terms.pays {
             self.may_be_paid_for(&a.child)?;
         }
@@ -766,7 +747,7 @@ impl Workspace {
             }
             let old = link(c, &a.child)?.filter(|l| l.parent == a.parent).map(|l| l.terms);
             if old.is_none() {
-                may_link(c, &a.parent, &a.child, most)?;
+                may_link(c, &a.parent, &a.child)?;
             }
             apply(c, now, actor, &a.parent, &a.child, a.terms.or(old.unwrap_or_default()), &signing)
         })?;

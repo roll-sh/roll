@@ -1292,10 +1292,11 @@ impl Code {
         Ok(n)
     }
 
-    /// Whether `name` could be a new owner's name: valid, not reserved, not taken.
+    /// Whether `name` could be a new owner's name: valid, not reserved, not taken, and not an org's
+    /// until lately.
     pub fn owner_name_free(&self, name: &str) -> Result<bool> {
         Ok(match names::owner(name) {
-            Ok(n) => self.db.owner(&n)?.is_none(),
+            Ok(n) => self.db.owner(&n)?.is_none() && self.name_kept(&n, None)?.is_none(),
             Err(_) => false,
         })
     }

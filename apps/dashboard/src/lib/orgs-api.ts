@@ -150,11 +150,9 @@ export interface Affiliated {
   orgs: Affiliation[];
   /** Its owners and admins: what's asked, either way. */
   asks: AffiliationAsk[];
-  /** Its owners and admins: how many its plan takes. Not for an org with a parent. */
-  most?: number;
 }
 
-/** What `PATCH /v1/orgs/{org}` changes: the fields given. Renaming is an owner's; the old name redirects. */
+/** What `PATCH /v1/orgs/{org}` changes: the fields given. Renaming is an owner's; the old name redirects, and is kept for the org for 90 days. */
 export type OrgPatch = Partial<Pick<Org, "name" | "display_name" | "base_repo_permission" | "base_project_role" | "member_machines">>;
 
 /** An org's name: a roll code owner's (crates/code-control/src/names.rs), 1–39 of a-z, 0-9 and single hyphens. */
@@ -165,7 +163,7 @@ const org = (o: string) => `/v1/orgs/${encodeURIComponent(o)}`;
 export const orgsApi = {
   /** The orgs the caller is in (every one for the operator). */
   list: () => call<Org[]>("GET", "/v1/orgs"),
-  /** Anyone signed in makes one, and is its owner. 409 `taken`, 400 `invalid` (or reserved). */
+  /** Anyone signed in makes one, and is its owner. 409 `taken` (an org's until lately too), 400 `invalid` (or reserved), 429 `too_fast`: five at once, then one a day. */
   create: (name: string, display_name?: string) => call<Org>("POST", "/v1/orgs", { name, display_name }),
   /** By name or id; an old name answers 301 to `/v1/orgs/{name}`, a stranger a 404. */
   get: (o: string) => call<Org>("GET", org(o)),
@@ -194,7 +192,7 @@ export const orgsApi = {
   unlinkGroup: (o: string, group: string) => call<null>("DELETE", `${org(o)}/groups/${encodeURIComponent(group)}`),
   /** The org it's affiliated with, or the orgs affiliated with it: those the caller may know of. */
   affiliated: (o: string) => call<Affiliated>("GET", `${org(o)}/affiliated`),
-  /** A new org affiliated with this one (its owners and admins). 409 `plan_limit`, or as `create`. */
+  /** A new org affiliated with this one (its owners and admins). Refused as `create` is. */
   createAffiliated: (o: string, name: string, display_name: string, terms: AffiliateTerms) => call<Org>("POST", `${org(o)}/affiliated`, { name, display_name, ...terms }),
   /** Link two orgs, or change what their link does (its owners). What takes the other's yes comes back as `ask`. */
   affiliate: (o: string, other: string, change: Partial<AffiliateTerms> & { as?: AffiliateSide }) =>

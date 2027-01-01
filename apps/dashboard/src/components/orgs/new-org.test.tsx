@@ -30,7 +30,7 @@ describe("making an organisation", () => {
     resetApi();
     resetOrgs({ status: "ready" });
     [create, affiliated, createAffiliated].forEach((f) => f.mockReset());
-    affiliated.mockResolvedValue({ parent: null, orgs: [], asks: [], most: 50 });
+    affiliated.mockResolvedValue({ parent: null, orgs: [], asks: [] });
   });
 
   it("asks for a name, takes its address from it, and asks for another only where that one's taken", async () => {

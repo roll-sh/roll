@@ -31,7 +31,6 @@ const plan = (id: string, name: string, price: string, included: string, checkou
   checkout,
   quotas: { awake: 2, machines: 10 },
   ci: { free_minutes: 2000, vcpus: 16 },
-  affiliated_orgs: id === "free" ? 2 : 50,
 });
 const plans: PlansAndPrices = {
   plans: [

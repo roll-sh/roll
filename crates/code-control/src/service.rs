@@ -84,13 +84,21 @@ pub(crate) const UNREAD_REPO: &str = "a repo roll couldn't look up";
 impl Code {
     // ── names and owners ──
 
-    /// Whether `name` is free for a new owner: roll's own names are only the admin's.
+    /// Whether `name` is free for a new owner of the caller's: roll's own names are only the
+    /// admin's, and one an org gave up lately only whose it was.
     pub fn check_name(&self, caller: &Caller, name: &str) -> Result<Value> {
         let (available, reason, message) = match names::owner_as(name, matches!(caller, Caller::Admin)) {
             Err((e, msg)) => (false, Some(e.reason()), Some(msg)),
             Ok(n) => match self.db.owner(&n)? {
                 Some(_) => (false, Some("taken"), Some(format!("{n} is taken"))),
-                None => (true, None, None),
+                None => {
+                    let kept = match caller {
+                        Caller::Admin => None,
+                        Caller::Owner { id, .. } => self.name_kept(&n, Some(id))?,
+                        _ => self.name_kept(&n, None)?,
+                    };
+                    (kept.is_none(), kept.as_ref().map(|_| "taken"), kept)
+                }
             },
         };
         Ok(json!({ "name": name.trim().to_ascii_lowercase(), "available": available, "reason": reason, "message": message }))

@@ -80,8 +80,6 @@ export interface Plan {
   checkout: boolean;
   quotas: Quotas;
   ci: CiLimits;
-  /** How many organisations may be affiliated with one on it (docs/orgs.md). */
-  affiliated_orgs: number;
 }
 
 /** An hour's list prices. */

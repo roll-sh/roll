@@ -21,7 +21,7 @@
 //! the ways somebody is in ([`vias`]).
 
 use crate::members::{self, Actor, hash_token, normal_email, out_since, random, record};
-use crate::{Error, Refusal, Result, Scope, Workspace, load, name_free, owner_of};
+use crate::{Error, Refusal, Result, Scope, Workspace, load, name_free, names, owner_of};
 use code_sql::{Conn, OptionalExtension, params};
 use roll_auth::roles::{self, Role};
 use roll_auth::scope::Action;
@@ -85,8 +85,9 @@ CREATE INDEX IF NOT EXISTS org_groups_group ON org_groups (group_id);
 pub const NAME_MAX: usize = 39;
 /// The most members an org has.
 pub const MEMBERS_MAX: i64 = 5_000;
-/// The most orgs a person is in.
-pub const ORGS_MAX: i64 = 100;
+/// The most orgs a person is in: more than anybody gets to at the pace names are taken
+/// ([`crate::names`]), so that what's read on every request of theirs has an end.
+pub const ORGS_MAX: i64 = 1_000;
 /// The most pending invites an org has.
 pub const INVITES_MAX: i64 = 500;
 /// The most groups linked to one org.
@@ -707,7 +708,7 @@ impl Workspace {
                     return Err(Error::Limit(format!("a person is in at most {ORGS_MAX} orgs")));
                 }
             }
-            Ok(())
+            names::may_take(c, now, actor, &name).map(drop)
         })?;
         if let Some(h) = &hook {
             h.check_name(&name, actor.is_operator()).map_err(Error::Refused)?;
@@ -718,6 +719,7 @@ impl Workspace {
             if c.query_row("SELECT 1 FROM orgs WHERE name = ?", [name.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some() {
                 return Err(Error::Conflict(format!("{name} is taken")));
             }
+            names::take(c, now, actor, &name)?;
             // A name an org had before is free for a new one: its redirect ends.
             c.execute("DELETE FROM org_names WHERE name = ?", [name.as_str()])?;
             c.execute(
@@ -742,7 +744,7 @@ impl Workspace {
     }
 
     /// Change what `change` names: the org's admins. A rename renames its roll code owner too, and
-    /// the old name redirects until another org takes it.
+    /// the old name redirects, kept for it a while ([`names`]), until another org takes it.
     pub fn update_org(&self, actor: &Actor, r: &str, change: &OrgChange) -> Result<Org> {
         let name = change.name.as_deref().map(check_name).transpose()?;
         let display = change.display_name.as_deref().map(check_display).transpose()?;
@@ -762,16 +764,19 @@ impl Workspace {
         }
         let rename = name.filter(|n| *n != old);
         let hook = self.org_owners.get().cloned();
+        let now = self.db.now_ms()?;
         if let Some(n) = &rename {
-            if self.db.read(|c| Ok::<_, Error>(c.query_row("SELECT 1 FROM orgs WHERE name = ?", [n.as_str()], |r| r.get::<_, i64>(0)).optional()?))?.is_some() {
-                return Err(Error::Conflict(format!("{n} is taken")));
-            }
+            self.db.read(|c| {
+                if c.query_row("SELECT 1 FROM orgs WHERE name = ?", [n.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some() {
+                    return Err(Error::Conflict(format!("{n} is taken")));
+                }
+                names::may_take(c, now, actor, n).map(drop)
+            })?;
             if let (Some(h), Some(o)) = (&hook, &code_owner) {
                 h.check_name(n, actor.is_operator()).map_err(Error::Refused)?;
                 h.rename(o, n, actor.is_operator()).map_err(Error::Refused)?;
             }
         }
-        let now = self.db.now_ms()?;
         let user = actor.user.clone();
         let done = self.db.write(|c| {
             let current: String = c.query_row("SELECT name FROM orgs WHERE id = ?", [id.as_str()], |r| r.get(0)).optional()?.ok_or_else(|| no_org(r))?;
@@ -779,6 +784,8 @@ impl Workspace {
                 if c.query_row("SELECT 1 FROM orgs WHERE name = ? AND id <> ?", [n.as_str(), id.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some() {
                     return Err(Error::Conflict(format!("{n} is taken")));
                 }
+                names::take(c, now, actor, n)?;
+                names::keep(c, now, &id, &current, None)?;
                 c.execute("UPDATE orgs SET name = ? WHERE id = ?", [n.as_str(), id.as_str()])?;
                 c.execute("DELETE FROM org_names WHERE name = ?", [n.as_str()])?;
                 c.execute("INSERT INTO org_names (name, org_id) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET org_id = excluded.org_id", [current.as_str(), id.as_str()])?;
@@ -851,6 +858,8 @@ impl Workspace {
                 c.execute(&format!("DELETE FROM {t} WHERE org_id = ?"), [id.as_str()])?;
             }
             crate::shortcuts::forget_deleted_org(c, &id)?;
+            let name: Option<String> = c.query_row("SELECT name FROM orgs WHERE id = ?", [id.as_str()], |r| r.get(0)).optional()?;
+            names::keep_deleted(c, now, actor, &id, &name.ok_or_else(|| no_org(r))?)?;
             c.execute("DELETE FROM orgs WHERE id = ?", [id.as_str()])?;
             record(c, now, "org.delete", &id, actor, None, json!({ "code_owner": code_owner }))?;
             Ok(())

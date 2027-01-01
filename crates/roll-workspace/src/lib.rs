@@ -27,6 +27,7 @@ pub mod feed;
 pub mod groups;
 mod leaving;
 pub mod members;
+pub mod names;
 pub mod orgs;
 pub mod shortcuts;
 
@@ -439,6 +440,7 @@ impl Workspace {
         db.ensure_schema(events::SCHEMA)?;
         db.ensure_schema(orgs::SCHEMA)?;
         db.ensure_schema(affiliations::SCHEMA)?;
+        db.ensure_schema(names::SCHEMA)?;
         db.ensure_schema(shortcuts::SCHEMA)?;
         // The live feed's sequence and resources' provisioning (docs/workspace.md, "The live feed").
         feed::migrate(&db)?;
