@@ -104,9 +104,16 @@ pub struct AccountRow {
     /// the account is decides (`Billing::internal`).
     pub internal: Option<bool>,
     pub created_at: i64,
+    /// The subscription that ended last: an event of it that comes late changes nothing.
+    pub ended_subscription: Option<String>,
+    /// The plan it was, and the month it ended in, until what's owed from it is invoiced.
+    pub ended_plan: Option<String>,
+    pub ended_period: Option<String>,
+    /// Stripe's id of what it was paid with (`pm_…`).
+    pub ended_payment_method: Option<String>,
 }
 
-const ACCOUNT_COLS: &str = "id, plan, price_nanos, included_nanos, quotas, cap_nanos, big_vms, stripe_customer, stripe_subscription, past_due_since, fell_back, suspended, pushed, created_at, internal, ci_vcpus";
+const ACCOUNT_COLS: &str = "id, plan, price_nanos, included_nanos, quotas, cap_nanos, big_vms, stripe_customer, stripe_subscription, past_due_since, fell_back, suspended, pushed, created_at, internal, ci_vcpus, ended_subscription, ended_plan, ended_period, ended_payment_method";
 
 fn account_row(r: &code_sql::Row<'_>) -> code_sql::Result<AccountRow> {
     Ok(AccountRow {
@@ -126,6 +133,10 @@ fn account_row(r: &code_sql::Row<'_>) -> code_sql::Result<AccountRow> {
         created_at: r.get(13)?,
         internal: r.get::<_, Option<i64>>(14)?.map(|i| i != 0),
         ci_vcpus: r.get(15)?,
+        ended_subscription: r.get(16)?,
+        ended_plan: r.get(17)?,
+        ended_period: r.get(18)?,
+        ended_payment_method: r.get(19)?,
     })
 }
 
@@ -419,6 +430,15 @@ pub fn unsettled(c: &Conn<'_>, before: &str) -> code_sql::Result<Vec<(String, St
          AND NOT EXISTS (SELECT 1 FROM billing_settled s WHERE s.account = u.account AND s.period = u.period) ORDER BY u.period, u.account",
         params![before],
         |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
+/// Accounts whose subscription ended in a month before `before`, and that hold no other.
+pub fn ended(c: &Conn<'_>, before: &str) -> code_sql::Result<Vec<AccountRow>> {
+    c.query(
+        &format!("SELECT {ACCOUNT_COLS} FROM billing_accounts WHERE ended_period < ? AND stripe_subscription IS NULL ORDER BY id"),
+        params![before],
+        account_row,
     )
 }
 

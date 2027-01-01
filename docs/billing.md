@@ -368,7 +368,9 @@ roll's, never a tenant's.
 
 - **Customers**: one per account, made on first Checkout or portal, with
   `metadata.roll_account` (idempotency key `roll-customer-<account>`).
-- **Checkout** (`mode=subscription`) for pro, team or scale, with `ROLL_STRIPE_PRICE_<PLAN>`. Its
+- **Checkout** (`mode=subscription`) for pro, team or scale, with `ROLL_STRIPE_PRICE_<PLAN>`. Paid
+  plans are for businesses, so it asks for the business's name, its address and (if it has one) its
+  VAT number, and for a yes to the terms. Its
   return pages are `<web>/dashboard/orgs/<org>/billing` (an org) or `<web>/dashboard/settings/billing` (a
   person's own). An account with a subscription changes plan in the portal.
 - **The billing portal**: payment methods, invoices, plan changes and cancelling.
@@ -378,16 +380,22 @@ roll's, never a tenant's.
   | event | effect |
   | --- | --- |
   | `customer.subscription.created` / `.updated` | active or trialing: the plan by its price; `past_due`/`unpaid`: past due; `canceled`: free |
-  | `customer.subscription.deleted` | free |
+  | `customer.subscription.deleted` | free; the month it ended in stays its plan's (below) |
   | `invoice.paid` | past due ends; an amount paid earns big VMs |
   | `invoice.payment_failed` | past due |
 
-  The account is the event's `metadata.roll_account`, else its customer's.
+  The account is the event's `metadata.roll_account`, else its customer's. Events come in any order:
+  one of a subscription that already ended changes nothing, and the end of a second subscription
+  doesn't take the plan of the first.
 - **Overage**: an hour after a month ends, billing **settles** it: the plan, price, included usage,
   cap and overage are frozen in `billing_settled`, and the overage in cents goes to Stripe as **one
   invoice item** (idempotency key `roll-overage-<account>-<period>`), equal to the statement's
   `overage_due_usd`. It lands on the subscription's next invoice. An account without a Stripe
   customer (the operator's enterprise accounts) is settled `manual`.
+- **A plan that ends**: the account is on free at once, but the month it ended in is charged as the
+  plan's. There's no next invoice for that overage, so once the month is settled it goes on **one
+  final invoice** (idempotency key `roll-final-<subscription>`), charged to what the subscription was
+  paid with, or emailed without it. Nothing owed, no invoice.
 
 ### Configuration
 
@@ -395,6 +403,7 @@ roll's, never a tenant's.
 | --- | --- |
 | `ROLL_STRIPE_SECRET_KEY`, `ROLL_STRIPE_WEBHOOK_SECRET` | both or neither; without them every billing route answers **503 `billing_off`** |
 | `ROLL_STRIPE_PRICE_PRO`, `_TEAM`, `_SCALE` | Stripe price ids; a plan without one can't be bought (409) |
+| `ROLL_STRIPE_PORTAL` | the billing portal's configuration (`bpc_…`); without it, the Stripe account's default |
 | `ROLL_STRIPE_API_URL` (default `https://api.stripe.com`) | Stripe's API; a local stand-in in development ([Local development](#local-development)) |
 | `ROLL_MACHINES_URL` (default `https://machines.roll.sh`), `ROLL_MACHINES_API_KEY` | machines' account API and usage feed |
 | `ROLL_BILLING_PLANS` | a JSON file of plans replacing the defaults |
@@ -402,6 +411,27 @@ roll's, never a tenant's.
 Secrets are never logged, returned, or put in an error: the configs' `Debug` leaves them out, and
 HTTP errors are stripped of their URL. Every call to Stripe and machines has timeouts, follows no
 redirects, and reads a bounded body.
+
+### Turning it on
+
+`scripts/stripe-setup.mjs` makes what roll needs in a Stripe account: the three plans with their
+monthly prices, the ways to pay that work for them (cards, Apple Pay, Google Pay, Link, Amazon Pay,
+PayPal once it's connected in the Stripe account, and US bank accounts), the billing portal (a smaller plan or a cancelled one takes effect at the end of the
+paid month, a bigger one is charged at once), and the webhook with the events above. It can be run
+again: it finds what it made by its `roll_plan`/`roll` metadata and changes only what differs. Try it on a sandbox's key first.
+
+```sh
+STRIPE_KEY_FILE=<a 0600 file with the key> node scripts/stripe-setup.mjs \
+  --api https://api.roll.sh --web https://roll.sh --webhook-secret-to <a new file>
+```
+
+It prints the price ids and the portal's, and writes the webhook's signing secret to the file, which
+Stripe shows only once. In the Stripe account itself: the terms' address under Public details
+(Checkout refuses to open without it), and one subscription per customer under Checkout settings.
+
+rolld's own key is a **restricted** one: write on Customers, Checkout Sessions, Customer portal and
+Invoices, and nothing else. Accounts that used more than free includes before billing was on are held
+to free's limits from the first pass: look at machines' usage by account first, and tell them.
 
 Data: `billing.db` under `--home` on a node of its own, or the system database's `billing` schema
 (shared by every node), through code_sql.
@@ -517,7 +547,7 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
 
 | table | |
 | --- | --- |
-| `billing_accounts` | id, plan, the operator's price / included / quotas, cap, big VMs, CI vCPUs at once, Stripe customer and subscription, past due since, fell back, suspended, what was last pushed, the operator's `internal` mark |
+| `billing_accounts` | id, plan, the operator's price / included / quotas, cap, big VMs, CI vCPUs at once, Stripe customer and subscription, the subscription that ended last with its plan and month until that's invoiced, past due since, fell back, suspended, what was last pushed, the operator's `internal` mark |
 | `billing_usage` | line items by key: account, period, product, resource, description, quantity, unit, amount, sleeping GB-milliseconds |
 | `billing_floors` | minimums by key (a big VM's run): quantity so far, the minimum, the rate |
 | `billing_cursors` | each feed's cursor |
@@ -533,7 +563,8 @@ machines and Stripe happen after it returns.
 list prices to the nano-dollar, sleeping disk free up to the plan's, included usage then overage, a big VM's 10 minutes per start counted
 by run, the spend cap suspending and resuming, quotas pushed on change and at boot, Checkout and the
 portal, the webhook refused unsigned and applied once, past due falling to free's limits after 7
-days, overage invoiced once and equal to the statement, and roll's own accounts free and held to
+days, overage invoiced once and equal to the statement, a plan that ends charged for its last month on
+one final invoice, and roll's own accounts free and held to
 nothing (roll's org, an admin, the operator's mark on and off). The gate's auth matrix is
 `crates/rolld/tests/auth.rs` (`an_orgs_billing_is_read_by_its_members_and_run_by_its_admins`,
 which also has rolld's answer of who is roll's own: an admin made one, and the operator's org
