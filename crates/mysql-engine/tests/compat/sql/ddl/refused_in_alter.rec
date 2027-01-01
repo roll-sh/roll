@@ -1,0 +1,317 @@
+>>> 9432660b s1 CREATE DATABASE g1
+  ok 1
+>>> c24a8b05 s1 USE g1
+  ok 0
+>>> c16db7ad s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, e ENUM('a', 'b') NOT NULL)
+  ok 0
+>>> 51b6e396 s1 INSERT INTO t VALUES (1, 1, 'b')
+  ok 1
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> 20e83a6b s1 INSERT INTO t VALUES (1, 1, 'b') ON DUPLICATE KEY UPDATE e = NULL
+  error 1048 23000 Column 'e' cannot be null
+>>> a744bffe s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g1.t
+# v long(11) charset 63 from g1.t
+# e string(4) charset 255 not_null enum no_default_value from g1.t
+  = id | v | e
+  1 | 1 | b
+  rows 1
+>>> c51c5786 s1 UPDATE t SET e = NULL
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1048 Column 'e' cannot be null
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'e' cannot be null
+  rows 1
+>>> 3741d1dc s1 SELECT *, e + 0 FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g1.t
+# v long(11) charset 63 from g1.t
+# e string(4) charset 255 not_null enum no_default_value from g1.t
+# e + 0 double(23,31) charset 63 not_null binary
+  = id | v | e | e + 0
+  1 | 1 |  | 0
+  rows 1
+>>> d879cec0 s1 INSERT INTO t VALUES (1, 1, 'b') ON DUPLICATE KEY UPDATE v = NULL
+  ok 2
+>>> 77afd455 s1 INSERT INTO t VALUES (1, 1, 'b') ON DUPLICATE KEY UPDATE id = NULL
+  error 1048 23000 Column 'id' cannot be null
+>>> 3841d36f s1 SELECT *, e + 0 FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g1.t
+# v long(11) charset 63 from g1.t
+# e string(4) charset 255 not_null enum no_default_value from g1.t
+# e + 0 double(23,31) charset 63 not_null binary
+  = id | v | e | e + 0
+  1 | \N |  | 0
+  rows 1
+>>> c11bc68c s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 72207635 s1 USE test
+  ok 0
+>>> 900c598a s1 DROP DATABASE g1
+  ok 1
+>>> f3194bb6 s1 CREATE DATABASE g2
+  ok 1
+>>> 05967124 s1 USE g2
+  ok 0
+>>> c06db61a s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, e ENUM('a', 'b') NOT NULL)
+  ok 0
+>>> 52b6e529 s1 INSERT INTO t VALUES (1, 1, 'b')
+  ok 1
+>>> dde21da6 s1 ALTER TABLE t ADD a DATE NOT NULL
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'a' at row 1
+>>> fdd816d8 s1 ALTER TABLE t ADD b DATETIME NOT NULL
+  error 1292 22007 Incorrect datetime value: '0000-00-00 00:00:00' for column 'b' at row 1
+>>> c385bbc4 s1 ALTER TABLE t ADD c TIMESTAMP NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 0629a806 s1 ALTER TABLE t ADD d TIME NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 2e451934 s1 ALTER TABLE t ADD f YEAR NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a844c191 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g2.t
+# v long(11) charset 63 from g2.t
+# e string(4) charset 255 not_null enum no_default_value from g2.t
+# c timestamp(19) charset 63 not_null binary no_default_value from g2.t
+# d time(10) charset 63 not_null binary no_default_value from g2.t
+# f year(4) charset 63 not_null unsigned zerofill no_default_value from g2.t
+  = id | v | e | c | d | f
+  1 | 1 | b | 0000-00-00 00:00:00 | 00:00:00 | 0000
+  rows 1
+>>> 64acffde s1 SET sql_mode = ''
+  ok 0
+>>> 8411ba08 s1 ALTER TABLE t ADD b2 DATETIME NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a544bcd8 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g2.t
+# v long(11) charset 63 from g2.t
+# e string(4) charset 255 not_null enum no_default_value from g2.t
+# c timestamp(19) charset 63 not_null binary no_default_value from g2.t
+# d time(10) charset 63 not_null binary no_default_value from g2.t
+# f year(4) charset 63 not_null unsigned zerofill no_default_value from g2.t
+# b2 datetime(19) charset 63 not_null binary no_default_value from g2.t
+  = id | v | e | c | d | f | b2
+  1 | 1 | b | 0000-00-00 00:00:00 | 00:00:00 | 0000 | 0000-00-00 00:00:00
+  rows 1
+>>> 0e90ae11 s1 DELETE FROM t
+  ok 1
+>>> c21bc81f s1 SET sql_mode = DEFAULT
+  ok 0
+>>> de0495e3 s1 ALTER TABLE t ADD a3 DATE NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> c31bc9b2 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 712074a2 s1 USE test
+  ok 0
+>>> 11c4a53f s1 DROP DATABASE g2
+  ok 1
+>>> 71610001 s1 CREATE DATABASE g3
+  ok 1
+>>> e51bf10f s1 USE g3
+  ok 0
+>>> bf6db487 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, e ENUM('a', 'b') NOT NULL)
+  ok 0
+>>> 4fb6e070 s1 INSERT INTO t VALUES (1, 1, 'b')
+  ok 1
+>>> 14406c1d s1 SET sql_mode = 'STRICT_TRANS_TABLES'
+  ok 0
+  warning 3135 'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' sql modes should be used with strict mode. They will be merged with strict mode in a future release.
+>>> dee21f39 s1 ALTER TABLE t ADD a DATE NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 7dac5fd8 s1 SET sql_mode = 'NO_ZERO_DATE'
+  ok 0
+  warning 3135 'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' sql modes should be used with strict mode. They will be merged with strict mode in a future release.
+>>> 9373a10b s1 ALTER TABLE t ADD b DATE NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 1
+  warning 1292 Incorrect date value: '0000-00-00' for column 'b' at row 1
+>>> 59b15909 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1292 | Incorrect date value: '0000-00-00' for column 'b' at row 1
+  rows 1
+>>> c41bcb45 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 7020730f s1 USE test
+  ok 0
+>>> b2ddbf94 s1 DROP DATABASE g3
+  ok 1
+>>> d047e5ac s1 CREATE DATABASE g4
+  ok 1
+>>> 2867d72e s1 USE g4
+  ok 0
+>>> be6db2f4 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, e ENUM('a', 'b') NOT NULL)
+  ok 0
+>>> 50b6e203 s1 INSERT INTO t VALUES (1, 1, 'b')
+  ok 1
+>>> 8de2666b s1 CREATE TABLE g (a INT, b INT AS (a + 1))
+  ok 0
+>>> 3db3d510 s1 ALTER TABLE g ALTER COLUMN b SET DEFAULT (1)
+  error 1221 HY000 Incorrect usage of DEFAULT and generated column
+>>> e64f2df5 s1 ALTER TABLE g ALTER COLUMN b SET DEFAULT 1
+  error 1221 HY000 Incorrect usage of DEFAULT and generated column
+>>> 08c66b51 s1 ALTER TABLE g ALTER COLUMN b DROP DEFAULT
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f044c236 s1 SHOW CREATE TABLE g
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  g | CREATE TABLE `g` (\n  `a` int DEFAULT NULL,\n  `b` int GENERATED ALWAYS AS ((`a` + 1)) VIRTUAL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 6f20717c s1 USE test
+  ok 0
+>>> 3358d6c9 s1 DROP DATABASE g4
+  ok 2
+>>> 4fccce77 s1 CREATE DATABASE g5
+  ok 1
+>>> 06b02299 s1 USE g5
+  ok 0
+>>> bd6db161 s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, e ENUM('a', 'b') NOT NULL)
+  ok 0
+>>> 55b6e9e2 s1 INSERT INTO t VALUES (1, 1, 'b')
+  ok 1
+>>> ef8fefaa s1 CREATE TABLE n (a INT, b VARCHAR(5), c DATE, d ENUM('x','y'))
+  ok 0
+>>> 2de83920 s1 INSERT INTO n VALUES (NULL, NULL, NULL, NULL), (1, 'a', '2024-01-01', 'y')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a415376c s1 ALTER TABLE n MODIFY a INT NOT NULL
+  error 1138 22004 Invalid use of NULL value
+>>> 63acfe4b s1 SET sql_mode = ''
+  ok 0
+>>> a51538ff s1 ALTER TABLE n MODIFY a INT NOT NULL
+  ok 2 Records: 2  Duplicates: 0  Warnings: 1
+  warning 1265 Data truncated for column 'a' at row 1
+>>> 56b15450 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1265 | Data truncated for column 'a' at row 1
+  rows 1
+>>> cd5c3e4b s1 ALTER TABLE n MODIFY b VARCHAR(5) NOT NULL, MODIFY c DATE NOT NULL, MODIFY d ENUM('x','y') NOT NULL
+  ok 2 Records: 2  Duplicates: 0  Warnings: 3
+  warning 1265 Data truncated for column 'b' at row 1
+  warning 1265 Data truncated for column 'c' at row 1
+  warning 1265 Data truncated for column 'd' at row 1
+>>> 57b155e3 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1265 | Data truncated for column 'b' at row 1
+  Warning | 1265 | Data truncated for column 'c' at row 1
+  Warning | 1265 | Data truncated for column 'd' at row 1
+  rows 3
+>>> f478229f s1 SELECT *, d + 0 FROM n
+# a long(11) charset 63 not_null no_default_value from g5.n
+# b var_string(20) charset 255 not_null no_default_value from g5.n
+# c date(10) charset 63 not_null binary no_default_value from g5.n
+# d string(4) charset 255 not_null enum no_default_value from g5.n
+# d + 0 double(23,31) charset 63 not_null binary
+  = a | b | c | d | d + 0
+  0 |  | 0000-00-00 |  | 0
+  1 | a | 2024-01-01 | y | 2
+  rows 2
+>>> bd1bc040 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 6e206fe9 s1 USE test
+  ok 0
+>>> 55108b5e s1 DROP DATABASE g5
+  ok 2
+>>> 2e1519e2 s1 CREATE DATABASE g6
+  ok 1
+>>> 49fc08b8 s1 USE g6
+  ok 0
+>>> bc6dafce s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, e ENUM('a', 'b') NOT NULL)
+  ok 0
+>>> 56b6eb75 s1 INSERT INTO t VALUES (1, 1, 'b')
+  ok 1
+>>> 874f98ba s1 CREATE TABLE n (a INT, b VARCHAR(5))
+  ok 0
+>>> 3f1b5561 s1 INSERT INTO n VALUES (NULL, NULL), (1, 'a')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 244cf1ca s1 ALTER TABLE n ADD PRIMARY KEY (a)
+  error 1138 22004 Invalid use of NULL value
+>>> 62acfcb8 s1 SET sql_mode = ''
+  ok 0
+>>> 254cf35d s1 ALTER TABLE n ADD PRIMARY KEY (a)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 1
+  warning 1265 Data truncated for column 'a' at row 1
+>>> 5cb15dc2 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1265 | Data truncated for column 'a' at row 1
+  rows 1
+>>> 20acf3c0 s1 SELECT * FROM n
+# a long(11) charset 63 not_null pri_key no_default_value part_key from g6.n
+# b var_string(20) charset 255 from g6.n
+  = a | b
+  0 | \N
+  1 | a
+  rows 2
+>>> 677d92ef s1 ALTER TABLE n MODIFY b VARCHAR(5) NOT NULL DEFAULT 'q'
+  ok 2 Records: 2  Duplicates: 0  Warnings: 1
+  warning 1265 Data truncated for column 'b' at row 1
+>>> 21acf553 s1 SELECT * FROM n
+# a long(11) charset 63 not_null pri_key no_default_value part_key from g6.n
+# b var_string(20) charset 255 not_null from g6.n
+  = a | b
+  0 | 
+  1 | a
+  rows 2
+>>> be1bc1d3 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 6d206e56 s1 USE test
+  ok 0
+>>> d6297353 s1 DROP DATABASE g6
+  ok 2
+>>> acfc31ed s1 CREATE DATABASE g7
+  ok 1
+>>> a8e2ee63 s1 USE g7
+  ok 0
+>>> bb6dae3b s1 CREATE TABLE t (id INT PRIMARY KEY, v INT, e ENUM('a', 'b') NOT NULL)
+  ok 0
+>>> 53b6e6bc s1 INSERT INTO t VALUES (1, 1, 'b')
+  ok 1
+>>> cc04e7b9 s1 CREATE TABLE n (a INT, b DATE)
+  ok 0
+>>> efa1f6c6 s1 INSERT INTO n VALUES (1, NULL)
+  ok 1
+>>> ed247458 s1 ALTER TABLE n MODIFY b DATE NOT NULL
+  error 1138 22004 Invalid use of NULL value
+>>> 13406a8a s1 SET sql_mode = 'STRICT_TRANS_TABLES'
+  ok 0
+  warning 3135 'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' sql modes should be used with strict mode. They will be merged with strict mode in a future release.
+>>> ee2475eb s1 ALTER TABLE n MODIFY b DATE NOT NULL
+  error 1138 22004 Invalid use of NULL value
+>>> 7eac616b s1 SET sql_mode = 'NO_ZERO_DATE'
+  ok 0
+  warning 3135 'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' sql modes should be used with strict mode. They will be merged with strict mode in a future release.
+>>> ef24777e s1 ALTER TABLE n MODIFY b DATE NOT NULL
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  warning 1265 Data truncated for column 'b' at row 1
+>>> 5db15f55 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1265 | Data truncated for column 'b' at row 1
+  rows 1
+>>> 22acf6e6 s1 SELECT * FROM n
+# a long(11) charset 63 from g7.n
+# b date(10) charset 63 not_null binary no_default_value from g7.n
+  = a | b
+  1 | 0000-00-00
+  rows 1
+>>> bf1bc366 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 6c206cc3 s1 USE test
+  ok 0
+>>> 76a4bce8 s1 DROP DATABASE g7
+  ok 2

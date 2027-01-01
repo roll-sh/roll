@@ -164,7 +164,7 @@ impl Binder<'_> {
             for (at, c) in table.columns.iter().enumerate() {
                 if let Some(DefaultValue::Expr(text)) = &c.default {
                     self.definition = Some(Definition::Default(c.name.clone()));
-                    out.defaults.push((at, self.kept(text, "default value expression")?));
+                    out.defaults.push((at, self.for_a_column(text, "default value expression")?));
                 }
                 if let Some(g) = &c.generated {
                     let index = table.indexes.iter().find(|i| g.part && i.parts.iter().any(|p| p.column == c.id));
@@ -173,7 +173,8 @@ impl Binder<'_> {
                         None => (Definition::Generated(c.name.clone()), "generated column function"),
                     };
                     self.definition = Some(its);
-                    out.generated.push((at, self.kept(&g.expr, clause)?));
+                    // (An index has what the expression shows.)
+                    out.generated.push((at, if g.part { self.kept(&g.expr, clause)? } else { self.for_a_column(&g.expr, clause)? }));
                 }
             }
             for c in &table.checks {
@@ -195,6 +196,13 @@ impl Binder<'_> {
         self.blocks.pop();
         bound?;
         Ok(out)
+    }
+
+    /// One whose value goes into a column: a number with the digits that it has.
+    fn for_a_column(&mut self, text: &str, clause: &'static str) -> Bound<Expr> {
+        let mut e = self.keeping(true, |b| b.kept(text, clause))?;
+        typing::with_its_digits(&mut e);
+        Ok(e)
     }
 
     /// An expression kept as text. It is the table's: a program's variables aren't in sight, and nothing of it

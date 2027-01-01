@@ -23,6 +23,7 @@ fn probe(what: &str) -> String {
             "kill" => libc::kill(libc::getppid(), 0) as i64,
             "ptrace" => libc::ptrace(libc::PTRACE_ATTACH, libc::getppid(), 0, 0),
             "code" => libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_EXEC, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) as i64,
+            "shared" => libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_ANONYMOUS, -1, 0) as i64,
             "crash" => std::ptr::read_volatile(std::ptr::without_provenance::<i64>(16)),
             // (Its SIGABRT is refused, and so is a new handler for it.)
             "abort" => libc::abort(),
@@ -39,7 +40,7 @@ fn probe(what: &str) -> String {
                 }
                 0
             }
-            "environment" => return std::env::vars().filter(|(k, _)| !["TZ", "ROLL_SQLITE_WORKER", "MIMALLOC_ARENA_EAGER_COMMIT"].contains(&k.as_str())).map(|(k, _)| k).collect::<Vec<_>>().join(" "),
+            "environment" => return std::env::vars().filter(|(k, _)| !["TZ", "ROLL_SQLITE_WORKER", "MIMALLOC_ARENA_EAGER_COMMIT", "MIMALLOC_PURGE_DELAY"].contains(&k.as_str())).map(|(k, _)| k).collect::<Vec<_>>().join(" "),
             _ => unreachable!(),
         }
     };
@@ -110,7 +111,7 @@ async fn sql_reaches_nothing_but_its_database() {
 async fn a_bug_in_sqlite_reaches_nothing_either() {
     let db = open(&pool(|_| {})).await;
     let mut c = db.connect().await.unwrap();
-    for what in ["open /etc/passwd", "open /proc/self/environ", "create /tmp/roll-sqlite-escape", "socket", "unix", "fork", "exec", "kill", "ptrace", "code"] {
+    for what in ["open /etc/passwd", "open /proc/self/environ", "create /tmp/roll-sqlite-escape", "socket", "unix", "fork", "exec", "kill", "ptrace", "code", "shared"] {
         assert_eq!(one(&mut c, &format!("SELECT roll_probe('{what}')")).await, "not permitted", "{what}");
     }
     assert_eq!(one(&mut c, "SELECT roll_probe('environment')").await, "");

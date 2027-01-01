@@ -1,0 +1,299 @@
+>>> ee43240e s1 CREATE TABLE t (id INT PRIMARY KEY, i INT, j INT, y YEAR, b BIT(12), c BIT(12), z INT(4) ZEROFILL, e
+  ok 0
+  warning 1681 The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.
+  warning 1681 Integer display width is deprecated and will be removed in a future release.
+>>> 5901961d s1 INSERT INTO t VALUES (1, 1, 1, 2001, 1, 65, 1, 1, 1.5), (2, 2, 2, 2002, 2, 300, 2, 2, 2.5), (3, NULL
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b38a3b0e s1 CREATE TABLE m LIKE t
+  ok 0
+  warning 1681 The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.
+>>> 4eb09c9c s1 INSERT INTO m SELECT * FROM t
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a4e117de s1 ALTER TABLE m MODIFY i ENUM('0','1','2'), MODIFY j SET('0','1','2'), MODIFY y ENUM('2002','2001'), M
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d54c4b43 s1 SELECT * FROM m ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.m
+# i string(4) charset 255 enum from test.m
+# j string(20) charset 255 set from test.m
+# y string(16) charset 255 enum from test.m
+# b string(4) charset 255 enum from test.m
+# c var_string(20) charset 255 from test.m
+# z string(16) charset 255 enum from test.m
+# e string(16) charset 255 enum from test.m
+# d string(28) charset 255 set from test.m
+  = id | i | j | y | b | c | z | e | d
+  1 | 1 | 1 | 2001 | 0 | 65 | 0001 | 1.00 | 1.5
+  2 | 2 | 2 | 2002 | 1 | 300 | 0002 | 2.00 | 2.5
+  3 | \N | \N | \N | \N | \N | \N | \N | \N
+  rows 3
+>>> 30d0fe97 s1 SELECT id, i + 0, j + 0, y + 0, b + 0, HEX(c), z + 0, e + 0, d + 0 FROM m ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.m
+# i + 0 double(23,31) charset 63 binary
+# j + 0 double(23,31) charset 63 binary
+# y + 0 double(23,31) charset 63 binary
+# b + 0 double(23,31) charset 63 binary
+# HEX(c) var_string(160,31) charset 255
+# z + 0 double(23,31) charset 63 binary
+# e + 0 double(23,31) charset 63 binary
+# d + 0 double(23,31) charset 63 binary
+  = id | i + 0 | j + 0 | y + 0 | b + 0 | HEX(c) | z + 0 | e + 0 | d + 0
+  1 | 2 | 2 | 2 | 1 | 3635 | 2 | 2 | 2
+  2 | 3 | 4 | 1 | 2 | 333030 | 3 | 1 | 1
+  3 | \N | \N | \N | \N | \N | \N | \N | \N
+  rows 3
+>>> 3abcaa51 s1 ALTER TABLE m MODIFY i INT, MODIFY j INT, MODIFY b INT
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 64ed2589 s1 SELECT id, i, j, b FROM m ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.m
+# i long(11) charset 63 from test.m
+# j long(11) charset 63 from test.m
+# b long(11) charset 63 from test.m
+  = id | i | j | b
+  1 | 2 | 2 | 1
+  2 | 3 | 4 | 2
+  3 | \N | \N | \N
+  rows 3
+>>> 658f4256 s1 DROP TABLE m
+  ok 0
+>>> b48a3ca1 s1 CREATE TABLE m LIKE t
+  ok 0
+  warning 1681 The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.
+>>> 4fb09e2f s1 INSERT INTO m SELECT * FROM t
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c258e82c s1 ALTER TABLE m MODIFY b CHAR(4), MODIFY c TEXT, MODIFY z CHAR(6), MODIFY e VARCHAR(6), MODIFY d TEXT,
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4d0fae9d s1 SELECT id, HEX(b), HEX(c), z, e, d, HEX(i), HEX(j) FROM m ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.m
+# HEX(b) var_string(128,31) charset 255
+# HEX(c) medium_blob(8388480,31) charset 255
+# z string(24) charset 255 from test.m
+# e var_string(24) charset 255 from test.m
+# d blob(262140) charset 255 blob from test.m
+# HEX(i) var_string(32,31) charset 255
+# HEX(j) medium_blob(2097120,31) charset 255
+  = id | HEX(b) | HEX(c) | z | e | d | HEX(i) | HEX(j)
+  1 | 31 | 0041 | 0001 | 1.00 | 1.5 | 31 | 31
+  2 | 32 | 012C | 0002 | 2.00 | 2.5 | 32 | 32
+  3 | \N | \N | \N | \N | \N | \N | \N
+  rows 3
+>>> 668f43e9 s1 DROP TABLE m
+  ok 0
+>>> b18a37e8 s1 CREATE TABLE m LIKE t
+  ok 0
+  warning 1681 The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.
+>>> 50b09fc2 s1 INSERT INTO m SELECT * FROM t
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 8597654a s1 ALTER TABLE m MODIFY b VARBINARY(4), MODIFY c BLOB, MODIFY i VARCHAR(5) CHARACTER SET utf16, MODIFY 
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b960be55 s1 SELECT id, HEX(b), HEX(c), HEX(i), y FROM m ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.m
+# HEX(b) var_string(32,31) charset 255
+# HEX(c) medium_blob(2097120,31) charset 255
+# HEX(i) var_string(160,31) charset 255
+# y string(20) charset 255 from test.m
+  = id | HEX(b) | HEX(c) | HEX(i) | y
+  1 | 31 | 0041 | 0031 | 2001
+  2 | 32 | 012C | 0032 | 2002
+  3 | \N | \N | \N | \N
+  rows 3
+>>> 638f3f30 s1 DROP TABLE m
+  ok 0
+>>> b28a397b s1 CREATE TABLE m LIKE t
+  ok 0
+  warning 1681 The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.
+>>> 51b0a155 s1 INSERT INTO m SELECT * FROM t
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7db950cb s1 ALTER TABLE m MODIFY i ENUM('0','1')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b0056e22 s1 ALTER TABLE m MODIFY j SET('1','7')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f12d1b6c s1 ALTER TABLE m MODIFY i ENUM('a','b','c')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> f31dbfdb s1 ALTER TABLE m MODIFY i ENUM('0','1'), MODIFY j ENUM('a','b','c')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 3
+  warning 1265 Data truncated for column 'i' at row 1
+  warning 1265 Data truncated for column 'i' at row 2
+  warning 1265 Data truncated for column 'j' at row 2
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1265 | Data truncated for column 'i' at row 1
+  Warning | 1265 | Data truncated for column 'i' at row 2
+  Warning | 1265 | Data truncated for column 'j' at row 2
+  rows 3
+>>> edd28ce0 s1 SELECT id, i, i + 0, j, j + 0 FROM m ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.m
+# i string(4) charset 255 enum from test.m
+# i + 0 double(23,31) charset 63 binary
+# j string(4) charset 255 enum from test.m
+# j + 0 double(23,31) charset 63 binary
+  = id | i | i + 0 | j | j + 0
+  1 |  | 0 | a | 1
+  2 |  | 0 |  | 0
+  3 | \N | \N | \N | \N
+  rows 3
+>>> c11bc68c s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 648f40c3 s1 DROP TABLE m
+  ok 0
+>>> 7bd48342 s1 CREATE TABLE m (id INT, i ENUM('0','1','2'), j SET('0','1','2'))
+  ok 0
+>>> bb9cbb84 s1 INSERT INTO m SELECT id, i, j FROM t
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d44c49b0 s1 SELECT * FROM m ORDER BY id
+# id long(11) charset 63 from test.m
+# i string(4) charset 255 enum from test.m
+# j string(20) charset 255 set from test.m
+  = id | i | j
+  1 | 0 | 0
+  2 | 1 | 1
+  3 | \N | \N
+  rows 3
+>>> 698f48a2 s1 DROP TABLE m
+  ok 0
+>>> 0a0524af s1 CREATE TABLE f (id INT PRIMARY KEY, a FLOAT, b FLOAT(7,2), c DOUBLE(12,3), d DOUBLE)
+  ok 0
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+>>> d0e5b597 s1 INSERT INTO f VALUES (1, 0.1111111, 0.05, 0.005, 0.1), (2, 19.99, 1.1, 2.675, 1e20), (3, 12345678, 1
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 87efd548 s1 CREATE TABLE m LIKE f
+  ok 0
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+>>> fa4a38e2 s1 INSERT INTO m SELECT * FROM f
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0b4d6ed9 s1 ALTER TABLE m MODIFY a VARCHAR(40), MODIFY b CHAR(40), MODIFY c VARBINARY(40), MODIFY d VARCHAR(40)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> d74c4e69 s1 SELECT * FROM m ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.m
+# a var_string(160) charset 255 from test.m
+# b string(160) charset 255 from test.m
+# c var_string(40) charset 63 binary from test.m
+# d var_string(160) charset 255 from test.m
+  = id | a | b | c | d
+  1 | 0.111111 | 0.05 | 0.005 | 0.1
+  2 | 19.99 | 1.10 | 2.675 | 1e20
+  3 | 12345700 | 1.00 | 1.000 | 0.1234567890123456
+  4 | 0 | 0.00 | 0.000 | 0
+  rows 4
+>>> 6a8f4a35 s1 DROP TABLE m
+  ok 0
+>>> 88efd6db s1 CREATE TABLE m LIKE f
+  ok 0
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+>>> fb4a3a75 s1 INSERT INTO m SELECT * FROM f
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 38c466ac s1 ALTER TABLE m MODIFY a BINARY(12), MODIFY b TEXT, MODIFY c VARCHAR(30) CHARACTER SET utf16, MODIFY d
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 9d4032c0 s1 SELECT id, HEX(a), b, HEX(c), d FROM m ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.m
+# HEX(a) var_string(96,31) charset 255
+# b blob(262140) charset 255 blob from test.m
+# HEX(c) var_string(960,31) charset 255
+# d blob(262140) charset 255 blob from test.m
+  = id | HEX(a) | b | HEX(c) | d
+  1 | 302E31313131313100000000 | 0.05 | 0030002E003000300035 | 0.1
+  2 | 31392E393900000000000000 | 1.10 | 0032002E003600370035 | 1e20
+  3 | 313233343537303000000000 | 1.00 | 0031002E003000300030 | 0.1234567890123456
+  4 | 300000000000000000000000 | 0.00 | 0030002E003000300030 | 0
+  rows 4
+>>> 678f457c s1 DROP TABLE m
+  ok 0
+>>> 89efd86e s1 CREATE TABLE m LIKE f
+  ok 0
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+>>> f84a35bc s1 INSERT INTO m SELECT * FROM f
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 639a0739 s1 ALTER TABLE m MODIFY a VARCHAR(5)
+  error 1406 22001 Data too long for column 'a' at row 1
+>>> 156f7f72 s1 ALTER TABLE m MODIFY d VARCHAR(10)
+  error 1406 22001 Data too long for column 'd' at row 3
+>>> 64acffde s1 SET sql_mode = ''
+  ok 0
+>>> ba1a8aec s1 ALTER TABLE m MODIFY a VARCHAR(5), MODIFY d VARCHAR(10), MODIFY c CHAR(2)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 7
+  warning 1265 Data truncated for column 'a' at row 1
+  warning 1265 Data truncated for column 'c' at row 1
+  warning 1265 Data truncated for column 'c' at row 2
+  warning 1265 Data truncated for column 'a' at row 3
+  warning 1265 Data truncated for column 'c' at row 3
+  warning 1265 Data truncated for column 'd' at row 3
+  warning 1265 Data truncated for column 'c' at row 4
+>>> 59b15909 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1265 | Data truncated for column 'a' at row 1
+  Warning | 1265 | Data truncated for column 'c' at row 1
+  Warning | 1265 | Data truncated for column 'c' at row 2
+  Warning | 1265 | Data truncated for column 'a' at row 3
+  Warning | 1265 | Data truncated for column 'c' at row 3
+  Warning | 1265 | Data truncated for column 'd' at row 3
+  Warning | 1265 | Data truncated for column 'c' at row 4
+  rows 7
+>>> d64c4cd6 s1 SELECT * FROM m ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.m
+# a var_string(20) charset 255 from test.m
+# b float(7,2) charset 63 from test.m
+# c string(8) charset 255 from test.m
+# d var_string(40) charset 255 from test.m
+  = id | a | b | c | d
+  1 | 0.111 | 0.05 | 0. | 0.1
+  2 | 19.99 | 1.10 | 2. | 1e20
+  3 | 12345 | 1.00 | 1. | 0.12345678
+  4 | 0 | 0.00 | 0. | 0
+  rows 4
+>>> c21bc81f s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 688f470f s1 DROP TABLE m
+  ok 0
+>>> d80a2905 s1 DELETE FROM f WHERE id > 2
+  ok 2
+>>> d693b83b s1 ALTER TABLE f MODIFY a ENUM('19.99','0.111111'), MODIFY b SET('0.05','1.10')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e72f8a6a s1 SELECT * FROM f ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.f
+# a string(32) charset 255 enum from test.f
+# b string(36) charset 255 set from test.f
+# c double(12,3) charset 63 from test.f
+# d double(22,31) charset 63 from test.f
+  = id | a | b | c | d
+  1 | 0.111111 | 0.05 | 0.005 | 0.1
+  2 | 19.99 | 1.10 | 2.675 | 1e20
+  rows 2
+>>> 5dde8e23 s1 DROP TABLE f
+  ok 0
+>>> 51ad5dfa s1 CREATE TABLE l (c CHAR(20), v VARCHAR(20), b VARBINARY(20), x TEXT, n INT)
+  ok 0
+>>> 67dcda39 s1 INSERT INTO l VALUES ('abcdefgh', 'abcdefgh', 'abcdefgh', 'abcdefgh', 123456)
+  ok 1
+>>> 386f81b7 s1 ALTER TABLE l MODIFY c CHAR(3)
+  error 1265 01000 Data truncated for column 'c' at row 1
+>>> de894482 s1 ALTER TABLE l MODIFY c VARCHAR(3)
+  error 1406 22001 Data too long for column 'c' at row 1
+>>> 2a4c2e63 s1 ALTER TABLE l MODIFY v VARCHAR(3)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 2f30917c s1 ALTER TABLE l MODIFY v CHAR(3)
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 43a4a5a5 s1 ALTER TABLE l MODIFY v VARCHAR(3) CHARACTER SET latin1
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 525af4ac s1 ALTER TABLE l MODIFY b VARBINARY(3)
+  error 1265 01000 Data truncated for column 'b' at row 1
+>>> 127b26af s1 ALTER TABLE l MODIFY b VARCHAR(3)
+  error 1406 22001 Data too long for column 'b' at row 1
+>>> 9c3f2885 s1 ALTER TABLE l MODIFY x VARCHAR(3)
+  error 1406 22001 Data too long for column 'x' at row 1
+>>> 0008672b s1 ALTER TABLE l MODIFY n VARCHAR(3)
+  error 1406 22001 Data too long for column 'n' at row 1
+>>> 6514f4a1 s1 DROP TABLE l
+  ok 0
+>>> ed40c009 s1 DROP TABLE t
+  ok 0

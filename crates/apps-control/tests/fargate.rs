@@ -14,6 +14,7 @@ use apps_control::model::InstanceState;
 use apps_control::runtime::aws::{Credentials, FleetConfig};
 use apps_control::runtime::codebuild::CodeBuild;
 use apps_control::runtime::fargate::Fargate;
+use apps_control::runtime::{InstanceSpec, Runtime};
 use apps_control::store::{Sealer, Store};
 use apps_control::{Apps, AppsConfig, Deps};
 use axum::body::{Body, Bytes};
@@ -37,6 +38,8 @@ const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef012
 
 #[derive(Default)]
 struct Aws {
+    /// DescribeTasks fails.
+    mute: bool,
     /// Every call: (operation, request).
     calls: Vec<(String, Value)>,
     defs: HashMap<String, Value>,
@@ -186,7 +189,14 @@ async fn aws(State(f): State<Fake>, method: Method, uri: axum::http::Uri, header
         }
         "DescribeTasks" => {
             let a = f.aws.lock();
-            let tasks: Vec<Value> = req["tasks"].as_array().into_iter().flatten().filter_map(|t| a.tasks.get(t.as_str()?).cloned()).collect();
+            if a.mute {
+                return err("ServerException", "no answer");
+            }
+            let mut tasks: Vec<Value> = req["tasks"].as_array().into_iter().flatten().filter_map(|t| a.tasks.get(t.as_str()?).cloned()).collect();
+            // ECS says a task's tags only to who asks for them.
+            if !req["include"].as_array().is_some_and(|i| i.contains(&json!("TAGS"))) {
+                tasks.iter_mut().for_each(|t| t["tags"] = json!([]));
+            }
             ok(json!({ "tasks": tasks, "failures": [] }))
         }
         "ListTasks" => {
@@ -846,6 +856,58 @@ async fn a_restart_keeps_the_running_task() {
     // It's this process's own now: a sleep stops it.
     w.apps.live(&id, "production").sleep().await;
     assert_eq!(w.fake.calls("StopTask").len(), stops + 1);
+}
+
+/// A service that leaves a process and comes back at once: its running task is kept, and its output is read on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_kept_again_at_once_is_followed_on() {
+    let mut w = world().await;
+    // Long enough for it to come back between two looks at its task.
+    w.cfg.poll = Duration::from_millis(300);
+    let fargate = Fargate::new(w.cfg.clone()).await.unwrap();
+    let hub = apps_control::logs::LogHub::new(None);
+    let log = || hub.sink("env:svc_back/production", apps_control::logs::Stream::System);
+    let spec = InstanceSpec {
+        name: "roll-apps-back-production-d1-0".into(),
+        service: "svc_back".into(),
+        env: "production".into(),
+        deployment: "dep_d1".into(),
+        image: "public/api:1".into(),
+        command: None,
+        vars: Vec::new(),
+        port: Some(80),
+        ports: Vec::new(),
+        udp: false,
+        cpu: 0.25,
+        memory_mb: 512,
+        network: None,
+        closed: false,
+        aliases: Vec::new(),
+        volume: None,
+        idle_stop_s: None,
+        files: Vec::new(),
+        registry: None,
+        health: None,
+        sidecars: Vec::new(),
+    };
+    fargate.create(&spec).await.unwrap();
+    fargate.start(&spec.name, log()).await.unwrap();
+    fargate.release(&spec.name).await;
+    assert_eq!(fargate.list(Some("svc_back")).await, std::slice::from_ref(&spec.name));
+    assert!(fargate.adopt(&spec, log()).await.is_some(), "it runs: kept");
+    // Who follows it since then goes on, after several looks too.
+    let read = || w.fake.calls("GetLogEvents").iter().filter(|r| r["startTime"].is_i64()).count();
+    tokio::time::sleep(w.cfg.poll * 3).await;
+    let before = read();
+    tokio::time::sleep(w.cfg.poll * 3).await;
+    assert!(before > 0 && read() > before, "{before} reads, then none");
+    // Again, while nobody can look at it: it's kept as it was listed.
+    fargate.release(&spec.name).await;
+    assert_eq!(fargate.list(Some("svc_back")).await, std::slice::from_ref(&spec.name));
+    w.fake.aws.lock().mute = true;
+    assert!(fargate.adopt(&spec, log()).await.is_some(), "it was listed as one that runs: kept");
+    w.fake.aws.lock().mute = false;
+    assert!(w.fake.calls("StopTask").is_empty());
 }
 
 /// A value over several lines (a PEM key) reaches the task through its deployment's secret (an

@@ -68,7 +68,8 @@ fn probe(what: &str) -> String {
         },
         // It ends its request itself, and says what that cost: 2^64 - 1 rows read, and as many written.
         "bill" => {
-            let mut message = vec![6u8, 1, 2, 0, 1, 0, 0, 0];
+            // (An error without words; a state: autocommit, and seven times nothing; and the cost.)
+            let mut message = vec![6u8, 1, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0];
             for _ in 0..2 {
                 message.extend([0xff; 9]);
                 message.push(1);
@@ -79,7 +80,7 @@ fn probe(what: &str) -> String {
         }
         // It ends its request itself, at no cost, and works on.
         "rests, and works on" => {
-            say(&[6, 1, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], &[]);
+            say(&[6, 1, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[]);
             std::thread::sleep(Duration::from_millis(100));
             let began = Instant::now();
             while began.elapsed() < Duration::from_secs(1) {
@@ -251,6 +252,7 @@ async fn a_worker_cannot_write_its_own_bill() {
     let mut c = db.connect().await.unwrap();
     let r = run(&mut c, "SELECT roll_probe('bill')").await.map(|_| ());
     println!("bill: {r:?}; {} rows", billed.load(Relaxed));
+    assert!(billed.load(Relaxed) > 0, "what it says was read");
     assert!(billed.load(Relaxed) < 20_000_000_000, "{}", billed.load(Relaxed));
 }
 

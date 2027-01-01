@@ -718,7 +718,6 @@ impl Session {
             _ if !self.temporary.is_empty() => Some(Awake::TemporaryTable),
             _ if !self.user_locks.is_empty() => Some(Awake::UserLock),
             _ if self.prepared.values().any(|s| s.vars.iter().any(|(name, was)| !self.is_still(name, was.as_ref()))) => Some(Awake::VariableType),
-            _ if self.user_vars.values().any(|(v, ty)| v.is_null() && ty.kind != Kind::Null) => Some(Awake::VariableType),
             _ => None,
         }
     }
@@ -1107,7 +1106,13 @@ impl Drop for Session {
 impl StoredVariable {
     fn of(v: &Value, ty: &Type) -> StoredVariable {
         match v {
-            Value::Null => StoredVariable::Null,
+            Value::Null if ty.kind == Kind::Null => StoredVariable::Null,
+            Value::Null => StoredVariable::NullOf(Box::new(match ty.kind {
+                _ if ty.is_integer() => if ty.unsigned { StoredVariable::Unsigned(0) } else { StoredVariable::Int(0) },
+                _ if ty.is_real() => StoredVariable::Double(0.0),
+                Kind::Decimal => StoredVariable::Decimal(format!("{:.*}", ty.scale as usize, 0.0)),
+                _ => StoredVariable::Text { bytes: Vec::new(), collation: if ty.is_string() { ty.collation.id() } else { Collation::DEFAULT.id() } },
+            })),
             Value::Int(n) => StoredVariable::Int(*n),
             Value::UInt(n) => StoredVariable::Unsigned(*n),
             Value::Real(r) => StoredVariable::Double(*r),

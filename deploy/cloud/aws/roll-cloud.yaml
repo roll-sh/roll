@@ -94,8 +94,7 @@ Parameters:
     Default: "false"
     AllowedValues: ["true", "false"]
     Description: >-
-      roll sqlite on every node (docs/databases/sqlite-on.md has the steps, and the way back). It
-      needs instances with 8 GB until what its workers hold is counted, and the rule below refuses less.
+      roll sqlite on every node (docs/databases/sqlite-on.md has the steps, and the way back).
   SqliteTrial:
     Type: String
     Default: "true"
@@ -398,18 +397,6 @@ Parameters:
   EcsAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id
-
-Rules:
-  # A worker of roll sqlite can take more than is counted for it: too much for a small node (docs/databases/README.md).
-  SqliteNeedsLargeNodes:
-    RuleCondition: !Equals [!Ref Sqlite, "true"]
-    Assertions:
-      - Assert: { "Fn::Contains": [[t4g.large, m6g.large, m7g.large, m8g.large, t4g.xlarge, c6g.xlarge, c7g.xlarge, m6g.xlarge, m7g.xlarge], !Ref InstanceType] }
-        AssertDescription: Sqlite needs an InstanceType with at least 8 GB of memory.
-      - Assert: { "Fn::Contains": [["", t4g.large, m6g.large, m7g.large, m8g.large, t4g.xlarge, c6g.xlarge, c7g.xlarge, m6g.xlarge, m7g.xlarge], !Ref InstanceType2] }
-        AssertDescription: Sqlite needs an InstanceType2 with at least 8 GB of memory, or none.
-      - Assert: { "Fn::Contains": [["", t4g.large, m6g.large, m7g.large, m8g.large, t4g.xlarge, c6g.xlarge, c7g.xlarge, m6g.xlarge, m7g.xlarge], !Ref InstanceType3] }
-        AssertDescription: Sqlite needs an InstanceType3 with at least 8 GB of memory, or none.
 
 Conditions:
   HasSqlite: !Equals [!Ref Sqlite, "true"]

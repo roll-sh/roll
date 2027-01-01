@@ -1348,6 +1348,8 @@ export function createBotsApi(base: string, token?: string | (() => string | und
     create: (owner: string, body: BotCreate) => send<Bot>("POST", `/v1/code/agents/${e(owner)}/bots`, body),
     patch: (owner: string, handle: string, body: BotPatch) => send<BotRow>("PATCH", botBase(owner, handle), body),
     remove: (owner: string, handle: string) => send<null>("DELETE", botBase(owner, handle)),
+    /** A copy in another owner the viewer manages too (docs/code/bots.md §2.4): the original stays. */
+    copy: (owner: string, handle: string, to: string) => send<Bot>("POST", `${botBase(owner, handle)}/copy`, { to }),
     /** Admins, and a personal bot's person: new turns hold (`paused`); a running one finishes. */
     pause: (owner: string, handle: string) => send<Bot>("POST", `${botBase(owner, handle)}/pause`, {}),
     /** As `pause`: held turns look again at once. */

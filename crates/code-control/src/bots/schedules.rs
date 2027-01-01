@@ -368,7 +368,7 @@ fn manager(code: &Code, caller: &Caller, owner: &str, handle: &str) -> Result<(O
 
 /// Who made a schedule: a person (a bot's turn makes it for its person: the one recorded as
 /// asking it, else its principal; §5.14), never a bot or the operator. Its runs act as them.
-fn maker(code: &Code, caller: &Caller, acting: Option<&super::manage::Acting>) -> Result<String> {
+pub(super) fn maker(code: &Code, caller: &Caller, acting: Option<&super::manage::Acting>) -> Result<String> {
     if let Some(a) = acting {
         return match turn_person(code, &a.turn)? {
             p if p != super::OPERATOR => Ok(p),
@@ -384,6 +384,33 @@ fn maker(code: &Code, caller: &Caller, acting: Option<&super::manage::Acting>) -
         }
         _ => Err(Error::Forbidden("a bot schedules nothing".into())),
     }
+}
+
+/// The repeating routines of `bot` (of `from`) that aren't about one repo and wait for nothing of its
+/// owner's (`only_if`) nor for a person to confirm it, in its copy `to` (its id, owner and handle), in the write that makes it:
+/// `person`'s now, turned off so nothing runs twice, and with no standing approvals.
+pub(super) fn copy_on(c: &Conn<'_>, bot: &BotRow, from: &str, to: (&str, &str, &str), person: &str) -> Result<()> {
+    let rows: Vec<(String, String)> = c.query(
+        "SELECT s.message, a.spec FROM bot_schedules s JOIN automations a ON a.id = 'aut_' || s.id \
+         WHERE s.bot_id = ? AND s.once = 0 AND s.repo_id IS NULL AND s.only_if IS NULL AND s.untrusted = 0 ORDER BY s.created_at, s.id",
+        [bot.id.as_str()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (id, owner, handle) = to;
+    for (message, was) in rows.into_iter().take(MAX_PER_PERSON as usize) {
+        let trigger = &super::parse_json(&was, json!({}))["trigger"];
+        let (Some(cron), Some(timezone)) = (trigger["cron"].as_str(), trigger["timezone"].as_str()) else { continue };
+        let (new, t, ms) = (new_id("bsc"), now(), crate::db::now_ms());
+        c.execute(
+            "INSERT INTO bot_schedules (id, bot_id, message, made_by, created_at, updated_at, note) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params![new, id, message, person, t, t, format!("Copied from @{} of {from}, turned off.", bot.handle)],
+        )?;
+        c.execute(
+            "INSERT INTO automations (id, owner_id, spec, enabled, source, revision, cursor, created_at, updated_at, created_by, next_at) VALUES (?, ?, ?, 0, ?, 1, 0, ?, ?, 'roll', NULL)",
+            params![automation_of(&new), owner, spec(handle, cron, timezone).to_string(), BOT_SOURCE, ms, ms],
+        )?;
+    }
+    Ok(())
 }
 
 /// The person a bot's turn works for: the one recorded as asking it, else its principal.

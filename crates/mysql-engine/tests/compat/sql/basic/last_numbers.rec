@@ -1,0 +1,260 @@
+>>> 9432660b s1 CREATE DATABASE g1
+  ok 1
+>>> c24a8b05 s1 USE g1
+  ok 0
+>>> 7a24a401 s1 CREATE TABLE zz (a INT)
+  ok 0
+>>> 9fc27582 s1 CREATE TABLE z (id INT AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT = 9 SELECT 5 v UNION SELECT 6
+  ok 2 id 9 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0e7bbd9c s1 SELECT * FROM z
+# id long(11) charset 63 not_null pri_key auto_increment part_key from g1.z
+# v longlong(2) charset 63 not_null from g1.z
+  = id | v
+  10 | 6
+  9 | 5
+  rows 2
+>>> 93bc44f2 s1 INSERT INTO z (v) VALUES (1)
+  ok 1 id 12
+>>> 0f7bbf2f s1 SELECT * FROM z
+# id long(11) charset 63 not_null pri_key auto_increment part_key from g1.z
+# v longlong(2) charset 63 not_null from g1.z
+  = id | v
+  10 | 6
+  12 | 1
+  9 | 5
+  rows 3
+>>> 72207635 s1 USE test
+  ok 0
+>>> 900c598a s1 DROP DATABASE g1
+  ok 2
+>>> f3194bb6 s1 CREATE DATABASE g2
+  ok 1
+>>> 05967124 s1 USE g2
+  ok 0
+>>> 7924a26e s1 CREATE TABLE zz (a INT)
+  ok 0
+>>> ea60c6ae s1 CREATE TABLE t (id TINYINT AUTO_INCREMENT, v INT, KEY (id))
+  ok 0
+>>> 47005a9e s1 INSERT INTO t VALUES (126, 1)
+  ok 1 id 126
+>>> 070d8620 s1 INSERT INTO t (v) SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3
+  error 1467 HY000 Failed to read auto-increment value from storage engine
+>>> a744bffe s1 SELECT * FROM t
+# id tiny(4) charset 63 not_null multiple_key auto_increment part_key from g2.t
+# v long(11) charset 63 from g2.t
+  = id | v
+  126 | 1
+  rows 1
+>>> 6b674b80 s1 INSERT INTO t (v) VALUES (5)
+  ok 1 id 127
+>>> 21669693 s1 INSERT INTO t (v) VALUES (6)
+  ok 1 id 127
+>>> a844c191 s1 SELECT * FROM t
+# id tiny(4) charset 63 not_null multiple_key auto_increment part_key from g2.t
+# v long(11) charset 63 from g2.t
+  = id | v
+  126 | 1
+  127 | 5
+  127 | 6
+  rows 3
+>>> 31e06249 s1 INSERT INTO t (v) VALUES (7), (8)
+  error 1467 HY000 Failed to read auto-increment value from storage engine
+>>> a544bcd8 s1 SELECT * FROM t
+# id tiny(4) charset 63 not_null multiple_key auto_increment part_key from g2.t
+# v long(11) charset 63 from g2.t
+  = id | v
+  126 | 1
+  127 | 5
+  127 | 6
+  rows 3
+>>> e347a2f1 s1 INSERT IGNORE INTO t (v) VALUES (7), (8)
+  error 1467 HY000 Failed to read auto-increment value from storage engine
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Error | 1467 | Failed to read auto-increment value from storage engine
+  rows 1
+>>> a644be6b s1 SELECT * FROM t
+# id tiny(4) charset 63 not_null multiple_key auto_increment part_key from g2.t
+# v long(11) charset 63 from g2.t
+  = id | v
+  126 | 1
+  127 | 5
+  127 | 6
+  rows 3
+>>> 712074a2 s1 USE test
+  ok 0
+>>> 11c4a53f s1 DROP DATABASE g2
+  ok 2
+>>> 71610001 s1 CREATE DATABASE g3
+  ok 1
+>>> e51bf10f s1 USE g3
+  ok 0
+>>> 7824a0db s1 CREATE TABLE zz (a INT)
+  ok 0
+>>> a5c5df8c s1 CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT)
+  ok 0
+>>> 48005c31 s1 INSERT INTO t VALUES (126, 1)
+  ok 1 id 126
+>>> 6c674d13 s1 INSERT INTO t (v) VALUES (5)
+  ok 1 id 127
+>>> 20669500 s1 INSERT INTO t (v) VALUES (6)
+  error 1062 23000 Duplicate entry '127' for key 't.PRIMARY'
+>>> 86f1c62b s1 INSERT INTO t (v) SELECT 1 UNION ALL SELECT 2
+  error 1062 23000 Duplicate entry '127' for key 't.PRIMARY'
+>>> 6094e366 s1 INSERT IGNORE INTO t (v) VALUES (7)
+  ok 0
+  warning 1062 Duplicate entry '127' for key 't.PRIMARY'
+>>> 59b15909 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1062 | Duplicate entry '127' for key 't.PRIMARY'
+  rows 1
+>>> 5c94876f s1 INSERT INTO t (v) VALUES (7) ON DUPLICATE KEY UPDATE v = 77
+  ok 2 id 127
+>>> ab44c64a s1 SELECT * FROM t
+# id tiny(4) charset 63 not_null pri_key auto_increment part_key from g3.t
+# v long(11) charset 63 from g3.t
+  = id | v
+  126 | 1
+  127 | 77
+  rows 2
+>>> bba302e1 s1 ALTER TABLE t AUTO_INCREMENT = 500
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 67c5ad4c s1 INSERT INTO t (v) VALUES (9)
+  error 1467 HY000 Failed to read auto-increment value from storage engine
+>>> 7020730f s1 USE test
+  ok 0
+>>> b2ddbf94 s1 DROP DATABASE g3
+  ok 2
+>>> d047e5ac s1 CREATE DATABASE g4
+  ok 1
+>>> 2867d72e s1 USE g4
+  ok 0
+>>> 77249f48 s1 CREATE TABLE zz (a INT)
+  ok 0
+>>> 53921322 s1 CREATE TABLE t (id TINYINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, v INT) AUTO_INCREMENT = 500
+  ok 0
+>>> 68c5aedf s1 INSERT INTO t (v) VALUES (9)
+  error 1467 HY000 Failed to read auto-increment value from storage engine
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> 69c5b072 s1 INSERT INTO t (v) VALUES (9)
+  error 1467 HY000 Failed to read auto-increment value from storage engine
+>>> 6ac5b205 s1 INSERT INTO t (v) VALUES (9)
+  error 1467 HY000 Failed to read auto-increment value from storage engine
+>>> ac44c7dd s1 SELECT * FROM t
+# id tiny(3) charset 63 not_null pri_key unsigned auto_increment part_key from g4.t
+# v long(11) charset 63 from g4.t
+  = id | v
+  rows 0
+>>> c11bc68c s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 6f20717c s1 USE test
+  ok 0
+>>> 3358d6c9 s1 DROP DATABASE g4
+  ok 2
+>>> 4fccce77 s1 CREATE DATABASE g5
+  ok 1
+>>> 06b02299 s1 USE g5
+  ok 0
+>>> 7e24aa4d s1 CREATE TABLE zz (a INT)
+  ok 0
+>>> e4d13a66 s1 CREATE TABLE t (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT) AUTO_INCREMENT = 127
+  ok 0
+>>> 63c5a700 s1 INSERT INTO t (v) VALUES (9)
+  ok 1 id 127
+>>> c7a65892 s1 INSERT INTO t (v) VALUES (10)
+  error 1062 23000 Duplicate entry '127' for key 't.PRIMARY'
+>>> a944c324 s1 SELECT * FROM t
+# id tiny(4) charset 63 not_null pri_key auto_increment part_key from g5.t
+# v long(11) charset 63 from g5.t
+  = id | v
+  127 | 9
+  rows 1
+>>> 6e206fe9 s1 USE test
+  ok 0
+>>> 55108b5e s1 DROP DATABASE g5
+  ok 2
+>>> 2e1519e2 s1 CREATE DATABASE g6
+  ok 1
+>>> 49fc08b8 s1 USE g6
+  ok 0
+>>> 7d24a8ba s1 CREATE TABLE zz (a INT)
+  ok 0
+>>> 3f2a0a45 s1 CREATE TABLE t (id BIGINT UNSIGNED AUTO_INCREMENT, v INT, KEY (id))
+  ok 0
+>>> 46eb7ee8 s1 INSERT INTO t VALUES (18446744073709551613, 1)
+  ok 1 id 18446744073709551613
+>>> 530e5b07 s1 INSERT INTO t (v) VALUES (2)
+  ok 1 id 18446744073709551614
+>>> a60bcdc2 s1 INSERT INTO t (v) VALUES (3)
+  error 1467 HY000 Failed to read auto-increment value from storage engine
+>>> 6812d915 s1 INSERT INTO t (v) VALUES (4)
+  error 1467 HY000 Failed to read auto-increment value from storage engine
+>>> aa44c4b7 s1 SELECT * FROM t
+# id longlong(20) charset 63 not_null multiple_key unsigned auto_increment part_key from g6.t
+# v long(11) charset 63 from g6.t
+  = id | v
+  18446744073709551613 | 1
+  18446744073709551614 | 2
+  rows 2
+>>> 6d206e56 s1 USE test
+  ok 0
+>>> d6297353 s1 DROP DATABASE g6
+  ok 2
+>>> acfc31ed s1 CREATE DATABASE g7
+  ok 1
+>>> a8e2ee63 s1 USE g7
+  ok 0
+>>> 7c24a727 s1 CREATE TABLE zz (a INT)
+  ok 0
+>>> c3cc7f1c s1 CREATE TABLE t (id BIGINT AUTO_INCREMENT, v INT, KEY (id))
+  ok 0
+>>> d15b33aa s1 INSERT INTO t VALUES (9223372036854775806, 1)
+  ok 1 id 9223372036854775806
+>>> 520e5974 s1 INSERT INTO t (v) VALUES (2)
+  ok 1 id 9223372036854775807
+>>> a70bcf55 s1 INSERT INTO t (v) VALUES (3)
+  ok 1 id 9223372036854775807
+>>> 6712d782 s1 INSERT INTO t (v) VALUES (4)
+  ok 1 id 9223372036854775807
+>>> 9f44b366 s1 SELECT * FROM t
+# id longlong(20) charset 63 not_null multiple_key auto_increment part_key from g7.t
+# v long(11) charset 63 from g7.t
+  = id | v
+  9223372036854775806 | 1
+  9223372036854775807 | 2
+  9223372036854775807 | 3
+  9223372036854775807 | 4
+  rows 4
+>>> 6c206cc3 s1 USE test
+  ok 0
+>>> 76a4bce8 s1 DROP DATABASE g7
+  ok 2
+>>> 0c80e858 s1 CREATE DATABASE g8
+  ok 1
+>>> 6ccd6ec2 s1 USE g8
+  ok 0
+>>> 7b24a594 s1 CREATE TABLE zz (a INT)
+  ok 0
+>>> 1edddd47 s1 CREATE TABLE s (v INT)
+  ok 0
+>>> c05f7ab6 s1 INSERT INTO s WITH RECURSIVE c AS (SELECT 1 n UNION ALL SELECT n + 1 FROM c WHERE n < 130) SELECT n 
+  ok 130 Records: 130  Duplicates: 0  Warnings: 0
+>>> 272a76b2 s1 CREATE TABLE t (id TINYINT AUTO_INCREMENT, KEY (id)) SELECT v FROM s
+  error 1467 HY000 Failed to read auto-increment value from storage engine
+>>> 9456e7e3 s1 SELECT COUNT(*), COUNT(DISTINCT id), MAX(id) FROM t
+  error 1146 42S02 Table 'g8.t' doesn't exist
+>>> b10c853d s1 ALTER TABLE s ADD id TINYINT AUTO_INCREMENT, ADD KEY (id)
+  error 1467 HY000 Failed to read auto-increment value from storage engine
+>>> 36da03e8 s1 ALTER TABLE s ADD id TINYINT AUTO_INCREMENT PRIMARY KEY
+  error 1467 HY000 Failed to read auto-increment value from storage engine
+>>> 6b206b30 s1 USE test
+  ok 0
+>>> 17bdd73d s1 DROP DATABASE g8
+  ok 2

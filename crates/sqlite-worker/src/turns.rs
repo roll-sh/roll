@@ -253,12 +253,15 @@ async fn turns(mut looked_after: LookedAfter, awaken: Arc<Notify>, seats: Arc<Se
             tokio::time::sleep_until(began + SLICE).await;
         }
         let Some(w) = worker.upgrade().filter(|w| !w.dead()) else { return };
-        // (Without a clock nobody can say who works: then there are no turns, and it's looked after by nobody from now on.)
+        // (Without a clock nobody can say who works: then there are no turns, and it's looked after by nobody from now on. Nor does anybody hear
+        // what it asks for.)
         let Some(new) = w.look() else {
             looked_after.1 = false;
+            let _ = w.order(Order::May { number: u64::MAX, bytes: u64::MAX }, None);
             return;
         };
         w.tell(new);
+        w.hold();
         let (now, had, stood) = (Instant::now(), w.had(), w.stood());
         let (statements, over) = {
             let mut s = w.at_work.lock();

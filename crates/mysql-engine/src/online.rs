@@ -345,17 +345,40 @@ struct Copy<'a> {
     rules: &'a Rules,
     /// Where a column's value is in the old row.
     sources: Vec<Option<usize>>,
-    auto: Option<(usize, Counter)>,
+    /// With whether a 0 stays one: in a column that counted before, or by the mode.
+    auto: Option<(usize, Counter, bool)>,
     hidden: Counter,
 }
 
+/// A number whose column becomes one of texts, of an ENUM or of a SET, where that isn't what INSERT … SELECT stores: it is the text that it
+/// shows. (There an ENUM takes an integer for a member's place, a text has all digits of a FLOAT, and bits are bytes.)
+fn as_shown(v: &Value, from: &Type, to: &Type, env: &Env) -> Option<Value> {
+    let is_member = matches!(to.kind, Kind::Enum | Kind::Set);
+    match from.kind {
+        // (In a TEXT they are bytes here too.)
+        Kind::Bit if matches!(to.kind, Kind::Char | Kind::VarChar) => cast::to_i64(v, from, &mut env.clone()).ok().filter(|_| !v.is_null()).map(|n| Value::Bytes((n as u64).to_string().into())),
+        Kind::Bit => None,
+        _ if from.is_real() && to.is_string() || (from.is_numeric() || from.kind == Kind::Year) && is_member => mysql_types::value::text(v, from, &env.zone).map(Value::Bytes),
+        _ => None,
+    }
+}
+
 impl<'a> Maker<'a> {
-    pub async fn new(engine: &Engine, old: &Table, x: &Altered, rules: &'a Rules) -> Result<Maker<'a>> {
+    /// `zeros`: NO_AUTO_VALUE_ON_ZERO
+    pub async fn new(engine: &Engine, old: &Table, x: &Altered, rules: &'a Rules, zeros: bool) -> Result<Maker<'a>> {
         let (from, to) = (Rows::new(Arc::new(old.clone()))?, Rows::new(Arc::new(x.table.clone()))?);
         if x.copy {
             let id = x.table.id as u64;
             let auto = match x.table.columns.iter().position(|c| c.auto_increment) {
-                Some(at) => Some((at, engine.db.counter(id).await.map_err(from_store)?)),
+                Some(at) => {
+                    let counted = alter::source(x, old, &x.table.columns[at]).is_some_and(|c| c.auto_increment);
+                    let counter = engine.db.counter(id).await.map_err(from_store)?;
+                    // (Rows that get their numbers now begin with what is asked for.)
+                    if let Some(n) = x.auto_increment.filter(|_| !counted) {
+                        counter.set(n.max(counter.next()));
+                    }
+                    Some((at, counter, counted || zeros))
+                }
                 None => None,
             };
             let copy = Copy {
@@ -430,26 +453,41 @@ impl<'a> Maker<'a> {
         let mut row = Vec::with_capacity(to.types.len());
         for ((column, ty), source) in to.table.columns.iter().zip(to.types.iter()).zip(&c.sources) {
             row.push(match source {
-                None if column.generated.is_none() => ddl::first_value(column, ty, cx.env)?,
+                None if column.generated.is_none() => {
+                    let v = ddl::first_value(column, ty, cx.env)?;
+                    if column.default.is_none() && matches!(ty.kind, Kind::Date | Kind::DateTime) { cast::store(&v, ty, ty, &column.name, cx.env)? } else { v }
+                }
                 None => Value::Null,
                 Some(s) => {
                     let v = &before[*s];
                     if from.types[*s] == *ty {
                         v.clone()
                     } else {
-                        cast::store(v, &from.types[*s], ty, &column.name, cx.env).map_err(|e| match e.code {
-                            1406 => Error::new(1265, format!("Data truncated for column '{}' at row {}", column.name, cx.env.row)),
+                        let (its, text) = (&from.types[*s], Type::varchar(0, mysql_types::Collation::DEFAULT));
+                        let shown = as_shown(v, its, ty, cx.env);
+                        let (v, from) = shown.as_ref().map_or((v, its), |shown| (shown, &text));
+                        let only_shorter = its.kind == ty.kind && its.charset() == ty.charset();
+                        cast::store(v, from, ty, &column.name, cx.env).map_err(|e| match e.code {
+                            1406 if only_shorter => Error::new(1265, format!("Data truncated for column '{}' at row {}", column.name, cx.env.row)),
                             _ => e,
                         })?
                     }
                 }
             });
-            if row.last().is_some_and(Value::is_null) && !column.nullable && column.generated.is_none() && !column.auto_increment {
-                return Err(alter::invalid_null());
+            // (What a `DEFAULT (expression)` gives comes below: `fill_defaults`.)
+            let comes = source.is_none() && matches!(column.default, Some(DefaultValue::Expr(_))) || column.generated.is_some() || column.auto_increment;
+            if row.last().is_some_and(Value::is_null) && !column.nullable && !comes {
+                if cx.env.mode.strict {
+                    return Err(alter::invalid_null());
+                }
+                cx.env.warn(1265, format!("Data truncated for column '{}' at row {}", column.name, cx.env.row));
+                *row.last_mut().expect("it was there") = dml::for_null(ty);
             }
         }
-        if let Some((at, counter)) = &c.auto {
-            row[*at] = dml::next_number(&row[*at], &to.types[*at], counter)?;
+        if let Some((at, counter, zeros)) = &c.auto {
+            // (A column that is added has no numbers yet, not that of its type's zero either.)
+            let its = if c.sources[*at].is_some() { &row[*at] } else { &Value::Null };
+            row[*at] = dml::next_number(its, &to.types[*at], counter, *zeros)?;
         }
         dml::fill_defaults(cx, to, c.rules, &c.sources, &mut row).await?;
         dml::derive(cx, to, c.rules, &mut row).await?;
@@ -699,7 +737,7 @@ impl Session {
 
     #[allow(clippy::too_many_arguments)]
     async fn make_and_wait<'c>(&self, engine: &'c Engine, name: &Name, old: &Table, x: &Altered, rules: &Rules, lock: Mode, env: &mut Env, held: &mut Vec<Held>) -> Result<(Change<'c>, u64)> {
-        let m = Maker::new(engine, old, x, rules).await?;
+        let m = Maker::new(engine, old, x, rules, self.vars.has_mode("NO_AUTO_VALUE_ON_ZERO")).await?;
         let mut none = crate::kept::UserVars::default();
         // From here on writers note what they change; and all that was changed before is in the snapshot.
         let watch = Watch::new(engine, old.id);
