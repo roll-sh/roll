@@ -296,7 +296,14 @@ async fn a_node_that_stops_refuses_what_comes_too_late() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
-    assert!(node.child.try_wait().unwrap().is_none(), "refused only once the process was gone, after {:?}", began.elapsed());
+    // (A process that ends lets go of its sockets a moment before it's gone.)
+    let at = Instant::now();
+    while node.child.try_wait().unwrap().is_none() {
+        assert!(began.elapsed() < Duration::from_secs(60), "still there after a minute\n{}", tail(dir.path()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    println!("refused after {:?}, gone {:?} later", at - began, at.elapsed());
+    assert!(at.elapsed() > Duration::from_secs(1), "refused only as the process went, {:?} before", at.elapsed());
 }
 
 /// A disposable, otherwise empty Postgres 18 database, shared only by these
