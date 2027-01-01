@@ -962,6 +962,7 @@ impl Held {
         self.parsed += len;
         // (The bytes are there twice, as they came and in the effects.)
         self.takes += 2 * len + (args.len() + 1) * Self::EACH;
+        anyhow::ensure!(!redis_engine::commands::bitmaps::beyond_any(&args), "the primary has a string longer than 512 MB");
         match &args[..] {
             [] => {}
             [c, ..] if eq(c, "replconf") || eq(c, "ping") => {}

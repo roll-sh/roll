@@ -74,6 +74,9 @@ pub const SYNTAX: Error = Error::new("ERR syntax error");
 pub const NO_KEY: Error = Error::new("ERR no such key");
 pub const OVERFLOW: Error = Error::new("ERR increment or decrement would overflow");
 pub const OUT_OF_RANGE: Error = Error::new("ERR index out of range");
+/// Instead of a reply ([`Cx::fits`]).
+pub const TOO_LARGE: Error = Error::new("OOM the reply takes more memory than there is for it");
+
 pub const OOM: Error = Error::new("OOM command not allowed when used memory > 'maxmemory'.");
 
 pub fn arity_error(name: &str) -> Error {

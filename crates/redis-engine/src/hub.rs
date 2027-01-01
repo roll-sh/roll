@@ -56,7 +56,7 @@ impl ConnLimits {
     pub fn of(cfg: &crate::Config) -> Self {
         Self {
             obuf: cfg.obuf_limits,
-            max_bulk: cfg.proto_max_bulk_len,
+            max_bulk: cfg.longest(),
             query_buffer: cfg.client_query_buffer_limit,
             client_eviction: crate::config::client_eviction_limit(cfg),
         }

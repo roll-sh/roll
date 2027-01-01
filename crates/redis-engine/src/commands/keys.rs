@@ -187,11 +187,20 @@ pub fn keys(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let all = pat.as_ref() == b"*";
     let now = cx.now;
     let budget = cx.reply_budget();
+    // (Never much more than the keys take themselves.)
+    let most = Cx::PICKS.max(cx.cfg().maxmemory_cap as usize);
     let mut out = Vec::new();
     let mut bytes = 0u64;
     // Expired keys are skipped, not deleted (`keyIsExpired`).
     for (k, e) in cx.db().keys.iter() {
         if (all || glob_match(pat, k, false)) && !e.expired(now) {
+            if !Cx::fits(most, out.len() + 1, bytes as usize + k.len()) {
+                return Err(TOO_LARGE);
+            }
+            // (A quarter at a time: it's twice there while it grows.)
+            if out.len() == out.capacity() {
+                out.reserve_exact((out.len() / 4).max(64));
+            }
             out.push(Reply::bulk(k));
             bytes += k.len() as u64 + 5;
         }
@@ -427,10 +436,17 @@ pub fn copy(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if from == to && src == dst {
         return Err(Error::new("ERR source and destination objects are the same"));
     }
-    // lookupKeyRead.
-    let Some(entry) = cx.get_entry(src).map(|e| e.to_entry()) else { return Ok(Reply::Int(0)) };
     let now = cx.now;
     let exists = cx.eng.dbs[to].keys.get(dst).is_some_and(|e| !e.expired(now));
+    if !exists || replace {
+        // (What's at the destination goes.)
+        cx.room_for(|cx| {
+            let goes = cx.eng.dbs[to].keys.get(dst).map_or(0, |e| e.value_mem());
+            cx.peek(src).map_or(0, |e| e.value_mem()).saturating_sub(goes)
+        })?;
+    }
+    // lookupKeyRead. (Not before: it may have gone to make room.)
+    let Some(entry) = cx.get_entry(src).map(|e| e.to_entry()) else { return Ok(Reply::Int(0)) };
     if exists && !replace {
         return Ok(Reply::Int(0));
     }
@@ -510,12 +526,14 @@ pub fn restore(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         (0, _) | (_, true) => ttl,
         _ => ttl.checked_add(now).ok_or(Error::new("ERR invalid expire time in 'restore' command"))?,
     };
-    let value = match crate::rdb::restore_with(&args[3], cx.cfg(), cx.eng.debug.skip_checksum) {
+    let room = if cx.mode == crate::Mode::Replay || cx.cfg().maxmemory == 0 { u64::MAX } else { cx.cfg().maxmemory };
+    let value = match crate::rdb::restore_with(&args[3], cx.cfg(), cx.eng.debug.skip_checksum, room) {
         Ok(v) => v,
         Err(crate::rdb::RdbError::Version(_) | crate::rdb::RdbError::Checksum) => {
             return Err(Error::new("ERR DUMP payload version or checksum are wrong"));
         }
         Err(crate::rdb::RdbError::ForeignType(t)) => return Err(Error::msg(format!("ERR Unsupported foreign data type: {t}"))),
+        Err(crate::rdb::RdbError::TooLarge) => return Err(OOM),
         Err(_) => return Err(Error::new("ERR Bad data format")),
     };
     let deleted = replace && cx.delete(key);

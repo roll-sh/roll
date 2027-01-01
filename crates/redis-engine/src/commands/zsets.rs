@@ -1155,24 +1155,33 @@ pub fn zrandmember(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         return Err(Error::new("ERR value is out of range"));
     }
     let resp3 = cx.resp() >= 3;
-    let budget = cx.reply_budget();
+    let (budget, picks) = (cx.reply_budget(), cx.picks(l.unsigned_abs() as usize));
     let reply = with_zset_rng(cx, key, |z, rng| {
         let size = z.len();
         let (count, uniq) = (l.unsigned_abs() as usize, l >= 0);
-        let mut out = Vec::new();
+        // (One with its score is a reply of two.)
+        let each = if withscores { 3 } else { 1 };
+        let repeats = !uniq || count == 1;
+        if repeats && !Cx::fits(Cx::PICKS, picks.saturating_mul(each), 0) {
+            return Err(TOO_LARGE);
+        }
+        let mut out = Vec::with_capacity(if repeats { picks * if withscores && !resp3 { 2 } else { 1 } } else { 0 });
         if count == 0 {
-            return Reply::Array(out);
+            return Ok(Reply::Array(out));
         }
         let mut push = |m: &[u8], s: f64| push_scored(&mut out, resp3, withscores, m, s);
-        if !uniq || count == 1 {
+        if repeats {
             // With repetitions, each pick uniform, until the output buffer limit closes the client.
             let mut bytes = 0u64;
-            for _ in 0..count {
+            for n in 1..=count {
                 let (m, s) = z.random(rng).expect("non-empty");
                 push(m, s);
                 bytes += m.len() as u64 + 5 + if withscores { 4 } else { 0 };
                 if bytes > budget {
                     break;
+                }
+                if count > 1 && !Cx::fits(Cx::PICKS, n * each, bytes as usize) {
+                    return Err(TOO_LARGE);
                 }
             }
         } else if count >= size {
@@ -1198,9 +1207,9 @@ pub fn zrandmember(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
                 push(m, s);
             }
         }
-        Reply::Array(out)
+        Ok(Reply::Array(out))
     })?;
-    Ok(reply.unwrap_or(Reply::Array(vec![])))
+    reply.unwrap_or(Ok(Reply::Array(vec![])))
 }
 
 /// The reference's unstable sorts, ported so that elements comparing equal end up in the same

@@ -219,9 +219,12 @@ fn sort_generic(cx: &mut Cx, args: &[Bytes], readonly: bool) -> CmdResult {
     }
 
     let picked = if end >= start { &items[start as usize..=end as usize] } else { &[][..] };
-    let outputlen = if gets.is_empty() { picked.len() } else { gets.len() * picked.len() };
+    let outputlen = gets.len().max(1).saturating_mul(picked.len());
     if conversion_error {
         return Err(Error::new("ERR One or more scores can't be converted into double"));
+    }
+    if (outputlen as u64).saturating_mul(size_of::<Reply>() as u64) > crate::config::LONGEST {
+        return Err(TOO_LARGE);
     }
     let Some(dst) = store else {
         let mut out = Vec::with_capacity(outputlen);

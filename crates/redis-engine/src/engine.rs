@@ -1524,13 +1524,22 @@ impl Engine {
 
     /// Evict keys until under `maxmemory`. Returns false if still over (or eviction disabled).
     pub fn evict_to_fit(&mut self, now: i64) -> bool {
+        self.evict_for(0, now)
+    }
+
+    /// The same with `more` bytes that are about to be added.
+    pub fn evict_for(&mut self, more: usize, now: i64) -> bool {
         if self.exec_depth == 0 {
             self.exec_time = now;
         }
-        let max = self.cfg.maxmemory as usize;
+        let all = self.cfg.maxmemory as usize;
+        if all > 0 && more > all && !self.replica {
+            return false;
+        }
+        let max = all - more.min(all);
         // (A replica holds what its primary holds, and removes nothing but what that one does: as with
         // `replica-ignore-maxmemory yes`, here whatever that says.)
-        if max == 0 || self.replica || self.used_memory() <= max {
+        if all == 0 || self.replica || self.used_memory() <= max {
             return true;
         }
         if self.cfg.maxmemory_policy == Policy::NoEviction || self.cfg.import_mode || self.pause_active(now) {
@@ -1558,6 +1567,13 @@ impl Engine {
         self.stats.total_eviction_exceeded_time_ms += ms;
         self.latency_monitor.add_if_needed(self.cfg.latency_monitor_threshold, "eviction-cycle", ms, now / 1000);
         self.used_memory() <= max
+    }
+
+    /// Whether the database takes an eighth more than it may. So far a script or a transaction that began within the limit goes on,
+    /// as nothing is to stop it half way.
+    pub fn is_over(&self) -> bool {
+        let max = self.cfg.maxmemory as usize;
+        max > 0 && !self.replica && self.used_memory() > max + max / 8
     }
 
     fn pick_victim(&mut self, now: i64) -> Option<(u16, Str)> {

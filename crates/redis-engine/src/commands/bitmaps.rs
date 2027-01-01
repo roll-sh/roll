@@ -24,17 +24,42 @@ const TYPE_ERR: Error =
     Error::new("ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.");
 
 /// `getBitOffsetFromArgument`: a bit offset, or with `#N` (BITFIELD) N times the field width.
-/// Offsets beyond `proto-max-bulk-len` bytes are refused except for replicated writes.
-fn bit_offset(cx: &Cx, a: &[u8], hash: bool, bits: u32) -> Result<u64, Error> {
+/// Offsets in `key` beyond what a string may be (or this one is) are refused except for replicated writes. What's only read
+/// takes nothing: there it's the longest string anywhere.
+fn bit_offset(cx: &mut Cx, key: &[u8], a: &[u8], hash: bool, bits: u32, reads: bool) -> Result<u64, Error> {
     let use_hash = hash && bits > 0 && a.first() == Some(&b'#');
     let mut v = parse_i64(&a[use_hash as usize..]).ok_or(OFFSET_ERR)?;
     if use_hash {
         v = v.wrapping_mul(bits as i64);
     }
-    if v < 0 || (cx.mode != Mode::Replay && (v as u64 >> 3) >= cx.cfg().proto_max_bulk_len) {
+    let longest = if reads { cx.cfg().longest() } else { cx.cfg().longest_string() };
+    if v < 0 || (cx.mode != Mode::Replay && (v as u64 >> 3) >= longest.max(cx.string_len(key) as u64)) {
         return Err(OFFSET_ERR);
     }
     Ok(v as u64)
+}
+
+/// Where a command ends that makes a string as long as it says.
+fn end_of(args: &[Bytes]) -> Option<u64> {
+    let at = |i: usize| args.get(i).and_then(|a| parse_i64(a)).unwrap_or(0).max(0) as u64;
+    match args.first()? {
+        c if eq(c, "setbit") => Some((at(2) >> 3) + 1),
+        c if eq(c, "setrange") => Some(at(2) + args.get(3).map_or(0, |v| v.len() as u64)),
+        // (An offset comes after its type, and `#n` is the n-th of that type.)
+        c if eq(c, "bitfield") => (4..args.len())
+            .filter_map(|i| {
+                let (_, bits) = field_type(&args[i - 1]).ok()?;
+                let nth = args[i].strip_prefix(b"#").map(|n| (parse_i64(n).unwrap_or(0).max(0) as u64).saturating_mul(bits as u64));
+                Some((nth.unwrap_or_else(|| at(i)) >> 3) + 1)
+            })
+            .max(),
+        _ => None,
+    }
+}
+
+/// Whether a primary's command makes a string longer than there are any.
+pub fn beyond_any(args: &[Bytes]) -> bool {
+    end_of(args).is_some_and(|end| end > crate::config::LONGEST)
 }
 
 /// Zero-extend a string to `len` bytes, growing the allocation like `sdsMakeRoomFor` (double
@@ -43,22 +68,28 @@ fn grow_zero(s: &mut Str, len: usize) -> bool {
     if s.len() >= len {
         return false;
     }
+    make_room(s, len);
+    s.resize(len, 0);
+    true
+}
+
+/// `sdsMakeRoomFor`, for `len` bytes in all.
+pub(super) fn make_room(s: &mut Str, len: usize) {
     if len > s.capacity() {
         const MB: usize = 1024 * 1024;
         let target = if len < MB { len * 2 } else { len + MB };
         s.reserve_exact(target - s.len());
     }
-    s.resize(len, 0);
-    true
 }
 
 pub fn setbit(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let off = bit_offset(cx, &args[2], false, 0)?;
+    let off = bit_offset(cx, &args[1], &args[2], false, 0, false)?;
     let on = parse_i64(&args[3]).ok_or(BIT_ERR)?;
     if on & !1 != 0 {
         return Err(BIT_ERR);
     }
     let byte = (off >> 3) as usize;
+    cx.room_to_grow(&args[1], byte + 1)?;
     let mut e = cx.get_or_create(&args[1], Kind::String)?;
     let s = e.str_in_place();
     let grown = grow_zero(s, byte + 1);
@@ -74,7 +105,7 @@ pub fn setbit(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 }
 
 pub fn getbit(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let off = bit_offset(cx, &args[2], false, 0)?;
+    let off = bit_offset(cx, &args[1], &args[2], false, 0, true)?;
     let Some(s) = cx.get_str(&args[1])? else { return Ok(Reply::Int(0)) };
     let byte = (off >> 3) as usize;
     let bit = 7 - (off & 7) as u32;
@@ -286,6 +317,8 @@ pub fn bitop(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     for k in keys {
         exists.push(cx.get_str(k)?.is_some());
     }
+    // (What's at the destination goes.)
+    cx.room_for(|cx| keys.iter().map(|k| cx.string_len(k)).max().unwrap_or(0).saturating_sub(cx.string_len(&args[2])))?;
     let res: Vec<u8> = {
         let db = &cx.eng.dbs[cx.client.db];
         let srcs: Vec<&[u8]> = keys
@@ -499,7 +532,7 @@ fn bitfield_generic(cx: &mut Cx, args: &[Bytes], read_only_cmd: bool) -> CmdResu
             return Err(SYNTAX);
         };
         let (signed, bits) = field_type(&args[j + 1])?;
-        let offset = bit_offset(cx, &args[j + 2], true, bits)?;
+        let offset = bit_offset(cx, &args[1], &args[j + 2], true, bits, op == FieldOp::Get)?;
         let mut value = 0;
         if op != FieldOp::Get {
             readonly = false;
@@ -523,6 +556,7 @@ fn bitfield_generic(cx: &mut Cx, args: &[Bytes], read_only_cmd: bool) -> CmdResu
     }
 
     let need = (highest >> 3) as usize + 1;
+    cx.room_to_grow(&args[1], need)?;
     let mut e = cx.get_or_create(&args[1], Kind::String)?;
     let s = e.str_in_place();
     let grown = grow_zero(s, need);

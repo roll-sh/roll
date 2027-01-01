@@ -570,7 +570,7 @@ fn hrandfield_count(cx: &mut Cx, key: &[u8], l: i64, withvalues: bool) -> CmdRes
         return Ok(Reply::Array(Vec::new()));
     }
     let resp3 = cx.resp() >= 3;
-    let budget = cx.reply_budget();
+    let (budget, picks) = (cx.reply_budget(), cx.picks(count as usize));
     let Engine { dbs, rng, .. } = &mut *cx.eng;
     let Some(ValueRef::Hash(h)) = dbs[cx.client.db].keys.get(key).map(|e| e.value()) else {
         return Ok(Reply::Array(Vec::new()));
@@ -581,7 +581,12 @@ fn hrandfield_count(cx: &mut Cx, key: &[u8], l: i64, withvalues: bool) -> CmdRes
     if size == 0 {
         return Ok(Reply::Array(Vec::new()));
     }
-    let mut out = Vec::new();
+    // (One with its value is a reply of two.)
+    let (repeats, each) = (!uniq || count == 1, if withvalues { 3 } else { 1 });
+    if repeats && !Cx::fits(Cx::PICKS, picks.saturating_mul(each), 0) {
+        return Err(TOO_LARGE);
+    }
+    let mut out = Vec::with_capacity(if repeats { picks * if withvalues && !resp3 { 2 } else { 1 } } else { 0 });
     let mut bytes = 0u64;
     let mut emit = |f: &[u8], v: &[u8]| {
         // Whether the reply is past the output buffer limit's budget.
@@ -596,15 +601,20 @@ fn hrandfield_count(cx: &mut Cx, key: &[u8], l: i64, withvalues: bool) -> CmdRes
         }
         bytes > budget
     };
-    if !uniq || count == 1 {
+    if repeats {
         // CASE 1: sampling with repetitions, until the output buffer limit closes the client.
-        for _ in 0..count {
+        let mut all = 0;
+        for n in 1..=count as usize {
             let (f, v) = match &live {
                 Some(l) => l[rng.below(l.len())],
                 None => h.random(rng).expect("not empty"),
             };
             if emit(f, v) {
                 break;
+            }
+            all += f.len() + if withvalues { v.len() } else { 0 };
+            if count > 1 && !Cx::fits(Cx::PICKS, n * each, all) {
+                return Err(TOO_LARGE);
             }
         }
     } else if count >= size {
