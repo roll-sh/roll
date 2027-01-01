@@ -167,6 +167,7 @@ group_members(group_id, user_id, added_by, added_at, PRIMARY KEY (group_id, user
 group_roles(project_id, group_id, role, environments, added_by, added_at, PRIMARY KEY (group_id, project_id))
 deleted_group_roles(...the same columns..., PRIMARY KEY (project_id, group_id))
 group_fanout(event_id, user_id, PRIMARY KEY (event_id, user_id))  -- who a group event may have cut off
+thing_shares(project_id, kind, ref, source, access, x, y, shared_by, shared_at, PRIMARY KEY (project_id, kind, ref))  -- source: the project it belongs to
 shortcuts(user_id, kind, ref, added_at, PRIMARY KEY (user_id, kind, ref))  -- kind: org, project or a resource kind
 project_event_heads(project_id PRIMARY KEY, seq)  -- each project's head; '*' the live feed's, '*floor' what's pruned
 project_events(project_id, seq, at, kind, subject, data, gseq, PRIMARY KEY (project_id, seq))  -- gseq: the sequencer's, NULL until stamped
@@ -253,6 +254,8 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `DELETE /v1/workspace/projects/{id}/groups/{group}` | | 204 |
 | `PUT /v1/workspace/projects/{id}/orgs/{org}` | `{role, environments?}` | `GroupRole`: the project is shared with the org ([Sharing with an org](#sharing-with-an-org)) |
 | `DELETE /v1/workspace/projects/{id}/orgs/{org}` | | 204: it isn't any more |
+| `PUT /v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}` | `{access, at?: {x, y}}` | `SharedTo`: one thing of this project is shared with project `with`, `access` `view` or `use` ([Sharing one thing](#sharing-one-thing)) |
+| `DELETE /v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}` | | 204: it isn't any more; 404 if it wasn't |
 | `GET /v1/workspace/groups` | | `Group[]` the caller sees, by name |
 | `POST /v1/workspace/groups` | `{name, description?}` | 201 `Group` |
 | `GET /v1/workspace/groups/{group}` | | `Group` |
@@ -494,6 +497,41 @@ is in no list of groups, counts towards no limit on them, and can't be renamed, 
 `Project.shared_with` is `{id, name, display_name, role, by?}[]`, left out when empty: the orgs it's shared with, a
 person seeing those they're in; `by` is the handle of who shared it.
 
+### Sharing one thing
+
+One thing of a project (a database, say) can be shared with another project, without the rest of the project it
+belongs to: `crates/roll-workspace/src/thing_shares.rs`. It stands on the other project's canvas too, and that
+project's people work with it. It's the thing itself and never a copy; it stays where it is, and its owner goes on
+paying for it.
+
+- **What**: `postgres`, `redis`, `sqlite`, `mysql`, `search`, `mcp_upstream` and `service`. Anything else is a 400
+  that says to share its project, or to invite people to it.
+- **Who**: an admin of the project it belongs to, who is an admin or owner of the other project too. So nobody puts
+  something on a stranger's canvas, and what was shared with a project isn't passed on from there.
+- **For what** (`roll_auth::roles::shared_rules`): `view` is a viewer's rules on that one thing. `use` is the
+  person's own role in the project it's shared with, only its `read`, `write` and `reveal`: never `delete`, `deploy`
+  or `admin`. Who is a viewer there only reads it, and a developer's role keeps its environments. An upstream MCP
+  server's credential is never revealed. An app is shared to `view` only (400): it runs with its project's secrets, so
+  whoever changes it reads them.
+- **It's no home.** `resources`, `homes` and `Workspace::trusts` know nothing of a share, so the other project's
+  secrets, links and tokens confined to it get nothing by it: a token made for that project doesn't reach the thing.
+  A person's session gets the rules, read with their memberships on every request.
+- **It ends at once** when an admin of its project stops it, or the other project's takes the card off
+  (`DELETE …/resources/{kind}/{ref}`, as any card); when the thing is deleted or moves to another project; and when the
+  other project gets another owner. A person's own project shares only while that person is in the other project. A
+  deleted project's shares count for nothing, and are back with it on a restore.
+- **A password stays known.** Who read the thing's password while it was shared can go on connecting with it. Ending
+  the share doesn't change it: the dashboard and `roll projects unshare` say so.
+- **Answers.** The other project's answer has the card with `shared_from: {org?, access, by?}` (whose it is, never
+  which project it's in). The thing's own card has `shared_to: {project, name, org?, access, by?, at}[]`, for
+  whoever manages its project. Its `shared` field ([below](#where-a-cards-resource-belongs)) is about places and says
+  nothing of this.
+- **Events.** The other project hears `resource.placed` with `shared: true`, and `resource.removed` with the reason
+  `unshared`; the thing's own hears `resource.changed` with `part: "shared"`. Both are in roll's audit log as
+  `resource.share` and `resource.unshare`. What the thing itself says (`resource.state`, `resource.changed`) goes to
+  both.
+- At most 100 things are shared with a project, and one thing with 100 projects.
+
 ### Events
 
 `GET …/projects/{id}/events?after=<seq>&limit=&kinds=` is what changed in a project (who holds a
@@ -537,8 +575,8 @@ answers `{events: [], next}` at the head, for a follower that starts from now (w
 | `project.updated` | its name, description or icon changed, its Secrets card was moved, or it moved into or out of an org | `name`, `description` (each `null` when unchanged), `icon` (whether it changed: never the picture); the Secrets card moved: `secrets_at` (`{x, y}`) alone; a move: `owner` |
 | `project.deleted` | it was deleted (kept to be restored) | `name` |
 | `project.restored` | it came back | `name` |
-| `resource.placed` | a resource was put on its canvas (a person, a bot through the API, a create placed with `X-Roll-Project`), moved on it, or moved here from another project | `kind`, `ref`, `x`, `y`, `added_at`, `moved` (from another project, never which), `provisioning` ([Provisioning](#provisioning), or `null`) |
-| `resource.removed` | a resource was taken off: `reason` is `removed`, `moved` (to another project, never which), or `deleted` (its product deleted it, `Workspace::forget_resource`) | `kind`, `ref`, `reason` |
+| `resource.placed` | a resource was put on its canvas (a person, a bot through the API, a create placed with `X-Roll-Project`), moved on it, or moved here from another project | `kind`, `ref`, `x`, `y`, `added_at`, `moved` (from another project, never which), `provisioning` ([Provisioning](#provisioning), or `null`), `shared` (`true` when [it's shared with the project](#sharing-one-thing)) |
+| `resource.removed` | a resource was taken off: `reason` is `removed`, `moved` (to another project, never which), `deleted` (its product deleted it, `Workspace::forget_resource`), or `unshared` ([it isn't shared with the project any more](#sharing-one-thing)) | `kind`, `ref`, `reason` |
 | `resource.state` | a resource's provisioning flipped ([Provisioning](#provisioning)) | `kind`, `ref`, `state` (`creating`, `ready`, `failed`), `error` |
 | `resource.changed` | a part of a resource changed state in its product ([Parts of a resource](#parts-of-a-resource)); wired when roll search's connectors land (#2970) | `kind`, `ref`, `part`, `id`, `state`, and the part's own fields (`count`, `reason`) |
 
@@ -674,7 +712,10 @@ type Icon = { color?: Color } & (
   | { kind: "image"; url: string } // data:image/png|jpeg|webp;base64,…, at most 200 KiB; never SVG
 );
 type Color = "slate" | "violet" | "purple" | "pink" | "rose" | "teal" | "cyan" | "green";
-type Resource = { kind: Kind; ref: string; x: number; y: number; added_at: number; provisioning?: { state: "creating" | "failed"; error?: string; at: number } };
+type Resource = { kind: Kind; ref: string; x: number; y: number; added_at: number; provisioning?: { state: "creating" | "failed"; error?: string; at: number }; shared_from?: SharedFrom; shared_to?: SharedTo[] };
+type SharedFrom = { org?: Org; access: "view" | "use"; by?: string };
+type SharedTo = { project: string; name: string; org?: Org; access: "view" | "use"; by?: string; at: number };
+type Org = { id: string; name: string; display_name: string };
 type Shortcut = { kind: "project" | Kind; ref: string; project: string; org: { id: string; name: string; display_name: string }; added_at: number };
 ```
 

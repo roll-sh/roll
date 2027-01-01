@@ -1549,6 +1549,7 @@ impl Workspace {
                 // The org's people reach it now: the live feed tells them.
                 crate::events::emit(c, project, now, crate::events::Kind::ProjectUpdated, project, &actor.id, json!({ "owner": org }))?;
                 crate::org_shares::moved_in(c, now, &actor, project, &org)?;
+                crate::thing_shares::owner_changed(c, now, &actor, project)?;
                 if from.starts_with(roles::ORG_PREFIX) {
                     left_org(c, now, &actor, &from, project, &org)?;
                 }
@@ -1613,6 +1614,7 @@ impl Workspace {
             record(c, now, "project.transfer", project, &actor, None, json!({ "from": org, "to": user }))?;
             crate::events::emit(c, project, now, crate::events::Kind::ProjectUpdated, project, &actor.id, json!({ "owner": user }))?;
             left_org(c, now, &actor, &org, project, &user)?;
+            crate::thing_shares::owner_changed(c, now, &actor, project)?;
             let mut p = load(c, project)?;
             p.role = crate::groups::effective_role(c, project, &user)?;
             Ok::<_, Error>(p)

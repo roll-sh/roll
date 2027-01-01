@@ -25,12 +25,31 @@ export interface PlacedResource {
   home?: "here" | "elsewhere" | "nowhere";
   /** Another project's canvas has it too: `true` when the caller sees that one, `false` only to roll's admins, who see them all. */
   shared?: boolean;
+  /** It belongs to another project, which shared it with this one (docs/workspace.md, "Sharing one thing"). */
+  shared_from?: SharedFrom;
+  /** The projects it's shared with, for whoever manages this one. */
+  shared_to?: SharedTo[];
   /** While its product is still making it, or gave up (docs/workspace.md, "Provisioning"); absent once ready. */
   provisioning?: Provisioning;
   /** Since when its repository is another owner's. */
   moved_at?: number;
   /** Its bucket was deleted. */
   deleted?: boolean;
+}
+
+/** `view`: they see it. `use`: they read and write it too, by their role in their own project. */
+export type ShareAccess = "view" | "use";
+type NamedOrg = { id: string; name: string; display_name: string };
+/** `by`: who shared it, by handle. */
+export interface SharedFrom {
+  org?: NamedOrg;
+  access: ShareAccess;
+  by?: string;
+}
+export interface SharedTo extends SharedFrom {
+  project: string;
+  name: string;
+  at: number;
 }
 
 /** A resource being made: a repo importing, a service's first deploy (docs/workspace.md, "Provisioning"). */
@@ -283,9 +302,9 @@ export interface WorkspaceEventPage {
 /**
  * One event of the live feed (docs/workspace.md, "The live feed"): a project's event with its
  * place in one sequence across every project the caller sees. `data` by kind:
- * `resource.placed` {kind, ref, x, y, added_at, moved, provisioning}, `resource.removed` {kind, ref,
- * reason: removed | moved | deleted | renamed}, `resource.state` {kind, ref, state: creating | ready |
- * failed, error}, `resource.changed` {kind, ref, part, id, state, …: read its product again},
+ * `resource.placed` {kind, ref, x, y, added_at, moved, provisioning, shared: true where another project
+ * shares it}, `resource.removed` {kind, ref, reason: removed | moved | deleted | renamed | unshared}, `resource.state` {kind, ref, state: creating | ready |
+ * failed, error}, `resource.changed` {kind, ref, part, id, state, …: read its product again; `part: shared`: who it's shared with},
  * `resource.owner_changed` {kind, ref, state: moved | back, moved_at},
  * `resource.renamed` {kind, ref, to: its ref now},
  * `project.*` {name, …}; the members' kinds as in {@link WorkspaceEvent}.
@@ -434,6 +453,10 @@ export const workspaceApi = {
   /** Lets everyone in an org the caller is in into the project, or changes what they may do. It stays its owner's. */
   shareWithOrg: (id: string, org: string, role: GroupRoleName, environments: string[] | null) =>
     call<GroupRole>("PUT", `${project(id)}/orgs/${encodeURIComponent(org)}`, { role, environments }),
+  /** Puts one thing of project `id` on project `to`'s canvas too, for its people, or changes what it's shared for. It stays where it is. */
+  shareThing: (id: string, { kind, ref }: Pick<PlacedResource, "kind" | "ref">, to: string, access: ShareAccess) =>
+    call<SharedTo>("PUT", `${project(id)}/resources/${kind}/${encodeURIComponent(ref)}/shares/${encodeURIComponent(to)}`, { access }),
+  unshareThing: (id: string, { kind, ref }: Pick<PlacedResource, "kind" | "ref">, to: string) => call<null>("DELETE", `${project(id)}/resources/${kind}/${encodeURIComponent(ref)}/shares/${encodeURIComponent(to)}`),
   /** Whether the project's members may ask for time-boxed elevation, who approves, and how long. */
   elevationPolicy: (id: string) => call<ElevationPolicy>("GET", `${project(id)}/elevation-policy`),
   setElevationPolicy: (id: string, policy: ElevationPolicy) => call<ElevationPolicy>("PUT", `${project(id)}/elevation-policy`, policy),

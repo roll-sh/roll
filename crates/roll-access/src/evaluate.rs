@@ -994,6 +994,15 @@ fn refuse_session(scope: &Scope, target: &Target, action: Action, about: &str, n
         Target::Create { project, .. } => project.clone(),
         _ => None,
     };
+    // Shared with a project of theirs on its own: they see it, so a no says what it is.
+    if let (Some(p), Target::One(r)) = (&project, target)
+        && r.id.as_ref() != Some(p)
+        && !roll_auth::roles::names_project(scope, p)
+        && scope.outcome(target, Action::Read) == Outcome::Allow
+    {
+        let why = format!("it's shared with a project of yours, where your role and what it's shared for don't let you {action} it: the admins of the project it belongs to decide");
+        return deny(StatusCode::FORBIDDEN, "forbidden", why, json!({ "needs": { "product": about, "action": action } }));
+    }
     match (project, target) {
         (Some(p), Target::One(r)) if !roll_auth::roles::names_project(scope, &p) => match named {
             // A project's own routes (secrets', the workspace's) name the project itself.

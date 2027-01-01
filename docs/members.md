@@ -360,6 +360,9 @@ What this means for members:
 - Members get rights on a resource only where the project trusts it (see
   [Evaluation](#evaluation)). A resource dropped on the canvas without a home shows as **not
   trusted**, with the reason, and no role reaches it through this project.
+- One thing another project [shares with this one](workspace.md#sharing-one-thing) is reached by its
+  id alone, as far as it's shared (`roles::shared_rules`). The project still doesn't trust it: no
+  secret, app or repository here counts on it.
 - A project's secrets reach a repo's checks and previews (`counts_for_repo`) only for repos the
   project trusts. Adding a member never widens that. Adding an owner can, because their repos now
   count. That's why only owners make owners.
