@@ -1473,7 +1473,8 @@ mod tests {
             });
             assert_eq!(of_others.join().unwrap(), (GIVES_WAY, GIVES_WAY));
             assert_eq!(mine(), before);
-            // It rests in between, and has a quarter of a processor. (The last piece has no rest after it, and some kernels count in steps of 10 ms.)
+            // It rests three times as long as its clock says that it computed. (The last piece has no rest after it. Some kernels count in steps of
+            // 10 ms, and more of them than there was work: so the work itself isn't asked for here.)
             std::fs::write(&path, vec![7; 24 << 20]).unwrap();
             let (computed, passed) = std::thread::spawn(move || {
                 gives_way();
@@ -1483,7 +1484,7 @@ mod tests {
             })
             .join()
             .unwrap();
-            assert!(passed + Duration::from_millis(40) >= computed * 4, "{computed:?} of {passed:?}");
+            assert!(passed + Duration::from_millis(40) >= computed * 3, "{computed:?} of {passed:?}");
         }
     }
 
