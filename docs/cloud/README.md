@@ -1063,6 +1063,8 @@ against it, then removes everything it created (all named `roll-cloud-e2e-*`).
   in about 2 ms, but need dynamic quorum membership and re-replication as nodes come and go
   (docs/queues/storage.md, "On roll cloud"). Pipelining the object log's appends would bring S3
   towards one PUT per confirm. Not yet measured against real S3.
+- **A node that gives up one product's leases alone** (an idea for later): placement knows only whole
+  nodes, so a node whose search log failed ends instead (docs/search/architecture.md).
 - **Single active consumer across nodes.** Stream protocol single-active-consumer groups are
   coordinated by each node's stream server. Behind the edge a group's consumers reach whichever
   nodes the NLB picks, and consumers of one group on different nodes are each active. It needs

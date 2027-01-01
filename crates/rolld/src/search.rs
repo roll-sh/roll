@@ -480,6 +480,17 @@ impl Search {
         let control = Control::open(cfg, objects, wal).await?;
         if let Some(c) = &fleet {
             control.join(c.clone())?;
+            // A node that can't log any more refuses every write, and looks healthy: it hands over and
+            // ends, as on a stop, when that can help, and whoever started it starts another.
+            #[cfg(unix)]
+            tokio::spawn({
+                let (wal, nodes) = (control.data.wal().clone(), search_control::cluster::Nodes(c.clone()));
+                async move {
+                    search_control::cluster::ends(wal.failed(), nodes).await;
+                    // SAFETY: a signal to this process itself, which listens for it from its start.
+                    unsafe { libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM) };
+                }
+            });
         }
         let listener = crate::listen::bind(args.search_http).map_err(|e| anyhow::anyhow!("bind {}: {e}", args.search_http))?;
         info!(addr = %args.search_http, tls = control.cfg.tls, domain = ?control.cfg.domain, storage = %control.objects().description, clustered = fleet.is_some(), "search listening");
