@@ -498,6 +498,15 @@ pub(super) fn fetched() -> bool {
 pub(super) fn make_room(mine: Option<(u64, u32)>) {
     // (One at a time.)
     let Some(mut last) = LOOKED.try_lock() else {
+        // (Somebody's look may take seconds, and each row of a table too large to be laid out comes here: once a millisecond is enough.)
+        thread_local! {
+            static ASKED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+        }
+        let now = std::time::Instant::now();
+        if mine.is_none() && ASKED.get().is_some_and(|a| now - a < std::time::Duration::from_millis(1)) {
+            return;
+        }
+        ASKED.set(Some(now));
         if Use::read().is_some_and(Use::tight) {
             drop(turn(&LOOKED, no_longer_than(std::time::Duration::from_secs(1))));
         }
@@ -1204,12 +1213,19 @@ mod tests {
     /// What is in use is read from files of the system: not for each row that asks for room.
     #[test]
     fn rows_dont_each_read_the_memory_in_use() {
-        let began = std::time::Instant::now();
-        READINGS.set(0);
-        (0..20_000).for_each(|_| make_room(None));
+        let rows = || {
+            let began = std::time::Instant::now();
+            READINGS.set(0);
+            (0..20_000).for_each(|_| make_room(None));
+            (READINGS.get(), began.elapsed())
+        };
         // (A few with each look, at most four looks a second; more where other tests lay tables out meanwhile.)
-        let most = 2000 + 40 * began.elapsed().as_secs() as usize;
-        assert!(READINGS.get() < most, "{}", READINGS.get());
+        let (n, took) = rows();
+        assert!(n < 2000 + 40 * took.as_secs() as usize + took.as_millis() as usize, "{n} in {took:?}");
+        // While somebody looks: once a millisecond.
+        let _looks = LOOKED.lock();
+        let (n, took) = rows();
+        assert!(n <= 1 + took.as_millis() as usize, "{n} in {took:?}");
     }
 
     /// Who waits to lay a table out comes in turn. One that is cancelled meanwhile, at the front or not, leaves the line to those behind
