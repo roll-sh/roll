@@ -51710,3 +51710,29 @@ A WITH RECURSIVE that only the check after a wait reads is computed whole. Postg
 After a wait, an IN over a function in FROM that takes the row's own column, `v IN (SELECT a FROM f(t.k) a)`, is worked out for the row as it is now. PostgreSQL 18.6 goes by the function's earlier rows, and so changes a row that no longer meets the condition; written as an EXISTS, over VALUES or a table, or as a plain comparison, it leaves the row as we do. With the function in the select list (`IN (SELECT f(t.k))`) ours still goes by the earlier rows.
 
 `ddl_scenarios/<file>.known` has the scenarios that ours answers otherwise than 18.6, with our answer: a scenario there fails when it gives a third answer, and when it gives 18.6's without being taken out.
+
+**A string for a column of any plain type is a parameter of a kept plan** (`litplan::string_literals`, a364, 2027-01-01; text columns only before). It is read as the column's type, with its length, before the plan is used (`LitStmt::param_value`: the
+binder's own steps, `parse_value_ex` then `cast_value`), under the statement's settings and clock. One that can't be read has no kept plan: the usual way says what is wrong, where and in which order. `same_plan` still compares with the statement's own
+plan before one is kept. Not for arrays, enums, ranges, composites, reg* types and domains (but over text). Test: `kept_plans_serve_strings_of_other_types`.
+
+**A literal whose input reads the clock is in no plan kept by its text** (a364, 2027-01-01; found by rv-a368-4). 'now', 'today' and a time that takes today's date were bound into the plan kept for a simple query's template or a Parse's text, so the
+next statements of a session stored the first one's time. `datetime::read_by_clock` says whether an input read it (not which word was written), and `literals::recording` counts that as rows read: nothing of it is kept. Test:
+`a_literal_read_by_the_clock_is_in_no_kept_plan`. **Open:** a statement that is prepared (by a name, PREPARE, a PL/pgSQL function's, a SQL function's) has its literals read again by each custom plan, where 18.6 reads them once, until it analyzes again.
+
+**A text becomes a date by its transaction's clock, and a clock is always given** (a364, 2027-01-01; found by rv-a368-4). A bound parameter, a fast path call's argument and what COPY FROM reads had a `FormatCtx` whose clock was 0: 'now', 'today' and the
+like were 2000-01-01, and `WHERE d > $1` with 'yesterday' took every row. `datetime::Clock` has no public field now: it is made `at` a transaction's start, or `NONE` for what only writes values (reading by that fails in builds with assertions, and
+takes the time it is in others). `Settings::format_ctx` asks for one. A Bind with parameters opens the transaction before it reads them (`Session::begin_input`). Tests: golden a364_clock_words, `a_clock_word_in_a_parameter_is_of_its_transaction`.
+**Open:** a named statement's literal 'now' is read anew by its first five executions (custom plans); from the sixth, the kept plan, it is the time of the Parse again, as 18.6's is from the first.
+
+## One place says how much memory the server may use (agent 375, 2027-01-01)
+
+`configuration::server_memory`, and nothing else, is asked: a GIN index's size model takes at most an eighth of it (`ginsim::model_bytes`), the caches' defaults their shares (`Profile`). It is the least of what is known:
+
+- what the starter gives the process. roll's servers run each compute as a process of a node's one container, without a cgroup of its own, and end it once its own pages (statm, resident less shared) are over its size
+  (`crates/pg-control/src/engine.rs`, `supervise`). So the cgroup and the machine are the whole node's there. They say the size in `ROLL_ENGINE_MEMORY_MB`; those that don't yet set `ROLL_ENGINE_REMOTE` and give an eighth of it as
+  `--memory-budget-mb`. For anybody else the budget is the caches' alone, and says nothing about the server.
+- the tightest cgroup limit, read again after a second, as a container's may change while it runs,
+- the machine's memory.
+
+It is set before anything asks (`set_given_memory`, first in `roll-engine`'s `profile`). The memtable alone still goes by the node (`node_memory`): by a compute's own size it would be 8 MB in place of 32 and write more; not measured yet.
+

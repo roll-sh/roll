@@ -702,7 +702,7 @@ pub fn is_shared(rel: u32) -> bool {
 
 /// The current time as a timestamptz.
 pub fn now() -> i64 {
-    crate::types::datetime::Clock::system().now
+    crate::types::datetime::Clock::system().now()
 }
 
 use super::ExecCtx;

@@ -661,7 +661,7 @@ impl SessionState {
             commit_on_error: std::cell::Cell::new(false),
             temp_ever: std::cell::Cell::new(false),
             overexplain: std::cell::Cell::new(false),
-            backend_start: crate::types::datetime::Clock::system().now,
+            backend_start: crate::types::datetime::Clock::system().now(),
             prepared_sql: RefCell::new(HashMap::new()),
             pgss: RefCell::default(),
             prepared_list: RefCell::new(Vec::new()),

@@ -1,6 +1,7 @@
 //! Standalone server defaults. Shared caches use a quarter of the available memory;
 //! explicit operator settings override individual fields. Sessions and databases stay warm.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 /// The standalone server's resource configuration.
@@ -42,9 +43,53 @@ impl Profile {
     }
 }
 
-/// The memory this server may use: its cgroup's limit (the tightest of its own and its
-/// ancestors', cgroup v2) when it has one, else the machine's.
+/// The memory whoever started this process gives it (`set_given_memory`; 0: nobody said).
+static GIVEN: AtomicU64 = AtomicU64::new(0);
+
+/// What the starter gives this process, from its environment and `--memory-budget-mb`; before anything asks `server_memory`.
+///
+/// roll's servers run many engines in one cgroup, each a process of its own. They look at each one's own pages and end it over its
+/// size, which they say in `ROLL_ENGINE_MEMORY_MB`. Those that don't say it yet (they set `ROLL_ENGINE_REMOTE`) give an eighth of it
+/// as the budget. For anybody else the budget is the caches' alone.
+pub fn set_given_memory(budget_mb: Option<usize>) {
+    let said = std::env::var("ROLL_ENGINE_MEMORY_MB").ok();
+    let remote = std::env::var_os("ROLL_ENGINE_REMOTE").is_some_and(|v| !v.is_empty());
+    GIVEN.store(given_memory(said.as_deref(), remote, budget_mb).unwrap_or(0), Relaxed);
+}
+
+fn given_memory(said: Option<&str>, remote: bool, budget_mb: Option<usize>) -> Option<u64> {
+    let mb = match said.and_then(|m| m.trim().parse::<u64>().ok()).filter(|m| *m > 0) {
+        Some(m) => m,
+        None => budget_mb.filter(|_| remote)? as u64 * 8,
+    };
+    mb.checked_mul(1 << 20)
+}
+
+/// The memory this server may use, whatever divides it: what its starter gives it, its cgroup's limit (the tightest of its own and its
+/// ancestors', cgroup v2) or the machine's, the least of them. THE place to ask: the cgroup and the machine alone are a whole node's
+/// on roll's servers. (A cgroup's limit may change while the server runs.)
 pub fn server_memory() -> u64 {
+    // (Read anew after a second: many a statement asks.)
+    static LAST: parking_lot::Mutex<Option<(std::time::Instant, u64, u64)>> = parking_lot::Mutex::new(None);
+    let given = GIVEN.load(Relaxed);
+    let mut last = LAST.lock();
+    match *last {
+        Some((at, of, m)) if of == given && at.elapsed().as_secs() < 1 => m,
+        _ => {
+            let m = least(given, node_memory().0).0;
+            *last = Some((std::time::Instant::now(), given, m));
+            m
+        }
+    }
+}
+
+/// The least of what is given (0: nothing) and what the node has, and whether it is what is given.
+fn least(given: u64, node: u64) -> (u64, bool) {
+    if given > 0 && given < node { (given, true) } else { (node, false) }
+}
+
+/// The tightest cgroup limit, and the cgroup whose it is, or the machine's memory.
+pub fn node_memory() -> (u64, Option<std::path::PathBuf>) {
     let total = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|m| {
@@ -52,7 +97,7 @@ pub fn server_memory() -> u64 {
             l.split_whitespace().nth(1)?.parse::<u64>().ok()
         })
         .map_or(8 << 30, |kb| kb << 10);
-    let mut limit = total;
+    let (mut limit, mut whose) = (total, None);
     if let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup")
         && let Some(path) = cg.lines().find_map(|l| l.strip_prefix("0::"))
     {
@@ -61,15 +106,16 @@ pub fn server_memory() -> u64 {
         loop {
             if let Ok(v) = std::fs::read_to_string(p.join("memory.max"))
                 && let Ok(n) = v.trim().parse::<u64>()
+                && n < limit
             {
-                limit = limit.min(n);
+                (limit, whose) = (n, Some(p.clone()));
             }
             if p == std::path::Path::new("/sys/fs/cgroup") || !p.pop() {
                 break;
             }
         }
     }
-    limit
+    (limit, whose)
 }
 
 #[cfg(test)]
@@ -93,5 +139,19 @@ mod tests {
         }
         assert_eq!(Profile::new(1 << 40).plan_cache_bytes, 1 << 30);
         assert!(server_memory() > 0);
+    }
+
+    /// What roll's servers say goes first, then what they give as the budget; an engine anybody else starts goes by its server. Never
+    /// more than the server has.
+    #[test]
+    fn a_computes_memory() {
+        assert_eq!(given_memory(Some("1024"), true, Some(64)), Some(1 << 30));
+        assert_eq!(given_memory(Some("1024"), false, None), Some(1 << 30));
+        for said in [None, Some(""), Some("0"), Some("much")] {
+            assert_eq!(given_memory(said, true, Some(256)), Some(2 << 30));
+            assert_eq!(given_memory(said, false, Some(256)), None);
+            assert_eq!(given_memory(said, true, None), None);
+        }
+        assert_eq!((least(0, 9), least(5, 9), least(9, 9), least(20, 9)), ((9, false), (5, true), (9, false), (9, false)));
     }
 }

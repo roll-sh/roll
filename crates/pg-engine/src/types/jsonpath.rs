@@ -2632,7 +2632,7 @@ impl<'a> Exec<'a> {
     fn dt_ctx(&self) -> super::datetime::DtCtx<'_> {
         super::datetime::DtCtx {
             tz: &self.tz,
-            now: 0,
+            now: super::datetime::Clock::NONE,
             order: super::datetime::DateOrder::Mdy,
             interval_style: super::text::IntervalStyle::Postgres,
             abbrevs: "Default",

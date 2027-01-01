@@ -327,7 +327,7 @@ impl Drop for Backend<'_> {
 }
 
 fn now() -> i64 {
-    crate::types::datetime::Clock::system().now
+    crate::types::datetime::Clock::system().now()
 }
 
 /// One attempt: Ok when told to stop, Err (the message to log, None when the worker logged

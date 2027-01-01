@@ -67,13 +67,97 @@ fn kept_plans_serve_any_text() {
     assert_eq!(one(&mut s, "SELECT count(*) FROM t WHERE d = '2026-12-08' AND c = 'ab8' AND b = 'd8'"), Some(Value::Int8(1)));
 }
 
+/// A string for a column of any plain type too: it is read as that type first, with its length, under the settings and at the time of
+/// its own statement. One the type refuses is refused as it always was, and the plan is still there after it.
+#[test]
+fn kept_plans_serve_strings_of_other_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    let day = |i: i32| format!("2026-01-{:02}", 1 + i % 28);
+    type Make = fn(i32) -> String;
+    // (Type, a value by number, one it refuses and what it says.)
+    let kinds: [(&str, Make, &str, &str); 9] = [
+        ("varchar", |i| format!("x{i} "), "", ""),
+        ("varchar(6)", |i| format!("x{i}"), "toolong", "22001"),
+        ("char(6)", |i| format!("x{i}"), "toolong", "22001"),
+        ("date", |i| format!("{}-02-03", 2000 + i), "2026-02-30", "22008"),
+        ("timestamptz(0)", |i| format!("2026-01-02 03:00:{:02}.4+00", i % 60), "soon", "22007"),
+        ("uuid", |i| format!("00000000-0000-0000-0000-{i:012}"), "0-0", "22P02"),
+        ("numeric(6,2)", |i| format!("{i}.004"), "10000", "22003"),
+        ("jsonb", |i| format!("{{\"a\": {i}}}"), "{a}", "22P02"),
+        ("boolean", |i| ["yes", "off"][i as usize % 2].into(), "maybe", "22P02"),
+    ];
+    for (n, (ty, make, bad, says)) in kinds.iter().enumerate() {
+        s.query(&format!("CREATE TABLE k{n} (id int PRIMARY KEY, v {ty}); CREATE TABLE r{n} (LIKE k{n})")).unwrap();
+        let before = s.kept_plan_uses();
+        for i in 0..40 {
+            s.query(&format!("INSERT INTO k{n} VALUES ({i}, '{}')", make(i))).unwrap();
+            s.query(&format!("UPDATE k{n} SET v = '{}' WHERE id = {}", make(i + 1), i / 2)).unwrap();
+            if i == 20 && !bad.is_empty() {
+                for q in [format!("INSERT INTO k{n} VALUES (99, '{bad}')"), format!("UPDATE k{n} SET v = '{bad}' WHERE id = 1")] {
+                    assert_eq!(s.query(&q).unwrap_err().code, *says, "{ty}: {q}");
+                }
+            }
+        }
+        let used = s.kept_plan_uses() - before;
+        assert!(used > 65, "{ty}: used {used} times");
+        // (The same through a cast that was written, which no plan is kept for.)
+        for i in 0..40 {
+            let last = if 2 * i + 1 < 40 { 2 * i + 2 } else { i };
+            s.query(&format!("INSERT INTO r{n} SELECT {i}, CAST(CAST('{}' AS text) AS {ty})", make(last))).unwrap();
+        }
+        assert_eq!(one(&mut s, &format!("SELECT count(*) FROM k{n} JOIN r{n} USING (id) WHERE k{n}.v::text = r{n}.v::text")), Some(Value::Int8(40)), "{ty}");
+    }
+    // The settings and the clock of each statement.
+    s.query("CREATE TABLE c (id int, at timestamptz, d date)").unwrap();
+    for i in 0..20 {
+        s.query(&format!("INSERT INTO c VALUES ({i}, 'now', '{}')", day(i))).unwrap();
+    }
+    assert_eq!(one(&mut s, "SELECT count(DISTINCT at) FROM c"), Some(Value::Int8(20)));
+    s.query("SET datestyle = 'sql, dmy'; INSERT INTO c VALUES (50, 'now', '2/1/2026')").unwrap();
+    assert_eq!(one(&mut s, "SELECT count(*) FROM c WHERE id = 50 AND d = make_date(2026, 1, 2)"), Some(Value::Int8(1)));
+}
+
+/// 'now' and its like are read by the clock: by each simple statement and each Parse, however often its text comes.
+#[test]
+fn a_literal_read_by_the_clock_is_in_no_kept_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE DOMAIN dt AS timestamptz; CREATE TABLE c (at timestamptz, k int, a timestamptz[], r tstzrange, d dt)").unwrap();
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(2));
+    let mut times = |s: &mut pg_engine::session::Session, what: &str, want: i64, run: &mut dyn FnMut(&mut pg_engine::session::Session, usize)| {
+        s.query("TRUNCATE c").unwrap();
+        for i in 0..12 {
+            run(s, i);
+            wait();
+        }
+        let n = one(s, "SELECT count(DISTINCT coalesce(at, a[1], lower(r), d)) FROM c");
+        assert_eq!(n, Some(Value::Int8(want)), "{what}");
+    };
+    let values = [
+        ("at", "'now'"), ("at", "'now'::timestamptz"), ("at", "CAST(' NOW ' AS timestamptz)"), ("at", "timestamptz 'now'"), ("a", "'{now}'"), ("a", "'{now}'::timestamptz[]"),
+        ("r", "'[now,]'"), ("d", "'now'"), ("d", "'now'::dt"),
+    ];
+    for (col, v) in values {
+        times(&mut s, &format!("simple, {v}"), 12, &mut |s, i| drop(s.query(&format!("INSERT INTO c (k, {col}) VALUES ({i}, {v})")).unwrap()));
+        let sql = format!("INSERT INTO c (k, {col}) VALUES ($1, {v})");
+        times(&mut s, &format!("each Parse, {v}"), 12, &mut |s, i| drop(ext(s, "", &sql, &[Some(&i.to_string())]).unwrap()));
+    }
+    s.query("INSERT INTO c (k) VALUES (1)").unwrap();
+    times(&mut s, "UPDATE", 12, &mut |s, i| {
+        s.query(&format!("INSERT INTO c (k) VALUES ({i})")).unwrap();
+        s.query(&format!("UPDATE c SET at = 'now'::timestamptz WHERE k = {i}")).unwrap();
+    });
+}
+
 /// A text that differs in every query makes few plans to keep, not one each; a text that comes again finds its plan again soon, and
 /// one that comes in between keeps its own.
 #[test]
 fn texts_that_never_come_again_keep_no_plans() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = engine_session(open_store(dir.path()), "kept");
-    s.query("CREATE TABLE t (id int, b varchar)").unwrap();
+    // (A string for a domain is a constant of the plan.)
+    s.query("CREATE DOMAIN d AS varchar; CREATE TABLE t (id int, b d)").unwrap();
     let mut n = 0;
     // How many of `k` queries ran a kept plan, and how many plans were made meanwhile.
     let mut run = |k: usize, text: &dyn Fn(usize) -> String| {
@@ -131,6 +215,34 @@ fn ext(s: &mut pg_engine::session::Session, name: &str, sql: &str, params: &[Opt
     let r = r.map_err(|e: pg_engine::Error| e.into_data().message);
     s.sync().unwrap();
     r
+}
+
+/// A parameter's 'now', 'today', 'tomorrow' and 'yesterday' are of the transaction that binds it: one that begins with the Bind, or one that
+/// is open; also in an array, a range, a domain and a condition.
+#[test]
+fn a_clock_word_in_a_parameter_is_of_its_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE DOMAIN dt AS timestamptz; CREATE TABLE w (k int, at timestamptz, ts timestamp, d date, t time, tz timetz, a date[], r tstzrange, x dt)").unwrap();
+    s.query("CREATE TABLE days AS SELECT current_date + g AS d FROM generate_series(-5, 5) g").unwrap();
+    let ins = "INSERT INTO w VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING (at, ts, t, tz, lower(r), x) = (now(), localtimestamp, localtime, current_time, now(), now()) AND d = current_date AND a = ARRAY[current_date - 1, current_date + 1]";
+    let words = ["now", " NOW ", "today", "now", "now", "{yesterday,tomorrow}", "[now,]", "now"];
+    for (i, name) in ["", "", "named", "named", "named"].into_iter().enumerate() {
+        let k = i.to_string();
+        let params: Vec<Option<&str>> = std::iter::once(Some(k.as_str())).chain(words.iter().map(|w| Some(*w))).collect();
+        assert_eq!(ext(&mut s, name, ins, &params).unwrap(), "Bool(true)", "{i}");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(one(&mut s, "SELECT count(DISTINCT at) FROM w"), Some(Value::Int8(5)));
+    s.query("BEGIN").unwrap();
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(ext(&mut s, "", "SELECT now() = $1", &[Some("now")]).unwrap(), "Bool(true)");
+    }
+    s.query("COMMIT").unwrap();
+    for (sql, word, n) in [("DELETE FROM days WHERE d > $1", "tomorrow", 4), ("DELETE FROM days WHERE d < $1", "yesterday", 4), ("DELETE FROM days WHERE d = $1", "today", 1)] {
+        assert_eq!(ext(&mut s, "", sql, &[Some(word)]).unwrap(), format!("DELETE {n}"), "{sql}, {word}");
+    }
 }
 
 #[test]

@@ -356,7 +356,7 @@ impl Launcher {
             };
             let before = count(&database);
             sess.cancel.store(false, Ordering::SeqCst);
-            let now = crate::types::datetime::Clock::system().now;
+            let now = crate::types::datetime::Clock::system().now();
             e.set_activity(pid, |a| {
                 a.state = "active".into();
                 a.query = shown;
