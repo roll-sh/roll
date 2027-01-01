@@ -224,7 +224,7 @@ impl Access {
     fn fields(&self, bytes: u64) -> Map<String, Value> {
         let mut f = Map::new();
         f.insert("listener".into(), self.listener.into());
-        f.insert("method".into(), roll_edge::http::method_name(&self.method).into());
+        f.insert("method".into(), roll_net::said::method_name(self.method.as_str()).into());
         f.insert("route".into(), self.route.clone().into());
         f.insert("product".into(), self.product.into());
         f.insert("status".into(), self.status.into());
@@ -264,7 +264,7 @@ impl Access {
         if json_on() {
             write_line(line("INFO", "access", "request", self.fields(bytes)));
         } else {
-            let (method, route) = (roll_edge::http::method_name(&self.method), self.route.as_str());
+            let (method, route) = (roll_net::said::method_name(self.method.as_str()), self.route.as_str());
             tracing::debug!(target: "access", listener = self.listener, method, route, product = self.product, status = self.status, duration_ms = ms(self.started.elapsed()), bytes, forwarded = self.forwarded, indexing = self.indexing, held_ms = self.held().map(ms), "request");
         }
     }
