@@ -87,6 +87,8 @@ shown or logged either, no branch has it, and it isn't a second password as MySQ
 
 - Only the last one before this, whichever way it was replaced. It's gone a week after somebody tried it last (`old_ms`, written every six hours at most), and
   deleted within the hour after that. It goes at once with its user, and when the user's password is taken away.
+  Whoever wants it forgotten at once changes the password a second time.
+- Somebody who guesses and hits it can notice that, as it costs no try. They need as many tries for it as for any other, and don't get in.
 - One that leaked isn't kept, neither as the one that was replaced nor where it was somebody's old one.
 
 So a password given in SQL has to be worth trying: `access/password.rs` refuses, with MySQL's 1819,
