@@ -63,3 +63,35 @@ impl Free {
         self.known.lock().given -= n as isize;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Whoever wants memory while somebody asks doesn't wait for the answer, and what they get is taken off it.
+    #[test]
+    fn what_is_given_away_while_it_is_asked_stays_counted() {
+        let (answers, answer) = mpsc::channel();
+        let answer = Mutex::new(answer);
+        answers.send(100).unwrap();
+        let free = Free::new(move || answer.lock().recv().ok());
+        free.goes(30);
+        free.look();
+        assert_eq!(free.more(), 70, "the answer isn't old");
+        std::thread::sleep(KNOWN);
+        let asks = std::thread::spawn({
+            let free = free.clone();
+            move || free.look()
+        });
+        while !free.known.lock().asks {
+            std::thread::yield_now();
+        }
+        free.look();
+        free.goes(20);
+        assert_eq!(free.more(), 50);
+        answers.send(90).unwrap();
+        asks.join().unwrap();
+        assert_eq!(free.more(), 70, "90 when it was asked, and 20 since");
+    }
+}

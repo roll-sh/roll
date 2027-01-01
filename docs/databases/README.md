@@ -396,7 +396,7 @@ The caches don't shrink: they are bounded, not elastic.
 free, and keeps back
 
 - **room for a second rolld**: 1 GB, or what this one holds if that's more. The supervisor asks for just that before it starts a release beside this one, so the databases are never in its way.
-  While a second one runs, and where no supervisor is, it's 256 MB;
+  While a second one runs it's what that one still lacks of 1 GB, and 256 MB. Where no supervisor is, it's 256 MB;
 - **what never asks**: the caches, and what writes tables, up to their bounds. That is work that frees memory, so it mustn't wait for any.
 
 It goes by the instance's memory or the container's limit, whichever leaves less. The files' cache counts as free, but for what isn't on disk yet. It's read when somebody asks for memory, ten times a second at most, and never

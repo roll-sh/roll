@@ -92,14 +92,19 @@ const MYSQL_LEAST: usize = 32 << 20;
 /// What stays free beside both products, so that a release can start a second rolld: that much, or what this one holds if that is more. It's what the
 /// supervisor asks for then ([`crate::supervise`]).
 const SECOND: usize = 1 << 30;
-/// And so much once that one runs, or where there never is one.
+/// And so much beside that, or where there never is one.
 const SPARE: usize = 256 << 20;
 
 /// What the two may still be given of the node's memory: what is free of it now, without what has to stay free, and without what those take
 /// that don't ask (`rest`: the caches, and what writes tables, up to their bounds).
 fn free(swaps: bool, rest: impl Fn() -> usize + Send + Sync + 'static) -> Arc<budget::free::Free> {
     budget::free::Free::new(move || {
-        let stays = if swaps && !crate::supervise::runs_beside_another() { SECOND.max(crate::supervise::own_memory().unwrap_or(0)) } else { SPARE };
+        let stays = match crate::supervise::another_holds() {
+            _ if !swaps => SPARE,
+            // (It has only just begun, and takes the rest soon.)
+            Some(holds) => SPARE + SECOND.saturating_sub(holds),
+            None => SECOND.max(crate::supervise::own_memory().unwrap_or(0)),
+        };
         Some(crate::supervise::free_memory()?.saturating_sub(stays + rest()))
     })
 }

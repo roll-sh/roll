@@ -500,16 +500,25 @@ fn cached(stat: &str, prefix: &str) -> u64 {
     ["inactive_file", "active_file"].iter().filter_map(|k| field(stat, &format!("{prefix}{k}"))).sum()
 }
 
-/// MiB of memory free for another process: the instance's (`MemAvailable`) or, when the container
-/// has a hard limit, what's left under it (its reclaimable page cache counted as free), whichever is
-/// less. None where the kernel doesn't say (not Linux).
+/// MiB of memory free for another process.
 fn free_memory_mb() -> Option<u64> {
-    let host = field(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemAvailable").map(|kb| kb / 1024);
+    memory().map(|(free, _)| free >> 20)
+}
+
+/// Bytes of memory free for another process: the instance's (`MemAvailable`) or, when the container
+/// has a hard limit, what's left under it (its reclaimable page cache counted as free), whichever is
+/// less. None where the kernel doesn't say (not Linux). And how much of the files' part isn't on disk yet: that is free only
+/// once it is.
+fn memory() -> Option<(u64, u64)> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let (host, mut unwritten) = (field(&info, "MemAvailable").map(|kb| kb << 10), fields(&info, &["Dirty", "Writeback"]) << 10);
     // cgroup v2, then v1 (whose "no limit" is a page-rounded i64::MAX).
     let cgroup = match std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
         Ok(max) => max.trim().parse::<u64>().ok().and_then(|max| {
             let used = read_u64("/sys/fs/cgroup/memory.current")?;
-            let cache = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").ok().map_or(0, |s| cached(&s, ""));
+            let stat = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").unwrap_or_default();
+            let cache = cached(&stat, "");
+            unwritten = fields(&stat, &["file_dirty", "file_writeback"]);
             Some(max.saturating_sub(used.saturating_sub(cache)))
         }),
         Err(_) => read_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes").filter(|max| *max < 1 << 60).and_then(|max| {
@@ -517,19 +526,17 @@ fn free_memory_mb() -> Option<u64> {
             let cache = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.stat").ok().map_or(0, |s| cached(&s, "total_"));
             Some(max.saturating_sub(used.saturating_sub(cache)))
         }),
-    }
-    .map(|b| b / (1024 * 1024));
-    match (host, cgroup) {
-        (Some(h), Some(c)) => Some(h.min(c)),
-        (h, c) => h.or(c),
-    }
+    };
+    let free = match (host, cgroup) {
+        (Some(h), Some(c)) => h.min(c),
+        (h, c) => h.or(c)?,
+    };
+    Some((free, unwritten))
 }
 
-/// Bytes of it, without the files' part that isn't on disk yet: that isn't free before it is.
+/// Bytes that are free now.
 pub fn free_memory() -> Option<usize> {
-    let host = fields(&std::fs::read_to_string("/proc/meminfo").ok()?, &["Dirty", "Writeback"]) << 10;
-    let own = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").map_or(0, |s| fields(&s, &["file_dirty", "file_writeback"]));
-    Some((free_memory_mb()? << 20).saturating_sub(host.max(own)) as usize)
+    memory().map(|(free, unwritten)| free.saturating_sub(unwritten) as usize)
 }
 
 /// Bytes this process holds.
@@ -537,21 +544,22 @@ pub fn own_memory() -> Option<usize> {
     rss_mb(std::process::id()).map(|mb| (mb << 20) as usize)
 }
 
-/// Whether the supervisor has another rolld at work beside this one: the next, or the one before.
+/// What another rolld of the supervisor's holds that runs beside this one: the next, or the one before.
 #[cfg(unix)]
-pub fn runs_beside_another() -> bool {
+pub fn another_holds() -> Option<usize> {
     let (me, parent) = (std::process::id(), std::os::unix::process::parent_id());
     let name = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
     let own = name(me);
     // (A child is its thread's that started it.)
     let threads = std::fs::read_dir(format!("/proc/{parent}/task")).into_iter().flatten().flatten();
     let children = threads.filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok());
-    children.flat_map(|c| c.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<u32>>()).any(|pid| pid != me && own.is_some() && name(pid) == own)
+    let other = children.flat_map(|c| c.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<u32>>()).find(|pid| *pid != me && own.is_some() && name(*pid) == own)?;
+    Some(rss_mb(other).map_or(0, |mb| (mb << 20) as usize))
 }
 
 #[cfg(not(unix))]
-pub fn runs_beside_another() -> bool {
-    false
+pub fn another_holds() -> Option<usize> {
+    None
 }
 
 /// MiB of memory this process may use at most: the instance's, or the container's hard limit when that
