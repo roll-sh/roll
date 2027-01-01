@@ -97,6 +97,8 @@ struct Look {
     at: i64,
     tries: u32,
     found: Found,
+    /// Its turn has come, and it isn't over.
+    has_it: bool,
 }
 
 enum Found {
@@ -110,6 +112,11 @@ impl Looks {
     /// A look is running its command on the machine: it isn't someone's.
     pub(crate) fn going(&self, machine_id: &str) -> bool {
         matches!(self.0.lock().get(machine_id), Some(Look { found: Found::Going, .. }))
+    }
+
+    /// A look has the machine, or waits for it to come up for that: it isn't put to sleep under it.
+    pub(crate) fn has(&self, machine_id: &str) -> bool {
+        self.0.lock().get(machine_id).is_some_and(|l| l.has_it)
     }
 
     pub(crate) fn forget(&self, machine_id: &str) {
@@ -138,7 +145,7 @@ impl Code {
         let mut looks = self.agents.unpushed.0.lock();
         // What a restart forgot, and the record still says.
         if let Some(why) = t.waiting.as_ref().filter(|w| is_reason(w)) {
-            looks.entry(m.id.clone()).or_insert_with(|| Look { ends, at: now, tries: 0, found: Found::Work(why.clone()) });
+            looks.entry(m.id.clone()).or_insert_with(|| Look { ends, at: now, tries: 0, found: Found::Work(why.clone()), has_it: false });
         }
         let mut tries = 0;
         if let Some(l) = looks.get(&m.id).filter(|l| l.ends == ends) {
@@ -152,7 +159,7 @@ impl Code {
             }
         }
         let Some(me) = self.me.upgrade() else { return Unpushed::Looking };
-        looks.insert(m.id.clone(), Look { ends, at: now, tries, found: Found::Going });
+        looks.insert(m.id.clone(), Look { ends, at: now, tries, found: Found::Going, has_it: false });
         drop(looks);
         let m = m.clone();
         tokio::spawn(async move {
@@ -168,7 +175,7 @@ impl Code {
                 // Another node's now.
                 None => return me.agents.unpushed.forget(&m.id),
             };
-            me.agents.unpushed.0.lock().insert(m.id.clone(), Look { ends, at: code_sql::now_ms(), tries: tries + 1, found });
+            me.agents.unpushed.0.lock().insert(m.id.clone(), Look { ends, at: code_sql::now_ms(), tries: tries + 1, found, has_it: false });
         });
         Unpushed::Looking
     }
@@ -176,6 +183,7 @@ impl Code {
     /// Look at it, and leave it as it was: what's on it, in words.
     async fn look(self: &Arc<Self>, m: &MachineRow, was: &SandboxRow) -> anyhow::Result<Option<String>> {
         let _turn = self.agents.unpushed.1.0.clone().acquire_owned().await?;
+        self.agents.unpushed.0.lock().get_mut(&m.id).into_iter().for_each(|l| l.has_it = true);
         let found = tokio::time::timeout(LOOK_WITHIN, self.look_on(m)).await;
         if let Err(e) = self.settle_back(m, was).await {
             tracing::warn!(sandbox = %was.id, error = %e, "putting a sandbox back to sleep after a look at it");
