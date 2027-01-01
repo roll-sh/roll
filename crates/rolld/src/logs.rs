@@ -443,14 +443,18 @@ pub fn watch_system_database(node: String) {
         return;
     }
     tokio::spawn(async move {
-        let (mut before, mut had) = (code_sql::away_so_far(), Default::default());
+        let (mut before, mut had, mut gone) = (code_sql::away_so_far(), Default::default(), code_sql::Ended::default());
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.tick().await;
         loop {
             tick.tick().await;
-            let (now, opened) = (code_sql::away_so_far(), code_sql::opened_so_far());
-            write_line(line("INFO", "metrics", "system database", system_database_fields(&node, (now.0 - before.0, now.1 - before.1), &had, &opened, &code_sql::longest_waits())));
-            (before, had) = (now, opened);
+            let (now, opened, ended) = (code_sql::away_so_far(), code_sql::opened_so_far(), code_sql::ended_so_far());
+            let mut f = system_database_fields(&node, (now.0 - before.0, now.1 - before.1), &had, &opened, &code_sql::longest_waits());
+            // Idle ones: that the server ended (or something between), and that were closed as they were old.
+            f.insert("ended_idle".into(), (ended.by_others - gone.by_others).into());
+            f.insert("closed_old".into(), (ended.old - gone.old).into());
+            write_line(line("INFO", "metrics", "system database", f));
+            (before, had, gone) = (now, opened, ended);
         }
     });
 }
