@@ -126,13 +126,14 @@ pub(super) fn forget(code: &Code, receipt: &str, delivery: Option<&str>) {
 }
 
 /// Parts the receiving node couldn't get handled (their owner was unreachable): due now, for the
-/// owner to pick up. Only rows still under the receipt's own claim (an owner that took one may
-/// still be working on it).
-pub(super) fn release(code: &Code, ids: &[String], claimed_until: i64) {
+/// owner to pick up. Only rows still under the caller's own claim (an owner that took one may
+/// still be working on it), which the attempt tells too: two claims made in the same
+/// millisecond end at the same one. The receipt's is attempt 0.
+pub(super) fn release(code: &Code, ids: &[String], claimed_until: i64, attempt: i64) {
     let r = code.db.write(|c| {
         for id in ids {
             c.wake("roll_github_inbox");
-            c.execute("UPDATE github_inbox SET next_at = 0 WHERE id = ? AND state = 'pending' AND next_at = ?", params![id, claimed_until])?;
+            c.execute("UPDATE github_inbox SET next_at = 0 WHERE id = ? AND state = 'pending' AND next_at = ? AND attempts = ?", params![id, claimed_until, attempt])?;
         }
         Ok(())
     });
@@ -191,7 +192,7 @@ pub(crate) async fn process(code: &Arc<Code>, repo_id: &str, id: &str, expected:
         tokio::select! {
             r = &mut work => break r,
             _ = &mut cut => {
-                release(code, &[id.to_string()], until);
+                release(code, &[id.to_string()], until, attempts);
                 return Err(Error::Unavailable("the repository moved to another node".into()));
             }
             _ = renew.tick() => {
