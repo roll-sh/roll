@@ -539,8 +539,8 @@ compared, and only a wrong one costs it:
 | a network and a database, all its users | 200 | 2 a second |
 
 - **Whoever finds one empty waits in line, with a right password too.** If that were let in at once, whoever guesses would take "no answer yet"
-  for "wrong". 8 wait for a user and 16 for a database. One more hears 1040, "too many wrong passwords for this user from this address", and not 1045: an
-  application would take its right password for a wrong one. Who still waits when the time of a login is over is cut off.
+  for "wrong". 8 wait for a user and 16 for a database. One more hears 1040, "too many wrong passwords for this user from this address", with the
+  advice to look for an application there that still uses a wrong or an old one. Not 1045: an application would take its right password for a wrong one. Who still waits when the time of a login is over is cut off.
 - **A worker with a wrong password hurts the good ones behind its address once it tries more than once a second.** One with ten connections, each trying
   again after 0.1 s, beside a pool of 50 that connects again every second: 4 in 100 of the good logins got in, after 3 s, and the rest heard 1040
   (`brake.rs`, `a_good_pool_beside_a_worker_with_a_wrong_password`). Connections that are open notice nothing.

@@ -305,7 +305,7 @@ impl Drop for Waits<'_> {
 
 fn refused() -> SqlError {
     // (Not 1045: an application would take its right password for a wrong one.)
-    SqlError { own: true, ..SqlError::new(1040, "08004", "Too many connections: too many wrong passwords for this user from this address, try again later") }
+    SqlError { own: true, ..SqlError::new(1040, "08004", "Too many connections: too many wrong passwords for this user from this address. Try again later, and see whether an application behind this address still uses a wrong or an old password") }
 }
 
 impl Brake {
