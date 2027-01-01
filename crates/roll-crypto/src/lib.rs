@@ -1,9 +1,9 @@
 //! The cryptography every part of roll uses outside TLS (docs/secrets.md, "A FIPS build"; TLS is
 //! `roll-tls`'s).
 //!
-//! In an ordinary build each primitive is the crate roll always used (RustCrypto's `sha2`, `hmac`,
-//! `hkdf`, `pbkdf2`, `aes-gcm`, `ed25519-dalek`, `rsa`, and ring), unchanged, so an ordinary build
-//! writes exactly what it wrote before. Built with rolld's or roll's `fips` feature, the same calls
+//! In an ordinary build each primitive is an ordinary crate's (RustCrypto's `sha2`, `hmac`, `hkdf`,
+//! `pbkdf2`, `ed25519-dalek`, `rsa`, and ring), by how well it uses the processor: arm64's SHA and
+//! AES instructions too, as roll's nodes are arm64. Built with rolld's or roll's `fips` feature, the same calls
 //! go to aws-lc-rs's FIPS 140-3 module instead: Cargo unifies this crate's `fips` feature across
 //! the build, so no caller needs a feature of its own, and none can opt out.
 //!
