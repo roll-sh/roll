@@ -68,7 +68,11 @@ pub struct Type {
     pub members: Option<Arc<[Arc<[u8]>]>>,
     /// An `x'…'` or `b'…'` literal (a VARBINARY): its bytes are a number where one is wanted.
     pub literal_bits: bool,
-    /// The text of a date or a time, NULLIF's: a number is made of its digits, `10:20:30` is 102030.
+    /// A date or a time that is a column's or a program's variable, as it is: a YEAR takes its number, 20240229, which is none, and a whole number
+    /// 20240229000000 of a DATE. Of any other it's the year, and 20240229.
+    pub stored: bool,
+    /// The text of a date or a time, NULLIF's: a number is made of its digits, `10:20:30` is 102030. And a date or a time that IF, a subquery and
+    /// the like hand on: a YEAR or a whole number takes it as its text.
     pub dated: bool,
     /// Where a DOUBLE is wanted any text of it is one, the number it begins with or 0, without a warning or the end of a strict
     /// change: a column of a TEXT or a BLOB, and what COALESCE chose. (Of a DOUBLE or FLOAT itself: its text has as much room as
@@ -102,7 +106,7 @@ impl Type {
             Kind::Null | Kind::VarChar | Kind::Enum | Kind::Set => (0, 0),
         };
         // A YEAR column is filled up to four digits; one that was computed isn't.
-        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: kind == Kind::Year, length, scale, collation: Collation::BINARY, members: None, literal_bits: false, dated: false, loose: false, calculated: false }
+        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: kind == Kind::Year, length, scale, collation: Collation::BINARY, members: None, literal_bits: false, stored: false, dated: false, loose: false, calculated: false }
     }
 
     pub fn int(kind: Kind, unsigned: bool) -> Type {

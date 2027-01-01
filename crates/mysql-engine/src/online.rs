@@ -371,11 +371,13 @@ fn as_shown(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Option<(
                 Value::Bytes(b) if !b.trim_ascii().is_empty() && cast::parse_real(b).1 => cast::to_i128(v, from, &mut quiet)?,
                 _ => cast::to_i128(v, from, env)?,
             };
-            let fits = n.clamp(i64::MIN as i128, i64::MAX as i128);
+            // (Of a text it's a BIGINT, of a JSON also one that is UNSIGNED.)
+            let most = if from.kind == Kind::Json { u64::MAX as i128 } else { i64::MAX as i128 };
+            let fits = n.clamp(i64::MIN as i128, most);
             if fits != n {
                 env.strict(1292, format!("Truncated incorrect INTEGER value: '{n}'"))?;
             }
-            Some((Value::Int(fits as i64), Type::int(Kind::BigInt, false)))
+            Some(if fits > i64::MAX as i128 { (Value::UInt(fits as u64), Type::int(Kind::BigInt, true)) } else { (Value::Int(fits as i64), Type::int(Kind::BigInt, false)) })
         }
         (Kind::Json, _) if to.is_numeric() || to.is_temporal() || to.kind == Kind::Year => text(v, env),
         // (In a TEXT they are bytes here too.)

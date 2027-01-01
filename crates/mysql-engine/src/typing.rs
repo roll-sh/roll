@@ -193,6 +193,15 @@ pub fn with_its_digits(e: &mut Expr) {
     }
 }
 
+/// IF, COALESCE, a subquery, a stored function: a date or a time that MySQL hands on as its text.
+pub fn hands_a_date_on(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { function, .. } => hands_on_from(function.0.name()).is_some() || function.0.name() == "any_value",
+        ExprKind::Case { .. } | ExprKind::Switch { .. } | ExprKind::Scalar(_) | ExprKind::Stored(..) => true,
+        _ => false,
+    }
+}
+
 fn is_extreme(name: &str) -> bool {
     matches!(name, "least" | "greatest")
 }

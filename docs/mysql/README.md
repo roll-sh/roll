@@ -1148,9 +1148,18 @@ the 24 characters of its column. Two differ:
 Of the older forms, FLOAT(8,2) and ZEROFILL, a function keeps less than there: IF, CASE and NULLIF of a number with ZEROFILL are written without the zeros, and a FLOAT(8,2) or
 DOUBLE(12,3) that goes through a function into a VARCHAR is stored as 19.99, where MySQL stores 19.989999771118164.
 
-**Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
-whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that, and its year in a YEAR
-(but not in ALTER, where both refuse it with 1264). CAST of a
+**A date or a time in a YEAR or a whole number** is stored by where it comes from, as in MySQL (`types/dates_into_numbers`, `types/dates_of_groups`):
+
+| It is | into a YEAR | into a whole number |
+| --- | --- | --- |
+| written, or a function's: `CURDATE()`, `DATE(d)` | its year | 20240228 |
+| a column or a program's variable as it is, or out of a table that MySQL makes on the way: DISTINCT, UNION, most GROUP BY | its number: 1264 for a date, 2020 for 00:00:20 | 20240228000000 for a DATE |
+| handed on by IF, COALESCE, a subquery, a stored function, and MAX without such a table | 1265 | 1265 |
+
+`YEAR(d)` and `DATE(d)` say what is meant, and `d + 0`. Where it is MySQL's plan that decides, it's the first line here: MAX and what groups are made of where an index of one of the tables has their order (MySQL
+mostly refuses it, or stores the six zeros), `DATE(d)` of a DATE in GROUP BY, and a choice of constants, `COALESCE(NULL, DATE'2024-02-28')`. ALTER makes 20240228 of a DATE column in both.
+
+**Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): CAST of a
 FLOAT past BIGINT's ends to a whole number is -9223372036854775808 there, whatever its sign; here it is the end on its side. And a day before the
 year 1 that DATE_SUB makes of a text is '0000-00-00' there, and here NULL and refused in a change.
 

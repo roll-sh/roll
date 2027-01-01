@@ -404,6 +404,14 @@ impl Binder<'_> {
                 Some(ty) if !matches!(i.ast.kind, ast::ExprKind::Param(_)) => b.expr_as(&i.ast, ty),
                 _ => b.expr(&i.ast),
             })).map_err(|e| nth(e, n + 1, "SELECT list"))?;
+            // `DATE(d)` of a DATE is nothing to do, but no column's as it is for where it goes ([`digits::origin`]).
+            let goes_on = into.is_some() || goes_into.types.is_empty() && self.through;
+            let e = match e.kind {
+                // (But one that is a key of the groups is in their table.)
+                ExprKind::Slot(n) if goes_on && e.ty.is_temporal() && matches!(i.ast.kind, ast::ExprKind::Cast { .. })
+                    && !(groups && self.block().keys.get(n).is_some_and(|k| !matches!(k.kind, ExprKind::Slot(_)))) => Expr { kind: ExprKind::Cast(Box::new(e.clone())), ..e },
+                _ => e,
+            };
             if once_more && !walk::is_plain(&i.ast) && !window::has_window(&e) && !crate::bounds::doubles() {
                 self.block().made.push((n, phase, e.clone()));
             }
@@ -555,6 +563,7 @@ impl Binder<'_> {
         if shown {
             digits::of_groups(&mut exprs, &mut having, keys.len(), &aggregates);
         }
+        let written = if shown && exprs.iter().any(|e| e.ty.is_temporal()) { digits::are_written(&from, &keys, &b.subqueries) } else { plan::Written::Yes };
         // (MySQL looks for a key in the table that is named, and not in one behind a view or a derived table.)
         let named = groups || from.items.len() == 1 && b.tables.iter().all(|t| t.merged.is_none());
         let differ = !s.rollup && named && digits::never_twice(&from, &exprs[..width], groups.then_some(keys.len()));
@@ -606,7 +615,7 @@ impl Binder<'_> {
             node = planner::sort_and_limit(node, vec![], Some(one));
         }
         if groups {
-            node = planner::aggregate(node, keys, aggregates, s.rollup, shown);
+            node = planner::aggregate(node, keys, aggregates, s.rollup, (shown, written));
         }
         node = planner::filter(node, having);
         if !windows.is_empty() {

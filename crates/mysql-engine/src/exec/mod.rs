@@ -512,7 +512,7 @@ impl Cursor {
                 let (left, right) = (*self.input(left), *self.input(right));
                 Ok(State::Hash(Box::new(Hash::new(left, right, keys, cx, block).await?)))
             }
-            Op::Aggregate { input, keys, aggregates, rollup, shown } => {
+            Op::Aggregate { input, keys, aggregates, rollup, shown, .. } => {
                 let mut groups = Grouping::new(keys, aggregates, *rollup, &cx.budget);
                 let scan = if let Op::Scan(s) = &input.op { Some(s) } else { None };
                 let mut input = self.input(input);

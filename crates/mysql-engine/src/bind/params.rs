@@ -602,6 +602,9 @@ impl Binder<'_> {
         }
         let mut bound = self.keeping(true, |s| s.expr_as(e, to))?;
         typing::with_its_digits(&mut bound);
+        if to.is_integer() {
+            self.says_where_from(e, &mut bound);
+        }
         Ok(bound)
     }
 }

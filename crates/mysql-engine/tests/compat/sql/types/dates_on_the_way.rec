@@ -1,0 +1,559 @@
+>>> 0316c504 s1 CREATE TABLE big (id INT PRIMARY KEY, i INT, g INT, d DATE, dt DATETIME, KEY (g))
+  ok 0
+>>> baf53689 s1 INSERT INTO big WITH RECURSIVE c AS (SELECT 1 n UNION ALL SELECT n + 1 FROM c WHERE n < 900) SELECT 
+  ok 900 Records: 900  Duplicates: 0  Warnings: 0
+>>> 3958b9f6 s1 CREATE TABLE sm (a INT PRIMARY KEY, d DATE)
+  ok 0
+>>> 49eb90b0 s1 INSERT INTO sm VALUES (1, '2024-02-01'), (2, '2024-02-02'), (3, '2024-02-03')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a00c7a23 s1 CREATE TABLE x (j INT, x BIGINT, y YEAR)
+  ok 0
+>>> c0b14c81 s1 INSERT INTO x (j, x) SELECT DISTINCT i, DATE'2024-02-03' k FROM big
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 40a64f4e s1 INSERT INTO x (j, y) SELECT DISTINCT i, DATE'2024-02-03' k FROM big
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 45a058f5 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240203 | \N
+  rows 2
+>>> 198a35be s1 TRUNCATE TABLE x
+  ok 0
+>>> 078d75da s1 INSERT INTO x (j, x) SELECT DISTINCT i, MAKEDATE(2024, 34) k FROM big
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> d978a691 s1 INSERT INTO x (j, y) SELECT DISTINCT i, MAKEDATE(2024, 34) k FROM big
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 44a05762 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240203 | \N
+  rows 2
+>>> 1a8a3751 s1 TRUNCATE TABLE x
+  ok 0
+>>> 695e6b29 s1 INSERT INTO x (j, x) SELECT DISTINCT big.i, DATE'2024-02-03' k FROM big JOIN sm ON sm.a = big.id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 68f3b158 s1 INSERT INTO x (j, y) SELECT DISTINCT big.i, DATE'2024-02-03' k FROM big JOIN sm ON sm.a = big.id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 43a055cf s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240203 | \N
+  rows 2
+>>> 178a3298 s1 TRUNCATE TABLE x
+  ok 0
+>>> 4bce15a8 s1 INSERT INTO x (j, x) SELECT DISTINCT big.i, MAKEDATE(2024, 34) k FROM big JOIN sm ON sm.a = big.id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 222e3b45 s1 INSERT INTO x (j, y) SELECT DISTINCT big.i, MAKEDATE(2024, 34) k FROM big JOIN sm ON sm.a = big.id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 42a0543c s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240203 | \N
+  rows 2
+>>> 188a342b s1 TRUNCATE TABLE x
+  ok 0
+>>> 9a1341e0 s1 INSERT INTO x (j, x) SELECT MIN(id), DATE'2024-02-03' k FROM big GROUP BY i, k
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 77c8e62d s1 INSERT INTO x (j, y) SELECT MIN(id), DATE'2024-02-03' k FROM big GROUP BY i, k
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 41a052a9 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240203 | \N
+  rows 2
+>>> 1d8a3c0a s1 TRUNCATE TABLE x
+  ok 0
+>>> baa17713 s1 INSERT INTO x (j, x) SELECT MIN(id), MAKEDATE(2024, 34) k FROM big GROUP BY i, k
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 0b94dc36 s1 INSERT INTO x (j, y) SELECT MIN(id), MAKEDATE(2024, 34) k FROM big GROUP BY i, k
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 40a05116 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240203 | \N
+  rows 2
+>>> 1e8a3d9d s1 TRUNCATE TABLE x
+  ok 0
+>>> b29fd228 s1 INSERT INTO x (j, x) SELECT MIN(id), DATE'2024-02-03' k FROM big GROUP BY k, i
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 613fbc11 s1 INSERT INTO x (j, y) SELECT MIN(id), DATE'2024-02-03' k FROM big GROUP BY k, i
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 3fa04f83 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240203 | \N
+  rows 2
+>>> 1b8a38e4 s1 TRUNCATE TABLE x
+  ok 0
+>>> b7ddec2f s1 INSERT INTO x (j, x) SELECT MIN(id), MAKEDATE(2024, 34) k FROM big GROUP BY k, i
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> ce9a6fce s1 INSERT INTO x (j, y) SELECT MIN(id), MAKEDATE(2024, 34) k FROM big GROUP BY k, i
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 3ea04df0 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240203 | \N
+  rows 2
+>>> 1c8a3a77 s1 TRUNCATE TABLE x
+  ok 0
+>>> c00c9fcd s1 INSERT INTO x (j, x) SELECT MIN(id), DATE'2024-02-03' k FROM big GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 85bf0d16 s1 INSERT INTO x (j, y) SELECT MIN(id), DATE'2024-02-03' k FROM big GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4da0658d s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240203 | \N
+  rows 2
+>>> 118a2926 s1 TRUNCATE TABLE x
+  ok 0
+>>> ccd850c8 s1 INSERT INTO x (j, x) SELECT MIN(id), MAKEDATE(2024, 34) k FROM big GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 89b6339f s1 INSERT INTO x (j, y) SELECT MIN(id), MAKEDATE(2024, 34) k FROM big GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4ca063fa s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240203 | \N
+  rows 2
+>>> 128a2ab9 s1 TRUNCATE TABLE x
+  ok 0
+>>> e1a0d157 s1 INSERT INTO x (j, x) SELECT MIN(id), DATE'2024-02-03' k FROM big GROUP BY i
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> a8907320 s1 INSERT INTO x (j, y) SELECT MIN(id), DATE'2024-02-03' k FROM big GROUP BY i
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 5a697616 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240203 | \N
+  rows 2
+>>> 28952db3 s1 TRUNCATE TABLE x
+  ok 0
+>>> aa06eabe s1 INSERT INTO x (j, x) SELECT MIN(id), MAKEDATE(2024, 34) k FROM big GROUP BY i
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> e822cb95 s1 INSERT INTO x (j, y) SELECT MIN(id), MAKEDATE(2024, 34) k FROM big GROUP BY i
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 5b6977a9 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240203 | \N
+  rows 2
+>>> 27952c20 s1 TRUNCATE TABLE x
+  ok 0
+>>> 4e56e837 s1 INSERT INTO x (j, x) SELECT DISTINCT i, IFNULL(DATE'2024-02-03', 1) k FROM big
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 122aabe2 s1 INSERT INTO x (j, y) SELECT DISTINCT i, IFNULL(DATE'2024-02-03', 1) k FROM big
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 586972f0 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  rows 0
+>>> 2a9530d9 s1 TRUNCATE TABLE x
+  ok 0
+>>> 092b5591 s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT DATE(big.dt) e FROM big WHERE big.i
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a622e65e s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT DATE(big.dt) e FROM big WHERE big.i
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 59697483 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240102 | \N
+  20240103 | \N
+  20240104 | \N
+  rows 4
+>>> 29952f46 s1 TRUNCATE TABLE x
+  ok 0
+>>> 5e5c5df5 s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm LEFT JOIN LATERAL (SELECT DATE(big.dt) e FROM big WH
+  ok 540 Records: 540  Duplicates: 0  Warnings: 0
+>>> e2bb45ca s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm LEFT JOIN LATERAL (SELECT DATE(big.dt) e FROM big WH
+  ok 540 Records: 540  Duplicates: 0  Warnings: 0
+>>> 5e697c62 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240101 | \N
+  20240102 | \N
+  20240103 | \N
+  20240104 | \N
+  20240105 | \N
+  20240106 | \N
+  20240107 | \N
+  20240108 | \N
+  20240109 | \N
+  rows 10
+>>> 2c9533ff s1 TRUNCATE TABLE x
+  ok 0
+>>> d4edd959 s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT DATE(big.dt) e FROM big WHERE big.i
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a6fa58c6 s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT DATE(big.dt) e FROM big WHERE big.i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 5f697df5 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  20240102000000 | \N
+  20240103000000 | \N
+  20240104000000 | \N
+  rows 3
+>>> 2b95326c s1 TRUNCATE TABLE x
+  ok 0
+>>> 74d96f35 s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT big.d + INTERVAL 1 DAY e FROM big W
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> e128a4f6 s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT big.d + INTERVAL 1 DAY e FROM big W
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5c69793c s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240103 | \N
+  20240104 | \N
+  20240105 | \N
+  rows 4
+>>> 2e953725 s1 TRUNCATE TABLE x
+  ok 0
+>>> 422d7335 s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm LEFT JOIN LATERAL (SELECT big.d + INTERVAL 1 DAY e F
+  ok 540 Records: 540  Duplicates: 0  Warnings: 0
+>>> 72073abe s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm LEFT JOIN LATERAL (SELECT big.d + INTERVAL 1 DAY e F
+  ok 540 Records: 540  Duplicates: 0  Warnings: 0
+>>> 5d697acf s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240102 | \N
+  20240103 | \N
+  20240104 | \N
+  20240105 | \N
+  20240106 | \N
+  20240107 | \N
+  20240108 | \N
+  20240109 | \N
+  20240110 | \N
+  rows 10
+>>> 2d953592 s1 TRUNCATE TABLE x
+  ok 0
+>>> 66448385 s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT big.d + INTERVAL 1 DAY e FROM big W
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 654a2ede s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT big.d + INTERVAL 1 DAY e FROM big W
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 626982ae s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  20240103000000 | \N
+  20240104000000 | \N
+  20240105000000 | \N
+  rows 3
+>>> 30953a4b s1 TRUNCATE TABLE x
+  ok 0
+>>> adf43354 s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT big.d e FROM big WHERE big.id = sm.
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 55f0283d s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT big.d e FROM big WHERE big.id = sm.
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 63698441 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  20240102000000 | \N
+  20240103000000 | \N
+  20240104000000 | \N
+  rows 3
+>>> 2f9538b8 s1 TRUNCATE TABLE x
+  ok 0
+>>> 0a5e3e10 s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm LEFT JOIN LATERAL (SELECT big.d e FROM big WHERE big
+  ok 540 Records: 540  Duplicates: 0  Warnings: 0
+>>> 265dd931 s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm LEFT JOIN LATERAL (SELECT big.d e FROM big WHERE big
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 7467606d s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  20240101000000 | \N
+  20240102000000 | \N
+  20240103000000 | \N
+  20240104000000 | \N
+  20240105000000 | \N
+  20240106000000 | \N
+  20240107000000 | \N
+  20240108000000 | \N
+  20240109000000 | \N
+  rows 9
+>>> b68dbe78 s1 TRUNCATE TABLE x
+  ok 0
+>>> 482009f4 s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT big.d e FROM big WHERE big.id = sm.
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7f51a16d s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT big.d e FROM big WHERE big.id = sm.
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 73675eda s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  20240102000000 | \N
+  20240103000000 | \N
+  20240104000000 | \N
+  rows 3
+>>> b78dc00b s1 TRUNCATE TABLE x
+  ok 0
+>>> e4915f57 s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT IFNULL(big.d, big.d) e FROM big WHE
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 66c9e9a8 s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT IFNULL(big.d, big.d) e FROM big WHE
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 72675d47 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  rows 0
+>>> b88dc19e s1 TRUNCATE TABLE x
+  ok 0
+>>> 76c970c7 s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm LEFT JOIN LATERAL (SELECT IFNULL(big.d, big.d) e FRO
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> ed372584 s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm LEFT JOIN LATERAL (SELECT IFNULL(big.d, big.d) e FRO
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 71675bb4 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  rows 0
+>>> b98dc331 s1 TRUNCATE TABLE x
+  ok 0
+>>> c20a93cf s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT IFNULL(big.d, big.d) e FROM big WHE
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ef7ca1c0 s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT IFNULL(big.d, big.d) e FROM big WHE
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 70675a21 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  20240102000000 | \N
+  20240103000000 | \N
+  20240104000000 | \N
+  rows 3
+>>> ba8dc4c4 s1 TRUNCATE TABLE x
+  ok 0
+>>> 5a66f40b s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT DATE(big.d) e FROM big WHERE big.id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 879dafea s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT DATE(big.d) e FROM big WHERE big.id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6f67588e s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240102 | \N
+  20240103 | \N
+  20240104 | \N
+  rows 4
+>>> bb8dc657 s1 TRUNCATE TABLE x
+  ok 0
+>>> 6d2d32f5 s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm LEFT JOIN LATERAL (SELECT DATE(big.d) e FROM big WHE
+  ok 540 Records: 540  Duplicates: 0  Warnings: 0
+>>> 74ec42f0 s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm LEFT JOIN LATERAL (SELECT DATE(big.d) e FROM big WHE
+  ok 540 Records: 540  Duplicates: 0  Warnings: 0
+>>> 6e6756fb s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240101 | \N
+  20240102 | \N
+  20240103 | \N
+  20240104 | \N
+  20240105 | \N
+  20240106 | \N
+  20240107 | \N
+  20240108 | \N
+  20240109 | \N
+  rows 10
+>>> bc8dc7ea s1 TRUNCATE TABLE x
+  ok 0
+>>> 477310ab s1 INSERT INTO x (j, x) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT DATE(big.d) e FROM big WHERE big.id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 33686d1a s1 INSERT INTO x (j, y) SELECT sm.a, q.e k FROM sm, LATERAL (SELECT DATE(big.d) e FROM big WHERE big.id
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 6d675568 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  20240102000000 | \N
+  20240103000000 | \N
+  20240104000000 | \N
+  rows 3
+>>> bd8dc97d s1 TRUNCATE TABLE x
+  ok 0
+>>> 927857f2 s1 INSERT INTO x (j, x) SELECT 1, FIRST_VALUE(LAST_DAY(d)) OVER (ORDER BY id) k FROM big WHERE id = 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 8043d327 s1 INSERT INTO x (j, y) SELECT 1, FIRST_VALUE(LAST_DAY(d)) OVER (ORDER BY id) k FROM big WHERE id = 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 6c6753d5 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  rows 0
+>>> ae8db1e0 s1 TRUNCATE TABLE x
+  ok 0
+>>> 8698c58e s1 INSERT INTO x (j, x) SELECT 1, FIRST_VALUE(LAST_DAY(d)) OVER (ORDER BY id) k FROM big WHERE id < 4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1b067693 s1 INSERT INTO x (j, y) SELECT 1, FIRST_VALUE(LAST_DAY(d)) OVER (ORDER BY id) k FROM big WHERE id < 4
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 6b675242 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  20240131000000 | \N
+  rows 1
+>>> af8db373 s1 TRUNCATE TABLE x
+  ok 0
+>>> 7ffb43f6 s1 INSERT INTO x (j, x) SELECT 1, MAX(d) OVER () k FROM big WHERE id = 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 2f9fc829 s1 INSERT INTO x (j, y) SELECT 1, MAX(d) OVER () k FROM big WHERE id = 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> ee644ee4 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  rows 0
+>>> bc900681 s1 TRUNCATE TABLE x
+  ok 0
+>>> 6bef1caa s1 INSERT INTO x (j, x) SELECT 1, MAX(d) OVER () k FROM big WHERE id < 4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> da4321ed s1 INSERT INTO x (j, y) SELECT 1, MAX(d) OVER () k FROM big WHERE id < 4
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> ef645077 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  20240104000000 | \N
+  rows 1
+>>> bb9004ee s1 TRUNCATE TABLE x
+  ok 0
+>>> 937ffd07 s1 INSERT INTO x (j, x) SELECT 1, MAX(MAX(d)) OVER () k FROM big WHERE id = 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 921fb3ba s1 INSERT INTO x (j, y) SELECT 1, MAX(MAX(d)) OVER () k FROM big WHERE id = 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f064520a s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  rows 0
+>>> ba90035b s1 TRUNCATE TABLE x
+  ok 0
+>>> d1088373 s1 INSERT INTO x (j, x) SELECT 1, MAX(MAX(d)) OVER () k FROM big WHERE id < 4
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 487124d6 s1 INSERT INTO x (j, y) SELECT 1, MAX(MAX(d)) OVER () k FROM big WHERE id < 4
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f164539d s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  rows 0
+>>> b99001c8 s1 TRUNCATE TABLE x
+  ok 0
+>>> e99af3db s1 INSERT INTO x (j, x) SELECT ROW_NUMBER() OVER (), d k FROM big WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 93e8c8f4 s1 INSERT INTO x (j, y) SELECT ROW_NUMBER() OVER (), d k FROM big WHERE id = 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> ea644898 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  20240102000000 | \N
+  rows 1
+>>> c0900ccd s1 TRUNCATE TABLE x
+  ok 0
+>>> 08398c1f s1 INSERT INTO x (j, x) SELECT ROW_NUMBER() OVER (), d k FROM big WHERE id < 4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3f2a75d0 s1 INSERT INTO x (j, y) SELECT ROW_NUMBER() OVER (), d k FROM big WHERE id < 4
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> eb644a2b s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  20240102000000 | \N
+  20240103000000 | \N
+  20240104000000 | \N
+  rows 3
+>>> bf900b3a s1 TRUNCATE TABLE x
+  ok 0
+>>> b5df5728 s1 INSERT INTO x (j, x) SELECT ROW_NUMBER() OVER (), d + INTERVAL 1 DAY k FROM big WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 78bb279d s1 INSERT INTO x (j, y) SELECT ROW_NUMBER() OVER (), d + INTERVAL 1 DAY k FROM big WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ec644bbe s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  \N | 2024
+  20240103 | \N
+  rows 2
+>>> be9009a7 s1 TRUNCATE TABLE x
+  ok 0
+>>> 659b931c s1 INSERT INTO x (j, x) SELECT ROW_NUMBER() OVER (), d + INTERVAL 1 DAY k FROM big WHERE id < 4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 12dffa49 s1 INSERT INTO x (j, y) SELECT ROW_NUMBER() OVER (), d + INTERVAL 1 DAY k FROM big WHERE id < 4
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> ed644d51 s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  20240103000000 | \N
+  20240104000000 | \N
+  20240105000000 | \N
+  rows 3
+>>> bd900814 s1 TRUNCATE TABLE x
+  ok 0
+>>> b380522a s1 INSERT INTO x (j, x) SELECT ROW_NUMBER() OVER (), IFNULL(d, d) k FROM big WHERE id = 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> e75daaa7 s1 INSERT INTO x (j, y) SELECT ROW_NUMBER() OVER (), IFNULL(d, d) k FROM big WHERE id = 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> e664424c s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  rows 0
+>>> b48ff9e9 s1 TRUNCATE TABLE x
+  ok 0
+>>> 5ec1ff06 s1 INSERT INTO x (j, x) SELECT ROW_NUMBER() OVER (), IFNULL(d, d) k FROM big WHERE id < 4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 82204e13 s1 INSERT INTO x (j, y) SELECT ROW_NUMBER() OVER (), IFNULL(d, d) k FROM big WHERE id < 4
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> e76443df s1 SELECT DISTINCT x, y FROM x ORDER BY x, y
+# x longlong(20) charset 63 num from test.x
+# y year(4) charset 63 unsigned zerofill num from test.x
+  = x | y
+  20240102000000 | \N
+  20240103000000 | \N
+  20240104000000 | \N
+  rows 3
+>>> b38ff856 s1 TRUNCATE TABLE x
+  ok 0
+>>> 746b7a09 s1 DROP TABLE big, sm, x
+  ok 0

@@ -934,6 +934,15 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
     if let (Value::Bytes(b), true, true) = (v, from.literal_bits, to.is_numeric()) {
         return store(&Value::UInt(literal_number(b)), &Type::int(Kind::BigInt, true), to, name, env);
     }
+    if from.is_temporal() && to.is_integer() {
+        match v {
+            _ if from.dated && to.kind != Kind::Bit => return store(&Value::Bytes(text_of(v, from, env)?), &Type::varchar(0, Collation::UTF8MB4_BIN), to, name, env),
+            Value::DateTime(d) if from.stored && from.kind == Kind::Date && to.kind != Kind::Year => {
+                return store(&Value::Int(d.date_number() as i64 * 1_000_000), &Type::int(Kind::BigInt, false), to, name, env);
+            }
+            _ => {}
+        }
+    }
     let at = |env: &Env| format!("for column '{name}' at row {}", env.row);
     let range = |env: &mut Env| {
         let m = format!("Out of range value {}", at(env));
@@ -1009,7 +1018,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
                     }
                     (Decimal::parse_clamped(&s[..len]).map_or(0, |(d, _, _)| whole(&d)), trim(b).len() < 4)
                 }
-                _ if from.is_temporal() => (read_datetime(v, from, env).map_or(0, |(d, _)| d.year as i128), false),
+                _ if from.is_temporal() && !from.stored => (read_datetime(v, from, env).map_or(0, |(d, _)| d.year as i128), false),
                 _ if is_negative(v) => (-1, false),
                 _ => (rounded(v, from, env)?, false),
             };
