@@ -1309,17 +1309,27 @@ pub struct DtCtx<'a> {
 }
 
 thread_local! {
-    /// How often this thread read a value from its text by the clock: 'now', 'today', a time that takes today's date.
-    static READ_BY_CLOCK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How often this thread read a value from its text by the clock ('now', 'today', a time that takes today's date), and by the clock or
+    /// a setting (any date or time, an interval, xml).
+    static READ_BY: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// It goes up where what was read in between isn't a constant of its text.
+/// `READ_BY`: it goes up where what was read in between isn't a constant of its text.
 pub fn read_by_clock() -> u64 {
-    READ_BY_CLOCK.with(|r| r.get())
+    READ_BY.with(|r| r.get().0)
+}
+
+/// Likewise of the clock and the settings.
+pub fn read_by_session() -> u64 {
+    READ_BY.with(|r| r.get().1)
 }
 
 pub(super) fn note_read_by_clock() {
-    READ_BY_CLOCK.with(|r| r.set(r.get() + 1));
+    READ_BY.with(|r| r.set((r.get().0 + 1, r.get().1 + 1)));
+}
+
+pub(super) fn note_read_by_session() {
+    READ_BY.with(|r| r.set((r.get().0, r.get().1 + 1)));
 }
 
 /// The session's fields at now() (GetCurrentTimeUsec): (tm, fsec, tz west).

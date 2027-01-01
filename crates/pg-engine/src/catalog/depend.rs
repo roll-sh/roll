@@ -1971,7 +1971,7 @@ pub fn sql_body_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, f: &super::Function) -> 
                 .trim_end_matches(';')
                 .to_string();
             let one = super::Function {
-                body: text,
+                body: text.into(),
                 body_at: crate::sql::parse::stmt_offset(&f.body, raw),
                 config: Vec::new(),
                 security_definer: false,

@@ -380,7 +380,7 @@ impl AmIndex {
                             .filter_map(|m| {
                                 let f = cat.functions.get(&m.object)?;
                                 let lib = crate::ext::native::library(f.probin.as_deref()?).to_string();
-                                Some((m.number, lib, f.body.clone()))
+                                Some((m.number, lib, f.body.to_string()))
                             })
                             .collect()
                     })

@@ -1129,9 +1129,9 @@ impl Deparser<'_, '_> {
                 if self.subplans.is_some()
                     && let Expr::Const(v, t) = &**inner
                     && !v.is_null()
-                    && matches!(t, DataType::Text | DataType::Varchar(_) | DataType::Bpchar(_))
+                    && matches!(t, DataType::Text | DataType::Varchar(_) | DataType::Bpchar(_) | DataType::Name)
                     && crate::sql::costs::io_cast(from, to)
-                    && !crate::sql::expr::cast_immutable(from, to)
+                    && !crate::sql::expr::cast_folds(from, to)
                 {
                     self.open();
                     self.constant(v, &DataType::Cstring, 0);
