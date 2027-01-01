@@ -452,6 +452,9 @@ impl roll_billing::stripe::Stripe for NoStripe {
     async fn invoice_item(&self, _: &roll_billing::stripe::InvoiceItem) -> Result<String, roll_billing::stripe::StripeError> {
         Err(roll_billing::stripe::StripeError("not in this test".into()))
     }
+    async fn final_invoice(&self, _: &roll_billing::stripe::FinalInvoice) -> Result<Option<String>, roll_billing::stripe::StripeError> {
+        Err(roll_billing::stripe::StripeError("not in this test".into()))
+    }
 }
 
 /// An owner's machines never add up to more than its plan runs at once: a job past it waits for

@@ -1988,7 +1988,8 @@ didn't name it:
 Endpoints are as they are today: sealed to the daemon, opened only there, and given to the
 provider processes that use them (docs/code/agents.md, "Endpoints"; AGENTS.md).
 
-**On the model gateway** (`code-control/src/bots/gateway.rs`). The owner's gateway is the bot's
+**On the model gateway** (`code-control/src/bots/gateway.rs`; the owner's own, or the one a person
+who runs the org uses in it, gateway.md "In an organization"). The owner's gateway is the bot's
 owner's: a person's bot runs on that person's, an org's on the org's. Once the home is known,
 `bot.prepare` reads the gateway now (`gateway::dispatch`):
 - **An account for the bot's provider.** The host's last `hello` must show an account of it
@@ -2071,7 +2072,8 @@ turn N (a different asker, or a fallback):
 The owner has decided that an org can gather its members' subscriptions and run its bots on
 them. The design makes that easy. It adds no gates, and it keeps three things absolute:
 - the control plane never holds a provider credential,
-- nothing is shared across owners,
+- nothing is shared across owners (but a person's own model gateway with the orgs they run: keys,
+  never a sign-in; gateway.md, "In an organization"),
 - a key is sealed end to end.
 
 **What it is.** One CLIProxyAPI instance per org (MIT; Appendix B), running on the org's own

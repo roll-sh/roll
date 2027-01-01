@@ -66,7 +66,7 @@ export function ProviderSetup({ machine, className = "" }: { machine: Machine; c
   const r = readiness(machine);
   const signIns = useSignIns().filter((s) => s.machine === machine.id);
   if (readOnly || (r.state !== "none" && r.state !== "login")) return null;
-  if (r.state === "login" && access?.editable && access.planKnown && !alone && !signIns.length) {
+  if (r.state === "login" && access?.editable && access.planKnown && !access.sharing?.shared && !alone && !signIns.length) {
     const machines = [...client.data.machines.values()].map((x) => x.value);
     const offer = accessOffer(machine, access.plan, machines);
     // Among many machines the gateway's chip on it pulses while it joins (`ViaChips`).

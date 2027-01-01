@@ -85,6 +85,11 @@ POST /v1/code/agents/{owner}/gateway/members
 DELETE /v1/code/agents/{owner}/gateway/members/{machine}
 POST /v1/code/agents/{owner}/gateway/move
 PUT /v1/code/agents/{owner}/gateway/public
+DELETE /v1/code/agents/{owner}/gateway/shared
+GET /v1/code/agents/{owner}/gateway/shared
+GET /v1/code/agents/{owner}/gateway/shares
+DELETE /v1/code/agents/{owner}/gateway/shares/{org}
+PUT /v1/code/agents/{owner}/gateway/shares/{org}
 POST /v1/code/agents/{owner}/gateway/signins
 DELETE /v1/code/agents/{owner}/gateway/signins/{id}
 GET /v1/code/agents/{owner}/gateway/signins/{id}

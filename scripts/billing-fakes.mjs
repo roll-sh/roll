@@ -208,6 +208,16 @@ async function stripeApi(req, res, url) {
       log(`stripe: invoice item ${item.id} $${(item.amount / 100).toFixed(2)} for ${item.metadata.roll_account} ${item.metadata.roll_period}`);
       return json(res, 200, item);
     }
+    if (req.method === "GET" && path === "/v1/invoiceitems") {
+      const waiting = stripe.invoiceItems.filter((i) => i.customer === url.searchParams.get("customer") && !i.invoice);
+      return json(res, 200, { object: "list", data: waiting.slice(0, Number(url.searchParams.get("limit") ?? 10)) });
+    }
+    if (req.method === "POST" && path === "/v1/invoices") {
+      const inv = { id: id("in"), object: "invoice", customer: f.customer, metadata: { roll_account: f["metadata[roll_account]"] } };
+      for (const i of stripe.invoiceItems) if (i.customer === f.customer) i.invoice ??= inv.id;
+      log(`stripe: final invoice ${inv.id} for ${inv.metadata.roll_account}`);
+      return json(res, 200, inv);
+    }
     return json(res, 404, { error: { message: `the local Stripe has no ${req.method} ${path}` } });
   }
 

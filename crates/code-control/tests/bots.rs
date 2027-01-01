@@ -124,6 +124,12 @@ impl World {
         self.reach.by_user.lock().unwrap().insert(format!("usr_{user}"), orgs);
     }
 
+    /// Whether `user` runs acme, beside reading and writing its repos.
+    fn set_running(&self, user: &str, manages: bool) {
+        let orgs = Orgs(Arc::new(BTreeMap::from([(self.acme.clone(), OrgAccess { repos: Some(RepoPermission::Write), manages })])));
+        self.reach.by_user.lock().unwrap().insert(format!("usr_{user}"), orgs);
+    }
+
     /// A request as `user`, signed in.
     async fn as_person(&self, user: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
         self.request_as(user, method, path, body, axum::http::Extensions::new()).await
@@ -926,11 +932,16 @@ impl Home {
 
     /// It hosts the model gateway (`info`), and says so in a new `hello`.
     async fn host_gateway(&self, w: &World, info: agent_proto::GatewayInfo) {
+        self.host_gateway_of(w, "acme", info).await;
+    }
+
+    /// [`Self::host_gateway`], as a machine of `owner`'s.
+    async fn host_gateway_of(&self, w: &World, owner: &str, info: agent_proto::GatewayInfo) {
         *self.gateway.lock().unwrap() = Some(info.clone());
         let _ = self.out.send(DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: hello_info(Some(info)) });
         let deadline = tokio::time::Instant::now() + PATIENCE;
         loop {
-            let (_, v) = w.a.req("GET", "/v1/code/agents/acme/machines", None, A).await;
+            let (_, v) = w.a.req("GET", &format!("/v1/code/agents/{owner}/machines"), None, A).await;
             if v.as_array().unwrap().iter().any(|m| m["id"] == self.machine.as_str() && !m["info"]["settings"]["gateway"].is_null()) {
                 return;
             }
@@ -4054,6 +4065,85 @@ async fn a_gateway_without_an_account_for_the_bot_holds_its_turn() {
     let (_, b) = w.a.req("GET", "/v1/code/agents/acme/bots/rev", None, A).await;
     assert_eq!(b["waiting"]["reason"].as_str(), Some("gateway_no_account"), "{b}");
     assert!(home.sent("bot.start").is_empty() && host.sent("gateway.client.issue").is_empty());
+}
+
+/// docs/code/gateway.md, "In an organization": a person's own gateway, used in an org they run, runs
+/// the org's bots. Only they turn it on, and only there. Their own turns run without the members'
+/// limits and everyone else's within them, each with a key for its home at the gateway's address,
+/// and the org sees its providers and never an account. Once it's off, the org's keys are revoked on
+/// the person's machine and its bots are back to what they ran on before.
+#[tokio::test]
+async fn a_persons_gateway_runs_the_bots_of_an_org_they_run() {
+    let w = world_in(common::app_with(|c| {
+        c.admin_token = A.map(Into::into);
+        c.gateway_public_url = Some("http://gateway.localhost".into());
+    }))
+    .await;
+    let url = w.a.serve().await;
+    let home = Home::start(&w, &url).await;
+    let host = Home::connect(&w, &url, "ana").await;
+    host.host_gateway_of(&w, "ana", gateway_info(true)).await;
+    let plan = json!({ "host": host.machine, "acknowledged_at": 1, "member_limits": { "daily_tokens": 1000 } });
+    let (s, v) = w.as_person("ana", "PUT", "/v1/code/agents/ana/gateway", Some(plan)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (shares, settings, bot) = ("/v1/code/agents/ana/gateway/shares", "/v1/code/agents/acme/bots/settings", "/v1/code/agents/acme/bots/rev");
+    assert_eq!(w.a.req("PATCH", bot, Some(json!({ "credential": "inherit" })), A).await.0, StatusCode::OK);
+
+    // A member of acme, who doesn't run it, can't; nor can anyone share ana's for her.
+    assert_eq!(w.as_person("ana", "PUT", &format!("{shares}/acme"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.as_person("bo", "PUT", &format!("{shares}/acme"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.a.req("GET", settings, None, A).await.1["effective_default"].as_str(), Some("asker_plan"));
+    w.set_running("ana", true);
+    let (_, v) = w.as_person("ana", "GET", shares, None).await;
+    assert_eq!((v["shares"].as_array().unwrap().len(), v["orgs"][0]["name"].as_str(), &v["orgs"][0]["uses"]), (0, Some("acme"), &Value::Null), "{v}");
+    let (s, v) = w.as_person("ana", "PUT", &format!("{shares}/acme"), Some(json!({}))).await;
+    assert_eq!((s, v["shares"][0]["org"]["name"].as_str(), v["shares"][0]["active"].as_bool()), (StatusCode::OK, Some("acme"), Some(true)), "{v}");
+    assert_eq!(w.a.req("GET", settings, None, A).await.1["effective_default"].as_str(), Some("gateway"));
+    let (_, v) = w.a.req("GET", "/v1/code/agents/acme/gateway/shared", None, A).await;
+    assert_eq!((v["from"]["name"].as_str(), v["providers"].clone()), (Some("ana"), json!([{ "provider": "claude", "ready": true }])), "{v}");
+    assert!(!v.to_string().contains("ana@acme.test"), "no account's address: {v}");
+
+    // Bo's turn: his day's limit, and a key of ana's gateway at its own address.
+    let (_, turn) = w.chat("bo", "s1").await;
+    let (_, issue) = host.nth("gateway.client.issue", 1).await;
+    let Command::GatewayClientIssue { name, machine: None, public: false, limits, .. } = &issue else { panic!("{issue:?}") };
+    assert_eq!((name.as_str(), limits.daily_tokens, limits.person.as_deref()), ("@rev for @bo", Some(1000), Some(w.ids["bo"].as_str())));
+    let (_, start) = home.nth("bot.start", 1).await;
+    let Command::BotStart { gateway: Some(g), .. } = &start else { panic!("not on the gateway: {start:?}") };
+    assert!(g.base_url.starts_with("http://ana-") && g.base_url.ends_with(".gateway.localhost") && g.sealed.is_some(), "{g:?}");
+    assert!(home.sent("forward.listen").is_empty(), "never a port through a link that may be another server's");
+    let t = w.turn_until("bo", &turn, "running", |t| t["state"] == "running").await;
+    assert_eq!(t["credential"]["label"].as_str(), Some("@ana's model access"), "{t}");
+    assert_eq!(w.as_person("bo", "POST", &format!("{bot}/chat/stop"), None).await.0, StatusCode::OK);
+    w.turn_until("bo", &turn, "stopped", |t| t["state"] == "stopped").await;
+    // Ana's own: without them.
+    let (_, turn) = w.chat("ana", "s2").await;
+    let (_, issue) = host.nth("gateway.client.issue", 2).await;
+    assert!(matches!(&issue, Command::GatewayClientIssue { name, limits, .. } if name == "@rev" && limits.daily_tokens.is_none()), "{issue:?}");
+    w.turn_until("ana", &turn, "running", |t| t["state"] == "running").await;
+    assert_eq!(w.as_person("ana", "POST", &format!("{bot}/chat/stop"), None).await.0, StatusCode::OK);
+    w.turn_until("ana", &turn, "stopped", |t| t["state"] == "stopped").await;
+
+    // Ana doesn't run acme now: nothing of acme's runs on hers, though nobody turned it off.
+    w.set_running("ana", false);
+    assert_eq!(w.a.req("GET", settings, None, A).await.1["effective_default"].as_str(), Some("asker_plan"));
+    w.set_running("ana", true);
+    assert_eq!(w.as_person("ana", "DELETE", &format!("{shares}/acme"), None).await.0, StatusCode::NO_CONTENT);
+    let revoked: std::collections::BTreeSet<String> = [host.nth("gateway.client.revoke", 1).await, host.nth("gateway.client.revoke", 2).await]
+        .into_iter()
+        .map(|(_, c)| match c {
+            Command::GatewayClientRevoke { client } => client,
+            c => panic!("{c:?}"),
+        })
+        .collect();
+    assert_eq!(revoked, ["gwc_1".to_string(), "gwc_2".to_string()].into());
+    assert_eq!(w.a.req("GET", settings, None, A).await.1["effective_default"].as_str(), Some("asker_plan"));
+    assert_eq!(w.a.req("GET", "/v1/code/agents/acme/gateway/shared", None, A).await.1, Value::Null);
+
+    // acme's own people stop it too.
+    assert_eq!(w.as_person("ana", "PUT", &format!("{shares}/acme"), Some(json!({}))).await.0, StatusCode::OK);
+    assert_eq!(w.a.req("DELETE", "/v1/code/agents/acme/gateway/shared", None, A).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(w.a.req("GET", "/v1/code/agents/acme/gateway/shared", None, A).await.1, Value::Null);
 }
 
 /// One row of the gateway's usage by key: `tokens` of input, costing `micros`.

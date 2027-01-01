@@ -24,6 +24,16 @@ pub struct Started {
     pub orgs: Arc<Orgs>,
 }
 
+impl Started {
+    /// Its background work, once billing knows who is roll's own ([`Orgs::set_accounts`]): a pass
+    /// before that holds an admin's own machines to free's limits, and puts them to sleep.
+    pub fn run(billing: &Option<Arc<roll_billing::Billing>>) {
+        if let Some(b) = billing {
+            b.spawn(std::time::Duration::from_secs(30));
+        }
+    }
+}
+
 /// Orgs by id or name, from the workspace, and who is roll's own, from the workspace and the
 /// people's accounts, as they are now.
 pub struct Orgs {
@@ -154,7 +164,6 @@ pub fn start(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Wor
         cfg.plans = roll_billing::plans::Plans::from_json(&text).map_err(anyhow::Error::msg)?;
     }
     let billing = steps::aside(|| roll_billing::Billing::open(db, cfg, orgs.clone(), Arc::new(Leader(cluster))))?;
-    billing.spawn(std::time::Duration::from_secs(30));
     tracing::info!(machines = %env("ROLL_MACHINES_API_KEY").is_some_and(|k| !k.trim().is_empty()), "billing on (Stripe)");
     Ok(Started { router: roll_billing::api::router(billing.clone()), billing: Some(billing), orgs })
 }
