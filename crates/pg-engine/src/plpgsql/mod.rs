@@ -4055,7 +4055,23 @@ impl<'c, 'a> Interp<'c, 'a> {
                     p.ty.clone()
                 };
                 // (Without a row it becomes NULL as a whole, exec_move_row: no domain has a say, its fields' or its own.)
-                let domain = if have_row { None } else { self.vars[p.slot].domain.take() };
+                // (Nor has a field's where the value is of that domain already, as a LEFT JOIN's NULL of a column is: it isn't converted.)
+                // (A variable of a domain over the composite is asked about as a whole.)
+                let as_is = match (&self.vars[p.slot].domain, &p.ty, &v) {
+                    (Some(d), DataType::Row(rt), Value::Record(items)) if have_row && !d.fields.is_empty() && d.oid == rt.oid => {
+                        let cx = self.cx();
+                        let of = cx.catalog().row_field_domains(rt);
+                        let declared = |i: usize| of.as_ref().and_then(|d| d.get(i).copied().flatten());
+                        for (i, field) in &d.fields {
+                            if declared(*i).is_none() || cols.get(*i).and_then(|c| c.domain) != declared(*i) {
+                                field.check(items.get(*i).unwrap_or(&Value::Null), &cx)?;
+                            }
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                let domain = if have_row && !as_is { None } else { self.vars[p.slot].domain.take() };
                 let stored = self.store(&p, v, &vty);
                 if domain.is_some() {
                     self.vars[p.slot].domain = domain;
