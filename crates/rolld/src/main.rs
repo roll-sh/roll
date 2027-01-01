@@ -1174,10 +1174,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 }
             };
             // The workspace's database is blocking: off the runtime's worker where there is one.
-            match tokio::runtime::Handle::try_current() {
-                Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(go),
-                _ => go(),
-            }
+            steps::aside(go);
         }));
         // A repo left `creating` (its tell lost) is asked about by the workspace's sweep.
         let code_weak = std::sync::Arc::downgrade(&c.code);

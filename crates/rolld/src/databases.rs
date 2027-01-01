@@ -640,11 +640,7 @@ pub fn branch_follows(ws: Arc<Workspace>, kind: Kind) -> impl Fn(&str, &str) -> 
                 other => Err(roll_workspace::Error::Conflict(format!("its home is {other:?}, not {project}"))),
             }
         };
-        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(home),
-            _ => home(),
-        }
-        .map_err(|e| e.to_string())
+        steps::aside(home).map_err(|e| e.to_string())
     }
 }
 

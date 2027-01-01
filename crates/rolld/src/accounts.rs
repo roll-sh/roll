@@ -54,7 +54,7 @@ pub async fn open(args: &crate::Args, home: &Path, code: Option<Arc<code_control
     );
     let owners = code.map(|c| Arc::new(CodeOwners(c)) as Arc<dyn roll_accounts::Owners>);
     // Opening blocks on the database.
-    let accounts = Arc::new(tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(roll_accounts::Accounts::open(&target, pg, config, owners)))?);
+    let accounts = Arc::new(steps::aside(|| tokio::runtime::Handle::current().block_on(roll_accounts::Accounts::open(&target, pg, config, owners)))?);
     // After a key rotation, what only the previous key opens is sealed again with the current one.
     // (At the home only: a read region's replica writes nothing.)
     if !crate::region::read_region(&args.region) {

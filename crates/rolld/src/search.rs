@@ -570,10 +570,7 @@ pub fn home_of(workspace: std::sync::Arc<roll_workspace::Workspace>) -> search_c
 
 /// A quick write to the workspace database from an async hook, on a worker that may block.
 fn blocking<T>(f: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
-        _ => f(),
-    }
+    steps::aside(f)
 }
 
 /// Whether this node runs the homes and links passes now: on a fleet, the holder of the

@@ -493,7 +493,7 @@ impl CustomerKms {
 
     // The store calls from its blocking threads (and nothing else may): wait for KMS there.
     fn block<T>(f: impl std::future::Future<Output = T>) -> T {
-        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
+        steps::aside(|| tokio::runtime::Handle::current().block_on(f))
     }
 }
 
@@ -552,7 +552,7 @@ impl RollSts {
 impl roll_secrets::aws::Sts for RollSts {
     fn assume(&self, role_arn: &str, external_id: &str, session_name: &str, seconds: i32, policy: Option<&str>) -> Result<roll_secrets::aws::Session, String> {
         // The store calls from its blocking threads (and nothing else may): wait for STS there.
-        tokio::task::block_in_place(|| {
+        steps::aside(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let conf = self.conf.get_or_init(|| aws_config::load_defaults(aws_config::BehaviorVersion::latest())).await;
                 let out = aws_sdk_sts::Client::new(conf)
@@ -579,7 +579,7 @@ impl roll_secrets::aws::Sts for RollSts {
     /// AssumeRoleWithWebIdentity isn't signed: AWS trusts roll's issuer's token, not a credential
     /// of roll's (none is needed on the server).
     fn assume_web_identity(&self, role_arn: &str, token: &str, session_name: &str, seconds: i32, policy: Option<&str>) -> Result<roll_secrets::aws::Session, String> {
-        tokio::task::block_in_place(|| {
+        steps::aside(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let conf = self.conf.get_or_init(|| aws_config::load_defaults(aws_config::BehaviorVersion::latest())).await;
                 // A server with no AWS settings at all still calls STS: the role's partition's
@@ -643,7 +643,7 @@ impl roll_secrets::aws::Sts for RollSts {
 impl RollSts {
     /// The store calls from its blocking threads (and nothing else may): wait for AWS there.
     fn wait<T>(f: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
-        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
+        steps::aside(|| tokio::runtime::Handle::current().block_on(f))
     }
 
     /// IAM as `role_arn`, assumed for a quarter of an hour with the project's ExternalId (IAM is
@@ -733,7 +733,7 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
         gateways: Some(gateways.clone()),
     };
     // Opening blocks on the database.
-    let secrets = Arc::new(tokio::task::block_in_place(|| Secrets::open(&target, pg, workspace.clone(), opts))?);
+    let secrets = Arc::new(steps::aside(|| Secrets::open(&target, pg, workspace.clone(), opts))?);
     gateways.set_secrets(secrets.clone());
     secrets.set_notifier(Arc::new(notify));
     // How many reads of values a token or a person makes a minute on this node (0: no limit).
@@ -5052,7 +5052,7 @@ mod tests {
         let issue = |made: Json| {
             *answer.lock().unwrap() = made;
             let (search, link) = (&search, &link);
-            tokio::task::block_in_place(|| search.issue("srch_logs", "api_key", link, "roll secrets ELASTICSEARCH_API_KEY", None).map(|i| i.handle))
+            steps::aside(|| search.issue("srch_logs", "api_key", link, "roll secrets ELASTICSEARCH_API_KEY", None).map(|i| i.handle))
         };
         for wider in [
             json!({ "id": "k_data", "access": "data", "indices": ["logs-app"], "api_key": "x" }),

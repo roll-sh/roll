@@ -96,7 +96,7 @@ impl RollPublicCa {
 
     // The store calls from its blocking threads: wait for the CA there.
     fn block<T>(f: impl Future<Output = T>) -> T {
-        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
+        steps::aside(|| tokio::runtime::Handle::current().block_on(f))
     }
 
     async fn order_async(&self, o: Order<'_>) -> Result<Ordered, String> {

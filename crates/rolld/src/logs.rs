@@ -11,8 +11,13 @@
 //! (`_aws`): `Latency` (= `ttfb_ms`), `Requests` and `Http5xx` in the `RollCloud` namespace, by
 //! `product` and fleet-wide (`service`). A 503 that says a repo's index is still being built (roll
 //! code's searches) has `indexing: true` and isn't an `Http5xx`: nothing failed. A request another node forwarded here is logged with
-//! `forwarded: true` and no metrics, so nothing is counted twice. In text, access lines are
+//! `forwarded: true` and no metrics but `Held`, so nothing is counted twice. In text, access lines are
 //! `debug` events under the `access` target (`RUST_LOG=access=debug`).
+//!
+//! A request that had its thread for more than [`HELD`] without a break says so (`held_ms`, and the metric `Held` by `route`): nothing
+//! else ran on that thread meanwhile, and what stood in its queue waited. It's the time on the clock of the request's longest step, or of
+//! its body's. Not in it: what it did aside (`steps::aside`), which holds nobody up, or by tasks of its own, and requests whose client
+//! left before the answer, which have no line.
 //!
 //! The cluster's lease counters ([`roll_cluster::Stats`]) go out every minute, and once more
 //! after a drain, as `Handoffs`, `HandoffFailures`, `LeaseTakeovers` and `LeasesFenced`.
@@ -161,14 +166,22 @@ where
 /// The `_aws` member of an Embedded Metric Format record: `metrics` (name, unit) by each set of
 /// `dimensions`. The line must carry every metric and dimension as a top-level field.
 fn emf(metrics: &[(&str, &str)], dimensions: &[&[&str]]) -> Value {
-    json!({
-        "Timestamp": epoch_ms(),
-        "CloudWatchMetrics": [{
+    emf_of(&[(metrics, dimensions)])
+}
+
+/// Metrics (name, unit), and the sets of dimensions that each of them has.
+type Metrics<'a> = (&'a [(&'a str, &'a str)], &'a [&'a [&'a str]]);
+
+/// The same where not all metrics have the same dimensions.
+fn emf_of(all: &[Metrics<'_>]) -> Value {
+    let directive = |(metrics, dimensions): &Metrics<'_>| {
+        json!({
             "Namespace": NAMESPACE,
             "Dimensions": dimensions,
             "Metrics": metrics.iter().map(|(name, unit)| json!({ "Name": name, "Unit": unit })).collect::<Vec<_>>(),
-        }],
-    })
+        })
+    };
+    json!({ "Timestamp": epoch_ms(), "CloudWatchMetrics": all.iter().map(directive).collect::<Vec<_>>() })
 }
 
 /// `service`, the fleet-wide dimension's value.
@@ -176,9 +189,12 @@ const SERVICE: &str = "rolld";
 
 // ---- access lines ----
 
-/// The route an inner router matched, handed to the edge's listener (which logs the request).
+/// The route an inner router matched, and its longest step so far, handed to the edge's listener (which logs the request).
 #[derive(Clone)]
-pub struct Routed(pub String);
+struct Routed(String, Duration);
+
+/// A step that took longer is in the access line.
+const HELD: Duration = Duration::from_millis(100);
 
 /// What we know of a request once its response head is out.
 struct Access {
@@ -191,6 +207,8 @@ struct Access {
     status: u16,
     started: Instant,
     ttfb: Duration,
+    /// The longest step until now.
+    step: Duration,
 }
 
 /// Whether an answer says that a repo's index is still being built.
@@ -216,16 +234,30 @@ impl Access {
         if self.indexing {
             f.insert("indexing".into(), true.into());
         }
+        let mut metrics: Vec<Metrics<'_>> = Vec::new();
         if self.forwarded {
             f.insert("forwarded".into(), true.into());
         } else {
-            f.insert("service".into(), SERVICE.into());
             f.insert("Latency".into(), json!(ms(self.ttfb)));
             f.insert("Requests".into(), 1.into());
             f.insert("Http5xx".into(), u8::from(self.status >= 500 && !self.indexing).into());
-            f.insert("_aws".into(), emf(&[("Latency", "Milliseconds"), ("Requests", "Count"), ("Http5xx", "Count")], &[&["product"], &["service"]]));
+            metrics.push((&[("Latency", "Milliseconds"), ("Requests", "Count"), ("Http5xx", "Count")], &[&["product"], &["service"]]));
+        }
+        // (Also of one that another node sent: it was this one's thread.)
+        if let Some(held) = self.held() {
+            f.insert("held_ms".into(), json!(ms(held)));
+            f.insert("Held".into(), json!(ms(held)));
+            metrics.push((&[("Held", "Milliseconds")], &[&["route"], &["service"]]));
+        }
+        if !metrics.is_empty() {
+            f.insert("service".into(), SERVICE.into());
+            f.insert("_aws".into(), emf_of(&metrics));
         }
         f
+    }
+
+    fn held(&self) -> Option<Duration> {
+        (self.step > HELD).then_some(self.step)
     }
 
     fn emit(&self, bytes: u64) {
@@ -233,7 +265,7 @@ impl Access {
             write_line(line("INFO", "access", "request", self.fields(bytes)));
         } else {
             let (method, route) = (self.method.as_str(), self.route.as_str());
-            tracing::debug!(target: "access", listener = self.listener, method, route, product = self.product, status = self.status, duration_ms = ms(self.started.elapsed()), bytes, forwarded = self.forwarded, indexing = self.indexing, "request");
+            tracing::debug!(target: "access", listener = self.listener, method, route, product = self.product, status = self.status, duration_ms = ms(self.started.elapsed()), bytes, forwarded = self.forwarded, indexing = self.indexing, held_ms = self.held().map(ms), "request");
         }
     }
 
@@ -270,7 +302,11 @@ impl http_body::Body for Counted {
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let this = &mut *self;
+        let step = steps::Step::begins();
         let r = Pin::new(&mut this.inner).poll_frame(cx);
+        if let Some(a) = &mut this.access {
+            a.step = a.step.max(step.held());
+        }
         match &r {
             Poll::Ready(Some(Ok(f))) => {
                 if let Some(d) = f.data_ref() {
@@ -328,14 +364,14 @@ pub async fn access(req: Request, next: Next) -> Response<Body> {
     let via_edge = req.extensions().get::<roll_edge::http::ViaEdge>().is_some();
     let forwarded = req.extensions().get::<roll_cluster::Forwarded>().is_some();
     let method = req.method().clone();
-    let mut resp = next.run(req).await;
+    let (mut resp, step) = steps::longest(next.run(req)).await;
     if via_edge {
-        resp.extensions_mut().insert(Routed(route));
+        resp.extensions_mut().insert(Routed(route, step));
         return resp;
     }
     let product = route_product(&route);
     let indexing = indexing(&resp);
-    Access { listener: "api", method, route, product, forwarded, indexing, status: resp.status().as_u16(), started, ttfb: started.elapsed() }.wrap(resp)
+    Access { listener: "api", method, route, product, forwarded, indexing, status: resp.status().as_u16(), started, ttfb: started.elapsed(), step }.wrap(resp)
 }
 
 /// The edge HTTPS listener's access lines.
@@ -344,7 +380,7 @@ pub struct EdgeAccess;
 impl roll_edge::http::Observe for EdgeAccess {
     fn observe(&self, host: &roll_edge::Host, method: &Method, started: Instant, resp: Response<Body>) -> Response<Body> {
         use roll_edge::Host;
-        let routed = resp.extensions().get::<Routed>().map(|r| r.0.clone());
+        let (routed, step) = resp.extensions().get::<Routed>().map(|r| (r.0.clone(), r.1)).unzip();
         let by_host = match host {
             Host::Redis(_) => Some("redis"),
             Host::Kafka(_) => Some("streams"),
@@ -374,7 +410,7 @@ impl roll_edge::http::Observe for EdgeAccess {
         };
         let status = resp.status().as_u16();
         let indexing = indexing(&resp);
-        Access { listener: "https", method: method.clone(), route, product, forwarded: false, indexing, status, started, ttfb: started.elapsed() }.wrap(resp)
+        Access { listener: "https", method: method.clone(), route, product, forwarded: false, indexing, status, started, ttfb: started.elapsed(), step: step.unwrap_or_default() }.wrap(resp)
     }
 }
 
@@ -997,21 +1033,59 @@ mod tests {
         let aws = &line["_aws"];
         assert!(aws["Timestamp"].is_u64(), "{aws}");
         let directives = aws["CloudWatchMetrics"].as_array().unwrap();
-        assert_eq!(directives.len(), 1);
-        let d = &directives[0];
-        assert_eq!(d["Namespace"], NAMESPACE);
-        for set in d["Dimensions"].as_array().unwrap() {
-            let set = set.as_array().unwrap();
-            assert!(!set.is_empty());
-            for key in set {
-                assert!(line[key.as_str().unwrap()].is_string(), "dimension {key} isn't a string field");
+        assert!(!directives.is_empty());
+        for d in directives {
+            assert_eq!(d["Namespace"], NAMESPACE);
+            for set in d["Dimensions"].as_array().unwrap() {
+                let set = set.as_array().unwrap();
+                assert!(!set.is_empty());
+                for key in set {
+                    assert!(line[key.as_str().unwrap()].is_string(), "dimension {key} isn't a string field");
+                }
+            }
+            for m in d["Metrics"].as_array().unwrap() {
+                let name = m["Name"].as_str().unwrap();
+                assert!(line[name].is_number(), "metric {name} isn't a number field");
+                assert!(["Count", "Milliseconds", "Percent"].contains(&m["Unit"].as_str().unwrap()));
             }
         }
-        for m in d["Metrics"].as_array().unwrap() {
-            let name = m["Name"].as_str().unwrap();
-            assert!(line[name].is_number(), "metric {name} isn't a number field");
-            assert!(["Count", "Milliseconds", "Percent"].contains(&m["Unit"].as_str().unwrap()));
+    }
+
+    /// Who has a thread for long is found by the line of its request, whether that answers late or sends its body so, and whether the
+    /// edge logs it or this. One that only waits isn't, for a timer or for the system database.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_that_holds_its_thread_says_so() {
+        use tower::ServiceExt as _;
+        let hold = || std::thread::sleep(HELD * 3 / 2);
+        let app = axum::Router::new()
+            .route("/holds/{name}", axum::routing::get(move || async move { hold() }))
+            .route("/waits/{name}", axum::routing::get(|| tokio::time::sleep(HELD * 5)))
+            .route("/asks/{name}", axum::routing::get(|| async { code_sql::blocking(|| std::thread::sleep(HELD * 5)) }))
+            .layer(axum::middleware::from_fn(access));
+        let ask = async |path: &str| {
+            let mut req = Request::new(Body::empty());
+            *req.uri_mut() = path.parse().unwrap();
+            req.extensions_mut().insert(roll_edge::http::ViaEdge);
+            app.clone().oneshot(req).await.unwrap().extensions().get::<Routed>().unwrap().clone()
+        };
+        let (held, waited, asked) = (ask("/holds/ada").await, ask("/waits/ada").await, ask("/asks/ada").await);
+        assert_eq!((held.0.as_str(), waited.0.as_str()), ("/holds/{name}", "/waits/{name}"));
+        assert!(held.1 > HELD && waited.1 < HELD * 3 && asked.1 < HELD * 3, "{:?} {:?} {:?}", held.1, waited.1, asked.1);
+
+        let of = |step, forwarded| Access { listener: "https", method: Method::GET, route: held.0.clone(), product: "code", forwarded, indexing: false, status: 200, started: Instant::now(), ttfb: Duration::ZERO, step };
+        let metrics = |l: &Map<String, Value>| l.get("_aws").map_or(0, |a| a["CloudWatchMetrics"].as_array().unwrap().len());
+        for (step, forwarded, says) in [(HELD, false, 1), (HELD * 2, false, 2), (HELD, true, 0), (HELD * 2, true, 1)] {
+            let l = line("INFO", "access", "request", of(step, forwarded).fields(0));
+            assert_eq!((l.get("held_ms").and_then(Value::as_f64), metrics(&l)), ((step > HELD).then_some(200.0), says), "{l:?}");
+            if says > 0 {
+                check_emf(&l);
+            }
         }
+
+        let slow = Body::from_stream(futures::stream::poll_fn(move |_| { hold(); Poll::Ready(Some(Ok::<_, std::io::Error>(Bytes::from_static(b"x")))) }));
+        let mut body = Counted { inner: slow, access: Some(of(Duration::ZERO, false)), bytes: 0 };
+        http_body_util::BodyExt::frame(&mut body).await.unwrap().unwrap();
+        assert!(body.access.as_ref().unwrap().held().is_some());
     }
 
     /// Nothing failed: the search is to be asked again a little later. Any other 503 counts.
@@ -1030,6 +1104,7 @@ mod tests {
                 status: resp.status().as_u16(),
                 started: Instant::now(),
                 ttfb: Duration::ZERO,
+                step: Duration::ZERO,
             }
             .fields(0);
             assert_eq!((l["status"].as_u64(), l["Http5xx"].as_u64(), l.contains_key("indexing")), (Some(503), Some(u64::from(!building)), building), "{l:?}");
@@ -1064,6 +1139,7 @@ mod tests {
             status: 503,
             started: Instant::now(),
             ttfb: Duration::from_micros(1500),
+            step: Duration::ZERO,
         };
         let l = line("INFO", "access", "request", a.fields(42));
         check_emf(&l);
