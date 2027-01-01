@@ -2743,6 +2743,9 @@ impl<'a> ExecCtx<'a> {
         }) else {
             return collect(&s.plan, self, limit);
         };
+        if let Some(rows) = nodes::called(&s.plan, self)? {
+            return Ok(rows);
+        }
         let kept = self.subplans().trees.remove(&s.id);
         let rescanned = match kept {
             Some(mut k) if Arc::ptr_eq(&k.plan, &s.plan) && Rc::ptr_eq(&k.snap, &snap) => k.node.rescan(self)?.then_some(k.node),
