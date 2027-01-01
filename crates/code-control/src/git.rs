@@ -12,6 +12,7 @@ use crate::profile::{Contribution, Credit};
 use crate::service::{LandOutcome, short_ref};
 use crate::{Caller, Code, Error, cs_id};
 use async_trait::async_trait;
+use bytes::Bytes;
 use code_git::{
     Access, Asked, Credentials, FetchPlan, FetchRequest, GitBackend, GitError, GitResult, Object, ObjectId, ReceiveOutcome,
     ReceiveRequest, Ref, RefList, RefStatus, RefUpdate, Who,
@@ -105,6 +106,18 @@ pub struct GitAdapter {
     code: Arc<Code>,
     /// Packs ask the database one after the other, however many are under way: a landing or a page always finds a connection.
     packs: code_sql::Turns,
+}
+
+/// [`code_store::Store::import_git`] on a thread of its own, with what the objects are counted in.
+pub(crate) async fn import(
+    store: &Arc<code_store::Store>, repo: &str, objects: Vec<(Kind, Bytes)>, counted: code_git::Counted,
+) -> anyhow::Result<code_store::ImportReport> {
+    let (store, repo) = (store.clone(), repo.to_string());
+    let imported = code_git::server::aside(async move {
+        let _counted = counted;
+        store.import_git(&repo, objects).await
+    });
+    imported.await.map_err(|_| anyhow::anyhow!("the import ended before its time"))?
 }
 
 impl GitAdapter {
@@ -408,7 +421,7 @@ impl GitBackend for GitAdapter {
         }
         if !req.objects.is_empty() {
             let objects = req.objects.into_iter().map(|o| (kind_to_store(o.kind), o.data)).collect();
-            if let Err(e) = self.code.store.import_git(&r.id, objects).await {
+            if let Err(e) = import(&self.code.store, &r.id, objects, req.counted).await {
                 let reason = format!("unpack failed: {e}");
                 out.refs = req.updates.iter().map(|u| rejected(&u.name, reason.clone())).collect();
                 return Ok(out);

@@ -18,7 +18,7 @@
 //! `503` with `Retry-After` if its response hasn't started, and a side-band error otherwise.
 
 use crate::backend::{
-    Access, Credentials, FetchRequest, Filter, GitBackend, GitError, ReceiveOutcome, ReceiveRequest, RefList, RefStatus,
+    Access, Counted, Credentials, FetchRequest, Filter, GitBackend, GitError, ReceiveOutcome, ReceiveRequest, RefList, RefStatus,
     RefUpdate,
 };
 use crate::budget::{BudgetError, CancelOnDrop, Charge, Lease, LeaseMeter, MemoryBudget};
@@ -530,8 +530,8 @@ pub fn offload<T: Send + 'static>(
 }
 
 /// [`offload`] for a pack, on a thread of its own that gives way to everything else the process does: however much there is to read, unpack
-/// and compute for clones, landings and pages go first.
-fn aside<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> tokio::sync::oneshot::Receiver<T> {
+/// and compute for clones and pushes, landings and pages go first. (It looks whether anybody still waits for it where the work gives way.)
+pub fn aside<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> tokio::sync::oneshot::Receiver<T> {
     let (mut send, receive) = tokio::sync::oneshot::channel();
     let runtime = tokio::runtime::Handle::current();
     let run = move || {
@@ -1579,11 +1579,11 @@ async fn receive_pack(s: &Arc<Server>, repo: &str, headers: &HeaderMap, body: Bo
         Ok(r) => r,
         Err(e) => Err(anyhow::anyhow!("unpacking failed: {e}")),
     };
-    // The meter still accounts for the objects until the backend is done with them.
-    let (unpack, objects, meter) = match (refused, unpacked) {
-        (Some(e), _) => (Err(e.to_string()), Vec::new(), None),
-        (None, Ok((objects, meter))) => (Ok(()), objects, Some(meter)),
-        (None, Err(e)) => (Err(e.to_string()), Vec::new(), None),
+    // The objects are accounted for until the backend is done with them.
+    let (unpack, objects, counted) = match (refused, unpacked) {
+        (Some(e), _) => (Err(e.to_string()), Vec::new(), Counted::default()),
+        (None, Ok((objects, meter))) => (Ok(()), objects, Counted::by(meter)),
+        (None, Err(e)) => (Err(e.to_string()), Vec::new(), Counted::default()),
     };
 
     let mut outcome = ReceiveOutcome::default();
@@ -1605,7 +1605,7 @@ async fn receive_pack(s: &Arc<Server>, repo: &str, headers: &HeaderMap, body: Bo
         Vec::new()
     } else {
         let names: Vec<String> = updates.iter().map(|u| u.name.clone()).collect();
-        match s.backend.receive(repo, ReceiveRequest { updates, objects, atomic, options, pusher, credentials }).await {
+        match s.backend.receive(repo, ReceiveRequest { updates, objects, counted, atomic, options, pusher, credentials }).await {
             Ok(o) => {
                 outcome.messages = o.messages;
                 let mut by_name: HashMap<String, Result<(), String>> = o.refs.into_iter().map(|r| (r.name, r.result)).collect();
@@ -1624,8 +1624,6 @@ async fn receive_pack(s: &Arc<Server>, repo: &str, headers: &HeaderMap, body: Bo
             Err(e) => names.into_iter().map(|n| RefStatus { name: n, result: Err(e.to_string()) }).collect(),
         }
     };
-    // The objects are the backend's now (and dropped); stop accounting for them.
-    drop(meter);
     outcome.refs = invalid.into_iter().chain(statuses).collect();
 
     let mut report = BytesMut::new();
