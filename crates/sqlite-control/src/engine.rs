@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use roll_cluster::{Cluster, Route};
 use sqlite_server::{Caller, Databases, Refused, Server};
 use sqlite_store::Store;
-use sqlite_worker::{Awake, Db, PAGE, Pool, Who};
+use sqlite_worker::{Awake, Db, PAGE, Pool, Share, Who};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
@@ -82,10 +82,10 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(store: Arc<Store>, worker: sqlite_worker::Config, usage: Arc<Usage>, catalog: Catalog, idle: Duration) -> Result<Arc<Self>> {
+    pub fn start(store: Arc<Store>, worker: sqlite_worker::Config, usage: Arc<Usage>, catalog: Catalog, idle: Duration, sockets: Share) -> Result<Arc<Self>> {
         let tokens = Tokens::open(catalog)?;
         let pool = Pool::new(worker);
-        let mut cfg = sqlite_server::Config::default();
+        let mut cfg = sqlite_server::Config { sockets, ..Default::default() };
         // (What a node of this size has room for.)
         cfg.answer_bytes = cfg.answer_bytes.min(pool.limits().answer_bytes as usize);
         Ok(Arc::new_cyclic(|me| Self { me: me.clone(), store, pool, usage, tokens, open: Mutex::default(), idle, cfg, control: OnceLock::new() }))
@@ -604,6 +604,8 @@ mod tests {
     use crate::tokens::NewTokenBody;
     use tenant_control::Settings;
 
+    const SOCKETS: Share = Share { node: 1000, owner: 1000, database: 1000 };
+
     /// Whoever asks for a database that can't be opened may ask again, whatever is wrong with it: nothing was done.
     #[test]
     fn an_opening_that_failed_did_nothing() {
@@ -623,7 +625,7 @@ mod tests {
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
         let store = Store::start(tenant_log::Log::start("test", objects, Default::default()).await.unwrap(), Default::default()).unwrap();
         let worker = sqlite_worker::Config::new(sqlite_worker::Program::this().unwrap());
-        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Domain("sqlite.eu.example".into())).unwrap();
+        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Domain("sqlite.eu.example".into()), SOCKETS).unwrap();
         let mut made = Vec::new();
         for name in ["a", "b"] {
             let d = s.control.create(Settings { name: Some(name.into()), ..Default::default() }).await.unwrap();
@@ -646,7 +648,7 @@ mod tests {
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
         let store = Store::start(tenant_log::Log::start("test", objects, Default::default()).await.unwrap(), Default::default()).unwrap();
         let worker = sqlite_worker::Config::new(sqlite_worker::Program::this().unwrap());
-        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Shared("http://127.0.0.1:1".into())).unwrap();
+        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Shared("http://127.0.0.1:1".into()), SOCKETS).unwrap();
         // What the account's plan gives it; 0: nobody knows just now. And how often that was asked.
         let plan = Arc::new((AtomicI64::new(50), AtomicI64::new(0)));
         let said = plan.clone();
@@ -683,7 +685,7 @@ mod tests {
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
         let store = Store::start(tenant_log::Log::start("test", objects, Default::default()).await.unwrap(), Default::default()).unwrap();
         let worker = sqlite_worker::Config::new(sqlite_worker::Program::this().unwrap());
-        let s = crate::Sqlite::new(catalog, store, worker, Duration::ZERO, "eu", Address::Shared("http://127.0.0.1:1".into())).unwrap();
+        let s = crate::Sqlite::new(catalog, store, worker, Duration::ZERO, "eu", Address::Shared("http://127.0.0.1:1".into()), SOCKETS).unwrap();
         let d = s.control.create(Settings { name: Some("a".into()), ..Default::default() }).await.unwrap();
         let found = s.engine.db(&d.id).await.unwrap();
         // (Whoever read where its data was before a restore hears where it is.)

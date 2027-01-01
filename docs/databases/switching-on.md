@@ -35,8 +35,7 @@ products are named. (Taking a product off `ROLL_PRODUCTS` again is safe: its car
   (`DatabaseConnectionsPerNode`; with 8 GB 8,000). Look at the change set for both: without the second clients hear 1040 before a node is added. They hang on the condition `HasDatabases`,
   which has to name `Mysql` too. Look at the load balancer's flows (`ActiveFlowCount`, all products') before: over 4,000 a node the switch alone would bring a fourth node that stays. On
   1 January 2027 it had some 250 in all, 405 at most.
-- Nodes need the room of README.md, "What a node needs". roll mysql runs on the template's, with 4 GB; roll sqlite needs 8 GB
-  until what its workers hold is counted.
+- Nodes need the room of README.md, "What a node needs". Both run on the template's, with 4 GB.
   None of it was tried on an instance of the fleet.
 
 ## The bucket's rule for unfinished uploads

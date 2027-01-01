@@ -1,5 +1,6 @@
 //! Runs a tenant's SQL on one connection.
 
+use super::memory::{self, Held};
 use super::sys;
 use super::vfs::{self, Connection};
 use crate::wire::{self, Bounds, Column, Counts, Description, Done, FromWorker, Ran, SqlError, State, Statement, Value, columns_size, row_size};
@@ -18,6 +19,8 @@ const SETTING: &[&str] = &[
     "analysis_limit", "auto_vacuum", "automatic_index", "busy_timeout", "case_sensitive_like", "cell_size_check", "defer_foreign_keys", "encoding", "foreign_keys", "full_column_names", "ignore_check_constraints", "legacy_alter_table", "recursive_triggers",
     "reverse_unordered_selects", "secure_delete", "short_column_names",
 ];
+
+const NO_MEMORY: &str = "the server has no memory for this statement at the moment";
 
 pub struct Sql {
     db: *mut ffi::sqlite3,
@@ -49,7 +52,7 @@ impl Sql {
         vfs::opening(std::ptr::null_mut());
         let this = Sql { db, connection };
         if rc != ffi::SQLITE_OK {
-            return Err(this.error(rc));
+            return Err(this.again(false, this.error(rc)));
         }
         let p = connection as *mut c_void;
         let setup = CString::new(format!("PRAGMA journal_mode=MEMORY; PRAGMA cache_size=-{}; PRAGMA max_page_count={}; PRAGMA cell_size_check=ON;", limits.connection_cache_bytes >> 10, limits.max_pages)).unwrap();
@@ -69,6 +72,7 @@ impl Sql {
             for (op, on) in [(ffi::SQLITE_DBCONFIG_DEFENSIVE, 1), (ffi::SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0), (ffi::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, 0)] {
                 sys::db_config(db, op, on);
             }
+            // (A connection that can't be made for want of memory is made by the next request.)
             let mut rc = sys::vec(db);
             if rc == ffi::SQLITE_OK {
                 rc = sys::exec(db, setup.as_ptr());
@@ -77,7 +81,7 @@ impl Sql {
                 rc = sys::set_authorizer(db, on_authorize, p);
             }
             if rc != ffi::SQLITE_OK {
-                return Err(this.error(rc));
+                return Err(this.again(false, this.error(rc)));
             }
         }
         this.connection().tenant = true;
@@ -100,7 +104,8 @@ impl Sql {
         self.begin(Some(b), fresh);
         self.at_most(most);
         self.connection().write = write;
-        self.one(s, b).map(Done::Ran)
+        let open = self.in_transaction();
+        self.one(s, b).map(Done::Ran).map_err(|e| self.again(open, e))
     }
 
     /// Run every statement of a text, up to the first that fails.
@@ -116,10 +121,13 @@ impl Sql {
             if self.connection().stop() {
                 return Err(self.error(ffi::SQLITE_INTERRUPT));
             }
-            let (prepared, next) = self.prepare(&text, at)?;
+            let open = self.in_transaction();
+            let (prepared, next) = self.prepare(&text, at).map_err(|e| self.again(open, e))?;
             at = next;
             if let Some(prepared) = prepared {
-                let ran = self.run(&prepared, &Statement::default(), b)?;
+                let ran = self.run(&prepared, &Statement::default(), b);
+                drop(prepared);
+                let ran = ran.map_err(|e| self.again(open, e))?;
                 all = Ran { rows_read: all.rows_read + ran.rows_read, rows_written: all.rows_written + ran.rows_written, ..ran };
             }
         }
@@ -141,7 +149,7 @@ impl Sql {
         let c = self.connection();
         c.after_statement();
         let counts = unsafe { Counts { last_insert_rowid: sys::last_insert_rowid(self.db), changes: sys::changes64(self.db), total_changes: sys::total_changes64(self.db) } };
-        State { autocommit: unsafe { sys::get_autocommit(self.db) } != 0, writing: c.writing(), session: c.session, counts, version: c.version }
+        State { autocommit: unsafe { sys::get_autocommit(self.db) } != 0, writing: c.writing(), session: c.session, not_begun: false, counts, version: c.version }
     }
 
     fn at_most(&self, pages: u32) {
@@ -314,17 +322,27 @@ impl Sql {
             if !s.want_rows {
                 continue;
             }
+            let undo = || {
+                // What it wrote is undone: an error must not leave it there.
+                if !readonly {
+                    unsafe { sys::interrupt(self.db) };
+                    self.step(p);
+                }
+            };
+            // (The row, and its copy on the way to rolld.)
+            let large = Some(2 * self.size(p)).filter(|n| *n > wire::FRAME);
+            let held = large.map(Held::new);
+            if matches!(held, Some(None)) {
+                undo();
+                return Err(self.no_memory());
+            }
             let row = self.row(p)?;
             let size = row_size(&row);
             sent += size as u64;
             let largest = self.connection().shared.limits.answer_bytes;
             if sent > b.answer_bytes || size as u64 > largest {
                 if !b.truncate || size as u64 > largest {
-                    if !readonly {
-                        // What it wrote is undone: an error must not leave it there.
-                        unsafe { sys::interrupt(self.db) };
-                        self.step(p);
-                    }
+                    undo();
                     return Err(refuse(ffi::SQLITE_TOOBIG, if size as u64 > largest { format!("a row is larger than {} MB: read a large value in parts, with substr()", largest >> 20) } else { format!("the answer is larger than {} MB: ask for fewer rows", b.answer_bytes >> 20) }));
                 }
                 return Ok(true);
@@ -335,6 +353,12 @@ impl Sql {
                 rows.clear();
             }
         }
+    }
+
+    /// How much text and BLOBs the row has.
+    fn size(&self, p: &Prepared) -> usize {
+        let of = |i| unsafe { if matches!(sys::column_type(p.0, i), ffi::SQLITE_TEXT | ffi::SQLITE_BLOB) { sys::column_bytes(p.0, i) as usize } else { 0 } };
+        (0..unsafe { sys::column_count(p.0) }).map(of).sum()
     }
 
     fn row(&self, p: &Prepared) -> Result<Vec<Value>, SqlError> {
@@ -378,6 +402,39 @@ impl Sql {
         wire::send(&mut &*self.connection().socket, message).map_err(|e| refuse(ffi::SQLITE_INTERRUPT, e.to_string()))
     }
 
+    /// A request that there was no memory for: nothing of it was done, and a transaction goes on.
+    pub fn not_read(&self) -> SqlError {
+        self.again(false, self.no_memory())
+    }
+
+    fn in_transaction(&self) -> bool {
+        unsafe { sys::get_autocommit(self.db) == 0 }
+    }
+
+    /// An error that is over when the statement is tried again. But if its transaction went with it, the statement alone isn't what its client
+    /// meant: then it's another error. (`open`: whether there was one.)
+    fn again(&self, open: bool, mut e: SqlError) -> SqlError {
+        if e.code != ffi::SQLITE_BUSY {
+            return e;
+        }
+        if open && !self.in_transaction() {
+            (e.code, e.message) = (ffi::SQLITE_ABORT_ROLLBACK, format!("{}: the transaction was rolled back, begin it again", e.message));
+        } else if [NO_MEMORY, wire::BUSY].contains(&e.message.as_str()) {
+            e.message.push_str(": try again");
+        }
+        e
+    }
+
+    /// The request needs more memory than the database's statements may have, or others leave it too little now: this node's, or its own
+    /// database's.
+    fn no_memory(&self) -> SqlError {
+        memory::was_short();
+        match memory::too_much() {
+            Some(most) => refuse(ffi::SQLITE_NOMEM, format!("out of memory: the statements of a database here have {} MB together at most", most >> 20)),
+            None => refuse(ffi::SQLITE_BUSY, NO_MEMORY),
+        }
+    }
+
     /// What went wrong, in SQLite's words unless there are better ones.
     fn error(&self, rc: c_int) -> SqlError {
         let c = self.connection();
@@ -391,10 +448,14 @@ impl Sql {
             ffi::SQLITE_OK => rc,
             code => code,
         };
+        if code & 0xff == ffi::SQLITE_NOMEM || code == ffi::SQLITE_IOERR_NOMEM {
+            c.error = None;
+            return self.no_memory();
+        }
+        let code = if c.error.as_deref() == Some(wire::BUSY) { ffi::SQLITE_BUSY } else { code };
         let message = match (c.error.take(), code & 0xff) {
             (Some(message), _) => message,
             (None, ffi::SQLITE_INTERRUPT) if c.stop() => "the statement ran longer than it may".into(),
-            (None, ffi::SQLITE_NOMEM) => format!("out of memory: a database's statements have {} MB together", c.shared.limits.heap_bytes >> 20),
             (None, ffi::SQLITE_FULL) if c.most < c.shared.limits.max_pages => wire::FULL.into(),
             _ => unsafe { sys::text(sys::errmsg(self.db)) }.unwrap_or_default(),
         };
