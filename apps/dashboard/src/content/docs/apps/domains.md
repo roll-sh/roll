@@ -70,5 +70,5 @@ The domain doesn't open from the moment its DNS points at roll until the certifi
 
 - An app can have 50 domains of its own.
 - A file sent to your own domain can be up to 100 MB. The `up.roll.site` address doesn't have that limit.
-- An answer that sends nothing for 100 seconds is cut off on your own domain. Send something now and then, or use the `up.roll.site` address.
+- An answer that sends nothing for more than 100 seconds can be cut off on your own domain. Send something now and then, or use the `up.roll.site` address.
 - A wildcard such as `*.example.com` doesn't work. Add the names one by one.
