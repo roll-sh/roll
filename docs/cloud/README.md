@@ -96,6 +96,9 @@ A pool that needs a connection while the process has all it may have gets the on
 was (`code_sql::limit_connections`): set up as its own in one round trip, for up to 20 minutes after it was opened. Only between pools with the
 same URL and `ROLL_CODE_DB_CA`: the others close it and log in anew. Who waits
 for one stands in line. After 100 ms the next connection that comes back is the first one's, even if its own pool is asked without a break.
+With `ROLL_SYSTEM_DB_SESSION_SECONDS` each is closed once nobody uses it and it's about so old (between three quarters of that and five:
+not all at once). One that the server ends while nobody uses it is only counted: the line `system database` has both, `closed_old` and
+`ended_idle`.
 
 **When it doesn't answer** (`code_sql::Patience`): a call that has waited a second, with no answer to any other either, has one asked
 whether the database is there: on a connection of its own, outside the cap, which has two seconds to log in and answer `SELECT 1`. After
@@ -736,6 +739,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_API` | `0.0.0.0:7070` | internal HTTP: node-to-node hops and `GET /healthz`; never public |
 | `ROLL_SYSTEM_DATABASE` | the system database's URL | catalogs and accounts for every product; roll code's data unless `ROLL_CODE_DATABASE` is set; roll streams' catalog (schema `streams`) |
 | `ROLL_SYSTEM_DB_CONNECTIONS` | 7 (the stack's `SystemDbConnections`) | node-wide cap including both processes during a swap (see "Shared state"). Unset leaves each product's default in effect |
+| `ROLL_SYSTEM_DB_SESSION_SECONDS` | 0 (the stack's `SystemDbSessionSeconds`) | about how old one of those gets before it's closed, once nobody uses it (see "Shared state"); 0: never |
 | `ROLL_STREAM_ACK_LINGER_MS` | `50` | how long a stream's owner gathers appends before writing its write-ahead log object: `acks=all` latency against S3 PUTs (at most one per busy stream per round) |
 | `ROLL_PRODUCTS` | `postgres,redis,streams,tasks,storage,nosql,queues,code,search` | the products the node runs (see "Products") |
 | `ROLL_S3_BUCKET`, `AWS_REGION` | `roll-cloud-data-<account>`, `us-east-1` | all product data, under per-product prefixes |

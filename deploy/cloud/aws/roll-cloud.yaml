@@ -187,6 +187,15 @@ Parameters:
       ROLL_SYSTEM_DB_CONNECTIONS, the system database connections each node may open across its
       products. Keep (MaxNodes + 2) x this under the database's max_connections, less what the
       provider keeps for itself (a deploy runs a canary and one extra node).
+  SystemDbSessionSeconds:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 86400
+    Description: >-
+      ROLL_SYSTEM_DB_SESSION_SECONDS, about how old such a connection gets before its node closes
+      it once nobody uses it. What the database keeps for a session grows with its age; shorter
+      means more logins. 0: never.
   LatencyP99Ms:
     Type: Number
     Default: 2000
@@ -2267,6 +2276,7 @@ Resources:
             - { Name: ROLL_MEM_PER_CU, Value: "256" }
             - { Name: ROLL_QUEUES_USER, Value: roll-admin }
             - { Name: ROLL_SYSTEM_DB_CONNECTIONS, Value: !Ref SystemDbConnections }
+            - { Name: ROLL_SYSTEM_DB_SESSION_SECONDS, Value: !Ref SystemDbSessionSeconds }
             # Accounts and sign-in (docs/accounts.md): each method is on once its parameter is.
             - !If [HasMail, { Name: ROLL_ACCOUNTS_MAIL_FROM, Value: !Ref MailFrom }, !Ref AWS::NoValue]
             - !If [HasGitHubSignIn, { Name: ROLL_ACCOUNTS_GITHUB_CLIENT_ID, Value: !Ref GitHubOAuthClientId }, !Ref AWS::NoValue]
