@@ -398,8 +398,26 @@ fn by_host(host: &roll_edge::Host) -> Option<&'static str> {
     }
 }
 
+/// What a log calls a request at the edge: its route's pattern, or what its host is for, and the product.
+fn route_at(host: &roll_edge::Host, routed: Option<String>) -> (String, &'static str) {
+    match (routed, by_host(host)) {
+        (Some(r), Some(p)) => (r, p),
+        (Some(r), None) => {
+            let p = route_product(&r);
+            (r, p)
+        }
+        (None, Some(p)) => (p.to_string(), p),
+        (None, None) if matches!(host, roll_edge::Host::Dashboard) => ("dashboard".to_string(), "dashboard"),
+        // Answered by the edge itself (an unknown host, a missing origin-pull certificate).
+        (None, None) => ("edge".to_string(), "edge"),
+    }
+}
+
 /// The edge HTTPS listener's access lines.
 pub struct EdgeAccess;
+
+/// A client that left sooner isn't worth a line: browsers give requests up all the time.
+const LEFT: Duration = Duration::from_secs(1);
 
 impl roll_edge::http::Observe for EdgeAccess {
     fn name(&self, host: &roll_edge::Host) -> &'static str {
@@ -407,23 +425,21 @@ impl roll_edge::http::Observe for EdgeAccess {
     }
 
     fn observe(&self, host: &roll_edge::Host, method: &Method, started: Instant, resp: Response<Body>) -> Response<Body> {
-        use roll_edge::Host;
         let (routed, step) = resp.extensions().get::<Routed>().map(|r| (r.0.clone(), r.1)).unzip();
-        let by_host = by_host(host);
-        let (route, product) = match (routed, by_host) {
-            (Some(r), Some(p)) => (r, p),
-            (Some(r), None) => {
-                let p = route_product(&r);
-                (r, p)
-            }
-            (None, Some(p)) => (p.to_string(), p),
-            (None, None) if matches!(host, Host::Dashboard) => ("dashboard".to_string(), "dashboard"),
-            // Answered by the edge itself (an unknown host, a missing origin-pull certificate).
-            (None, None) => ("edge".to_string(), "edge"),
-        };
+        let (route, product) = route_at(host, routed);
         let status = resp.status().as_u16();
         let indexing = indexing(&resp);
         Access { listener: "https", method: method.clone(), route, product, forwarded: false, indexing, status, started, ttfb: started.elapsed(), step: step.unwrap_or_default() }.wrap(resp)
+    }
+
+    fn left(&self, host: &roll_edge::Host, method: &Method, started: Instant, route: Option<&str>, stopping: bool) {
+        let waited = started.elapsed();
+        if waited < LEFT {
+            return;
+        }
+        let (route, product) = route_at(host, route.map(str::to_string));
+        let method = roll_net::said::method_name(method.as_str());
+        tracing::info!(method, route, product, waited_ms = waited.as_millis() as u64, stopping, "edge: a client left before its answer began");
     }
 }
 

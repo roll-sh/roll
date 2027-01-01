@@ -84,6 +84,11 @@ impl Route {
         let _ = self.0.1.set(host);
     }
 
+    /// The pattern, once something matched it.
+    pub(crate) fn pattern(&self) -> Option<&str> {
+        self.0.0.get().map(String::as_str)
+    }
+
     fn name(&self) -> &str {
         self.0.0.get().map_or_else(|| self.0.1.get().copied().unwrap_or("unmatched"), String::as_str)
     }
