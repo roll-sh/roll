@@ -309,6 +309,18 @@ manifest's, or with `ROLL_NOSQL_GC_OLD_LOG=true` only a current one's. Nothing l
 older version's or a snapshot's position. Without the setting, what only those keep is counted and
 logged at each pass.
 
+*Turning it on* is a step of its own, once all three are so:
+
+1. Every server has run for a while with the setting known but off: a branch that takes too long is
+   refused, an archive has the log its manifest didn't list, and the hour between two passes is a
+   whole one. An older server beside it still does without these.
+2. The longest history window has passed since then, or the archives made before were looked at: one
+   of a database that didn't open may lack its last stretch of log, which then goes.
+3. The counted figures of some days were read (`kept_by_old` in the "nosql storage gc" line, and the
+   lines by node and database), and they are what's expected.
+
+`ROLL_NOSQL_GC_OLD_LOG=false` goes back at any time. What's gone by then is gone.
+
 **Point-in-time restore.** Older manifest versions and segments are kept for
 `history_retention` (default 7 days). Every frame carries its wall-clock time. To restore to T,
 take the last manifest version flushed before T and replay frames up to T. Restore runs in
