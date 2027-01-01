@@ -62,7 +62,7 @@ async fn a_client_of_any_node_is_served_by_the_owner_and_follows_its_database() 
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
     let (shared, store) = (Shared::new("mysql_cluster"), MemoryStore::new());
     let (a, cluster_a) = join(&shared, &store, "node-a").await;
-    let (b, _cluster_b) = join(&shared, &store, "node-b").await;
+    let (b, cluster_b) = join(&shared, &store, "node-b").await;
 
     let mut all: Vec<(String, Conn, bool, String)> = Vec::new();
     // Until each node has one: where a database belongs is chance.
@@ -84,7 +84,8 @@ async fn a_client_of_any_node_is_served_by_the_owner_and_follows_its_database() 
             }
         };
         tokio::time::timeout(Duration::from_secs(5), on_one).await.expect("it is open on one node");
-        let on_a = a.engine.node.is_loaded(&id);
+        // (Where it stays: one that was made while `b` was new may have moved there since.)
+        let on_a = first_has(&id, &cluster_a, &cluster_b).await;
         all.push((id, on_b, on_a, url));
     }
     assert!(all.iter().any(|d| d.2) && all.iter().any(|d| !d.2), "one node has them all");
@@ -114,7 +115,7 @@ async fn a_client_of_any_node_is_served_by_the_owner_and_follows_its_database() 
     }
 
     // One that is idle until the end, by the node that stays. Its session sleeps on `a`.
-    let (id, url) = all.iter().find(|d| cluster_a.owns(&format!("mysql:db:{}", d.0))).map(|d| (d.0.clone(), d.3.clone())).expect("`a` has one");
+    let (id, url) = all.iter().find(|d| d.2).map(|d| (d.0.clone(), d.3.clone())).expect("`a` has one");
     let mut idle = b.connect(&url).await.unwrap();
     idle.query_drop("DO 1").await.unwrap();
 
