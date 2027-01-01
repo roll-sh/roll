@@ -2,6 +2,7 @@
 //! to another node.
 
 use crate::common::*;
+use budget::Share;
 use futures::future::BoxFuture;
 use mysql_server::{Config, End, Heard, Io, Link, Node, Owner, Refused, Resume, Tenure};
 use std::collections::HashMap;
@@ -307,7 +308,7 @@ impl Owner for Member {
 /// over a stream between the nodes.
 fn go_on(nodes: Arc<HashMap<String, Arc<Node<Fake>>>>, at: String, io: Io, resume: Resume) -> BoxFuture<'static, ()> {
     Box::pin(async move {
-        if let End::Elsewhere { node, mut io, resume } = nodes[&at].serve(io, resume, Link::default()).await {
+        if let End::Elsewhere { node, mut io, resume, place: _place } = nodes[&at].serve(io, resume, Link::default()).await {
             let (mut here, mut there) = tokio::io::duplex(1 << 16);
             let nodes = nodes.clone();
             tokio::spawn(async move {
@@ -359,6 +360,24 @@ async fn two(cfg: impl Fn() -> Config) -> Two {
         }
     });
     Two { cluster, nodes, counts, users, addr }
+}
+
+/// A connection whose database is another node's has a place at the one it came to as well, for as long as it's there.
+#[tokio::test]
+async fn who_passes_through_a_node_has_one_of_its_places() {
+    let Two { cluster, addr, .. } = two(|| Config { connections: Share { node: 2, owner: 2, database: 2 }, ..quick() }).await;
+    cluster.places.lock().insert("my-2".into(), "a".into());
+    let mut passes = Client::connect(addr, "app.my-1").await;
+    passes.query("get").await.unwrap();
+    let _stays = Client::connect(addr, "app.my-2").await;
+    let one_more = async || Client::with(TcpStream::connect(addr).await.unwrap(), CAPS, "app.my-2", None).await;
+    assert_eq!(error(&one_more().await.err().unwrap()).0, 1040);
+    drop(passes);
+    let began = std::time::Instant::now();
+    while let Err(e) = one_more().await {
+        assert!(error(&e).0 == 1040 && began.elapsed() < Duration::from_secs(5), "its place never came free");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]

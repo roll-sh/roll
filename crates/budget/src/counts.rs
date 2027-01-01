@@ -1,6 +1,7 @@
 //! Tables of counts that forget. A limit by address, name or key counts in a table, which holds so many and no more. Whoever has many
 //! addresses can fill it: then it's the counts that matter least that go, never all of them.
 
+use crate::Share;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -40,9 +41,24 @@ where
     });
 }
 
+/// How many connections of one product a node with so much memory has, those too that only pass through it. One that does nothing takes up
+/// to 12 KB (over TLS), so all of them take a thirtieth of it at most. One owner may have half of them, up to 5,000.
+pub fn connections(memory_mb: u64) -> Share {
+    let node = usize::try_from(memory_mb).unwrap_or(usize::MAX).saturating_mul(8).div_ceil(3).clamp(2_000, 50_000);
+    let owner = (node / 2).min(5_000);
+    Share { node, owner, database: owner }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_node_has_fewer_connections_and_they_take_little_of_it() {
+        let of = |mb| (connections(mb).node, connections(mb).owner);
+        assert_eq!([of(512), of(3_800), of(7_800), of(64_000)], [(2_000, 1_000), (10_134, 5_000), (20_800, 5_000), (50_000, 5_000)]);
+        assert!([1_024, 3_800, 7_800, 15_900, 64_000].iter().all(|mb| connections(*mb).node as u64 * 12 <= mb * 1024 / 30));
+    }
 
     #[test]
     fn what_is_over_goes_first_and_then_what_has_used_least() {

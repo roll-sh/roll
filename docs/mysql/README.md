@@ -502,7 +502,7 @@ compares what is kept with what is counted, for every way to keep a row.
 | --- | ---: | ---: | ---: | --- |
 | Memory | 2 GiB | 256 MiB | 192 MiB | `mysql_server::Config::memory` |
 | Sleeping sessions, about 1 KB each | 512 MiB | 64 MiB | 32 MiB | `asleep` |
-| Connections, awake or asleep | 50,000 | 5,000 | 5,000 | `connections` |
+| Connections, awake or asleep, and those that only pass through to the node that has their database | 50,000 | 5,000 | 5,000 | `connections`; on a smaller node fewer (`budget::counts::connections`): about 10,000 with 4 GB, 20,800 with 8 |
 | Disk for cursors | 8 GiB | 1 GiB | 1 GiB | `cursors` |
 | Disk for statements | 64 GiB | 24 GiB | 24 GiB | `mysql_engine::WorkOptions::disk` |
 

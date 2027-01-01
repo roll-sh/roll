@@ -411,7 +411,7 @@ impl Front {
         self.through.count.fetch_add(1, SeqCst);
         let _count = Uncount(&self.through.count);
         let (mut ownerless, mut tries): (Option<Instant>, _) = (None, 0);
-        while let End::Elsewhere { node, io: client, resume: rest } = self.node.serve(io, resume, link.clone()).await {
+        while let End::Elsewhere { node, io: client, resume: rest, place } = self.node.serve(io, resume, link.clone()).await {
             let Some(m) = self.cluster.as_ref().filter(|_| hops < MAX_HOPS) else {
                 tracing::debug!(db = rest.database(), hops, "mysql: a connection closes: its database moved too often");
                 return;
@@ -425,7 +425,9 @@ impl Front {
             match Box::pin(m.hand_over(&rest, &node, hops + 1, &self.through.last)).await {
                 Ok(owner) => {
                     drop(rest);
-                    return Box::pin(self.pass(client, &link, owner, &node, &m.cluster)).await;
+                    Box::pin(self.pass(client, &link, owner, &node, &m.cluster)).await;
+                    // (It had one of this node's places until here, though its database is elsewhere.)
+                    return drop(place);
                 }
                 // It died, or left, or nodes don't agree yet on whose the database is now: that is
                 // over once a dead node's lease is.
@@ -441,6 +443,8 @@ impl Front {
                     // same moment: less and less often, and not together.
                     tokio::time::sleep(some_of(Duration::from_millis(100 << tries.min(4)))).await;
                     tries += 1;
+                    // (It takes a place anew.)
+                    drop(place);
                     (io, resume) = (client, *rest);
                 }
             }
