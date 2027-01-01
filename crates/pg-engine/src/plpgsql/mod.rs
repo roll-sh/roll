@@ -4403,6 +4403,10 @@ impl<'c, 'a> Interp<'c, 'a> {
                 sess.portal_ran();
                 let _portal = sess.still_uses();
                 let shape = Shape::of(&cols);
+                // (exec_for_query: without a row its variables are NULL, a composite one a row of them.)
+                if !any {
+                    self.assign_row(targets, None, &shape)?;
+                }
                 for row in rows {
                     self.assign_row(targets, Some(row), &shape)?;
                     let f = self.stmts(body)?;
