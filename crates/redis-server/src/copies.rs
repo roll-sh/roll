@@ -449,7 +449,7 @@ mod tests {
         let (slow, fast) = (c.turn("a1", 300 * MB, 0).await, c.turn("b1", 300 * MB, 0).await);
         let send = async |secs: usize, from: usize| {
             for i in from..from + secs {
-                slow.read(i * 300 << 10);
+                slow.read((i * 300) << 10);
                 fast.read(i * 2 * MB);
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
@@ -469,7 +469,7 @@ mod tests {
             let again = c.turn("a1", 300 * MB, gave_way).await;
             waiting = asks(&c, &[("c1", 300 * MB)]).await;
             for i in 0..90 {
-                again.read(i * 300 << 10);
+                again.read((i * 300) << 10);
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             assert_eq!(!told(&again).await, enough, "{gave_way}");
