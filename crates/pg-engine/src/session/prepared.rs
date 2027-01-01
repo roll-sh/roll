@@ -106,7 +106,7 @@ impl Session {
         let info = Info {
             xid: txn.borrow_mut().xid(),
             gid: gid.to_string(),
-            prepared_at: crate::types::datetime::Clock::system().now,
+            prepared_at: crate::types::datetime::Clock::system().now(),
             owner: self.state.current_role(&cat),
             db: self.state.db.oid,
             witnessed: true,

@@ -217,6 +217,34 @@ fn ext(s: &mut pg_engine::session::Session, name: &str, sql: &str, params: &[Opt
     r
 }
 
+/// A parameter's 'now', 'today', 'tomorrow' and 'yesterday' are of the transaction that binds it: one that begins with the Bind, or one that
+/// is open; also in an array, a range, a domain and a condition.
+#[test]
+fn a_clock_word_in_a_parameter_is_of_its_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE DOMAIN dt AS timestamptz; CREATE TABLE w (k int, at timestamptz, ts timestamp, d date, t time, tz timetz, a date[], r tstzrange, x dt)").unwrap();
+    s.query("CREATE TABLE days AS SELECT current_date + g AS d FROM generate_series(-5, 5) g").unwrap();
+    let ins = "INSERT INTO w VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING (at, ts, t, tz, lower(r), x) = (now(), localtimestamp, localtime, current_time, now(), now()) AND d = current_date AND a = ARRAY[current_date - 1, current_date + 1]";
+    let words = ["now", " NOW ", "today", "now", "now", "{yesterday,tomorrow}", "[now,]", "now"];
+    for (i, name) in ["", "", "named", "named", "named"].into_iter().enumerate() {
+        let k = i.to_string();
+        let params: Vec<Option<&str>> = std::iter::once(Some(k.as_str())).chain(words.iter().map(|w| Some(*w))).collect();
+        assert_eq!(ext(&mut s, name, ins, &params).unwrap(), "Bool(true)", "{i}");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(one(&mut s, "SELECT count(DISTINCT at) FROM w"), Some(Value::Int8(5)));
+    s.query("BEGIN").unwrap();
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(ext(&mut s, "", "SELECT now() = $1", &[Some("now")]).unwrap(), "Bool(true)");
+    }
+    s.query("COMMIT").unwrap();
+    for (sql, word, n) in [("DELETE FROM days WHERE d > $1", "tomorrow", 4), ("DELETE FROM days WHERE d < $1", "yesterday", 4), ("DELETE FROM days WHERE d = $1", "today", 1)] {
+        assert_eq!(ext(&mut s, "", sql, &[Some(word)]).unwrap(), format!("DELETE {n}"), "{sql}, {word}");
+    }
+}
+
 #[test]
 fn extended_custom_plans_run_the_generic_binding() {
     let dir = tempfile::tempdir().unwrap();

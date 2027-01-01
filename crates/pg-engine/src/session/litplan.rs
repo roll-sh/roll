@@ -373,9 +373,7 @@ impl Session {
 
     /// How this session's next statement reads its literals (`ExecCtx::fmt`, without the catalog's names).
     fn literal_fmt(&self) -> FormatCtx {
-        let mut fmt = self.state.settings.borrow().format_ctx();
-        fmt.clock = crate::types::datetime::Clock { now: self.txn_time };
-        fmt
+        self.state.settings.borrow().format_ctx(crate::types::datetime::Clock::at(self.txn_time))
     }
 
     /// How many queries ran with a plan kept for their template.

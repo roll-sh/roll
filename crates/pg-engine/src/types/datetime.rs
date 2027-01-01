@@ -1301,7 +1301,7 @@ pub fn parse_date_time(timestr: &str, buflen: usize) -> DtResult<Vec<Field>> {
 pub struct DtCtx<'a> {
     pub tz: &'a TimeZone,
     /// Transaction start (now()).
-    pub now: i64,
+    pub now: Clock,
     pub order: DateOrder,
     pub interval_style: IntervalStyle,
     /// The `timezone_abbreviations` set.
@@ -1325,7 +1325,7 @@ pub(super) fn note_read_by_clock() {
 /// The session's fields at now() (GetCurrentTimeUsec): (tm, fsec, tz west).
 fn current_time_usec(cx: &DtCtx) -> (Tm, i32, i32) {
     note_read_by_clock();
-    match timestamp2tm(cx.now, Some(cx.tz)) {
+    match timestamp2tm(cx.now.now(), Some(cx.tz)) {
         Some((tm, fsec)) => {
             let tz = -tm.gmtoff as i32;
             (tm, fsec, tz)
@@ -3638,27 +3638,40 @@ pub fn format_interval_iso(iv: &Interval) -> String {
 
 // ── input entry points ──
 
-/// Current transaction timestamp, needed for 'now', 'today' etc.
+/// What 'now', 'today' and the like are read by: the start of the transaction, which whoever makes one says (`at`). There is no other way
+/// to one, so none is 0 (2000-01-01) by being forgotten.
 #[derive(Clone, Copy, Debug)]
-pub struct Clock {
-    pub now: i64,
-}
+pub struct Clock(i64);
 
 impl Clock {
+    /// For writing values alone. A value read by it after all takes the time of day it is (builds with assertions fail).
+    pub const NONE: Clock = Clock(i64::MIN);
+
+    /// A transaction that began at `start` (microseconds since 2000-01-01, UTC).
+    pub fn at(start: i64) -> Clock {
+        Clock(start)
+    }
+
     pub fn system() -> Clock {
         let d = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-        Clock {
-            now: d.as_micros() as i64 - UNIX_EPOCH_OFFSET_SECS * USECS_PER_SEC,
+        Clock(d.as_micros() as i64 - UNIX_EPOCH_OFFSET_SECS * USECS_PER_SEC)
+    }
+
+    pub fn now(self) -> i64 {
+        if self.0 == i64::MIN {
+            debug_assert!(false, "a date is read by the clock, and nobody said which transaction's");
+            return Clock::system().0;
         }
+        self.0
     }
 }
 
 fn ctx<'a>(tz: &'a TimeZone, clock: Clock, order: DateOrder) -> DtCtx<'a> {
     DtCtx {
         tz,
-        now: clock.now,
+        now: clock,
         order,
         interval_style: IntervalStyle::Postgres,
         abbrevs: "Default",
@@ -4387,7 +4400,7 @@ mod tests {
     }
 
     fn clock() -> Clock {
-        Clock { now: 0 }
+        Clock::at(0)
     }
 
     #[test]

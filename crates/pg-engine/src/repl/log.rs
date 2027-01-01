@@ -154,7 +154,7 @@ pub struct Prepared {
 }
 
 pub fn now() -> i64 {
-    crate::types::datetime::Clock::system().now
+    crate::types::datetime::Clock::system().now()
 }
 
 /// The commit record of a transaction ending with `log` (COMMIT PREPARED for a prepared one).

@@ -522,7 +522,7 @@ fn stream_acquired(
     let (fmt, work_mem, timeout) = {
         let st = s.state.settings.borrow();
         super::sqlfn::check_plugin_allowed(&plugin, &st)?;
-        let fmt = st.format_ctx();
+        let fmt = st.format_ctx(crate::types::datetime::Clock::NONE);
         let t = st.get_str("wal_sender_timeout").and_then(|v| v.parse::<u64>().ok()).unwrap_or(60000);
         (fmt, (super::sqlfn::work_mem(&st), super::sqlfn::streaming_immediate(&st)), t)
     };

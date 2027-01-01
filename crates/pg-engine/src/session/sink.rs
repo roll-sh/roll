@@ -106,7 +106,7 @@ impl Feed<'_> {
 
 /// How a row's values are rendered now (`Session::format_ctx`, from a running statement).
 pub(crate) fn format_ctx(ctx: &ExecCtx) -> FormatCtx {
-    let mut f = ctx.sess.settings.borrow().format_ctx();
+    let mut f = ctx.sess.settings.borrow().format_ctx(ctx.fmt().clock);
     f.names = Some(std::sync::Arc::new(crate::catalog::names::CatalogNames::new(
         ctx.catalog(),
         ctx.session_path(),
