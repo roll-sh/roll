@@ -85,10 +85,10 @@ The workflows stay as they are. Only the machine a job runs on changes.
    organization is connected, they connect it at `https://roll.sh/dashboard?ci`,
    in their browser: GitHub asks them, not you. If roll answers that it isn't available, say so and
    leave their CI as it is.
-2. `roll ci actions <owner>/<repo>` lists the repository's jobs: which move, to what machine, and which
-   stay and why. The repository stays on GitHub.
-3. `roll ci actions <owner>/<repo> --open` opens the pull request that changes those lines and nothing
-   else. Its own checks show whether it works. Let them merge it.
+2. Turn it on with `roll ci actions <owner> on`.
+3. In `.github/workflows/`, change `runs-on:` to `roll` for the jobs that run on Linux, and leave jobs for
+   macOS, Windows or a machine of their own as they are. Open that as a pull request which changes
+   nothing else. Its own checks show whether it works. Let them merge it.
 
 ## Use it
 
@@ -97,7 +97,7 @@ start:
 
 | To | Run |
 | --- | --- |
-| See their projects | `roll projects` |
+| See what they run | `roll apps list`, `roll redis list`, `roll search clusters list` |
 | Deploy the folder you're in | `roll up` |
 | Read an app's logs | `roll logs` |
 | Build or test the folder you're in on a sandbox, once | `roll sandbox run --get dist -- npm run build` |
