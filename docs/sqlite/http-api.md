@@ -72,6 +72,11 @@ Creating a branch or a database is instant: a row, and one small object.
 **Restoring** keeps what the database held before as a deleted database of its own, named
 `<name>-before-restore`: undelete it within its days to look at it or go back.
 
+**A database that was restored, or made as a branch of an earlier moment, is got ready in the background**: what was written shortly before
+that moment is put in order once, which may take most of a minute when it was much. `restoring_ms` is set until then. Who uses it before
+waits for that, and is answered 503 after thirty seconds, "the database is being restored; try again in a few seconds". A failure is tried again, less and less often, and `restoring_failed_ms` says when the
+last one was.
+
 ## Shapes
 
 TypeScript notation; `?` marks a field that may be absent, `| null` one that is present and null.
@@ -109,6 +114,8 @@ interface Database {
   parent_at_ms: number | null;       // the moment of the parent it started from
   history_days: number;              // how far back it can be restored or branched, 0–30
   history_ms: number | null;         // how far back it goes now, if less: its account's databases store as much with their history as its plan gives
+  restoring_ms: number | null;       // since when it's been got ready, after a restore or as a branch of an earlier moment; null: it is
+  restoring_failed_ms: number | null; // when that last failed: it's tried again
   protected: boolean;                // only its project's admins change it
   size_bytes: number;                // its data when it was last used
   created_ms: number;

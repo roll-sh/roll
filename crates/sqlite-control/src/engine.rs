@@ -35,6 +35,7 @@ fn db_key(id: &str) -> String {
 
 /// How long a request waits for its database to open.
 const OPENING: Duration = Duration::from_secs(30);
+const MOVING: &str = "the database is moving to another node; try again";
 
 /// One database's place: whoever holds its lock opens or closes it, and others wait.
 type Slot = Arc<tokio::sync::Mutex<Option<Open>>>;
@@ -221,10 +222,11 @@ impl Engine {
             return Ok(db);
         }
         let Some(me) = self.me.upgrade() else { return Err(Error::Busy("this node is stopping; try again".into())) };
-        let id = id.to_string();
-        match tokio::time::timeout(OPENING, tokio::spawn(async move { me.opened(&id).await })).await {
+        let of = id.to_string();
+        match tokio::time::timeout(OPENING, tokio::spawn(async move { me.opened(&of).await })).await {
             Ok(Ok(opened)) => opened,
             Ok(Err(e)) => Err(Error::Internal(e.into())),
+            Err(_) if self.tokens.catalog().is_restoring(id).await => Err(Error::Busy("the database is being restored; try again in a few seconds".into())),
             Err(_) => Err(Error::Busy("opening the database takes longer than usual; try again".into())),
         }
     }
@@ -243,7 +245,7 @@ impl Engine {
                     self.tidy(id, slot);
                     return Err(match other {
                         Ok(Route::Forward(_)) => Error::Elsewhere,
-                        _ => Error::Busy("the database is moving to another node; try again".into()),
+                        _ => Error::Busy(MOVING.into()),
                     });
                 }
             },
@@ -282,6 +284,9 @@ impl Engine {
             };
             // (Both wait: one for storage, the other for the catalog. One that can't be opened waits for nobody.)
             let (store, now) = tokio::try_join!(store, async { Ok(room.await) })?;
+            if d.restoring_ms.is_some() && let Err(e) = self.tokens.catalog().restored(id, &d.tenant) {
+                tracing::warn!(id, error = %e, "that a restored database is ready couldn't be written; it's looked at again");
+            }
             store.keeps(d.keeps());
             store.counts_for(who(id, &payer));
             let was = size_of(&store).unwrap_or_default();
@@ -446,7 +451,7 @@ fn stored(e: sqlite_store::Error) -> Error {
     match e {
         E::OutOfHistory(why) => Error::OutOfHistory(why),
         E::Unknown => Error::Uncertain(e.to_string()),
-        E::Fenced | E::Closed | E::Busy => Error::Busy("the database is moving to another node; try again".into()),
+        E::Fenced | E::Closed | E::Busy => Error::Busy(MOVING.into()),
         E::Storage(why) if tenant_log::is_newer(&why) => tenant_control::newer(&why),
         e => Error::Internal(e.into()),
     }
@@ -507,7 +512,16 @@ impl tenant_control::Engine for Engine {
     }
 
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {
-        Box::pin(async move { self.db(&d.id).await.map(drop) })
+        Box::pin(async move {
+            let Some(me) = self.me.upgrade() else { return Err(Error::Elsewhere) };
+            let id = d.id.clone();
+            // (However long it takes: no client waits for this. On a task of its own: it's never left half open.)
+            let opened = tokio::spawn(async move { me.opened(&id).await.map(drop) }).await;
+            opened.map_err(|e| Error::Internal(e.into()))?.map_err(|e| match e {
+                Error::Busy(why) if why == MOVING => Error::Elsewhere,
+                e => e,
+            })
+        })
     }
 
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()> {
