@@ -563,14 +563,24 @@ impl Follower {
         }
         let from = self.last;
         loop {
-            let seq = self.last + 1;
-            match objects.get(&wal_path(&prefix, seq)).await {
-                Ok(r) => {
-                    let bytes = r.bytes().await?;
-                    self.apply(seq, &bytes)?;
-                }
-                Err(object_store::Error::NotFound { .. }) => return Ok(self.last - from),
-                Err(e) => return Err(e.into()),
+            // One after the other, as there are a few at most while it follows closely. Who finds more than that after a
+            // while of nothing is far behind, and mustn't be when the leader dies now.
+            let at_once = if self.last - from < 8 { 1 } else { 64 };
+            let mut next = futures::stream::iter(self.last + 1..=self.last + at_once)
+                .map(|seq| {
+                    let (objects, path) = (objects.clone(), wal_path(&prefix, seq));
+                    async move {
+                        match objects.get(&path).await {
+                            Ok(r) => Ok(Some((seq, r.bytes().await?))),
+                            Err(object_store::Error::NotFound { .. }) => Ok(None),
+                            Err(e) => Err(anyhow::Error::from(e)),
+                        }
+                    }
+                })
+                .buffered(at_once as usize);
+            while let Some(entry) = next.next().await {
+                let Some((seq, bytes)) = entry? else { return Ok(self.last - from) };
+                self.apply(seq, &bytes)?;
             }
         }
     }

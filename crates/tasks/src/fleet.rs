@@ -66,8 +66,11 @@ pub struct NodeConfig {
     pub tasks: Config,
     /// What each server is called ([`crate::servers`]), the same list on every node.
     pub servers: Arc<Servers>,
-    /// How often a standby looks for new log entries.
+    /// How often a standby looks for new log entries while there are some.
     pub follow_every: Duration,
+    /// And while there are none: twice as long after each look that found nothing, up to this. What it
+    /// lacks then is read at once if it takes over ([`Log::take_over`]).
+    pub follow_most: Duration,
     /// How often it also checks the log wasn't pruned past its copy.
     pub check_every: Duration,
     /// How long a request that reached the leader waits for its tenure to open.
@@ -93,6 +96,7 @@ impl NodeConfig {
             tasks,
             servers,
             follow_every: Duration::from_millis(500),
+            follow_most: Duration::from_secs(15),
             check_every: Duration::from_secs(30),
             open_wait: Duration::from_secs(10),
             ride: Duration::from_secs(25),
@@ -114,6 +118,29 @@ pub struct NodeStatus {
     pub following: Option<u64>,
     /// Tenures this node started.
     pub tenures: u64,
+}
+
+/// When a standby looks for new log entries.
+struct Beat {
+    every: Duration,
+    most: Duration,
+    wait: Duration,
+    next: Instant,
+}
+
+impl Beat {
+    fn new(cfg: &NodeConfig) -> Self {
+        Beat { every: cfg.follow_every, most: cfg.follow_most.max(cfg.follow_every), wait: cfg.follow_every, next: Instant::now() }
+    }
+
+    fn is_due(&self) -> bool {
+        Instant::now() >= self.next
+    }
+
+    fn looked(&mut self, found: bool) {
+        self.wait = if found { self.every } else { (self.wait * 2).min(self.most) };
+        self.next = Instant::now() + self.wait;
+    }
 }
 
 /// This node's part in serving roll tasks. See the module docs.
@@ -306,6 +333,7 @@ impl TasksNode {
         let mut events = self.cluster.subscribe_ownership();
         let mut follower: Option<Follower> = None;
         let mut last_check = Instant::now();
+        let mut beat = Beat::new(&self.cfg);
         let mut retry_at = Instant::now();
         while !self.stopped.load(Ordering::SeqCst) {
             let leader = self.live.borrow().is_some();
@@ -328,7 +356,7 @@ impl TasksNode {
             }
             if self.live.borrow().is_none() {
                 if self.should_follow() {
-                    self.follow(&mut follower, &mut last_check).await;
+                    self.follow(&mut follower, &mut last_check, &mut beat).await;
                 } else if follower.take().is_some() {
                     info!("tasks: no longer a standby of the cell");
                     self.status.lock().unwrap().following = None;
@@ -375,24 +403,29 @@ impl TasksNode {
         c
     }
 
-    async fn follow(&self, follower: &mut Option<Follower>, last_check: &mut Instant) {
+    async fn follow(&self, follower: &mut Option<Follower>, last_check: &mut Instant, beat: &mut Beat) {
         match follower {
             None => match Follower::start(self.log_config(self.new_dir())).await {
                 Ok(f) => {
                     info!(seq = f.seq(), "tasks: standby of the cell");
                     self.status.lock().unwrap().following = Some(f.seq());
                     *last_check = Instant::now();
+                    *beat = Beat::new(&self.cfg);
                     *follower = Some(f);
                 }
                 Err(e) => warn!(error = format!("{e:#}"), "tasks: copying the cell for a standby failed"),
             },
+            Some(_) if !beat.is_due() => {}
             Some(f) => {
                 let check = last_check.elapsed() >= self.cfg.check_every;
                 if check {
                     *last_check = Instant::now();
                 }
                 match f.poll(check).await {
-                    Ok(_) => self.status.lock().unwrap().following = Some(f.seq()),
+                    Ok(new) => {
+                        beat.looked(new > 0);
+                        self.status.lock().unwrap().following = Some(f.seq());
+                    }
                     Err(e) => {
                         warn!(error = format!("{e:#}"), "tasks: the standby's copy can't follow the log; copying it again");
                         *follower = None;

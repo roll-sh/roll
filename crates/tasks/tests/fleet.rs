@@ -10,14 +10,16 @@
 mod common;
 
 use common::*;
-use object_store::ObjectStore;
+use futures::stream::BoxStream;
 use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult};
 use reqwest::{Method, StatusCode};
 use roll_cluster::{Backend as ClusterBackend, Cluster, ClusterConfig, DynamoDb, DynamoDbConfig, Memory, MemoryStore};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tasks::fleet::{KEY, NodeConfig, TasksNode};
 use tasks::servers::Servers;
@@ -73,6 +75,47 @@ fn bucket() -> (Arc<dyn ObjectStore>, String) {
     }
 }
 
+/// Counts who asks for a log entry that isn't there: what a standby does.
+#[derive(Debug)]
+struct Asked {
+    inner: InMemory,
+    next: AtomicU64,
+}
+
+impl std::fmt::Display for Asked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("asked")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Asked {
+    async fn put_opts(&self, to: &Path, body: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
+        self.inner.put_opts(to, body, opts).await
+    }
+    async fn put_multipart_opts(&self, to: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(to, opts).await
+    }
+    async fn get_opts(&self, from: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
+        if from.as_ref().contains("/wal/") {
+            self.next.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.get_opts(from, opts).await
+    }
+    fn delete_stream(&self, paths: BoxStream<'static, object_store::Result<Path>>) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(paths)
+    }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
 struct Node {
     cluster: Arc<Cluster>,
     tasks: Arc<TasksNode>,
@@ -105,6 +148,13 @@ struct Fleet {
 }
 
 impl Fleet {
+    /// One without nodes.
+    async fn start_on(objects: Arc<dyn ObjectStore>, prefix: String, leases: Leases) -> Fleet {
+        let dir = tempfile::tempdir().unwrap();
+        let servers = Arc::new(Servers::sqlite(&dir.path().join("servers.db")).unwrap());
+        Fleet { nodes: Vec::new(), leases, objects, prefix, servers, dir }
+    }
+
     async fn start(kind: Kind, name: &str, n: usize) -> Option<Fleet> {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "tasks=info,roll_cluster=info".into()))
@@ -121,9 +171,7 @@ impl Fleet {
             }
         };
         let (objects, prefix) = bucket();
-        let dir = tempfile::tempdir().unwrap();
-        let servers = Arc::new(Servers::sqlite(&dir.path().join("servers.db")).unwrap());
-        let mut f = Fleet { nodes: Vec::new(), leases, objects, prefix, servers, dir };
+        let mut f = Fleet::start_on(objects, prefix, leases).await;
         for _ in 0..n {
             f.add().await;
         }
@@ -161,6 +209,7 @@ impl Fleet {
         let mut cfg = NodeConfig::new(self.log_config(self.dir.path().join(&id)), engine, self.servers.clone());
         cfg.operator = Some(roll_auth::AdminToken::new(OPERATOR).unwrap());
         cfg.follow_every = Duration::from_millis(50);
+        cfg.follow_most = Duration::from_millis(800);
         cfg.check_every = Duration::from_millis(500);
         cfg.open_wait = Duration::from_secs(3);
         cfg.ride = Duration::from_secs(10);
@@ -562,4 +611,36 @@ async fn a_server_exists_while_its_data_does() {
     holds(&base, &id, "orders").await;
     assert_eq!(*gone.lock().unwrap(), Vec::<String>::new());
     node.shutdown().await;
+}
+
+/// With nothing to follow a standby looks less and less often; with the first new entry it's as often as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_looks_less_often_while_nothing_comes() {
+    let objects = Arc::new(Asked { inner: InMemory::new(), next: Default::default() });
+    let mut f = Fleet::start_on(objects.clone(), "tasks".into(), Leases::Memory(MemoryStore::new())).await;
+    f.add().await;
+    f.add().await;
+    f.settle().await;
+    let recv = Receiver::start().await;
+    let quiet = async || {
+        // (Until the delivery's own entries are through, and the wait has grown.)
+        f.standby_caught_up().await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let before = objects.next.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        objects.next.load(Ordering::Relaxed) - before
+    };
+    let asked = quiet().await;
+    assert!((3..=7).contains(&asked), "{asked} times in four seconds");
+    // What comes then is there after the longest wait at most, and what follows it soon.
+    publish(&f.nodes[0].base, json!({"url": recv.url("/first"), "body": "x"})).await;
+    f.standby_caught_up().await;
+    let before = objects.next.load(Ordering::Relaxed);
+    for n in 0..10 {
+        publish(&f.nodes[0].base, json!({"url": recv.url("/more"), "body": format!("{n}")})).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let asked = objects.next.load(Ordering::Relaxed) - before;
+    assert!(asked >= 10, "{asked} times in a second");
+    assert!(quiet().await <= 7);
 }
