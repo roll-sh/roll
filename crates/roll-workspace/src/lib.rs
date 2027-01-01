@@ -28,6 +28,7 @@ pub mod groups;
 mod leaving;
 pub mod members;
 pub mod names;
+pub mod org_shares;
 pub mod orgs;
 pub mod shortcuts;
 pub mod unused;
@@ -39,6 +40,7 @@ pub use groups::{Counts, Group, GroupMember, GroupOp, GroupRole};
 pub use members::{Actor, HomeRow, Homed, Invite, Member, MemberEvent, MyInvite, People, Person, TrustBasis};
 pub use shortcuts::{Shortcut, ShortcutOrg};
 pub use affiliations::{AffiliateAccess, AffiliateChange, AffiliateRules, AffiliateSide, AffiliateTerms, Affiliated, Affiliation, AffiliationAsk, AffiliationChanged, ShownAffiliation};
+pub use org_shares::SharedWith;
 pub use orgs::{Namespace, Org, OrgChange, OrgGroup, OrgInvite, OrgMember, OrgOwners, OrgReach, OrgRole, OrgVia};
 
 use code_sql::{Db, OptionalExtension, Target, params};
@@ -226,6 +228,9 @@ pub struct Project {
     /// The org it's in, by name: someone in one of its projects without being in the org sees whose it is too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub org: Option<ShortcutOrg>,
+    /// The orgs it's shared with, those the caller is in (docs/orgs.md, "Sharing a project").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<SharedWith>,
     pub name: String,
     pub description: String,
     /// How the project shows itself (docs/workspace.md, "Shapes"); `null` for the default.
@@ -486,7 +491,7 @@ impl Workspace {
 
     /// Every project `scope` sees, with its resources, oldest first.
     pub fn list(&self, scope: Scope<'_>) -> Result<Vec<Project>> {
-        self.db.read(|c| {
+        let projects: Vec<Project> = self.db.read(|c| {
             let projects = c.query(&format!("SELECT {PROJECT_COLUMNS} FROM projects ORDER BY created_at, id"), (), project_row)?;
             let projects: Vec<Project> = match scope {
                 Scope::All => projects,
@@ -527,30 +532,35 @@ impl Workspace {
                 .into_iter()
                 .map(|o| (o.id.clone(), o))
                 .collect();
+            let mut shares = org_shares::shares(c, scope, None)?;
             let mut by_project: HashMap<String, Vec<Resource>> = HashMap::new();
             for (project, resource) in resources {
                 by_project.entry(project).or_default().extend(resource);
             }
-            Ok(projects
+            Ok::<_, Error>(projects
                 .into_iter()
                 .map(|mut p| {
                     p.resources = by_project.remove(&p.id).unwrap_or_default();
                     p.org = orgs.get(&p.owner).cloned();
+                    p.shared_with = shares.remove(&p.id).unwrap_or_default();
                     self.seen(scope, p)
                 })
-                .collect())
-        })
+                .collect::<Vec<_>>())
+        })?;
+        Ok(projects.into_iter().map(|p| self.sharers(p)).collect())
     }
 
     pub fn get(&self, scope: Scope<'_>, id: &str) -> Result<Project> {
-        self.db.read(|c| {
+        let p = self.db.read(|c| {
             owner_of(c, scope, id)?;
             let mut p = load(c, id)?;
+            p.shared_with = org_shares::shares(c, scope, Some(id))?.remove(id).unwrap_or_default();
             if let Scope::Member(user) = scope {
                 p.role = groups::effective_role(c, id, user)?;
             }
-            Ok(self.seen(scope, p))
-        })
+            Ok::<_, Error>(self.seen(scope, p))
+        })?;
+        Ok(self.sharers(p))
     }
 
     /// A new project of `owner` (a user's id, an org's, or empty for the operator's). A person's
@@ -1094,7 +1104,7 @@ fn project_row(r: &code_sql::Row<'_>) -> code_sql::Result<Project> {
     // Only checked icons are stored; one that doesn't parse shows as the default.
     let icon = icon.and_then(|s| serde_json::from_str(&s).ok());
     let secrets_at = r.get::<_, Option<f64>>(6)?.zip(r.get::<_, Option<f64>>(7)?).map(|(x, y)| Spot { x, y });
-    Ok(Project { id: r.get(0)?, owner: r.get(1)?, org: None, name: r.get(2)?, description: r.get(3)?, icon, created_at: r.get(5)?, role: None, secrets_at, resources: Vec::new() })
+    Ok(Project { id: r.get(0)?, owner: r.get(1)?, org: None, shared_with: Vec::new(), name: r.get(2)?, description: r.get(3)?, icon, created_at: r.get(5)?, role: None, secrets_at, resources: Vec::new() })
 }
 
 /// What is on a project's canvas, by `table`: `resources` or `deleted_resources`.

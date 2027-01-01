@@ -100,6 +100,22 @@ pub enum Org {
     Unaffiliate { org: String, other: String },
     /// Say yes to another org's ask (`oaf_…`, from `roll org affiliated`).
     AcceptAffiliation { org: String, ask: String },
+    /// Let everyone in an org into a project (id or name), or change what they may do there. It
+    /// stays yours, and you go on paying for it.
+    ///   roll org share shop acme --role viewer
+    Share {
+        project: String,
+        org: String,
+        /// viewer, developer or admin (never more than your own role).
+        #[arg(long, default_value = "developer")]
+        role: String,
+        /// A developer's environments (default: every environment that isn't protected).
+        #[arg(long = "env", value_delimiter = ',')]
+        environments: Vec<String>,
+    },
+    /// Stop sharing a project with an org: from the project's side, or from the org's for one who
+    /// runs the org and not the project.
+    Unshare { project: String, org: String },
     /// Move a workspace project (id or name) into an org you administer.
     TransferProject { project: String, org: String },
     /// Move a repo (`owner/name`) to an org you manage.
@@ -304,6 +320,24 @@ pub async fn org(api: &Api, as_json: bool, cmd: Org) -> anyhow::Result<()> {
                 return Ok(());
             }
             (v, None)
+        }
+        Org::Share { project, org, role, environments } => {
+            let p = project_id(api, &project).await?;
+            let environments = if environments.is_empty() { Value::Null } else { json!(environments) };
+            let v = api.call(Method::PUT, &format!("/v1/workspace/projects/{p}/orgs/{org}"), Some(json!({ "role": role, "environments": environments }))).await?;
+            let said = format!("{project} is shared with {} ({})", s(&v["name"]), s(&v["role"]));
+            (v, Some(said))
+        }
+        Org::Unshare { project, org } => {
+            let all = api.get("/v1/workspace/projects").await?;
+            let Some(p) = all.as_array().into_iter().flatten().find(|x| x["name"] == project.as_str() || x["id"] == project.as_str()) else { anyhow::bail!("no workspace project {project}") };
+            let id = s(&p["id"]);
+            let path = match p["role"].as_str() {
+                Some("viewer" | "developer") => format!("/v1/orgs/{org}/shared/{id}"),
+                _ => format!("/v1/workspace/projects/{id}/orgs/{org}"),
+            };
+            api.call(Method::DELETE, &path, None).await?;
+            (json!({ "project": id, "org": org }), Some(format!("{project} isn't shared with {org} any more")))
         }
         Org::TransferProject { project, org } => {
             let p = project_id(api, &project).await?;

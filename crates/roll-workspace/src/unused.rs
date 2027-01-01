@@ -142,12 +142,15 @@ impl Workspace {
         Ok(())
     }
 
-    /// Whether a project of org `id` has a resource, or an org affiliated with it is in use (or
-    /// wasn't looked at yet).
+    /// Whether a project of org `id`, or one shared with it, has a resource, or an org affiliated with
+    /// it is in use (or wasn't looked at yet). Shared with an org of one person, a project is nobody
+    /// else's to see: one would keep as many names as they like.
     fn holds_something(&self, id: &str) -> Result<bool> {
         Ok(self.db.read(|c| {
             c.query_row(
                 "SELECT CASE WHEN EXISTS (SELECT 1 FROM projects p JOIN resources r ON r.project_id = p.id WHERE p.owner = ?1) \
+                 OR (EXISTS (SELECT 1 FROM groups g JOIN group_roles gr ON gr.group_id = g.id JOIN resources r ON r.project_id = gr.project_id WHERE g.source = 'org:' || ?1) \
+                     AND (SELECT COUNT(*) FROM org_members WHERE org_id = ?1) > 1) \
                  OR EXISTS (SELECT 1 FROM org_affiliations a LEFT JOIN org_name_use u ON u.org_id = a.child_id WHERE a.parent_id = ?1 AND u.empty_since IS NULL) THEN 1 ELSE 0 END",
                 [id],
                 |r| r.get::<_, i64>(0),

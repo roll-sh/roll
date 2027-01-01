@@ -7,7 +7,7 @@ import { requestSignIn } from "@/lib/code-token";
 import { SPACE, viewFromPath } from "@/lib/agents-surface";
 import { ownOn, rowAt, rowsOf, useSpaceUnread } from "@/lib/on-space";
 import { dropOn, pageFor, useDeskAway } from "@/lib/desk-switch";
-import { NEW, scopeOfProject, useDesk, useDesks, useSpace, type DeskPage } from "@/lib/desks";
+import { NEW, scopesOfProject, useDesk, useDesks, useSpace, type DeskPage } from "@/lib/desks";
 import { liveFeed, loadWorkspace, useWorkspace } from "@/lib/workspace-store";
 import { useOrgs } from "@/lib/org-scope";
 import { NOTHING, useNeedsYou } from "@/lib/home-waiting";
@@ -290,7 +290,7 @@ function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
   const orgs = useOrgs();
   const reorder = useReorder((ids) => arrange(list, ids), (id, to) => {
     const p = ws.projects.find((x) => x.id === id);
-    if (p) dropOn(to, "projects", id, scopeOfProject(p, orgs), p.name);
+    if (p) dropOn(to, "projects", id, scopesOfProject(p, orgs), p.name);
   });
 
   if (!open && !shown.length) return null;

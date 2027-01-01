@@ -337,6 +337,13 @@ impl Viewer {
         }
     }
 
+    /// Whether the reader is in the group an event is about. An org's people (`org_shares`) are found
+    /// by the org: their group is made as the org is first shared with, after this stream began.
+    fn in_group(&self, d: &Value) -> bool {
+        let s = |k: &str| d.get(k).and_then(Value::as_str);
+        s("group").is_some_and(|g| self.groups.contains(g)) || s("org").is_some_and(|o| self.orgs.contains(o))
+    }
+
     /// Whether an event of a project the reader doesn't reach yet can make it theirs: what a stream
     /// asks about again, no more (a project made in someone else's namespace never is).
     fn may_gain(&self, r: &Row) -> bool {
@@ -346,7 +353,7 @@ impl Viewer {
         match r.kind.as_str() {
             "project.created" | "project.restored" | "project.updated" => s("owner").is_some_and(|o| o == user || self.orgs.contains(o)) || r.kind == "project.restored",
             "member.added" | "member.role_changed" | "invite.accepted" => s("user") == Some(user),
-            "group.role_set" => s("group").is_some_and(|g| self.groups.contains(g)),
+            "group.role_set" => self.in_group(&d),
             _ => false,
         }
     }
@@ -363,7 +370,7 @@ impl Viewer {
         }
         match r.kind.as_str() {
             "member.removed" | "member.deactivated" => r.subject.as_deref() == self.actor.user.as_deref(),
-            "group.role_removed" => r.data().get("group").and_then(Value::as_str).is_some_and(|g| self.groups.contains(g)),
+            "group.role_removed" => self.in_group(&r.data()),
             "project.updated" => r.data().get("owner").is_some(),
             _ => true,
         }

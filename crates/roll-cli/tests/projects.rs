@@ -86,6 +86,8 @@ fn an_org_is_made_joined_and_changed_from_the_cli() {
     assert!(s.roll(&["org", "set-role", "acme", "bob", "--role", "admin"]).contains("admin"));
     let set = s.roll(&["org", "set", "acme", "--base-repo", "write", "--base-project", "developer"]);
     assert!(set.contains("repos:write") && set.contains("projects:developer"), "{set}");
+    assert!(s.roll(&["org", "share", "shop", "acme", "--role", "viewer"]).contains("shop is shared with acme (viewer)"));
+    assert!(s.roll(&["org", "unshare", "shop", "acme"]).contains("shop isn't shared with acme any more"));
     assert!(s.roll(&["org", "transfer-project", "shop", "acme"]).contains("shop is acme's now"));
     s.roll(&["org", "remove", "acme", "bob"]);
     assert!(!s.roll(&["org", "members", "acme"]).contains("bob"));

@@ -188,13 +188,27 @@ export const scopeOfOwner = (owner: string | null | undefined, orgs: readonly Pi
 /** The same for a bot's, which goes by its name. */
 export const scopeOfName = (name: string, orgs: readonly Pick<Org, "id" | "name">[]): Scope => (orgs.find((o) => o.name.toLowerCase() === name.toLowerCase())?.id as Scope | undefined) ?? "personal";
 
+/** Whose a thing is: one scope, or for a project that's shared with orgs all it's in (`scopesOfProject`). */
+export type Scopes = Scope | readonly Scope[];
+const holds = (d: Desk, of: Scopes) => [of].flat().some((s) => d.all.includes(s as Scope));
+
 /** Whether a project or a bot (by its id, of `scope`) is on the desk. */
-export const isOn = (desk: Desk, kind: "projects" | "bots", id: string, scope: Scope): boolean => desk[kind].includes(id) || (desk.all.includes(scope) && !desk.not.includes(id));
+export const isOn = (desk: Desk, kind: "projects" | "bots", id: string, scope: Scopes): boolean => desk[kind].includes(id) || (holds(desk, scope) && !desk.not.includes(id));
 
 type Orgs = Pick<ReturnType<typeof orgsState>, "orgs" | "status">;
 /** While the orgs aren't read yet (or couldn't be), an owner is known by the desks. */
-export const scopeOfProject = (p: Pick<WorkspaceProject, "owner">, o: Orgs): Scope => scopeOfOwner(p.owner, o.orgs, o.status === "ready" || (o.status === "error" && !state.desks.some((d) => d.all.includes(p.owner as Scope))));
-export const projectOn = (desk: Desk, p: Pick<WorkspaceProject, "id" | "owner">, o: Orgs): boolean => isOn(desk, "projects", p.id, scopeOfProject(p, o));
+const ownScope = (p: Pick<WorkspaceProject, "owner">, o: Orgs): Scope => scopeOfOwner(p.owner, o.orgs, o.status === "ready" || (o.status === "error" && !state.desks.some((d) => d.all.includes(p.owner as Scope))));
+type Shared = Pick<WorkspaceProject, "owner" | "role" | "shared_with">;
+/** Every scope a project is in: its owner's first, then the orgs it's shared with. Somebody else's is only in the orgs that brought it. */
+export function scopesOfProject(p: Shared, o: Orgs): [Scope, ...Scope[]] {
+  const own = ownScope(p, o);
+  const [first, ...more] = (p.shared_with ?? []).map((s) => s.id as Scope).filter((s) => s !== own && o.orgs.some((x) => x.id === s));
+  if (!first) return [own];
+  return own !== "personal" || !p.owner || p.role === undefined || p.role === "owner" ? [own, first, ...more] : [first, ...more];
+}
+/** The one of them it's listed under. */
+export const scopeOfProject = (p: Shared, o: Orgs): Scope => scopesOfProject(p, o)[0];
+export const projectOn = (desk: Desk, p: Shared & Pick<WorkspaceProject, "id">, o: Orgs): boolean => isOn(desk, "projects", p.id, scopesOfProject(p, o));
 export const botOn = (desk: Desk, b: { id: string; owner: string }, o: Orgs): boolean => isOn(desk, "bots", b.id, scopeOfName(b.owner, o.orgs));
 
 /** What's on a desk of all there is: its projects, their resources, and the person's own that are in no project where it holds those. */
@@ -319,11 +333,11 @@ export function orderDesks(ids: readonly string[]) {
 }
 
 /** Put a project or a bot on a desk, or take it off. */
-export function putOn(id: string, kind: "projects" | "bots", item: string, scope: Scope, on: boolean) {
+export function putOn(id: string, kind: "projects" | "bots", item: string, scope: Scopes, on: boolean) {
   const d = deskById(state, id);
   if (!d || isOn(d, kind, item, scope) === on) return;
   const without = (l: string[]) => l.filter((x) => x !== item);
-  if (d.all.includes(scope)) changeDesk(id, { [kind]: without(d[kind]), not: on ? without(d.not) : [...d.not, item] });
+  if (holds(d, scope)) changeDesk(id, { [kind]: without(d[kind]), not: on ? without(d.not) : [...d.not, item] });
   else changeDesk(id, { [kind]: on ? [...d[kind], item] : without(d[kind]) });
 }
 
