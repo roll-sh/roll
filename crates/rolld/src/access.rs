@@ -345,7 +345,7 @@ pub fn open(args: &crate::Args, room: &Arc<budget::room::Room>, home: &std::path
         Some(url) => code_sql::Target::Postgres { url: url.to_string(), schema: "access".into() },
         None => code_sql::Target::Sqlite(home.join("access.db")),
     };
-    let pg = code_sql::PgOptions { max_connections: args.db_budget()?.workspace, ca: args.code.code_db_ca.clone(), ..Default::default() };
+    let pg = code_sql::PgOptions { max_connections: args.db_budget()?.access, ca: args.code.code_db_ca.clone(), ..Default::default() };
     let config = roll_access::Config {
         api_url: api_url(args),
         web_url: args.web_url.trim_end_matches('/').to_string(),
@@ -421,8 +421,7 @@ pub fn open(args: &crate::Args, room: &Arc<budget::room::Room>, home: &std::path
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             tick.tick().await;
-            let a = a.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a.sweep_elevations()).await {
+            if let Err(e) = a.in_background(|a| a.sweep_elevations()).await {
                 tracing::warn!(error = %e, "sweeping time-boxed elevations");
             }
         }
@@ -454,12 +453,10 @@ pub fn open(args: &crate::Args, room: &Arc<budget::room::Room>, home: &std::path
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
         loop {
             tick.tick().await;
-            let a = a.clone();
-            let b = a.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a.store.sweep_audit_chain(a.config.audit_days, rotate_days)).await {
+            if let Err(e) = a.in_background(move |a| a.store.sweep_audit_chain(a.config.audit_days, rotate_days)).await {
                 tracing::warn!(error = %e, "signing the access audit log");
             }
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || b.sweep_events_key(rotate_days)).await {
+            if let Err(e) = a.in_background(move |a| a.sweep_events_key(rotate_days)).await {
                 tracing::warn!(error = %e, "MCP Events' signing key schedule");
             }
         }
@@ -471,21 +468,16 @@ pub fn open(args: &crate::Args, room: &Arc<budget::room::Room>, home: &std::path
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
         loop {
             tick.tick().await;
-            let a = a.clone();
-            let days = a.config.audit_days;
-            let a2 = a.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a2.store.prune(days)).await {
+            if let Err(e) = a.in_background(|a| a.store.prune(a.config.audit_days)).await {
                 tracing::warn!(error = %e, "pruning the access store");
             }
             // The checkup's new findings, for the operator's alert feed (one node an hour).
-            let a3 = a.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a3.checkup_alerts()).await {
+            if let Err(e) = a.in_background(|a| a.checkup_alerts()).await {
                 tracing::warn!(error = %e, "looking for the checkup's new findings");
             }
             // Access reviews (the policy's `reviews`): sponsors told of what's due, missed ones
             // suspended. One write decides, so every node may look.
-            let a4 = a.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a4.review_scan()).await {
+            if let Err(e) = a.in_background(|a| a.review_scan()).await {
                 tracing::warn!(error = %e, "running access reviews");
             }
             // Tokens about to expire, once a day, where approvals go.

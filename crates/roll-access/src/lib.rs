@@ -1050,6 +1050,8 @@ pub struct Access {
     /// What else a person's cut-off ends, by name ([`Access::on_person_revoked`]).
     person_hooks: std::sync::RwLock<Vec<(&'static str, PersonHook)>>,
     pub(crate) elevation_hooks: std::sync::RwLock<Vec<ElevationHook>>,
+    /// What runs by itself ([`Access::in_background`]).
+    background: code_sql::Turns,
     /// Grants' request limits on this node.
     pub limiter: rate::Limiter,
     /// What the gate reads of bodies now.
@@ -1147,7 +1149,7 @@ impl Access {
         // Every node says which key it seals with, rotating or not.
         let reseal_heartbeat = reseal::start_heartbeat(&store.db, config.sealer.as_ref());
         let bodies = config.room.as_ref().map(body::Bodies::of).unwrap_or_default();
-        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), bodies, sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), names: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default(), default_account: Default::default() }))
+        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), background: Default::default(), limiter: Default::default(), bodies, sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), names: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default(), default_account: Default::default() }))
     }
 
     /// Learn storage's default account before one of its requests is decided, so that naming it is
@@ -1935,6 +1937,13 @@ impl Access {
         self.store.keep_checkup(now, &checked, &gone)
     }
 
+    /// Work that nobody waits for, on a thread of its own. All of it together has one database connection at a time: requests find another
+    /// beside it, however long it takes.
+    pub async fn in_background<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Arc<Access>) -> Result<T> + Send + 'static) -> Result<T> {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || me.background.with(|| f(&me))).await.map_err(|e| Error::Internal(e.to_string()))?
+    }
+
     /// The checkup's new findings since its last look (a token gone broad, unused, roaming…), kept
     /// for the operator's feed as `checkup_finding`: one node an hour (claimed in the store) scans
     /// ([`Access::checkup_scan`]: that node alone writes the stored findings), runs the operator's
@@ -1980,8 +1989,7 @@ impl Access {
     /// node sends each (claimed in the store), at most once every six hours per tool. How many.
     pub async fn activity_alerts(self: &Arc<Self>) -> Result<usize> {
         // The store's reads and writes off the async workers; the mail and the chat post after.
-        let me = self.clone();
-        let due = tokio::task::spawn_blocking(move || -> Result<Vec<(String, String, String)>> {
+        let due = self.in_background(|me| -> Result<Vec<(String, String, String)>> {
             let now = code_sql::now_ms();
             let every = 6 * 3_600_000;
             let recent = |tool: &str| me.store.alerted_within(&format!("activity_alert:{tool}"), now, every).unwrap_or(false);
@@ -2000,8 +2008,7 @@ impl Access {
             }
             Ok(due)
         })
-        .await
-        .map_err(|e| Error::Internal(e.to_string()))??;
+        .await?;
         let link = format!("Agent activity: {}/dashboard/access/audit", self.web_url());
         for (tool, subject, line) in &due {
             self.tell_admins(&format!("activity_alert:{tool}"), subject.clone(), format!("{line}\n\n{link}"));
@@ -3293,7 +3300,8 @@ impl Access {
     /// [`Access::policy`], read at most every few seconds and by one request at a time (for the
     /// evaluator, on every request).
     pub fn policy_now(&self) -> Result<Policy> {
-        self.policy_cache.now(|| self.policy_stored())
+        // (Requests go by it: whoever of the background work is the one to read it doesn't wait for a turn first.)
+        self.policy_cache.now(|| code_sql::Turns::aside(|| self.policy_stored()))
     }
 
     /// Whether a grant with `rules` expiring at `expires_at`, limited to `rate` requests a minute,
