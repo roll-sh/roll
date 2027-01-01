@@ -12,7 +12,7 @@
 //! the write, so a crash between the two loses nothing.
 
 use crate::events::{self, Kind as Event};
-use crate::{Error, Kind, Result, Scope, Workspace, not_found, owner_of};
+use crate::{Error, Kind, Result, Scope, Spot, Workspace, not_found, owner_of};
 use code_sql::{Conn, OptionalExtension, params};
 use roll_auth::roles::{self, Role};
 use roll_auth::scope::Scope as Rules;
@@ -901,6 +901,17 @@ impl Workspace {
         Ok(None)
     }
 
+    /// Whether `user` is an admin of the project `kind ref` is at home in: whoever may hand it to
+    /// another project they run ([`Workspace::set_home`], which asks again in its write). Never an
+    /// app, which roll apps moves itself.
+    pub fn hands_over(&self, user: &str, kind: Kind, r#ref: &str) -> bool {
+        if kind == Kind::Service {
+            return false;
+        }
+        let Ok(Some(home)) = self.home_of(kind, r#ref) else { return false };
+        self.db.read(|c| crate::groups::effective_role(c, &home, user)).is_ok_and(|r| matches!(r, Some(Role::Admin | Role::Owner)))
+    }
+
     /// Make `project` the home of `kind ref`. `only_if_none`: a create's placement, which never
     /// moves a home that's set. Moving one away from a project takes being its admin too.
     pub fn set_home(&self, actor: &Actor, project: &str, kind: Kind, r#ref: &str, only_if_none: bool) -> Result<()> {
@@ -921,8 +932,11 @@ impl Workspace {
         // A person's own resource at home in a project (one being settled) moves only with them.
         let persons = !owns && self.owners.get().is_some_and(|o| o.has_person_owner(kind, r#ref));
         let now = self.db.now_ms()?;
+        // The canvas its card left (the write may run again).
+        let mut left = None;
         let changed = self.db.write(|c| {
-            owner_of(c, actor.scope(), project)?;
+            left = None;
+            let owner = owner_of(c, actor.scope(), project)?;
             crate::leaving::held(c, &actor.fixed, crate::Way::Home { project, kind, r#ref })?;
             let current: Option<String> = c.query_row("SELECT project_id FROM homes WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref], |r| r.get(0)).optional()?;
             match current {
@@ -940,6 +954,14 @@ impl Workspace {
                         return Err(Error::Forbidden(format!("{} {} is still a person's own: only they or the operator move its home", kind.as_str(), r#ref)));
                     }
                     c.execute("UPDATE homes SET project_id = ?, set_by = ?, set_at = ? WHERE kind = ? AND ref = ?", params![project, actor.id, now, kind.as_str(), r#ref])?;
+                    // Another owner's from here on, so its card goes along (one owner's projects hand it
+                    // on themselves, `Workspace::place`; the operator's stand for whatever is on them).
+                    let off = "DELETE FROM resources WHERE project_id = ?1 AND kind = ?2 AND ref = ?3 AND owner NOT IN ('', ?4)";
+                    if c.execute(off, [from.as_str(), kind.as_str(), r#ref, owner.as_str()])? > 0 {
+                        let data = json!({ "kind": kind, "ref": r#ref, "reason": "moved" });
+                        events::emit(c, &from, now, Event::ResourceRemoved, &format!("{}:{ref}", kind.as_str()), &actor.id, data)?;
+                        left = Some(from);
+                    }
                 }
                 None if !owns => {
                     return Err(Error::Forbidden(format!("{} {} isn't yours: only its owner, an admin or the operator makes a project its home", kind.as_str(), r#ref)));
@@ -950,6 +972,13 @@ impl Workspace {
                 }
             }
             crate::thing_shares::moved(c, now, actor, kind, r#ref, project)?;
+            // (Unless the new owner has a card of it on a canvas already.)
+            if left.is_some() && c.query_row("SELECT 1 FROM resources WHERE owner = ? AND kind = ? AND ref = ?", [owner.as_str(), kind.as_str(), r#ref], |r| r.get::<_, i64>(0)).optional()?.is_none() {
+                let Spot { x, y } = crate::thing_shares::free(c, project)?;
+                c.execute("INSERT INTO resources (owner, kind, ref, project_id, x, y, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)", params![owner, kind.as_str(), r#ref, project, x, y, now])?;
+                let data = json!({ "kind": kind, "ref": r#ref, "x": x, "y": y, "added_at": now, "moved": true, "provisioning": events::provisioning_of(c, kind.as_str(), r#ref)? });
+                events::emit(c, project, now, Event::ResourcePlaced, &format!("{}:{ref}", kind.as_str()), &actor.id, data)?;
+            }
             record(c, now, "home.set", project, actor, None, json!({ "kind": kind.as_str(), "ref": r#ref }))?;
             Ok(true)
         })?;
@@ -958,6 +987,10 @@ impl Workspace {
                 f(kind, r#ref, project, Homed::Set);
             }
             self.run_events();
+        }
+        if let Some(from) = left {
+            self.canvas_changed(&from);
+            self.canvas_changed(project);
         }
         Ok(())
     }

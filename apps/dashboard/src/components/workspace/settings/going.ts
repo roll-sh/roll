@@ -8,7 +8,7 @@ import { KIND_LABEL, resourceKey, type ResourceView } from "@/lib/workspace-reso
 import { refreshInventory, workspace, workspaceState } from "@/lib/workspace-store";
 import { refusalOf } from "../../resource/service/words";
 import { saysOf } from "../canvas/facts";
-import { branchesOf, homesFor } from "../moving";
+import { branchesOf, handsOver, homesFor } from "../moving";
 import { few } from "./words";
 
 /** One thing on the canvas of a project that's about to be deleted. */
@@ -133,7 +133,7 @@ export function thingsOf(project: WorkspaceProject, { projects, inventory, off, 
     if (!here && !homed(key) && !off?.has(r.kind) && !unread?.has(r.kind) && (!not?.stays || not.ask)) return { ...thing, stays: "Isn't there any more, or you can't see it", lone: not?.lone };
     if (not && !not.ask) {
       const homes = not.held && here ? homesFor(project, r, inToo(r, others), { said, admin: true }) : [];
-      return { ...thing, ...not, ...(homes.length > 0 && (admin ? { homes } : { held: `${not.held}. Only roll's admins can move it for now` })) };
+      return { ...thing, ...not, ...(homes.length > 0 && (handsOver(r, !!admin) ? { homes } : { held: `${not.held}. Only roll's admins can move it for now` })) };
     }
     if (!here && !off?.has(r.kind) && !unread?.has(r.kind)) return { ...thing, ...unseen };
     if (r.kind === "tasks" && r.ref === "default") return { ...thing, stays: "Stays, it's the one roll came with" };

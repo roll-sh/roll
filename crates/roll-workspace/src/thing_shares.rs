@@ -198,7 +198,7 @@ pub(crate) fn spots(c: &Conn<'_>, project: &str) -> Result<HashMap<String, (Kind
 }
 
 /// Beside what's on the canvas already.
-fn free(c: &Conn<'_>, project: &str) -> Result<Spot> {
+pub(crate) fn free(c: &Conn<'_>, project: &str) -> Result<Spot> {
     let all: Vec<(f64, f64)> = c.query("SELECT x, y FROM resources WHERE project_id = ?1 UNION ALL SELECT x, y FROM thing_shares WHERE project_id = ?1", [project], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let right = all.iter().map(|a| a.0).reduce(f64::max).map_or(0.0, |x| x + 340.0);
     Ok(Spot { x: right, y: all.iter().map(|a| a.1).reduce(f64::min).unwrap_or(0.0) })

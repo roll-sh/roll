@@ -424,8 +424,11 @@ docs/members.md is the design; these are its v1 routes.
   own. Accepting takes their session (never a token) and their account's address must be the
   invite's; every failure is the same 404.
 - `PUT …/homes/{kind}/{ref}` needs `admin` outright on the resource where it is now, as placing
-  one does, and from a person (their session or their token) that `Owners` says it's theirs;
-  moving a home away from another project takes being that project's admin too, and, for a
+  one does, and from a person (their session or their token) that `Owners` says it's theirs, or that
+  it's at home in a project they're an admin of (`Workspace::hands_over`; never an app, which roll
+  apps moves). So whoever runs both projects moves it, also to another owner's: that owner pays for
+  it from then on, and its card goes along in the same write (`resource.removed`, reason `moved`, and
+  `resource.placed`). Moving a home away from another project takes being that project's admin, and, for a
   resource that's still a person's own (`Owners::has_person_owner`: a home being settled), being
   that person (403 otherwise; the operator may). A kind outside `HOME_KINDS` is a 400.
 - A product's hook runs after a home is set (`on_homed`), in another database: a crash between
