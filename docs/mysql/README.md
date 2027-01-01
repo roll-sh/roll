@@ -458,7 +458,7 @@ then do as little as they can alone with it. Any of them is there whole or not a
 | --- | --- |
 | Add a column with a constant default or none, drop one without an index, rename, reorder, change a default; lengthen a `VARCHAR`; add members at the end of an `ENUM` or `SET`; another collation of the same character set for a column without an index; drop or rename an index; table options | **Instant**: only the definition changes, whatever the table's size |
 | Add an index or a `UNIQUE` one | Others read and write |
-| Add an index of an expression (its values are kept with the rows); change a column's type, character set or `NOT NULL`; add, or drop and add, a primary key; add a generated column or an enforced `CHECK`; drop an indexed column | The table is copied; others read and write |
+| Add an index of an expression (its values are kept with the rows); change a column's type, character set or `NOT NULL`; add, or drop and add, a primary key; add a generated column or an enforced `CHECK`, or a `DATE` or `DATETIME` that is `NOT NULL` without a default (its zero date may be refused); drop an indexed column | The table is copied; others read and write |
 | Drop the primary key; add an `AUTO_INCREMENT` column, one with `DEFAULT (expression)`, or a foreign key while `foreign_key_checks` is on; anything with `ALGORITHM=COPY` or `LOCK=SHARED` | Others read; writers wait |
 | Anything with `LOCK=EXCLUSIVE`; a change of the second to fourth rows that also renames the table; `ADD PARTITION PARTITIONS n`, `COALESCE`, `REORGANIZE` and `REBUILD PARTITION`, which move rows | Everybody waits |
 
@@ -1027,6 +1027,8 @@ digits its column shows, and everything else has all of them; so has it here (`d
   `ALGORITHM = TEMPTABLE` and `NO_MERGE`; and in a subquery of an INSERT, UPDATE or DELETE. A condition on such a table alone still compares all digits.
 - INSERT … SELECT stores all digits, but the shown ones with DISTINCT, UNION, a window function, or out of the table itself. (One row that is
   found by a whole key, `WHERE id = 3`, has all of them there too.)
+- What a generated column or a `DEFAULT (…)` calculates is stored with all digits (`ddl/digits_of_generated`). An index of an expression, `KEY ((a / b))`, has the shown ones in
+  both; but MySQL finds rows by them where it uses that index, `a / b = 0.3333`, and here a query finds the same rows with the index and without.
 - GROUP BY adds up and compares the shown digits where no index has the order of the groups. (Without an aggregate, a whole key of the only
   table and whatever else, `GROUP BY id, name`, is no grouping: all digits.)
 - ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
@@ -1183,6 +1185,17 @@ mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00
 **`ALTER TABLE … AUTO_INCREMENT = n`** goes back as in MySQL, to right behind the largest number that a row has (`ddl/numbers_go_back`). Two cases differ. With a key that has
 the column as `DESC` MySQL looks at the wrong end, and gives a number a second time; here it's the next free one. And `auto_increment_increment` counts for new
 rows only: the rows that a table has are numbered 1, 2, 3 when the column is added.
+
+**`DEFAULT (expression)`** is worked out from the row wherever a column gets its default (`basic/calculated_defaults`). MySQL forgets it in two places: `UPDATE t JOIN o … SET t.c = DEFAULT`
+stores 0 or NULL there, and an INSERT through a view that leaves the column out stores NULL. Here both store what the expression gives. And `ALTER TABLE … ADD c … DEFAULT (UUID())`,
+which MySQL refuses for its binary log (1674), gives each row a value of its own here.
+
+**An `AUTO_INCREMENT` column whose numbers run out** gives the last one again, or 1467 where a statement needs two, as in MySQL (`basic/last_numbers`). With
+`auto_increment_increment` MySQL gives the last one again also where the next step goes past the end; here that is 1467. `REPLACE` without a number replaces the row that has the
+last one here, and is 1062 there.
+
+**`INSERT … SELECT FROM (… ORDER BY x DESC) q LIMIT 3`** takes the first three in that order, as the SELECT alone does in both. In an INSERT MySQL forgets the order inside the
+brackets. Write the ORDER BY beside the LIMIT: then both take the same rows.
 
 **A `BEFORE` trigger that sets an `ENUM NOT NULL` to NULL**, `SET NEW.e = NULL`, where it has no default: the row gets the first member here, and is refused there (1048).
 

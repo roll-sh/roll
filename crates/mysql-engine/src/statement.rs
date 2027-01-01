@@ -1147,6 +1147,7 @@ impl Session {
         let numbering = dml::Numbering {
             increment: self.vars.number("auto_increment_increment"),
             offset: self.vars.number("auto_increment_offset"),
+            last_again: self.rows_before == 0,
             zero_is_value: self.vars.has_mode("NO_AUTO_VALUE_ON_ZERO"),
             rows_before: self.rows_before,
         };
@@ -1182,7 +1183,7 @@ impl Session {
             (Meant::Insert(b), S::Insert(i)) => {
                 let mode = match () {
                     _ if i.replace => OnDuplicate::Replace,
-                    _ if !i.on_duplicate.is_empty() => OnDuplicate::Update,
+                    _ if !i.on_duplicate.is_empty() => OnDuplicate::Update { ignore: i.ignore },
                     _ if i.ignore => OnDuplicate::Ignore,
                     _ => OnDuplicate::Fail,
                 };

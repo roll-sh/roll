@@ -62,6 +62,9 @@ pub fn alter(old: &Table, a: &ast::AlterTable, schema: &str, cx: &mut Context) -
             A::SetDefault { column, default } => {
                 let at = x.place(&column.name)?;
                 let c = &mut x.table.columns[at];
+                if c.generated.is_some() {
+                    return Err(Error::new(1221, "Incorrect usage of DEFAULT and generated column"));
+                }
                 let ty = c.ty.to_type()?;
                 // (A literal is one in parentheses too, and only here: `a INT DEFAULT (1)` is an expression. BINARY's stays one, as what fills it up
                 // isn't text.)
@@ -241,6 +244,8 @@ fn add_column(x: &mut Altered, d: &ast::ColumnDef, position: Option<&ColumnPosit
         _ if c.auto_increment || c.generated.is_some() || matches!(c.default, Some(DefaultValue::Expr(_))) => x.copy = true,
         Some(DefaultValue::Null) => {}
         None if c.nullable => {}
+        // The zero date that the rows get may be refused, if there are any.
+        None if matches!(ty.kind, Kind::Date | Kind::DateTime) && cx.env.mode.no_zero_date => x.copy = true,
         _ => {
             let v = ddl::first_value(&c, &ty, cx.env)?;
             let mut bytes = Vec::new();

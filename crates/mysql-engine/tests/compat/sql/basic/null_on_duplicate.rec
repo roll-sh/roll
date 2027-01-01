@@ -1,0 +1,259 @@
+>>> 9432660b s1 CREATE DATABASE g1
+  ok 1
+>>> c24a8b05 s1 USE g1
+  ok 0
+>>> 5bac986c s1 CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL, s VARCHAR(5) NOT NULL, d DATE NOT NULL, x INT)
+  ok 0
+>>> f89be679 s1 INSERT INTO t VALUES (1, 1, 'a', '2024-01-01', 1), (2, 2, 'b', '2024-01-01', 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> 39e75e7d s1 INSERT INTO t VALUES (1, 1, '', '2024-01-01', 1) ON DUPLICATE KEY UPDATE n = NULL
+  error 1048 23000 Column 'n' cannot be null
+>>> 1bf00266 s1 INSERT INTO t VALUES (1, 1, '', '2024-01-01', 1), (2, 1, '', '2024-01-01', 1) ON DUPLICATE KEY UPDAT
+  ok 4 Records: 2  Duplicates: 2  Warnings: 1
+  warning 1048 Column 'n' cannot be null
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'n' cannot be null
+  rows 1
+>>> cc923dde s1 INSERT INTO t VALUES (1, 1, '', '2024-01-01', 1), (5, 1, '', '2024-01-01', 1) ON DUPLICATE KEY UPDAT
+  ok 3 Records: 2  Duplicates: 1  Warnings: 1
+  warning 1048 Column 's' cannot be null
+>>> 59b15909 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 's' cannot be null
+  rows 1
+>>> dccc0e5c s1 INSERT INTO t SELECT 1, 1, '', '2024-01-01', 1 ON DUPLICATE KEY UPDATE n = NULL
+  error 1048 23000 Column 'n' cannot be null
+>>> 56b15450 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Error | 1048 | Column 'n' cannot be null
+  rows 1
+>>> efe4d5b5 s1 INSERT IGNORE INTO t VALUES (1, 1, '', '2024-01-01', 1) ON DUPLICATE KEY UPDATE n = NULL
+  ok 0
+  warning 1048 Column 'n' cannot be null
+>>> 57b155e3 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'n' cannot be null
+  rows 1
+>>> 1750ef45 s1 INSERT INTO t VALUES (1, 1, '', '2024-01-01', NULL) ON DUPLICATE KEY UPDATE n = VALUES(x)
+  error 1048 23000 Column 'n' cannot be null
+>>> 3a453653 s1 INSERT INTO t VALUES (1, 1, '', '2024-01-01', NULL) ON DUPLICATE KEY UPDATE d = NULL
+  error 1048 23000 Column 'd' cannot be null
+>>> a744bffe s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g1.t
+# n long(11) charset 63 not_null no_default_value from g1.t
+# s var_string(20) charset 255 not_null no_default_value from g1.t
+# d date(10) charset 63 not_null binary no_default_value from g1.t
+# x long(11) charset 63 from g1.t
+  = id | n | s | d | x
+  1 | 0 |  | 2024-01-01 | 1
+  2 | 0 | b | 2024-01-01 | 2
+  5 | 1 |  | 2024-01-01 | 1
+  rows 3
+>>> c11bc68c s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 72207635 s1 USE test
+  ok 0
+>>> 900c598a s1 DROP DATABASE g1
+  ok 1
+>>> f3194bb6 s1 CREATE DATABASE g2
+  ok 1
+>>> 05967124 s1 USE g2
+  ok 0
+>>> 5cac99ff s1 CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL, s VARCHAR(5) NOT NULL, d DATE NOT NULL, x INT)
+  ok 0
+>>> f79be4e6 s1 INSERT INTO t VALUES (1, 1, 'a', '2024-01-01', 1), (2, 2, 'b', '2024-01-01', 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 64acffde s1 SET sql_mode = ''
+  ok 0
+>>> c21bc81f s1 SET sql_mode = DEFAULT
+  ok 0
+>>> eee4d422 s1 INSERT IGNORE INTO t VALUES (1, 1, '', '2024-01-01', 1) ON DUPLICATE KEY UPDATE n = NULL
+  ok 2
+  warning 1048 Column 'n' cannot be null
+>>> 5cb15dc2 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'n' cannot be null
+  rows 1
+>>> 1cf003f9 s1 INSERT INTO t VALUES (1, 1, '', '2024-01-01', 1), (2, 1, '', '2024-01-01', 1) ON DUPLICATE KEY UPDAT
+  error 1048 23000 Column 'n' cannot be null
+>>> a844c191 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g2.t
+# n long(11) charset 63 not_null no_default_value from g2.t
+# s var_string(20) charset 255 not_null no_default_value from g2.t
+# d date(10) charset 63 not_null binary no_default_value from g2.t
+# x long(11) charset 63 from g2.t
+  = id | n | s | d | x
+  1 | 0 | a | 2024-01-01 | 1
+  2 | 2 | b | 2024-01-01 | 2
+  rows 2
+>>> c31bc9b2 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 712074a2 s1 USE test
+  ok 0
+>>> 11c4a53f s1 DROP DATABASE g2
+  ok 1
+>>> 71610001 s1 CREATE DATABASE g3
+  ok 1
+>>> e51bf10f s1 USE g3
+  ok 0
+>>> decdc642 s1 CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL, x INT)
+  ok 0
+>>> 40c68e12 s1 INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3de6b7e8 s1 CREATE TABLE s (id INT, n INT, x INT)
+  ok 0
+>>> f4750d5f s1 INSERT INTO s VALUES (1, 1, 1), (2, 2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f865f0bf s1 CREATE TABLE s1 (id INT, n INT, x INT)
+  ok 0
+>>> cafdc960 s1 INSERT INTO s1 VALUES (2, 1, 1)
+  ok 1
+>>> 63acfe4b s1 SET sql_mode = ''
+  ok 0
+>>> 7587c6e8 s1 INSERT INTO t SELECT * FROM s ON DUPLICATE KEY UPDATE n = NULL
+  error 1048 23000 Column 'n' cannot be null
+>>> 5db15f55 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Error | 1048 | Column 'n' cannot be null
+  rows 1
+>>> a544bcd8 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g3.t
+# n long(11) charset 63 not_null no_default_value from g3.t
+# x long(11) charset 63 from g3.t
+  = id | n | x
+  1 | 1 | 1
+  2 | 2 | 2
+  rows 2
+>>> c41bcb45 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 7020730f s1 USE test
+  ok 0
+>>> b2ddbf94 s1 DROP DATABASE g3
+  ok 3
+>>> d047e5ac s1 CREATE DATABASE g4
+  ok 1
+>>> 2867d72e s1 USE g4
+  ok 0
+>>> dfcdc7d5 s1 CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL, x INT)
+  ok 0
+>>> 41c68fa5 s1 INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3ee6b97b s1 CREATE TABLE s (id INT, n INT, x INT)
+  ok 0
+>>> f3750bcc s1 INSERT INTO s VALUES (1, 1, 1), (2, 2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f765ef2c s1 CREATE TABLE s1 (id INT, n INT, x INT)
+  ok 0
+>>> cbfdcaf3 s1 INSERT INTO s1 VALUES (2, 1, 1)
+  ok 1
+>>> 62acfcb8 s1 SET sql_mode = ''
+  ok 0
+>>> 1d9f0e61 s1 INSERT INTO t SELECT * FROM s1 ON DUPLICATE KEY UPDATE n = NULL
+  error 1048 23000 Column 'n' cannot be null
+>>> 5ab15a9c s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Error | 1048 | Column 'n' cannot be null
+  rows 1
+>>> a644be6b s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g4.t
+# n long(11) charset 63 not_null no_default_value from g4.t
+# x long(11) charset 63 from g4.t
+  = id | n | x
+  1 | 1 | 1
+  2 | 2 | 2
+  rows 2
+>>> bd1bc040 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 6f20717c s1 USE test
+  ok 0
+>>> 3358d6c9 s1 DROP DATABASE g4
+  ok 3
+>>> 4fccce77 s1 CREATE DATABASE g5
+  ok 1
+>>> 06b02299 s1 USE g5
+  ok 0
+>>> dccdc31c s1 CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL, x INT)
+  ok 0
+>>> 3ec68aec s1 INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3fe6bb0e s1 CREATE TABLE s (id INT, n INT, x INT)
+  ok 0
+>>> f6751085 s1 INSERT INTO s VALUES (1, 1, 1), (2, 2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fa65f3e5 s1 CREATE TABLE s1 (id INT, n INT, x INT)
+  ok 0
+>>> ccfdcc86 s1 INSERT INTO s1 VALUES (2, 1, 1)
+  ok 1
+>>> 69ad07bd s1 SET sql_mode = ''
+  ok 0
+>>> 223b96e7 s1 INSERT INTO t SELECT id, NULL, 1 FROM (SELECT 9 id UNION ALL SELECT 10) q
+  ok 2 Records: 2  Duplicates: 0  Warnings: 1
+  warning 1048 Column 'n' cannot be null
+>>> 5bb15c2f s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'n' cannot be null
+  rows 1
+>>> 359e9f79 s1 INSERT INTO t SELECT 11, NULL, 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  warning 1048 Column 'n' cannot be null
+>>> 60b1640e s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'n' cannot be null
+  rows 1
+>>> 720cb254 s1 REPLACE INTO t SELECT 11, NULL, 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  warning 1048 Column 'n' cannot be null
+>>> 61b165a1 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'n' cannot be null
+  rows 1
+>>> ab44c64a s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g5.t
+# n long(11) charset 63 not_null no_default_value from g5.t
+# x long(11) charset 63 from g5.t
+  = id | n | x
+  1 | 1 | 1
+  10 | 0 | 1
+  11 | 0 | 1
+  2 | 2 | 2
+  9 | 0 | 1
+  rows 5
+>>> be1bc1d3 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 6e206fe9 s1 USE test
+  ok 0
+>>> 55108b5e s1 DROP DATABASE g5
+  ok 3
