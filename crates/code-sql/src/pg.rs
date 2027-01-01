@@ -875,8 +875,9 @@ impl Listeners {
 
 async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConnect>, url: String, listeners: Arc<Listeners>, cap: Option<Arc<Cap>>, server: Arc<Server>) {
     use futures::StreamExt;
+    let mut deaf = cap.as_ref().map(|c| c.deaf.subscribe());
     loop {
-        if listeners.finished() {
+        if listeners.finished() || deaf.as_ref().is_some_and(|d| *d.borrow()) {
             return;
         }
         // The listening connection counts against the cap for as long as it's open.
@@ -927,6 +928,15 @@ async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConne
             });
             let drive = async {
                 let mut listening = std::collections::HashSet::new();
+                let told = async {
+                    if let Some(d) = &mut deaf
+                        && d.wait_for(|d| *d).await.is_ok()
+                    {
+                        return;
+                    }
+                    std::future::pending().await
+                };
+                let mut told = std::pin::pin!(told);
                 loop {
                     let added: Vec<_> = listeners.channels.lock().keys().filter(|c| !listening.contains(*c)).cloned().collect();
                     if !added.is_empty() {
@@ -941,6 +951,7 @@ async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConne
                     tokio::select! {
                         _ = &mut done_rx => return Ok::<bool, tokio_postgres::Error>(false),
                         _ = listeners.added.notified() => {}
+                        () = &mut told => return Ok(true),
                         _ = tokio::time::sleep(Duration::from_secs(1)) => {
                             if listeners.finished() {
                                 return Ok(true);
@@ -950,7 +961,9 @@ async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConne
                 }
             };
             let result = drive.await;
+            // Gone before its place is.
             pump.abort();
+            let _ = pump.await;
             result
         };
         match session.await {
@@ -1235,6 +1248,8 @@ struct Cap {
     state: Mutex<Capacity>,
     freed: Condvar,
     pools: Mutex<Vec<std::sync::Weak<PoolInner>>>,
+    /// [`ConnectionLimit::stop_listening`].
+    deaf: tokio::sync::watch::Sender<bool>,
 }
 
 /// How long a connection that was closed for somebody may take to be gone.
@@ -1349,6 +1364,11 @@ impl ConnectionLimit {
         }
     }
 
+    /// End this process' LISTEN session, for good: its [`crate::Worker`]s look by themselves from now on. For one that takes no new work.
+    pub fn stop_listening(&self) {
+        self.0.deaf.send_replace(true);
+    }
+
     /// Stop new opens above the new limit immediately. Wait for excess leases to
     /// return and their sockets to close before another process can use the space.
     pub fn resize(&self, limit: usize) {
@@ -1361,7 +1381,7 @@ impl ConnectionLimit {
 
 impl Cap {
     fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::new(Capacity::new(limit)), freed: Condvar::new(), pools: Mutex::new(Vec::new()) })
+        Arc::new(Self { state: Mutex::new(Capacity::new(limit)), freed: Condvar::new(), pools: Mutex::new(Vec::new()), deaf: tokio::sync::watch::channel(false).0 })
     }
 
     // Only the Postgres membership backend takes this slot. Register before

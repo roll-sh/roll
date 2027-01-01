@@ -113,11 +113,26 @@ impl PatienceArgs {
 /// incoming child holds "request" until the serving one has shrunk and given
 /// back the small share. The kernel releases both locks on exit, even on a
 /// failed start or a killed drain. No stale ready file can grant capacity.
+///
+/// From the handover on ([`hands_over`]) the retiring child keeps only what it needs to finish, held
+/// as "retiring", and gives back the large share: the one that serves has all the rest. Only if
+/// that one holds "knows": a build from before this would take the large share for everything.
 struct SwapBudget {
     small: std::fs::File,
     large: std::fs::File,
     request: std::fs::File,
+    retiring: std::fs::File,
+    knows: std::fs::File,
     held: Share,
+}
+
+/// What a retiring child keeps of the budget, whatever the whole of it is.
+static HANDS_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process takes no new connections any more, and the next one does: most of its system
+/// database connections are that one's from now on.
+pub fn hands_over() {
+    HANDS_OVER.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,14 +140,20 @@ enum Share {
     Small,
     Large,
     Both,
+    /// All but what a retiring child keeps.
+    Most,
+    Retiring,
 }
 
 impl Share {
-    fn connections(self, total: usize) -> usize {
+    /// Of `total`, when a retiring child keeps `least`.
+    fn connections(self, total: usize, least: usize) -> usize {
         match self {
             Self::Small => total / 2,
             Self::Large => total.div_ceil(2),
             Self::Both => total,
+            Self::Most => total - least,
+            Self::Retiring => least,
         }
     }
 }
@@ -141,25 +162,45 @@ impl SwapBudget {
     fn acquire(dir: &std::path::Path) -> std::io::Result<Self> {
         let open = |name| std::fs::File::options().create(true).truncate(false).read(true).write(true).open(dir.join(name));
         let (small, large, request) = (open("db-small")?, open("db-large")?, open("db-request")?);
+        let (retiring, knows) = (open("db-retiring")?, open("db-knows")?);
         request.lock()?;
         small.lock()?;
+        // (Free: whoever has given the small share back holds it no more.)
+        knows.lock()?;
         request.unlock()?;
-        Ok(Self { small, large, request, held: Share::Small })
+        Ok(Self { small, large, request, retiring, knows, held: Share::Small })
     }
 
-    fn update(&mut self, mut resize: impl FnMut(Share)) -> std::io::Result<()> {
+    fn update(&mut self, hands_over: bool, mut resize: impl FnMut(Share)) -> std::io::Result<()> {
         use std::fs::TryLockError;
         let take = |file: &std::fs::File| match file.try_lock() {
             Ok(()) => Ok(true),
             Err(TryLockError::WouldBlock) => Ok(false),
             Err(TryLockError::Error(e)) => Err(e),
         };
+        let free = |file: &std::fs::File| Ok::<_, std::io::Error>(take(file)? && file.unlock().map(|()| true)?);
         match self.held {
-            Share::Small if take(&self.large)? => {
-                self.held = Share::Both;
-                resize(self.held);
+            Share::Small | Share::Most => {
+                // No retiring child: the whole budget, and the next child may ask for its share.
+                let had_large = self.held == Share::Most;
+                if had_large || take(&self.large)? {
+                    if free(&self.retiring)? {
+                        self.held = Share::Both;
+                        resize(self.held);
+                        self.knows.unlock()?;
+                    } else if !had_large {
+                        self.held = Share::Most;
+                        resize(self.held);
+                    }
+                }
             }
-            Share::Small => {}
+            Share::Retiring => {}
+            Share::Large if hands_over && !free(&self.knows)? => {
+                resize(Share::Retiring);
+                self.retiring.lock()?;
+                self.large.unlock()?;
+                self.held = Share::Retiring;
+            }
             _ if take(&self.request)? => {
                 if self.held == Share::Large && take(&self.small)? {
                     self.held = Share::Both;
@@ -196,17 +237,22 @@ pub fn cap_system_db(code: &crate::code::CodeArgs, on: crate::products::Products
     let minimum = 2 * (queues + usize::from(membership) + 2);
     anyhow::ensure!(total >= minimum, "ROLL_SYSTEM_DB_CONNECTIONS needs at least {minimum} to run two slots with these products and cluster backend");
     let mut budget = SwapBudget::acquire(dir.as_ref())?;
-    let cap = code_sql::limit_connections(url, budget.held.connections(total) - queues)?;
+    // Queues' session, the cluster's, and one for everything else, without LISTEN.
+    let least = queues + usize::from(membership) + 1;
+    let cap = code_sql::limit_connections(url, budget.held.connections(total, least) - queues)?;
     cap.close_after(age);
     let resize = move |share: Share| {
-        let limit = share.connections(total);
+        let limit = share.connections(total, least);
+        if share == Share::Retiring {
+            cap.stop_listening();
+        }
         cap.resize(limit - queues);
         tracing::info!(limit, ?share, "system database connection budget");
     };
-    budget.update(&resize)?;
+    budget.update(false, &resize)?;
     std::thread::Builder::new().name("db-budget".into()).spawn(move || loop {
         std::thread::sleep(Duration::from_millis(100));
-        if let Err(e) = budget.update(&resize) {
+        if let Err(e) = budget.update(HANDS_OVER.load(std::sync::atomic::Ordering::Relaxed), &resize) {
             tracing::error!(error = %e, "lost the system database budget");
             std::process::exit(1);
         }
@@ -391,12 +437,12 @@ mod db_budget_tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        assert_eq!((Share::Large.connections(7), Share::Small.connections(7)), (4, 3));
-        assert_eq!(Share::Large.connections(6) + Share::Small.connections(6), 6);
+        assert_eq!((Share::Large.connections(7, 2), Share::Small.connections(7, 2)), (4, 3));
+        assert_eq!(Share::Large.connections(6, 2) + Share::Small.connections(6, 2), 6);
         assert_eq!(DbBudget::split(Some(7), Products::all()).code, 2);
         let dir = tempfile::tempdir().unwrap();
         let mut serving = SwapBudget::acquire(dir.path()).unwrap();
-        serving.update(|share| assert_eq!(share, Share::Both)).unwrap();
+        serving.update(false, |share| assert_eq!(share, Share::Both)).unwrap();
         assert_eq!(serving.held, Share::Both);
         // First cancel a staged start. Then promote a new child, letting
         // the retiring process exit. Both paths restore the survivor.
@@ -410,7 +456,7 @@ mod db_budget_tests {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while serving.held == Share::Both {
                 assert!(std::time::Instant::now() < deadline);
-                serving.update(|share| {
+                serving.update(false, |share| {
                     assert_eq!(share, Share::Large);
                     assert!(rx.try_recv().is_err(), "the incoming child is still waiting");
                 }).unwrap();
@@ -418,14 +464,147 @@ mod db_budget_tests {
             }
             let mut staged = rx.recv_timeout(Duration::from_secs(5)).unwrap();
             child.join().unwrap();
-            staged.update(|_| panic!("the old child still holds its share")).unwrap();
+            staged.update(false, |_| panic!("the old child still holds its share")).unwrap();
             if cancel {
                 drop(staged);
             } else {
                 serving = staged;
             }
-            serving.update(|share| assert_eq!(share, Share::Both)).unwrap();
+            serving.update(false, |share| assert_eq!(share, Share::Both)).unwrap();
             assert_eq!(serving.held, Share::Both);
+        }
+    }
+
+    /// From the handover on, the next child has all but the two that the retiring one finishes with. Never more than the whole together,
+    /// whichever of them looks first, and a build that doesn't know of this gets nothing before the retiring one is gone.
+    #[test]
+    fn a_retiring_child_leaves_its_connections_to_the_next() {
+        use super::{Share, SwapBudget};
+        for knows in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut old = SwapBudget::acquire(dir.path()).unwrap();
+            old.update(false, |_| {}).unwrap();
+            let path = dir.path().to_owned();
+            let child = std::thread::spawn(move || SwapBudget::acquire(&path).unwrap());
+            while old.held == Share::Both {
+                old.update(false, |_| {}).unwrap();
+                std::thread::yield_now();
+            }
+            let mut next = child.join().unwrap();
+            if !knows {
+                next.knows.unlock().unwrap();
+            }
+            let together = |old: &SwapBudget, next: &SwapBudget| old.held.connections(7, 2) + next.held.connections(7, 2);
+            old.update(false, |_| panic!("it serves still")).unwrap();
+            next.update(false, |_| panic!("the other one serves still")).unwrap();
+            old.update(true, |share| assert_eq!((share, knows), (Share::Retiring, true))).unwrap();
+            assert!(together(&old, &next) <= 7);
+            next.update(false, |share| assert_eq!((share, knows), (Share::Most, true))).unwrap();
+            assert_eq!((old.held.connections(7, 2), next.held.connections(7, 2)), if knows { (2, 5) } else { (4, 3) });
+            // A third one waits until the first is gone, as it did.
+            let path = dir.path().to_owned();
+            let third = std::thread::spawn(move || SwapBudget::acquire(&path).unwrap());
+            for _ in 0..50 {
+                old.update(true, |_| panic!("it has what it needs")).unwrap();
+                next.update(false, |_| panic!("the first isn't gone")).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(!third.is_finished());
+            drop(old);
+            next.update(false, |share| assert_eq!(share, Share::Both)).unwrap();
+            while next.held == Share::Both {
+                next.update(false, |_| {}).unwrap();
+                std::thread::yield_now();
+            }
+            assert_eq!(together(&next, &third.join().unwrap()), 7);
+        }
+    }
+
+    /// Swap after swap, with the one or the other gone at any point of it: together they never have more than the seven, and whoever is
+    /// left has them all.
+    #[test]
+    fn processes_that_come_and_go_never_have_more_than_the_budget_together() {
+        use super::{Share, SwapBudget};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        struct Child {
+            id: usize,
+            hands_over: AtomicBool,
+            ends: AtomicBool,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let has = Arc::new(Mutex::new(HashMap::<usize, usize>::new()));
+        let takes = |has: &Mutex<HashMap<usize, usize>>, id: usize, n: usize| {
+            let mut has = has.lock().unwrap();
+            has.insert(id, n);
+            assert!(has.values().sum::<usize>() <= 7, "{has:?}");
+        };
+        let mut threads = Vec::new();
+        let mut start = |id: usize| {
+            let child = Arc::new(Child { id, hands_over: false.into(), ends: false.into() });
+            let (c, has, path) = (child.clone(), has.clone(), dir.path().to_owned());
+            threads.push(std::thread::spawn(move || {
+                let mut budget = SwapBudget::acquire(&path).unwrap();
+                takes(&has, id, Share::Small.connections(7, 2));
+                while !c.ends.load(Ordering::SeqCst) {
+                    budget.update(c.hands_over.load(Ordering::SeqCst), |share| takes(&has, id, share.connections(7, 2))).unwrap();
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+                takes(&has, id, 0);
+            }));
+            child
+        };
+        let reaches = |c: &Child, n: usize| {
+            let by = Instant::now() + Duration::from_secs(10);
+            while has.lock().unwrap().get(&c.id).copied() != Some(n) {
+                assert!(Instant::now() < by, "{} never had {n}: {:?}", c.id, has.lock().unwrap());
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        };
+        let mut serving = start(0);
+        for round in 1..=120 {
+            reaches(&serving, 7);
+            let next = start(round);
+            // (Some end before they have their share.)
+            if round % 3 != 0 {
+                reaches(&next, 3);
+            }
+            let soon = Duration::from_micros(37 * (round as u64 % 11));
+            match round % 4 {
+                0 => next.ends.store(true, Ordering::SeqCst),
+                1 => {
+                    reaches(&next, 3);
+                    serving.hands_over.store(true, Ordering::SeqCst);
+                    reaches(&next, 5);
+                    reaches(&serving, 2);
+                    serving.ends.store(true, Ordering::SeqCst);
+                    serving = next;
+                }
+                2 => {
+                    serving.hands_over.store(true, Ordering::SeqCst);
+                    std::thread::sleep(soon);
+                    serving.ends.store(true, Ordering::SeqCst);
+                    serving = next;
+                }
+                // The next one is gone just after the handover: another comes, once there's room.
+                _ => {
+                    serving.hands_over.store(true, Ordering::SeqCst);
+                    std::thread::sleep(soon);
+                    next.ends.store(true, Ordering::SeqCst);
+                    let another = start(1000 + round);
+                    std::thread::sleep(soon);
+                    serving.ends.store(true, Ordering::SeqCst);
+                    serving = another;
+                }
+            }
+        }
+        reaches(&serving, 7);
+        serving.ends.store(true, Ordering::SeqCst);
+        for t in threads {
+            t.join().unwrap();
         }
     }
 

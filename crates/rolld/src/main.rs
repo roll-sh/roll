@@ -2088,6 +2088,7 @@ async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, database
         supervise::own_oom_score(supervise::OOM_RETIRING);
         room.hands_over();
         let _ = hand.send(true);
+        cluster::hands_over();
         // Let the shared API's accept loop close before the edge's health check starts failing.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }

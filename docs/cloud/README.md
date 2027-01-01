@@ -86,7 +86,10 @@ written once in SQLite's dialect), as roll code's did.
 
 `ROLL_SYSTEM_DB_CONNECTIONS` caps direct sessions across the whole node. The supervised
 processes split it during [a swap](../../deploy/cloud/README.md#swaps). At seven, the serving
-process gets four and the incoming process three until the old one exits. Each needs one
+process gets four and the incoming process three. From the handover on the incoming one
+serves everybody and has five; the retiring one ends its LISTEN session and finishes with two (one
+for queues, one for SQL) until it exits, and then the other has all seven. Beside a build that
+doesn't know of this, the old one keeps its four until it exits. Until the handover each needs one
 session for queues when enabled (including its notifications), one shared `code-sql` LISTEN
 session and at least one for SQL. The fleet uses DynamoDB for membership. Postgres membership
 reserves another session per process for leases and placement, so with queues it needs eight
