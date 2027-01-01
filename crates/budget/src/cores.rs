@@ -1629,10 +1629,13 @@ mod tests {
     async fn a_command_knows_where_its_time_went() {
         let cores = Cores::new(1);
         let (runs, other) = (cores.runs(&who("a", "a")), cores.runs(&who("b", "b")));
-        // Somebody has the only place, for 60 ms without a break.
+        // Somebody has the only place, until 40 ms after it was asked for.
         let holds = std::thread::spawn(move || {
             let held = other.cores.enter(&other.who, None, || Waker::noop().clone()).ok().unwrap();
-            std::thread::sleep(MS * 60);
+            while other.cores.state.lock().waiting == 0 {
+                std::thread::sleep(MS);
+            }
+            std::thread::sleep(MS * 40);
             other.cores.leave(&other.who, held, Instant::now());
         });
         while cores.state.lock().held == 0 {
@@ -1646,8 +1649,9 @@ mod tests {
                 compute(FREE.as_millis() as u64 + 1);
                 tokio::task::yield_now().await;
                 Gate::new(&runs, std::pin::pin!(async { compute(20) })).await;
-                runs.waits_for(For::Commit, tokio::time::sleep(MS * 40)).await;
-                runs.waits_for(For::Memory, tokio::time::sleep(MS * 25)).await;
+                // (Each sleep begins within what is waited for: a machine that is busy may stop here for a while.)
+                runs.waits_for(For::Commit, async { tokio::time::sleep(MS * 40).await }).await;
+                runs.waits_for(For::Memory, async { tokio::time::sleep(MS * 25).await }).await;
                 // It's woken, and its one worker has something else to do.
                 let (tell, told) = tokio::sync::oneshot::channel();
                 tokio::spawn(async move {
