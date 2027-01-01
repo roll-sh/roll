@@ -77,7 +77,6 @@ impl Code {
                             let by = me_id.clone();
                             let task = tokio::spawn(async move {
                                 let id = j.id.clone();
-                                let repo = j.repo_id.clone();
                                 // The claim is renewed while the job runs; a job whose claim was
                                 // taken from it (it lapsed and another node runs it) stops.
                                 let renew = async {
