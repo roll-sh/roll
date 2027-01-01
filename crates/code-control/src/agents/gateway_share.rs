@@ -196,7 +196,7 @@ pub(crate) fn remember(code: &Code, from: &str, org: &str, issued: &IssuedClient
 }
 
 fn revoke_client_on(c: &Conn<'_>, from: &str, client: &str) -> code_sql::Result<()> {
-    c.execute("UPDATE agent_gateway_keys SET revoked_at = coalesce(revoked_at, ?), revoke_pending = 1 WHERE owner_id = ? AND client_id = ?", params![code_sql::now_ms(), from, client])?;
+    c.execute("UPDATE agent_gateway_keys SET revoked_at = ?, revoke_pending = 1 WHERE owner_id = ? AND client_id = ? AND revoked_at IS NULL", params![code_sql::now_ms(), from, client])?;
     Ok(())
 }
 

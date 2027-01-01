@@ -1884,27 +1884,37 @@ async fn a_shared_gateways_key_is_made_across_nodes() {
     use futures::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
     let net = net_with("gateway-share", 2, Arc::new(|c: &mut Config| c.gateway_public_url = Some("http://gateway.localhost".into()))).await;
-    let mut ids = BTreeMap::new();
-    for (name, kind) in [("ana", "user"), ("acme", "org")] {
-        net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": name, "kind": kind }))).await;
-        ids.insert(name, net.nodes[0].code.owner_or_404(name).unwrap().id);
+    let lease = |id: &str| format!("agents:{id}");
+    let on = |id: &str| net.nodes[0].cluster().preferred(&lease(id)).expect("a node for it").id;
+    net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": "ana", "kind": "user" }))).await;
+    let ana = net.nodes[0].code.owner_or_404("ana").unwrap().id;
+    // An id decides its node: an org whose machines link to the other one.
+    let mut found = None;
+    for i in 0..40 {
+        let name = format!("acme-{i}");
+        net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": name, "kind": "org" }))).await;
+        let id = net.nodes[0].code.owner_or_404(&name).unwrap().id;
+        if on(&id) != on(&ana) {
+            found = Some((name, id));
+            break;
+        }
     }
+    let (acme, acme_id) = found.expect("an org on the other node");
     for n in &net.nodes {
-        n.code.set_org_reach(Arc::new(RunsAcme(ids["ana"].clone(), ids["acme"].clone())));
+        n.code.set_org_reach(Arc::new(RunsAcme(ana.clone(), acme_id.clone())));
     }
     // Ana's machines on one node, acme's on the other.
     let mut made = BTreeMap::new();
-    for (at, name) in [(0, "ana"), (1, "acme")] {
+    for (at, name) in [(0, "ana"), (1, acme.as_str())] {
         let m = net.ok(at, "POST", &format!("/v1/code/agents/{name}/machines"), Some(json!({ "name": format!("{name}-box") }))).await;
         made.insert(name, (m["machine"]["id"].as_str().unwrap().to_string(), m["token"].as_str().unwrap().to_string()));
     }
-    let lease = |name: &str| format!("agents:{}", ids[name]);
-    if net.owner(&lease("ana")) == net.owner(&lease("acme")) {
-        let o = net.owner(&lease("acme")).unwrap();
-        assert!(net.nodes[o].cluster().handoff(&lease("acme")));
-        until("acme's agents moved", Duration::from_secs(20), || net.owner(&lease("acme")).is_some_and(|n| n != o)).await;
-    }
-    let sandbox = made["acme"].0.clone();
+    until("each is on its own node", Duration::from_secs(20), || {
+        let (a, b) = (net.owner(&lease(&ana)), net.owner(&lease(&acme_id)));
+        a.is_some() && b.is_some() && a != b
+    })
+    .await;
+    let sandbox = made[acme.as_str()].0.clone();
     let db = net.nodes[0].code.db.sql();
     db.execute("UPDATE agent_machines SET sandbox = ? WHERE id = ?", code_sql::params![json!({ "size": "small", "status": "running" }).to_string(), sandbox]).unwrap();
     let said = |seal: &str| {
@@ -1913,7 +1923,7 @@ async fn a_shared_gateways_key_is_made_across_nodes() {
     };
     let hello = |seal: &str| Message::text(serde_json::to_string(&DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: said(seal) }).unwrap());
     let (mut host, _) = agent_link(&net.nodes[0].url, &made["ana"].1).await.expect("linked");
-    let (mut member, _) = agent_link(&net.nodes[0].url, &made["acme"].1).await.expect("linked");
+    let (mut member, _) = agent_link(&net.nodes[0].url, &made[acme.as_str()].1).await.expect("linked");
     host.send(hello("H")).await.unwrap();
     member.send(hello("M")).await.unwrap();
     until("the sandbox said its seal key", Duration::from_secs(10), || {
@@ -1932,7 +1942,7 @@ async fn a_shared_gateways_key_is_made_across_nodes() {
     }
     let answer = |id: String, result: Reply| Message::text(serde_json::to_string(&DaemonFrame::Reply { id, result }).unwrap());
     net.ok(0, "PUT", "/v1/code/agents/ana/gateway", Some(json!({ "host": made["ana"].0, "acknowledged_at": 1 }))).await;
-    net.ok(0, "PUT", "/v1/code/agents/ana/gateway/shares/acme", Some(json!({}))).await;
+    net.ok(0, "PUT", &format!("/v1/code/agents/ana/gateway/shares/{acme}"), Some(json!({}))).await;
     let (id, c) = next(&mut host).await;
     assert!(matches!(&c, Command::GatewayClientIssue { seal_key, .. } if *seal_key == "M".repeat(43)), "{c:?}");
     let sealed = SealedSecret { v: 1, epk: "E".repeat(43), nonce: "N".repeat(16), ct: "C".repeat(48) };
@@ -1942,7 +1952,8 @@ async fn a_shared_gateways_key_is_made_across_nodes() {
     assert!(matches!(&c, Command::EndpointSet { endpoint, .. } if endpoint.base_url.starts_with("http://ana-")), "{c:?}");
     member.send(answer(id, Reply::Ok)).await.unwrap();
 
-    let gone = net.req(1, "DELETE", "/v1/code/agents/ana/gateway/shares/acme", None).await;
+    let pending = || net.nodes[0].code.db.sql().query_row("SELECT count(*) FROM agent_gateway_keys WHERE revoke_pending = 1", code_sql::params![], |r| r.get::<_, i64>(0)).unwrap();
+    let gone = net.req(1, "DELETE", &format!("/v1/code/agents/ana/gateway/shares/{acme}"), None).await;
     assert_eq!(gone.0, StatusCode::NO_CONTENT, "{gone:?}");
     let (id, c) = next(&mut host).await;
     assert!(matches!(&c, Command::GatewayClientRevoke { client } if client == "gwc_1"), "{c:?}");
@@ -1950,6 +1961,8 @@ async fn a_shared_gateways_key_is_made_across_nodes() {
     let (id, c) = next(&mut member).await;
     assert!(matches!(&c, Command::EndpointRemove { .. }), "{c:?}");
     member.send(answer(id, Reply::Ok)).await.unwrap();
+
+    until("the host revoked its key", Duration::from_secs(10), || pending() == 0).await;
 
     // Handed to acme: its machine takes it in from the other node.
     let base = json!({ "worktree_dir": "/w", "branch_prefix": "roll", "pull_every": 60, "max_depth": 3, "max_children": 6 });
@@ -1960,7 +1973,7 @@ async fn a_shared_gateways_key_is_made_across_nodes() {
         code_control::agents::store::machine(net.nodes[0].code.db.sql(), &made["ana"].0).unwrap().unwrap().info.is_some_and(|i| i.settings.is_some())
     })
     .await;
-    let moved = net.req(0, "POST", "/v1/code/agents/ana/gateway/move", Some(json!({ "to": sandbox, "org": "acme" })));
+    let moved = net.req(0, "POST", "/v1/code/agents/ana/gateway/move", Some(json!({ "to": sandbox, "org": acme })));
     let machines = async {
         let (id, c) = next(&mut host).await;
         assert!(matches!(&c, Command::GatewayExport { seal_key, .. } if *seal_key == "M".repeat(43)), "{c:?}");
