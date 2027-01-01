@@ -500,8 +500,7 @@ pub enum Awake {
     TemporaryTable,
     UserLock,
     LockTables,
-    /// What sleeps doesn't say of which type a user variable is: of one that was set to NULL, or that a prepared statement takes as what
-    /// it was at PREPARE.
+    /// A prepared statement takes a user variable as what it was at PREPARE, and it's of another type now: what sleeps doesn't say so.
     VariableType,
 }
 
@@ -551,8 +550,7 @@ pub(crate) enum StoredVariable {
         bytes: Vec<u8>,
         collation: u16,
     },
-    /// NULL in a variable that had a value like this one: it has its type still. (Version 2, which this release reads and doesn't write yet:
-    /// [`Awake::VariableType`].)
+    /// NULL in a variable that had a value like this one: it has its type still. (Version 2.)
     NullOf(Box<StoredVariable>),
 }
 

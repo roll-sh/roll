@@ -200,10 +200,10 @@ fn a_sleeping_connection() {
     let read = |version| -> Vec<Asleep> { std::str::from_utf8(&of("asleep").read(version)).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect() };
     of("asleep").same(1, &lines(&all));
     assert_eq!(read(1), all);
-    // Version 2 has a NULL that is of a type. It is read, and written once a release that reads it is everywhere.
+    // Version 2 has a NULL that is of a type.
     let like = [StoredVariable::Int(0), StoredVariable::Unsigned(0), StoredVariable::Double(0.0), StoredVariable::Decimal("0.00".into()), text(b"")];
     let typed = Asleep { user_variables: like.into_iter().zip(0..).map(|(v, n)| (format!("v{n}"), StoredVariable::NullOf(Box::new(v)))).collect(), ..full.clone() };
-    of("asleep").once(2, || lines(std::slice::from_ref(&typed)));
+    of("asleep").same(2, &lines(std::slice::from_ref(&typed)));
     assert_eq!(read(2), [typed]);
     // What a newer release adds isn't passed over: the node it came from offers the connection to another.
     // (The last one is an account's, and its sixth variable a text.)
