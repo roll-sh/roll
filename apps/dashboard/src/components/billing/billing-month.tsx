@@ -187,6 +187,12 @@ export function SpendCap({ owner, summary, manages, onChanged }: { owner: Billin
           <span className="text-[20px] font-[560] tracking-[-0.035em] tabular-nums">{current}</span>
           {!free && summary.cap_usd != null && <span className="text-[12px] text-muted">past the included {formatUsd(summary.included_usd)}</span>}
         </div>
+        {summary.charged_every_usd && (
+          <p className="text-[12.5px] leading-relaxed text-muted">
+            Usage past what&apos;s included is charged each time it reaches {formatUsd(summary.charged_every_usd)}, and the rest when the month ends.
+            {nanos(summary.charged_usd) > 0n && ` Charged so far this month: ${formatUsd(summary.charged_usd)}.`}
+          </p>
+        )}
         {free ? (
           <p className="text-[12.5px] leading-relaxed text-muted">Free stops at its included usage, so there&apos;s no cap to set. A paid plan lets usage go past it at list price, up to a cap you choose.</p>
         ) : (

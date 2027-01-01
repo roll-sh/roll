@@ -38,6 +38,13 @@ const STREAM: usize = 8 << 20;
 /// A part holds this many pages (256 MiB), or more in a database that would have over 64 of them.
 const PART: u32 = 64 << 10;
 
+/// Writers wait while more than so many times `flush_bytes` of commits wait for a flush.
+const WAITING: usize = 4;
+/// An open keeps so many times `flush_bytes` of commits in memory: as much as an owner leaves whose flushes keep up as far as its
+/// writers wait for them, which is those, what was being gathered, and the last commit. So whoever takes over from it waits for no
+/// layer, nor fails where storage takes none.
+pub(crate) const LEFT: usize = WAITING + 2;
+
 /// Start what is due after a commit. Cheap when nothing is. Not at an open: a database that is only
 /// read a little would start the same merge again and again.
 pub(crate) fn tend(core: &Arc<Core>) {
@@ -83,7 +90,7 @@ fn resting(core: &Core) -> bool {
 pub(crate) fn pressed(core: &Core) -> bool {
     let stack = core.inner.lock().stack.clone();
     let waiting: usize = stack.runs[1..].iter().filter_map(Run::mem).map(|m| m.size().bytes).sum();
-    waiting > 4 * core.store.cfg.flush_bytes || stack.runs.len() > 4 * FAN_IN && core.merging.load(SeqCst)
+    waiting > WAITING * core.store.cfg.flush_bytes || stack.runs.len() > 4 * FAN_IN && core.merging.load(SeqCst)
 }
 
 /// Whether that's enough for a layer.
@@ -171,6 +178,20 @@ pub(crate) async fn flush(core: &Arc<Core>, all: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// Write the oldest commits that are only in the log to a layer, for an open that isn't over: no manifest says so yet.
+pub(crate) async fn write_out(core: &Arc<Core>) -> Result<()> {
+    let stack = core.inner.lock().stack.clone();
+    let Some(last) = stack.runs.iter().rposition(|r| r.mem().is_some()) else { return Ok(()) };
+    let mut first = last;
+    while first > 0 && stack.runs[first - 1].mem().is_some() {
+        first -= 1;
+    }
+    let small = stack.runs[last + 1..].iter().take_while(|r| r.layer().is_some_and(|l| l.meta.data.is_some())).count();
+    let edit = written(core, &stack, first..last + 1 + small, false, false).await?;
+    core.inner.lock().stack = Arc::new(edit(&stack));
+    Ok(())
+}
+
 async fn merge(core: &Arc<Core>) -> Result<()> {
     let _layers = core.layers.lock().await;
     let _node = core.store.merges.acquire().await.map_err(|_| Error::Closed)?;
@@ -194,6 +215,12 @@ async fn replace(core: &Arc<Core>, stack: &Stack, take: Range<usize>, fold: bool
 }
 
 async fn write_anew(core: &Arc<Core>, stack: &Stack, take: Range<usize>, fold: bool, may_stop: bool) -> Result<()> {
+    let edit = written(core, stack, take, fold, may_stop).await?;
+    core.publish(&edit).await
+}
+
+/// Write them, and answer with what puts that in their place.
+async fn written(core: &Arc<Core>, stack: &Stack, take: Range<usize>, fold: bool, may_stop: bool) -> Result<impl Fn(&Stack) -> Stack + Send + Sync + use<>> {
     let taken = stack.runs[take.clone()].to_vec();
     let below = Stack { runs: stack.runs[take.start..].to_vec(), ..stack.clone() };
     let (to, count) = match &taken[0] {
@@ -215,7 +242,7 @@ async fn write_anew(core: &Arc<Core>, stack: &Stack, take: Range<usize>, fold: b
     } else {
         (Some(w.layer(&pages, true).await?.committed(to, count, floor)), None)
     };
-    core.publish(&move |s: &Stack| {
+    Ok(move |s: &Stack| {
         let mut s = s.clone();
         let Some(i) = s.runs.iter().position(|r| r.is(&taken[0])) else { return s };
         s.runs.splice(i..i + taken.len(), new.clone().map(Run::Layer));
@@ -224,7 +251,6 @@ async fn write_anew(core: &Arc<Core>, stack: &Stack, take: Range<usize>, fold: b
         }
         s
     })
-    .await
 }
 
 /// The pages the runs have something of, in order.

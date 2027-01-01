@@ -468,3 +468,38 @@ async fn an_upload_ends_with_its_topic() {
     }
     objects_become(&tb, &stream_broker::config::stream_prefix(&s.id), &[]).await;
 }
+
+/// One node is started again after its log lost its end: the catalog has an aborted transaction that
+/// ends past it. Then it's the log that has a marker the catalog knows nothing of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_takes_aborted_transactions_from_the_log() {
+    let mut tb = TestBroker::start("store-aborted").await;
+    let mut c = Conn::connect(&tb.addr).await;
+    create(&mut c, "tx", &[]).await;
+    let id = || Some(TransactionalId(s("ends")));
+    let init = c.call(3, &InitProducerIdRequest::default().with_transactional_id(id()).with_transaction_timeout_ms(60_000).with_producer_id(ProducerId(-1)).with_producer_epoch(-1)).await;
+    let (pid, epoch) = (init.producer_id, init.producer_epoch);
+    let topics = vec![add_partitions_to_txn_request::AddPartitionsToTxnTopic::default().with_name(TopicName(s("tx"))).with_partitions(vec![0])];
+    c.call(3, &AddPartitionsToTxnRequest::default().with_v3_and_below_transactional_id(id().unwrap()).with_v3_and_below_producer_id(pid).with_v3_and_below_producer_epoch(epoch).with_v3_and_below_topics(topics)).await;
+    let recs: Vec<NewRecord> = (0..3).map(|i| NewRecord { value: Some(Bytes::from(i.to_string())), ..Default::default() }).collect();
+    let b = batch::build(&recs, BatchOptions { producer_id: pid.0, producer_epoch: epoch, base_sequence: 0, attributes: batch::TRANSACTIONAL }, now_ms());
+    let data = produce_request::PartitionProduceData::default().with_index(0).with_records(Some(b));
+    let req = ProduceRequest::default().with_acks(-1).with_timeout_ms(10_000).with_transactional_id(id()).with_topic_data(vec![produce_request::TopicProduceData::default().with_name(TopicName(s("tx"))).with_partition_data(vec![data])]);
+    assert_eq!(c.call(9, &req).await.responses[0].partition_responses[0].error_code, 0);
+    drop(c);
+    for before in ["UPDATE txns SET state = 'PrepareAbort'; INSERT INTO aborted_txns SELECT id, 0, PID, 0, 9 FROM topics", "DELETE FROM aborted_txns"] {
+        let mut config = tb.broker.config.clone();
+        let (dir, ids) = tb.stop().await;
+        config.listen = "127.0.0.1:0".parse().unwrap();
+        let db = code_sql::Db::open(&code_sql::Target::Sqlite(config.home.join("stream.db"))).unwrap();
+        for q in before.replace("PID", &pid.0.to_string()).split("; ") {
+            db.write(|c| -> code_sql::Result<()> { c.execute(q, ()).map(drop) }).unwrap();
+        }
+        drop(db);
+        tb = TestBroker::boot(dir, config, Some(ids)).await;
+        assert_eq!(http_records(&tb.http, &tb.stream_id, "tx").await, []);
+        let t = tb.broker.store.topics_of(&tb.stream_id).unwrap().remove(0);
+        let rows: Vec<_> = tb.broker.store.aborted(&t.id, 0).unwrap().iter().map(|a| (a.producer_id, a.first_offset, a.last_offset)).collect();
+        assert_eq!(rows, [(pid.0, 0, 3)], "after {before}");
+    }
+}

@@ -29,29 +29,35 @@ pub struct Checkout {
     pub cancel_url: String,
     /// roll's terms, which the buyer agrees to before paying.
     pub terms_url: String,
+    /// When the next month begins (Unix seconds): plans renew with it.
+    pub renews: i64,
+    /// Too little of this month is left to charge for: the plan starts, and is first paid, then.
+    pub starts_then: bool,
+    /// When the page stops working.
+    pub expires: Option<i64>,
+    /// Said above the button: what's paid now, and how usage past the plan's is charged.
+    pub note: String,
 }
 
-/// A month's overage, added to the customer's next invoice.
+/// Usage past what a plan includes, charged by itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InvoiceItem {
+pub struct Charge {
     pub customer: String,
     pub cents: i64,
     pub description: String,
     pub account: String,
     pub period: String,
-    /// One per account and period: Stripe answers a repeat with the first item.
+    /// What the subscription is paid with; without it, the customer's own default.
+    pub payment_method: Option<String>,
+    /// One per account, month and charge: a retry is the same invoice.
     pub idempotency_key: String,
 }
 
-/// The last invoice of a subscription that ended: what the customer still owes for usage.
+/// The invoice a [`Charge`] made, and whether the money came.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FinalInvoice {
-    pub customer: String,
-    pub account: String,
-    /// What the subscription was paid with; without it Stripe emails the invoice.
-    pub payment_method: Option<String>,
-    /// One per ended subscription.
-    pub idempotency_key: String,
+pub struct Charged {
+    pub invoice: String,
+    pub paid: bool,
 }
 
 #[async_trait]
@@ -66,11 +72,10 @@ pub trait Stripe: Send + Sync {
     async fn checkout(&self, c: &Checkout) -> Result<String, StripeError>;
     /// A billing portal session's URL.
     async fn portal(&self, customer: &str, return_url: &str) -> Result<String, StripeError>;
-    /// The invoice item's id.
-    async fn invoice_item(&self, item: &InvoiceItem) -> Result<String, StripeError>;
-    /// Charges the customer's invoice items that no subscription will any more: the invoice's id,
-    /// or `None` with nothing waiting.
-    async fn final_invoice(&self, i: &FinalInvoice) -> Result<Option<String>, StripeError>;
+    /// Invoices usage and takes the payment at once.
+    async fn charge(&self, c: &Charge) -> Result<Charged, StripeError>;
+    /// Whose payment a charge (`ch_…`) was: a dispute names only that.
+    async fn customer_of(&self, charge: &str) -> Result<Option<String>, StripeError>;
 }
 
 /// `ROLL_STRIPE_*`: both secrets or neither, and the paid plans' prices.
@@ -281,7 +286,7 @@ impl Stripe for Http {
     }
 
     async fn checkout(&self, c: &Checkout) -> Result<String, StripeError> {
-        let form = [
+        let mut form = vec![
             ("mode", "subscription".to_string()),
             ("customer", c.customer.clone()),
             ("line_items[0][price]", c.price.clone()),
@@ -312,11 +317,19 @@ impl Stripe for Http {
                 "custom_text[terms_of_service_acceptance][message]",
                 format!("I'm buying this for a business, and I agree to [roll's terms]({}).", c.terms_url),
             ),
+            // Plans run with the calendar month, as usage does: the first payment is for the days
+            // left of this one.
+            ("subscription_data[billing_cycle_anchor]", c.renews.to_string()),
+            ("subscription_data[proration_behavior]", if c.starts_then { "none" } else { "create_prorations" }.into()),
+            ("custom_text[submit][message]", c.note.clone()),
             (
                 "subscription_data[metadata][roll_account]",
                 c.account.clone(),
             ),
         ];
+        if let Some(at) = c.expires {
+            form.push(("expires_at", at.to_string()));
+        }
         let v = self.post("/v1/checkout/sessions", &form, None).await?;
         Self::field(&v, "url")
     }
@@ -330,43 +343,62 @@ impl Stripe for Http {
         Self::field(&v, "url")
     }
 
-    async fn invoice_item(&self, i: &InvoiceItem) -> Result<String, StripeError> {
-        let form = [
-            ("customer", i.customer.clone()),
-            ("amount", i.cents.to_string()),
+    async fn charge(&self, c: &Charge) -> Result<Charged, StripeError> {
+        let mut form = vec![
+            ("customer", c.customer.clone()),
             ("currency", "usd".into()),
-            ("description", i.description.clone()),
-            ("metadata[roll_account]", i.account.clone()),
-            ("metadata[roll_period]", i.period.clone()),
+            // Stripe tries again by itself when it isn't paid.
+            ("auto_advance", "true".into()),
+            ("collection_method", "charge_automatically".into()),
+            ("pending_invoice_items_behavior", "exclude".into()),
+            ("metadata[roll_account]", c.account.clone()),
+            ("metadata[roll_period]", c.period.clone()),
         ];
-        let v = self
-            .post("/v1/invoiceitems", &form, Some(&i.idempotency_key))
-            .await?;
-        Self::field(&v, "id")
+        if let Some(pm) = &c.payment_method {
+            form.push(("default_payment_method", pm.clone()));
+        }
+        let made = match self.post("/v1/invoices", &form, Some(&c.idempotency_key)).await {
+            // What the plan was paid with was taken off since: the customer's default pays, or
+            // nothing does and it's owed.
+            Err(StripeError(why)) if c.payment_method.is_some() && why.starts_with("Stripe answered 400") => {
+                form.retain(|(k, _)| *k != "default_payment_method");
+                self.post("/v1/invoices", &form, Some(&format!("{}-default", c.idempotency_key))).await?
+            }
+            made => made?,
+        };
+        let invoice = Self::field(&made, "id")?;
+        let item = [
+            ("customer", c.customer.clone()),
+            ("invoice", invoice.clone()),
+            ("amount", c.cents.to_string()),
+            ("currency", "usd".into()),
+            ("description", c.description.clone()),
+            ("metadata[roll_account]", c.account.clone()),
+            ("metadata[roll_period]", c.period.clone()),
+        ];
+        self.post("/v1/invoiceitems", &item, Some(&format!("{}-item", c.idempotency_key))).await?;
+        // A card that's refused is an error here, and so is an invoice an earlier try already
+        // paid: what it is now says which.
+        let tried = self.post(&format!("/v1/invoices/{invoice}/pay"), &[("off_session", "true".into())], None).await;
+        let now = match tried {
+            Ok(v) => v,
+            Err(e) => {
+                let v = self.send(self.http.get(format!("{}/v1/invoices/{invoice}", self.api_url))).await?;
+                if v["status"] == "draft" || (v["status"] == "open" && v["attempt_count"].as_i64().unwrap_or(0) == 0) {
+                    return Err(e);
+                }
+                v
+            }
+        };
+        Ok(Charged { invoice, paid: now["status"] == "paid" })
     }
 
-    async fn final_invoice(&self, i: &FinalInvoice) -> Result<Option<String>, StripeError> {
-        // Asked first: Stripe makes an empty invoice when nothing waits.
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs([("customer", i.customer.as_str()), ("pending", "true"), ("limit", "1")])
-            .finish();
-        let waiting = self.send(self.http.get(format!("{}/v1/invoiceitems?{query}", self.api_url))).await?;
-        if waiting["data"].as_array().is_none_or(Vec::is_empty) {
+    async fn customer_of(&self, charge: &str) -> Result<Option<String>, StripeError> {
+        if !charge.starts_with("ch_") && !charge.starts_with("py_") || !charge.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Ok(None);
         }
-        let mut form = vec![
-            ("customer", i.customer.clone()),
-            ("currency", "usd".into()),
-            ("auto_advance", "true".into()),
-            ("pending_invoice_items_behavior", "include".into()),
-            ("metadata[roll_account]", i.account.clone()),
-        ];
-        match &i.payment_method {
-            Some(pm) => form.extend([("collection_method", "charge_automatically".into()), ("default_payment_method", pm.clone())]),
-            None => form.extend([("collection_method", "send_invoice".into()), ("days_until_due", "14".into())]),
-        }
-        let v = self.post("/v1/invoices", &form, Some(&i.idempotency_key)).await?;
-        Self::field(&v, "id").map(Some)
+        let v = self.send(self.http.get(format!("{}/v1/charges/{charge}", self.api_url))).await?;
+        Ok(v["customer"].as_str().map(String::from))
     }
 }
 

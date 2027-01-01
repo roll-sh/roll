@@ -202,6 +202,11 @@ impl Stack {
         self.runs.iter().filter_map(Run::layer).chain(&self.parts)
     }
 
+    /// Bytes of commits that are only in memory and the log.
+    pub fn in_memory(&self) -> usize {
+        self.runs.iter().filter_map(Run::mem).map(|m| m.size().bytes).sum()
+    }
+
     /// What of it object storage has without the log: all from the bottom up to the first commits
     /// that are only in the log.
     pub fn stored(&self) -> &[Run] {

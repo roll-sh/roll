@@ -20,8 +20,19 @@ const PLANS = [
 ];
 /** Stripe's "Infrastructure as a service (IaaS) - business use": what its tax monitoring goes by. */
 const TAX_CODE = "txcd_10101000";
-const METHODS = ["card", "apple_pay", "google_pay", "link", "amazon_pay", "paypal", "us_bank_account"];
-const EVENTS = ["customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted", "invoice.paid", "invoice.payment_failed"];
+const METHODS = ["card", "apple_pay", "google_pay", "link", "amazon_pay", "paypal"];
+/** Its payments arrive days later, and can bounce: usage would run unpaid meanwhile. */
+const TOO_LATE = ["us_bank_account"];
+const EVENTS = [
+  "customer.subscription.created",
+  "customer.subscription.updated",
+  "customer.subscription.deleted",
+  "invoice.paid",
+  "invoice.payment_failed",
+  "invoice.voided",
+  "charge.dispute.created",
+  "charge.dispute.closed",
+];
 
 const arg = (name) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -81,11 +92,11 @@ for (const p of PLANS) {
   portalProducts.push({ product: product.id, prices: [price.id] });
 }
 
-// Every way to pay that works for a monthly plan in dollars. PayPal also has to be connected once in
+// Every way to pay that works for a monthly plan in dollars and says at once whether it was paid. PayPal also has to be connected once in
 // the Stripe account. Consumer credit isn't turned on: paid plans are for businesses.
 const methods = (await all("payment_method_configurations")).find((c) => c.is_default && !c.parent);
 if (!methods) stop("the account has no default payment methods");
-const turned = await stripe("POST", `payment_method_configurations/${methods.id}`, Object.fromEntries(METHODS.map((m) => [m, { display_preference: { preference: "on" } }])));
+const turned = await stripe("POST", `payment_method_configurations/${methods.id}`, Object.fromEntries([...METHODS.map((m) => [m, "on"]), ...TOO_LATE.map((m) => [m, "off"])].map(([m, preference]) => [m, { display_preference: { preference } }])));
 console.log(`pay with   ${METHODS.filter((m) => turned[m]?.available).join(", ")}`);
 const waiting = METHODS.filter((m) => !turned[m]?.available);
 if (waiting.length) console.log(`waiting    ${waiting.join(", ")} (Stripe hasn't made these available to the account)`);

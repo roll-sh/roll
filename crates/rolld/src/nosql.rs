@@ -286,7 +286,7 @@ impl Nosql {
         if let Some(w) = &args.nosql_alternator_write_isolation {
             anyhow::ensure!(WriteIsolation::parse(w).is_some(), "unknown Alternator write isolation {w:?} (always_use_lwt, only_rmw_uses_lwt, forbid_rmw or unsafe_rmw)");
         }
-        let control = Control::new(cfg, pg_storage::Objects::new(storage)?).await?;
+        let control = Control::new(cfg, pg_storage::Objects::new_durable(storage)?).await?;
         if let Some(c) = cluster {
             control.join(c.clone(), connector(c)?);
         }
