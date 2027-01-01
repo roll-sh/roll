@@ -81,6 +81,14 @@ can't be had from it. There are two reasons to keep it secret:
   nothing against the 170 random bits of roll's own passwords, and enough for one a person thought of.
 - With it and one login seen on the wire, `SHA256(password)` follows, and with that anybody can log in.
 
+**The password before this one** is kept beside it in the same way (`old_verifier`), so that an application that goes on with it isn't taken for
+somebody who guesses (docs/mysql/README.md, "Wrong passwords"). It lets nobody in: a login with it hears the same 1045, after the same work. It's never
+shown or logged either, no branch has it, and it isn't a second password as MySQL's `RETAIN CURRENT PASSWORD` makes one.
+
+- Only the last one before this, whichever way it was replaced. It's gone a week after somebody tried it last (`old_ms`, written every six hours at most), and
+  deleted within the hour after that. It goes at once with its user, and when the user's password is taken away.
+- One that leaked isn't kept, neither as the one that was replaced nor where it was somebody's old one.
+
 So a password given in SQL has to be worth trying: `access/password.rs` refuses, with MySQL's 1819,
 
 - fewer than 12 characters, or more than 256;

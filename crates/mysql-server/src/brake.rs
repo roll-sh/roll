@@ -35,7 +35,6 @@ const WAIT: [usize; 2] = [8, 16];
 const MOST: usize = 65_536;
 const EACH: usize = 1_024;
 
-pub(crate) type Verifier = [u8; 32];
 type Id = [u8; 16];
 
 /// What a store lacks, as the moment when it will be full again.
@@ -101,16 +100,6 @@ struct Tries {
     seen: Instant,
     /// While somebody waits.
     line: Option<Arc<Line>>,
-}
-
-/// A network's last right login of a user.
-struct Right {
-    last: Instant,
-    /// The user's number: one that is made anew under the same name is another.
-    user: u64,
-    /// The last password, and the one before that. Once the user has another, an old worker may go on with one of them beside good ones.
-    /// That opens nothing, and costs nothing.
-    passwords: [Verifier; 2],
 }
 
 impl Tries {
@@ -205,7 +194,8 @@ impl<V> Table<V> {
 #[derive(Default)]
 struct State {
     tries: Table<Tries>,
-    right: Table<Right>,
+    /// When a network logged in rightly as a user the last time.
+    right: Table<Instant>,
     /// When the first of these was.
     began: Option<Instant>,
 }
@@ -213,7 +203,7 @@ struct State {
 impl State {
     /// Whether the day's store counts for this user.
     fn by_day(&self, key: &Key, now: Instant) -> bool {
-        self.right.of.get(&key.of(0)).is_none_or(|r| now.saturating_duration_since(r.last) >= DAY)
+        self.right.of.get(&key.of(0)).is_none_or(|last| now.saturating_duration_since(*last) >= DAY)
     }
 
     fn wait(&self, key: &Key, what: usize, now: Instant) -> Duration {
@@ -254,22 +244,12 @@ impl State {
     }
 
     /// The last right logins stay.
-    fn was_right(&mut self, key: &Key, user: u64, password: &Verifier, now: Instant) {
+    fn was_right(&mut self, key: &Key, now: Instant) {
         let (at, began) = (key.of(0), *self.began.get_or_insert(now));
         if !self.right.of.contains_key(&at) {
-            self.right.room(key.network, 1, |r| (now.saturating_duration_since(r.last) < DAY).then(|| r.last.saturating_duration_since(began).as_millis() as u64));
+            self.right.room(key.network, 1, |last| (now.saturating_duration_since(*last) < DAY).then(|| last.saturating_duration_since(began).as_millis() as u64));
         }
-        let new = Right { last: now, user, passwords: [*password, [0; 32]] };
-        match self.right.of.get_mut(&at) {
-            Some(r) if r.user == user => {
-                if r.passwords[0] != *password {
-                    r.passwords = [*password, r.passwords[0]];
-                }
-                r.last = now;
-            }
-            Some(other) => *other = new,
-            None => _ = self.right.or_insert(at, || new),
-        }
+        *self.right.or_insert(at, || now) = now;
     }
 }
 
@@ -368,12 +348,6 @@ impl Brake {
         }
     }
 
-    /// The passwords with which this network logged in as `user` lately. Where there is none it's one that nobody has.
-    pub fn were_right(&self, key: &Key, user: Option<u64>) -> [Verifier; 2] {
-        let s = self.0.lock();
-        s.right.of.get(&key.of(0)).filter(|r| Some(r.user) == user).map_or([[0; 32]; 2], |r| r.passwords)
-    }
-
     /// From how many networks the wrong passwords of one user came within a day, where it's most.
     pub fn networks(&self) -> usize {
         let (s, now) = (self.0.lock(), Instant::now());
@@ -394,9 +368,9 @@ async fn pause(wait: Duration, until: Instant, lines: &[&Line]) -> Result<(), Sq
 }
 
 impl Try {
-    /// It was right for the user with this number, and is given back.
-    pub fn right(self, user: u64, password: &Verifier) {
-        self.of.0.lock().was_right(&self.key, user, password, Instant::now());
+    /// It was right, and is given back.
+    pub fn right(self) {
+        self.of.0.lock().was_right(&self.key, Instant::now());
     }
 
     /// It was wrong. `Some`: that was the last in the store, with how many wrong ones there were and whether this network ever logged
@@ -463,7 +437,7 @@ mod tests {
             Some(t) => t,
             None => b.wait(&key, began + LONG).await.ok()?,
         };
-        if right { turn.right(1, &[1; 32]) } else { _ = turn.wrong() }
+        if right { turn.right() } else { _ = turn.wrong() }
         Some(began.elapsed())
     }
 
@@ -562,29 +536,11 @@ mod tests {
         assert!(b.enter(&app(1), Instant::now() + Duration::from_millis(500)).await.is_err());
     }
 
-    #[test]
-    fn the_last_two_passwords_are_remembered_for_the_user_who_had_them() {
-        let b = Arc::new(Brake::default());
-        let right = |user, p| b.take(&app(1)).unwrap().right(user, &[p; 32]);
-        right(7, 1);
-        assert_eq!(b.were_right(&app(1), Some(7)), [[1; 32], [0; 32]], "the one that's old as soon as there is a new one");
-        right(7, 2);
-        right(7, 2);
-        assert_eq!(b.were_right(&app(1), Some(7)), [[2; 32], [1; 32]]);
-        right(7, 3);
-        assert_eq!(b.were_right(&app(1), Some(7)), [[3; 32], [2; 32]]);
-        // One that is gone, or made anew under the same name.
-        assert_eq!([None, Some(8)].map(|u| b.were_right(&app(1), u)), [[[0; 32]; 2]; 2]);
-        right(8, 4);
-        assert_eq!((b.were_right(&app(1), Some(8)), b.were_right(&app(1), Some(7))), ([[4; 32], [0; 32]], [[0; 32]; 2]));
-        assert_eq!(b.were_right(&app(2), Some(8)), [[0; 32]; 2], "from elsewhere nobody did");
-    }
-
     /// Whoever guesses may have a database of their own, and log in there rightly as often as they like.
     #[tokio::test(start_paused = true)]
     async fn nobody_loses_the_count_of_their_guesses_by_other_logins() {
         let b = Arc::new(Brake::default());
-        let own = || (0..3 * EACH).for_each(|n| b.take(&Key::new(from(1), "my-own", &format!("u{n}"))).unwrap().right(1, &[1; 32]));
+        let own = || (0..3 * EACH).for_each(|n| b.take(&Key::new(from(1), "my-own", &format!("u{n}"))).unwrap().right());
         let gone = |b: &Brake, what: usize| b.0.lock().tries.of[&app(1).of(what)].wrong;
         for round in 1..=5 {
             many(&b, app(1), false, 10).await;
@@ -601,13 +557,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn made_up_names_have_a_bound_and_dont_push_out_who_logs_in() {
         let b = Arc::new(Brake::default());
-        b.take(&app(0)).unwrap().right(7, &[1; 32]);
+        b.take(&app(0)).unwrap().right();
         // From behind the same address too.
         for (n, network) in (0..2 * MOST as u32).map(|n| (n, 1 + n / 200)).chain((0..5_000).map(|n| (n, 0))) {
             _ = b.take(&Key::new(from(network), &format!("my-{n}"), "x")).unwrap().wrong();
         }
-        assert_eq!(b.were_right(&app(0), Some(7))[0], [1; 32]);
         let s = b.0.lock();
+        assert!(!s.by_day(&app(0), Instant::now()));
         assert!(s.tries.of.len() <= MOST && s.tries.networks.values().sum::<usize>() == s.tries.of.len(), "{}", s.tries.of.len());
         assert!(s.tries.networks[&from(0)] <= EACH);
     }

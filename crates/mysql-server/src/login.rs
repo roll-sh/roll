@@ -270,17 +270,20 @@ impl<E: Engine> Node<E> {
         // Nobody learns whether the database or the user exists: both look like a wrong password, and take as long.
         let verifier = account.as_ref().map_or([0; 32], |a| a.verifier);
         let right = auth::check(&verifier, nonce, &answer);
-        let old = self.brake.were_right(&tries, account.as_ref().map(|a| a.id)).map(|v| auth::check(&v, nonce, &answer));
+        let before = account.as_ref().and_then(|a| Some((a.id, a.before?)));
+        let old = auth::check(&before.map_or([0; 32], |(_, b)| b.verifier), nonce, &answer);
         let Some(mut account) = account.filter(|_| right) else {
-            if old[0] | old[1] {
+            if let Some((id, before)) = before.filter(|_| old) {
                 // An old worker's, as a rule. It was no guess.
                 crate::told::an_old_password();
+                let (catalog, db) = (self.catalog.clone(), db.to_string());
+                tokio::spawn(async move { catalog.tried_old(&db, id, &before).await });
             } else {
                 self.guessed.look(db, turn.wrong());
             }
             return Err(no(true));
         };
-        turn.right(account.id, &verifier);
+        turn.right();
         // (Many log in again at once when a node stops. Without an answer they come in all the same, and their first wake asks.)
         account.who = match tokio::time::timeout(PAYER_WITHIN, self.payers.ask(db.to_string(), None)).await {
             Ok(Ok(who)) => (*who).clone(),

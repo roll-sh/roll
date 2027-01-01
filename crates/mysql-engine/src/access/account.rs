@@ -251,6 +251,16 @@ pub struct LoginRecord {
     pub max_connections: u32,
     /// The API made it: the database's owner did, or somebody who may for them.
     pub owners: bool,
+    /// The password before this one. It lets nobody in.
+    pub before: Option<Before>,
+}
+
+/// A password that was replaced lately. An application may go on with it, which then isn't taken for somebody who guesses. (No `Debug`.)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Before {
+    pub verifier: [u8; 32],
+    /// When somebody tried it last, or it was replaced. (Within hours: not every try is written.)
+    pub tried_ms: i64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -666,7 +676,7 @@ impl Draft<'_> {
         let Some(a) = self.new.accounts.get(who).filter(|a| a.managed.is_none()) else { return };
         self.put.retain(|l| l.id != a.id);
         self.put.push(LoginRecord {
-            id: a.id, user: who.user.clone(), host: who.host.clone(), verifier, locked: a.locked, require_tls: a.require_tls, max_connections: a.max_user_connections, owners: false,
+            id: a.id, user: who.user.clone(), host: who.host.clone(), verifier, locked: a.locked, require_tls: a.require_tls, max_connections: a.max_user_connections, owners: false, before: None,
         });
     }
 
@@ -756,7 +766,7 @@ mod tests {
     use super::*;
 
     fn record(host: &str) -> LoginRecord {
-        LoginRecord { id: 1, user: "u".into(), host: host.into(), verifier: Verifier::Is([7; 32]), locked: false, require_tls: false, max_connections: 0, owners: false }
+        LoginRecord { id: 1, user: "u".into(), host: host.into(), verifier: Verifier::Is([7; 32]), locked: false, require_tls: false, max_connections: 0, owners: false, before: None }
     }
 
     #[test]

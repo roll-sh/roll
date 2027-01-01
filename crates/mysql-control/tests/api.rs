@@ -246,7 +246,7 @@ async fn a_users_connections_end_also_when_nobody_waits_for_that() {
     let d = n.ok("POST", "/v1/mysql/databases", json!({ "name": "shop" })).await;
     let id = d["id"].as_str().unwrap();
     let sql = Logins { users: n.mysql.users.clone(), db: id.into() };
-    sql.put(LoginRecord { id: 7, user: "ann".into(), host: "%".into(), verifier: Verifier::Is([9; 32]), locked: false, require_tls: false, max_connections: 0, owners: false }).await.unwrap();
+    sql.put(LoginRecord { id: 7, user: "ann".into(), host: "%".into(), verifier: Verifier::Is([9; 32]), locked: false, require_tls: false, max_connections: 0, owners: false, before: None }).await.unwrap();
     n.told.unsure.store(true, Relaxed);
     let (status, _) = n.call("POST", &format!("/v1/mysql/databases/{id}/users/ann/password"), Value::Null).await;
     assert_eq!((status, n.told.ended.lock().unwrap().pop()), (StatusCode::INTERNAL_SERVER_ERROR, Some(format!("ann.{id}"))));
@@ -273,7 +273,7 @@ async fn users_made_in_sql_are_the_same_records() {
     let id = d["id"].as_str().unwrap();
     let users = format!("/v1/mysql/databases/{id}/users");
     let sql = Logins { users: n.mysql.users.clone(), db: id.into() };
-    let record = |verifier, locked| LoginRecord { id: 7, user: "o'neil".into(), host: "10.%".into(), verifier, locked, require_tls: true, max_connections: 3, owners: false };
+    let record = |verifier, locked| LoginRecord { id: 7, user: "o'neil".into(), host: "10.%".into(), verifier, locked, require_tls: true, max_connections: 3, owners: false, before: None };
     sql.put(record(Verifier::Is([9; 32]), false)).await.unwrap();
     // Locked, with the password it had.
     sql.put(record(Verifier::Unchanged, true)).await.unwrap();

@@ -62,7 +62,7 @@ mod vars;
 mod views;
 mod walk;
 
-pub use access::account::{Directory, LoginRecord, Managed, ROLL, Verifier};
+pub use access::account::{Before, Directory, LoginRecord, Managed, ROLL, Verifier};
 pub use api::{
     Access, Asleep, Awake, Change, ClientOptions, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status, Sure,
 };

@@ -64,7 +64,7 @@ async fn log_in(engine: &Arc<Engine>, user: &str, database: Option<&str>) -> Res
     static NEXT: AtomicU32 = AtomicU32::new(1000);
     let known = engine.accounts.known().await?;
     let its: Vec<LoginRecord> = known.accounts.values().filter(|a| a.who.user == user).map(|a| LoginRecord {
-        id: a.managed.map_or(a.id, |at| at as u64), user: user.into(), host: a.who.host.clone(), verifier: Verifier::None, locked: a.locked, require_tls: false, max_connections: 0, owners: a.managed.is_some(),
+        id: a.managed.map_or(a.id, |at| at as u64), user: user.into(), host: a.who.host.clone(), verifier: Verifier::None, locked: a.locked, require_tls: false, max_connections: 0, owners: a.managed.is_some(), before: None,
     }).collect();
     let Some(a) = LoginRecord::choose(&its, "127.0.0.1".parse().unwrap()) else {
         return Err(Error::new(1045, format!("Access denied for user '{user}'@'localhost' (using password: YES)")));
