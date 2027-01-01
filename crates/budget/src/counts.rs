@@ -42,22 +42,36 @@ where
 }
 
 /// How many connections of one product a node with so much memory has, those too that only pass through it. One that does nothing takes up
-/// to 12 KB (over TLS), so all of them take a thirtieth of it at most. One owner may have half of them, up to 5,000.
+/// to 12 KB (over TLS), so all of them take a thirtieth of it at most. One owner may have a quarter of them, up to 5,000: who holds much
+/// gets no more once half of the node is taken, and it isn't to be one alone who takes that half.
 pub fn connections(memory_mb: u64) -> Share {
     let node = usize::try_from(memory_mb).unwrap_or(usize::MAX).saturating_mul(8).div_ceil(3).clamp(2_000, 50_000);
-    let owner = (node / 2).min(5_000);
+    let owner = (node / 4).clamp(1_000, 5_000);
     Share { node, owner, database: owner }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Budget, Who};
 
     #[test]
     fn a_small_node_has_fewer_connections_and_they_take_little_of_it() {
         let of = |mb| (connections(mb).node, connections(mb).owner);
-        assert_eq!([of(512), of(3_800), of(7_800), of(64_000)], [(2_000, 1_000), (10_134, 5_000), (20_800, 5_000), (50_000, 5_000)]);
+        assert_eq!([of(512), of(3_800), of(7_800), of(64_000)], [(2_000, 1_000), (10_134, 2_533), (20_800, 5_000), (50_000, 5_000)]);
         assert!([1_024, 3_800, 7_800, 15_900, 64_000].iter().all(|mb| connections(*mb).node as u64 * 12 <= mb * 1024 / 30));
+    }
+
+    /// (A database of roll mysql may have 1,000.)
+    #[test]
+    fn beside_an_owner_with_many_connections_others_have_enough() {
+        for mb in [3_800, 7_800, 64_000] {
+            let b = Budget::new(connections(mb));
+            let all_of = |owner: &str| std::iter::from_fn(|| b.take(&Who::new(owner, owner), 1).ok()).collect::<Vec<_>>();
+            let (first, second) = (all_of("a"), all_of("b"));
+            assert_eq!(first.len(), connections(mb).owner);
+            assert!(second.len() >= 1_000, "{} on a node of {mb} MB", second.len());
+        }
     }
 
     #[test]

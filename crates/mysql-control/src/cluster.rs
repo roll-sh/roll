@@ -668,18 +668,25 @@ async fn between(client: impl AsyncRead + AsyncWrite, owner: impl AsyncRead + As
 
 /// Everything from `from` to `to`, until its end. `some`: so many bytes came. If it answers `false` they and what follows go nowhere.
 async fn carry(from: &mut (impl AsyncRead + Unpin), to: &mut (impl AsyncWrite + Unpin), some: impl Fn(usize) -> bool) -> std::io::Result<()> {
-    let mut buf = vec![0; 8 << 10];
     loop {
-        let n = from.read(&mut buf).await?;
-        if n == 0 {
+        let came = what_comes(from).await?;
+        if came.is_empty() || !some(came.len()) {
             return Ok(());
         }
-        if !some(n) {
-            return Ok(());
-        }
-        to.write_all(&buf[..n]).await?;
+        to.write_all(&came).await?;
         to.flush().await?;
     }
+}
+
+/// What is there of `from` once something is, nothing at its end. Most connections rest, for days: none has a buffer while it waits.
+async fn what_comes(from: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
+    std::future::poll_fn(|cx| {
+        let mut here = [std::mem::MaybeUninit::uninit(); 8 << 10];
+        let mut here = ReadBuf::uninit(&mut here);
+        std::task::ready!(Pin::new(&mut *from).poll_read(cx, &mut here))?;
+        Poll::Ready(Ok(here.filled().to_vec()))
+    })
+    .await
 }
 
 impl Member {

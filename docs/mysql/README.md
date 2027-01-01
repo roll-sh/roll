@@ -502,7 +502,7 @@ compares what is kept with what is counted, for every way to keep a row.
 | --- | ---: | ---: | ---: | --- |
 | Memory | 2 GiB | 256 MiB | 192 MiB | `mysql_server::Config::memory` |
 | Sleeping sessions, about 1 KB each | 512 MiB | 64 MiB | 32 MiB | `asleep` |
-| Connections, awake or asleep, and those that only pass through to the node that has their database | 50,000 | 5,000 | 5,000 | `connections`; on a smaller node fewer (`budget::counts::connections`): about 10,000 with 4 GB, 20,800 with 8 |
+| Connections, awake or asleep, and those that only pass through to the node that has their database | 50,000 | 5,000 | 5,000 | `connections`; on a smaller node fewer (`budget::counts::connections`): about 10,000 with 4 GB and 2,500 of them for an owner, 20,800 with 8 |
 | Disk for cursors | 8 GiB | 1 GiB | 1 GiB | `cursors` |
 | Disk for statements | 64 GiB | 24 GiB | 24 GiB | `mysql_engine::WorkOptions::disk` |
 
@@ -511,6 +511,8 @@ databases may have alone; with 8 GB 500, 125 and 96 MB. A plan's part (`free` a 
 counts for both, down to 32 MB, which any database has. And there's never more than others leave free of the node
 ([docs/databases](../databases/README.md#what-a-node-gives-away)).
 
+- **A connection counts at two nodes** when it comes in by one and its database is on another. So three nodes of 4 GB have room for about
+  18,000 clients together, and for 13,500 while one of the three is gone. Past that a client hears 1040.
 - **A small statement has room beside large ones of the same owner.** Whoever holds much can fill half of the node; what takes at most half a
   megabyte goes on up to seven eighths of it, 7.8 MB for all such of an owner together. The last eighth is for owners who hold next to nothing.
 - **`SHOW PROCESSLIST` and `KILL` get in always**, whoever's memory is full, on a connection that is there. Of lists that is so for 16 at a time of a
