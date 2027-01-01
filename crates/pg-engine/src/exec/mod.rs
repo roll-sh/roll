@@ -1548,6 +1548,7 @@ fn reads_cte(p: &crate::sql::plan::Plan) -> bool {
 pub fn arm_statement_timeout(t: &mut crate::txn::Txn, settings: &crate::session::settings::Settings) {
     let (st, tt) = (settings.statement_timeout(), settings.hot().transaction_timeout);
     t.deadline = (st > 0 && (tt <= 0 || st < tt)).then(|| Instant::now() + std::time::Duration::from_millis(st as u64));
+    crate::txn::Ends::with(t);
 }
 
 impl<'a> ExecCtx<'a> {

@@ -260,6 +260,12 @@ fn load_within(db: &Database, oid: u32, wait: std::time::Duration) {
     }
 }
 
+/// `load` for who waits for nobody. False: it would have to.
+pub(super) fn load_at_once(db: &Database, oid: u32) -> bool {
+    let busy = || Err(crate::error::internal("another table is being laid out"));
+    packed::room_for(db, oid, busy).map(|room| load_in(db, oid, room)).is_ok()
+}
+
 /// `load`, with room for the models.
 pub(super) fn load_in(db: &Database, oid: u32, _room: packed::Room) {
     loop {

@@ -265,10 +265,7 @@ impl<'a> ModelLock<'a> {
     /// `try_read`, `try_write`: whether the models are here, or can be without waiting for somebody who has them in hand.
     fn here_at_once(&self) -> bool {
         if self.away() {
-            if self.db.relfiles.busy(self.table) {
-                return false;
-            }
-            kept::load(self.db, self.table);
+            return !self.db.relfiles.busy(self.table) && kept::load_at_once(self.db, self.table);
         }
         true
     }

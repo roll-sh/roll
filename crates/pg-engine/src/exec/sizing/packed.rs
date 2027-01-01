@@ -415,7 +415,7 @@ impl Use {
     /// None: there is no bound.
     fn read() -> Option<Use> {
         #[cfg(test)]
-        if let n @ 1.. = tests::OWN.load(Relaxed) {
+        if let n @ 1.. = tests::OWN.get() {
             return Some(Use { now: n, may: 1000 << 20 });
         }
         if !BOUNDED.load(Relaxed) {
@@ -495,7 +495,7 @@ pub(super) fn make_room(mine: Option<(u64, u32)>) {
     // (One at a time.)
     let Some(mut last) = LOOKED.try_lock() else {
         if Use::read().is_some_and(Use::tight) {
-            drop(LOOKED.try_lock_for(std::time::Duration::from_secs(1)));
+            drop(turn(&LOOKED, no_longer_than(std::time::Duration::from_secs(1))));
         }
         return;
     };
@@ -554,7 +554,47 @@ const OFTEN_MB: u64 = 256;
 /// Room for models that are about to be laid out: counted until they are there (dropped).
 pub(super) struct Room {
     bytes: usize,
-    _one: Option<parking_lot::MutexGuard<'static, ()>>,
+    _one: Option<InLine>,
+}
+
+/// Who lays a table out where there is no room for it (`room_for`): the first, and those that wait, in the order they came. (With a
+/// lock, and the wait for it in parts, a statement stood for 40 s while others passed it.)
+static LINE: parking_lot::Mutex<std::collections::VecDeque<(u64, std::thread::ThreadId)>> = parking_lot::Mutex::new(std::collections::VecDeque::new());
+static MOVED: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// A place in `LINE`, given up as it is dropped.
+struct InLine(u64);
+
+impl InLine {
+    /// None: `go_on`, asked meanwhile, said no, or this very thread is the first already.
+    fn first(mut go_on: impl FnMut() -> Result<bool>) -> Result<Option<InLine>> {
+        let (me, thread) = (InLine(ticket()), std::thread::current().id());
+        let mut line = LINE.lock();
+        if line.front().is_some_and(|f| f.1 == thread) {
+            return Ok(None);
+        }
+        line.push_back((me.0, thread));
+        while line.front().is_some_and(|f| f.0 != me.0) {
+            // (Not asked with the lock: what it asks may take one.)
+            drop(line);
+            if !go_on()? {
+                return Ok(None);
+            }
+            line = LINE.lock();
+            if line.front().is_some_and(|f| f.0 != me.0) {
+                MOVED.wait_for(&mut line, std::time::Duration::from_millis(20));
+            }
+        }
+        drop(line);
+        Ok(Some(me))
+    }
+}
+
+impl Drop for InLine {
+    fn drop(&mut self) {
+        LINE.lock().retain(|l| l.0 != self.0);
+        MOVED.notify_all();
+    }
 }
 
 /// Models being laid out now, all together (`Room`).
@@ -581,30 +621,41 @@ pub(super) fn room_for(db: &Database, oid: u32, mut go_on: impl FnMut() -> Resul
     let full = || Use::read().is_some_and(|u| u.now + COMING.load(Relaxed) + bytes > u.share(START));
     let mut one = None;
     if bytes >= SMALL && full() {
-        static ONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        while one.is_none() {
-            one = ONE.try_lock_for(std::time::Duration::from_millis(20));
-            if one.is_none() && !go_on()? {
-                break;
-            }
-        }
+        one = InLine::first(&mut go_on)?;
         // (Laid out by somebody else meanwhile.)
         if !db.relfiles.saved.has(oid) && db.relfiles.of(oid).read().heaps.contains_key(&oid) {
             return Ok(Room { bytes: 0, _one: None });
         }
-        if full() {
-            look(LOOKED.lock().idle, None, bytes);
+        // (Nor does a statement that is over look for what could go: it brings back what it has in hand, and ends.)
+        if full()
+            && !crate::txn::statement_over()
+            && let Some(l) = turn(&LOOKED, &mut go_on)?
+        {
+            look(l.idle, None, bytes);
         }
     }
     COMING.fetch_add(bytes, Relaxed);
     Ok(Room { bytes, _one: one })
 }
 
-/// `room_for`'s `go_on` for whoever can't be cancelled. (Nobody asks with a shard's lock in hand, which whoever lays a table out may
-/// need. Should somebody, it isn't for ever.)
+/// `m`'s lock. None: `go_on`, asked meanwhile, said no.
+fn turn<T>(m: &parking_lot::Mutex<T>, mut go_on: impl FnMut() -> Result<bool>) -> Result<Option<parking_lot::MutexGuard<'_, T>>> {
+    loop {
+        if let Some(g) = m.try_lock_for(std::time::Duration::from_millis(20)) {
+            return Ok(Some(g));
+        }
+        if !go_on()? {
+            return Ok(None);
+        }
+    }
+}
+
+/// `room_for`'s `go_on` for who can't fail: as long as its statement isn't over, which ends at its next check and needn't wait for
+/// room until then. (Nobody asks with a shard's lock in hand, which whoever lays a table out may need. Should somebody, it isn't for
+/// ever.)
 pub(super) fn no_longer_than(wait: std::time::Duration) -> impl FnMut() -> Result<bool> {
     let until = std::time::Instant::now() + wait;
-    move || Ok(std::time::Instant::now() < until)
+    move || Ok(std::time::Instant::now() < until && !crate::txn::statement_over())
 }
 
 /// Table `oid`'s models are there for a statement about to use them: laid out again if they were kept or packed. It waits for others
@@ -852,8 +903,10 @@ mod tests {
         }
     }
 
-    /// The memory the process has, for the tests that say it.
-    pub(super) static OWN: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        /// The memory the process has, for a test that says so.
+        pub(super) static OWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     /// What goes, in order: leaves of tables nobody uses, longest ago first and of several the largest; those not looked at lately of
     /// the others, then any; whole tables only where it is much too much, small ones last, never the one just laid out; and no more
@@ -1020,6 +1073,14 @@ mod tests {
         (db, t)
     }
 
+    /// Who holds the line and the looks up for a test. (Two at once, each with one of them, waited for each other.)
+    static HOLDS_UP: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    /// Another thread is the first in `LINE`.
+    fn other_first() -> InLine {
+        std::thread::spawn(|| InLine::first(|| Ok(true)).unwrap().unwrap()).join().unwrap()
+    }
+
     fn files(db: &Database) -> Vec<std::path::PathBuf> {
         std::fs::read_dir(db.store.spill_dir().join("models")).map_or(Vec::new(), |d| d.map(|f| f.unwrap().path()).collect())
     }
@@ -1029,6 +1090,7 @@ mod tests {
     /// models in hand leaves no mark that others wait for.
     #[test]
     fn a_file_is_of_the_indexes_it_was_made_with() {
+        let _alone = HOLDS_UP.lock();
         let dir = tempfile::tempdir().unwrap();
         let eng = open(dir.path());
         let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
@@ -1067,8 +1129,9 @@ mod tests {
         }
         // Whoever waits for them hears its timeout, whatever it came for.
         s.query("CREATE EXTENSION pgstattuple; CREATE EXTENSION pg_visibility; CREATE TABLE u (id int REFERENCES t, b int); INSERT INTO u VALUES (10, 1)").unwrap();
+        // Nor does it wait for ever for its turn to lay it out, where memory is short.
         let mut slow = Vec::new();
-        for q in [
+        let statements = [
             "UPDATE t SET a = 'y' WHERE id = 10",
             "UPDATE t SET id = id + 100000 WHERE id = 11",
             "INSERT INTO t VALUES (200000, 'n')",
@@ -1097,27 +1160,91 @@ mod tests {
             "SELECT * FROM pgstattuple('t')",
             "SELECT * FROM pg_visibility_map('t')",
             "TRUNCATE t CASCADE",
-        ] {
-            s.query("SET statement_timeout = 0").unwrap();
+        ];
+        for (q, moving) in statements.iter().take(statements.len() - 1).map(|q| (*q, false)).chain(statements.map(|q| (q, true))) {
+            s.query("SET statement_timeout = 0; DROP INDEX IF EXISTS t_more").unwrap();
+            if q.contains("ADD c") {
+                s.query("ALTER TABLE t DROP COLUMN IF EXISTS c").unwrap();
+            }
             let t = db.catalog().tables.values().find(|t| t.name == "t").unwrap().clone();
-            if !pack(&db, &t) {
+            // (The one before may have given up before it brought the table back.)
+            if !db.relfiles.of(t.oid).read().packed.contains_key(&t.oid) && !pack(&db, &t) {
                 answer(&mut s, "SELECT pg_relation_size('t')");
                 assert!(pack(&db, &t), "before {q}");
             }
-            let mine = ticket();
-            db.relfiles.of(t.oid).write().packed.get_mut(&t.oid).unwrap().state = State::Moving(mine);
-            let way = OnTheWay { db: &db, oid: t.oid, ticket: mine };
             s.query("SET statement_timeout = 200").unwrap();
+            let way = moving.then(|| {
+                let mine = ticket();
+                db.relfiles.of(t.oid).write().packed.get_mut(&t.oid).unwrap().state = State::Moving(mine);
+                OnTheWay { db: &db, oid: t.oid, ticket: mine }
+            });
+            let others = (!moving).then(|| (other_first(), LOOKED.lock()));
+            OWN.set(if moving { 0 } else { 999 << 20 });
             let (began, got) = (std::time::Instant::now(), answer(&mut s, q));
             // (Or it needs none of it.)
             let heard = got == "57014 canceling statement due to statement timeout";
             if began.elapsed() > std::time::Duration::from_millis(1500) {
-                slow.push(format!("{q}: {:?}, {}", began.elapsed(), &got[..got.len().min(60)]));
+                slow.push(format!("{q} ({moving}): {:?}, {}", began.elapsed(), &got[..got.len().min(60)]));
             }
+            OWN.set(0);
+            drop(others);
             assert!(heard || !got.starts_with("57") && !got.starts_with("XX"), "{q}: {got}");
             drop(way);
         }
         assert!(slow.is_empty(), "{slow:#?}");
+    }
+
+    /// Who waits to lay a table out comes in turn. One that is cancelled meanwhile, at the front or not, leaves the line to those behind
+    /// it, and the first waits for no memory: it goes on with what it can get, however large its table.
+    #[test]
+    fn nobody_is_passed_over_in_the_line() {
+        let _alone = HOLDS_UP.lock();
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        let (db, t) = table(&mut s, 9000);
+        assert!(pack(&db, &t));
+        let (first, came) = (other_first(), parking_lot::Mutex::new(Vec::new()));
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        // (What could go is somebody else's to look at: this test's memory isn't the other tests'.)
+        let _looks = LOOKED.lock();
+        std::thread::scope(|sc| {
+            let all: Vec<_> = (0..5)
+                .map(|n| {
+                    let (came, cancelled, db, oid) = (&came, &cancelled, &db, t.oid);
+                    let waits = sc.spawn(move || {
+                        if n % 2 == 0 {
+                            assert!(InLine::first(|| Ok(!cancelled.load(Relaxed))).unwrap().is_none());
+                            return;
+                        }
+                        // (There is never enough.)
+                        OWN.set(999 << 20);
+                        let me = std::thread::current().id();
+                        // (At the front it waits for who looks for what could go, and gives that up; asked there once more as it comes.)
+                        let mut asked = 0;
+                        let room = room_for(db, oid, || {
+                            asked += LINE.lock().front().is_some_and(|f| f.1 == me) as u32;
+                            Ok(asked < 3)
+                        });
+                        let room = room.unwrap();
+                        assert!(room._one.is_some() && room.bytes > 0);
+                        came.lock().push(n);
+                    });
+                    while !LINE.lock().iter().any(|l| l.1 == waits.thread().id()) {
+                        assert!(!waits.is_finished());
+                        std::thread::yield_now();
+                    }
+                    waits
+                })
+                .collect();
+            cancelled.store(true, Relaxed);
+            while !all.iter().step_by(2).all(|w| w.is_finished()) {
+                std::thread::yield_now();
+            }
+            assert!(came.lock().is_empty());
+            drop(first);
+        });
+        assert_eq!(*came.lock(), [1, 3]);
     }
 
     /// Leaves that can't be read back fail the statement that needs them, once; the next lays the models out from the rows. A full

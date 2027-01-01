@@ -1983,6 +1983,7 @@ impl TxnState {
 
     /// Start a statement: READ COMMITTED takes a fresh snapshot.
     pub fn begin_statement(&mut self, needs_snapshot: bool) -> Result<()> {
+        Ends::with(self);
         // (What an earlier statement deferred is the next one's to see.)
         self.flush_entry_deletes()?;
         self.close_sink()?;
@@ -6428,6 +6429,42 @@ impl TxnState {
         let (cancel, limits) = (self.cancel.clone(), self.limits.clone());
         move || interrupted(&cancel, &limits)
     }
+}
+
+/// What ends this thread's statement, for waits far from its context, which can't fail but may end early (`statement_over`).
+#[derive(Clone)]
+pub(crate) struct Ends {
+    cancel: Arc<AtomicBool>,
+    limits: Arc<limits::Limits>,
+    deadline: Option<Instant>,
+}
+
+thread_local! {
+    static ENDS: RefCell<Option<Ends>> = const { RefCell::new(None) };
+}
+
+impl Ends {
+    /// Transaction `t`'s next statement begins on this thread.
+    pub fn with(t: &TxnState) {
+        ENDS.with_borrow_mut(|e| match e {
+            Some(e) if Arc::ptr_eq(&e.cancel, &t.cancel) && Arc::ptr_eq(&e.limits, &t.limits) => e.deadline = t.deadline,
+            _ => *e = Some(Ends { cancel: t.cancel.clone(), limits: t.limits.clone(), deadline: t.deadline }),
+        })
+    }
+
+    /// This thread's, for a helper's thread (`set`).
+    pub fn here() -> Option<Ends> {
+        ENDS.with_borrow(|e| e.clone())
+    }
+
+    pub fn set(of: Option<Ends>) {
+        ENDS.set(of);
+    }
+}
+
+/// Whether this thread's statement was cancelled, its session ended, or its time is over: it fails at its next check.
+pub(crate) fn statement_over() -> bool {
+    ENDS.with_borrow(|e| e.as_ref().is_some_and(|e| interrupted(&e.cancel, &e.limits).is_err() || e.deadline.is_some_and(|d| Instant::now() >= d)))
 }
 
 fn interrupted(cancel: &AtomicBool, limits: &limits::Limits) -> Result<()> {
