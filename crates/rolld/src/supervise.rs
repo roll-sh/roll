@@ -1360,7 +1360,9 @@ mod tests {
             let held = vec![1u8; 32 << 20];
             assert!(own_memory(std::process::id()).unwrap() >= held.len() as u64);
             let status = std::fs::read_to_string("/proc/self/status").unwrap();
-            assert!(own_in(&status).unwrap() < field(&status, "VmRSS").unwrap() << 10, "without this program's file: {status}");
+            // (A sandbox's kernel, as gVisor, may not tell them apart.)
+            let (own, all) = (own_in(&status).unwrap(), field(&status, "VmRSS").unwrap() << 10);
+            assert!(if field(&status, "RssAnon").is_some() { own < all } else { own == all }, "without this program's file: {status}");
         }
     }
 
