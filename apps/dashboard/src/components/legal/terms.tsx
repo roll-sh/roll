@@ -146,11 +146,11 @@ const SECTIONS: Section[] = [
         <List
           items={[
             ["Price.", "Each plan's price, what it includes and the rates for more are shown before you buy. Prices are in US dollars and don't include VAT or similar taxes. Where we have to charge tax, we add it and show it before you pay."],
-            ["Renewal.", "A plan is paid a month in advance, through Stripe, by card or another way it offers you at checkout. It renews every month until you cancel."],
-            ["Usage.", "The plan's price comes back as included usage. It doesn't roll over. Usage above it is charged at the listed rates, up to your spend cap. At the cap, paid usage stops until you raise it or a new month starts."],
+            ["Renewal.", "A plan is paid a month in advance, through Stripe, by card or another way it offers you at checkout. Plans run with the calendar month: your first payment is for the days left of it, and the plan renews on the 1st of every month until you cancel."],
+            ["Usage.", "What you pay for a month of a plan comes back as included usage in it. It doesn't roll over. Usage above it is charged at the listed rates, up to your spend cap. We charge it to your payment method during the month, each time it reaches the plan's price or $100, whichever is less, and the rest when the month ends. At the cap, paid usage stops until you raise it or a new month starts."],
             ["Cancelling.", "Cancel any time from your billing page. The plan runs to the end of the month you've paid for, and isn't charged again."],
             ["Refunds.", "We don't refund a month that has started, or included usage you didn't use, except where the law or these terms say we must."],
-            ["Late payment.", "If a payment fails, we try again and tell you. After 7 days your account drops to the free plan's limits, and what's running may be put to sleep."],
+            ["Late payment.", "If a payment fails or is taken back, your account drops to the free plan's limits at once, and what's running past them stops. Nothing is deleted because of that. We try the payment again, and your plan is back as soon as it's paid. You still owe what you used."],
             ["Price changes.", "We tell you by email at least 30 days before a price you pay goes up. If you don't want to pay it, cancel before it starts."],
           ]}
         />
