@@ -741,7 +741,7 @@ const GIVES_WAY_FOR: Duration = Duration::from_secs(60);
 
 /// The object `key`, written to `to`: how many bytes, and their SHA-256. Fetching and checking hundreds of megabytes took half a processor for ten
 /// seconds and more on each node before a swap, all nodes at once. So unless it's `urgent` it gives way to others, and rests ([`rests`]). If it isn't
-/// over after `most` it begins again like everything else: a release waits for every node. Each try has a file of its own, and nothing else that it
+/// over after `most`, or fails, it begins again like everything else: a release waits for every node. Each try has a file of its own, and nothing else that it
 /// writes: what is left of one that was given up may still be at that, and at reading it, for a moment.
 async fn fetch(source: &Source, key: &str, to: &Path, urgent: bool, most: Duration) -> anyhow::Result<(u64, String)> {
     async fn one(from: Objects, key: String, to: PathBuf) -> anyhow::Result<(u64, String)> {
@@ -756,12 +756,15 @@ async fn fetch(source: &Source, key: &str, to: &Path, urgent: bool, most: Durati
         // (With a client of its own: a connection belongs to the runtime that opened it. One of the supervisor's, which looks every two seconds what the
         // fleet should run, would stand still as often as this thread rests, and end with it.)
         let (config, name, file) = (source.1.clone(), key.to_string(), aside.clone());
-        if let Some(r) = gives_way_for(most, async move { one(Objects::new(&config)?, name, file).await }).await? {
-            let got = r?;
-            tokio::fs::rename(&aside, to).await?;
-            return Ok(got);
+        match gives_way_for(most, async move { one(Objects::new(&config)?, name, file).await }).await {
+            Ok(Some(Ok(got))) => {
+                tokio::fs::rename(&aside, to).await?;
+                return Ok(got);
+            }
+            Ok(None) => info!(key, after_s = most.as_secs(), "supervise: a fetch wasn't over while it gave way, and begins again"),
+            // (Whatever is wrong with this way isn't to cost a release.)
+            Ok(Some(Err(e))) | Err(e) => warn!(key, error = %format!("{e:#}"), "supervise: a fetch that gave way failed, and begins again"),
         }
-        info!(key, after_s = most.as_secs(), "supervise: a fetch wasn't over while it gave way, and begins again");
         let _ = tokio::fs::remove_file(&aside).await;
     }
     one(source.0.clone(), key.into(), to.into()).await
