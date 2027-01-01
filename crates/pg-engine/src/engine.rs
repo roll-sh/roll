@@ -257,10 +257,12 @@ pub type ActivitySlot = Arc<Mutex<Activity>>;
 /// counts as running (the thread looks again later; it never waits on a lock here).
 fn statement_running(backends: &Mutex<HashMap<i32, Backend>>, oid: u32) -> bool {
     let Some(map) = backends.try_lock() else { return true };
-    map.values().any(|b| {
-        b.database == oid
-            && b.activity.try_lock().is_none_or(|a| a.backend_type.is_none() && matches!(a.state.as_str(), "active" | "fastpath function call"))
-    })
+    map.values().any(|b| b.database == oid && runs_statement(b))
+}
+
+/// Whether `b` is a client's that runs a statement. (A lock another thread holds counts as running.)
+fn runs_statement(b: &Backend) -> bool {
+    b.activity.try_lock().is_none_or(|a| a.backend_type.is_none() && matches!(a.state.as_str(), "active" | "fastpath function call"))
 }
 
 /// A backend's cancel key (MyCancelKey): 4 random bytes for a protocol 3.0 or 3.1 client,
@@ -4201,6 +4203,10 @@ impl Cluster for Engine {
 
     fn has_backend(&self, pid: i32) -> bool {
         self.backends.lock().contains_key(&pid)
+    }
+
+    fn statements_running(&self) -> usize {
+        self.backends.lock().values().filter(|b| runs_statement(b)).count()
     }
 
     fn start_parallel_workers(&self, leader: i32, n: usize, max_workers: usize, participating: bool, rels: Arc<[u32]>) -> Vec<i32> {

@@ -142,6 +142,8 @@ fn golden() {
         .stack_size(64 << 20)
         .spawn(|| {
             pg_engine::stack::set_limit(60 << 20);
+            // (The scans here have their threads, whatever the plan: tests/helpers.rs.)
+            pg_engine::exec::parallel_part::always_help(true);
             golden_inner()
         })
         .unwrap()

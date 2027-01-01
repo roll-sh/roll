@@ -8259,7 +8259,7 @@ impl ScanNode {
         if inline {
             return Ok(Some(ParScan::start_inline(scans, d)));
         }
-        Ok(ParScan::start(scans, workers, pool, d))
+        Ok(ParScan::start(scans, workers, pool, d, ctx))
     }
 
     /// A full scan of a big table's secondary btree index read by worker threads (for a
@@ -8476,7 +8476,7 @@ impl ScanNode {
         let d = Decode { ahead, ..d };
         let par = match serial {
             true => Some(ParScan::start_inline(scans, d)),
-            false => ParScan::start(scans, workers, pool, d),
+            false => ParScan::start(scans, workers, pool, d, ctx),
         };
         if par.is_some() {
             self.ios_vis = vis.map(|(counts, _)| counts).or(partial_vm);
@@ -8706,7 +8706,7 @@ impl ScanNode {
             ahead: None,
             proj: None,
         };
-        let par = ParScan::start(scans, workers, pool, d);
+        let par = ParScan::start(scans, workers, pool, d, ctx);
         // (No worker started: the keys are read here after all.)
         self.keys = Some(Keys::List(if par.is_some() { Vec::new() } else { keys.to_vec() }.into_iter()));
         Ok(par)

@@ -15,6 +15,8 @@ fn open(dir: &std::path::Path) -> std::sync::Arc<Engine> {
 }
 
 fn options(dir: &std::path::Path) -> EngineOptions {
+    // (Scans with threads, whatever the plan: tests/helpers.rs.)
+    pg_engine::exec::parallel_part::always_help(true);
     EngineOptions {
         data_dir: dir.to_path_buf(),
         cache_bytes: 4 << 20,
