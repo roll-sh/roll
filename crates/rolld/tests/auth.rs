@@ -2669,7 +2669,7 @@ async fn an_orgs_billing_is_read_by_its_members_and_run_by_its_admins() {
     // Outside the org there's no org.
     assert_eq!(does(cy, get.clone(), "/v1/orgs/acme/billing", None).await.0, 404);
     // An org affiliated with it (docs/orgs.md, "Affiliated organisations"): its people are in it,
-    // it's on acme's bill, and its public page says so only to them until it's shown. Free has two.
+    // it's on acme's bill, and its public page says so only to them until it's shown.
     let (s, v) = does(ada, post.clone(), "/v1/orgs/acme/affiliated", Some(serde_json::json!({ "name": "rocket" }))).await;
     assert_eq!(s, 201, "{v}");
     let (s, v) = does(bob, get.clone(), "/v1/orgs/rocket/billing", None).await;
@@ -2678,9 +2678,12 @@ async fn an_orgs_billing_is_read_by_its_members_and_run_by_its_admins() {
     assert_eq!((v["affiliated"]["parent"]["name"].as_str(), v["affiliated"]["parent"]["public"].as_bool()), (Some("acme"), Some(false)), "{v}");
     let (_, v) = does(cy, get.clone(), "/v1/code/owners/rocket/profile", None).await;
     assert!(v["affiliated"].is_object() && v["affiliated"]["parent"].is_null(), "{v}");
-    assert_eq!(does(ada, post.clone(), "/v1/orgs/acme/affiliated", Some(serde_json::json!({ "name": "moon" }))).await.0, 201);
-    let (s, v) = does(ada, post.clone(), "/v1/orgs/acme/affiliated", Some(serde_json::json!({ "name": "mars" }))).await;
-    assert_eq!((s, v["code"].as_str()), (409, Some("plan_limit")), "{v}");
+    // A name an org gave up (docs/orgs.md, "Names") is free to whose it was, and to nobody else.
+    assert_eq!(does(ada, post.clone(), "/v1/orgs", Some(serde_json::json!({ "name": "moon" }))).await.0, 201);
+    assert_eq!(does(ada, reqwest::Method::PATCH, "/v1/orgs/moon", Some(serde_json::json!({ "name": "luna" }))).await.0, 200);
+    let free = [ada, cy].map(|who| does(who, get.clone(), "/v1/code/names/moon", None));
+    let free: Vec<_> = futures::future::join_all(free).await.into_iter().map(|(_, v)| v["available"].as_bool()).collect();
+    assert_eq!(free, [Some(true), Some(false)]);
     // A person's own account is theirs; every account is the operator's.
     let (s, v) = does(cy, get.clone(), "/v1/billing/me", None).await;
     assert_eq!((s, v["kind"].as_str()), (200, Some("person")), "{v}");

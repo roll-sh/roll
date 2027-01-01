@@ -122,7 +122,7 @@ function Family({ org, manages }: { org: Org; manages: boolean }) {
   }, [org.id]);
   if (!at) return null;
   const all = at.parent ? [at.parent] : at.orgs;
-  const room = manages && !at.parent && (at.most === undefined || at.orgs.length < at.most);
+  const room = manages && !at.parent;
   if (!all.length && !room) return null;
   return (
     <section aria-label="Affiliated organisations" className="rise">

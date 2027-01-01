@@ -16,7 +16,7 @@ const acme = { id: "org_1", name: "acme", display_name: "Acme", role: "owner", m
 const rocket: Affiliation = { org: "org_2", name: "rocket", display_name: "Rocket", members: 4, role: "owner", public: false, pays: true, access: "admins", since: 0 };
 const ask: AffiliationAsk = { id: "oaf_1", org: "org_3", name: "nimbus", display_name: "Nimbus", as: "child", sent: false, linked: false, by: "grace", public: true, pays: true, access: "none", created_at: 0, expires_at: 1 };
 const show = (at: Partial<Affiliated>, org = acme) => {
-  orgs.affiliated.mockResolvedValue({ parent: null, orgs: [], asks: [], most: 50, ...at });
+  orgs.affiliated.mockResolvedValue({ parent: null, orgs: [], asks: [], ...at });
   render(
     <MarkStateProvider>
       <ConfirmHost />

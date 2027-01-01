@@ -22,14 +22,12 @@ const addressOf = (name: string) =>
     .slice(0, 39)
     .replace(/^-+|-+$/g, "");
 
-/** An org of theirs a new one can be affiliated with, and how many more its plan takes. */
-type Parent = { org: Org; left: number };
 const LOOKED_AT = 12;
 
 /** The orgs they manage that can have others affiliated: not one that's affiliated with another itself. */
-function useParents(): Parent[] {
+function useParents(): Org[] {
   const { orgs } = useOrgs();
-  const [found, setFound] = useState<Parent[]>([]);
+  const [found, setFound] = useState<Org[]>([]);
   const managed = orgs.filter((o) => managesOrg(o.role)).slice(0, LOOKED_AT);
   const key = managed.map((o) => o.id).join();
   useEffect(() => {
@@ -37,8 +35,8 @@ function useParents(): Parent[] {
     void Promise.all(
       managed.map((org) =>
         orgsApi.affiliated(org.id).then(
-          (a): Parent[] => (a.parent ? [] : [{ org, left: a.most === undefined ? Infinity : a.most - a.orgs.length }]),
-          (): Parent[] => [],
+          (a): Org[] => (a.parent ? [] : [org]),
+          (): Org[] => [],
         ),
       ),
     ).then((all) => live && setFound(all.flat()));
@@ -62,7 +60,7 @@ export function NewOrg({ onMade, under }: { onMade: (org: Org) => void; under?: 
   const parents = useParents();
   const [belongs, setBelongs] = useState(under?.id ?? "");
   const [terms, setTerms] = useState(NEW_ORG);
-  const parent = under ?? parents.find((p) => p.org.id === belongs)?.org;
+  const parent = under ?? parents.find((o) => o.id === belongs);
   const parentName = parent ? parent.display_name || parent.name : "";
   const [name, setName] = useState("");
   /** Typed by hand; null: the name's. */
@@ -144,7 +142,7 @@ export function NewOrg({ onMade, under }: { onMade: (org: Org) => void; under?: 
             onChange={setBelongs}
             options={[
               { value: "", label: "Nobody" },
-              ...parents.map(({ org: o, left }) => ({ value: o.id, label: o.display_name || o.name, icon: <Portrait name={o.name} size={16} org />, disabled: left <= 0, hint: left <= 0 ? "its plan has no room" : undefined })),
+              ...parents.map((o) => ({ value: o.id, label: o.display_name || o.name, icon: <Portrait name={o.name} size={16} org /> })),
             ]}
             className="h-8 w-52 max-w-full"
           />

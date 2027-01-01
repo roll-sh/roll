@@ -50,7 +50,7 @@ GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's addr
                 null without ROLL_SECRET_KEY.
 
 GET /v1/code/names/{owner}/{repo} → same shape, for a repo name within an owner
-GET /v1/code/names/{name} → {name, available: bool, reason: null | "taken" | "reserved" | "invalid", message: string | null}
+GET /v1/code/names/{name} → {name, available: bool, reason: null | "taken" | "reserved" | "invalid", message: string | null}   "taken" too for a name an org gave up in the last 90 days, unless it was the caller's (docs/orgs.md, "Names")
 
 GET /v1/code/health → 200 | 503 {status: "ok" | "unavailable", database: bool /* Postgres or SQLite answered within 5 s */,
                 cluster: null /* one node */ | {node, healthy: bool /* a member whose leases are within their local

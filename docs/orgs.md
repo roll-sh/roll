@@ -168,6 +168,23 @@ doesn't, and no one puts it on a personal project.
 `POST /v1/orgs {name, display_name?}`: the name is claimed in roll code (its owner of kind `org`)
 before the org is written; if the workspace write fails, the code owner is removed again.
 
+### Names
+
+A person makes as many orgs as they like: no plan limits it. What roll holds back is taking names to
+keep them from others (`crates/roll-workspace/src/names.rs`):
+
+- **The pace.** A person takes 5 new names one after another, then one a day (429 `too_fast`, saying
+  when the next one is). A rename to a new name counts as one. The operator's don't count, so a company
+  that needs 20 at once asks roll.
+- **A name given up is kept for 90 days.** After a rename it's the org's owners' and admins' to take
+  back, for that org or a new one; after a delete, whoever deleted the org's. Nobody else gets it, as an
+  org's name or as their handle (409 `taken`, saying how long), and taking it back isn't a new name.
+  Until then the old links lead where they did, never to a stranger.
+- `GET /v1/code/names/{name}` answers both for the caller.
+
+`ORGS_MAX` (1,000 a person, and as many under one parent) is only there so that what every request reads
+has an end: at this pace it's years away.
+
 ### Invite and accept
 
 1. An admin invites a **handle** or an **email** with a role: `POST /v1/orgs/{org}/invites
@@ -259,8 +276,8 @@ link to the company's. There's one kind of link, **affiliated**, one level deep,
 | `access` | `admins`: Acme's owners and admins have the same role in Rocket. `everyone`: its members are in Rocket too. `none` | `everyone` | `none` |
 
 - **One level.** An org has at most one parent, and one with a parent has none of its own under it. An
-  address is never `acme/rocket`. How many a parent takes is its plan's (`affiliated_orgs`: 2 on free,
-  50 on the others), 50 at most.
+  address is never `acme/rocket`. A parent has as many as it likes, on every plan ([Names](#names) says
+  how fast they're made).
 - **Making one** (`POST /v1/orgs/{org}/affiliated`) is the parent's owners' and admins'. With access on,
   its maker gets no membership of their own: they're in it as what they are in the parent, so leaving
   the company leaves it too.
@@ -312,7 +329,7 @@ link to the company's. There's one kind of link, **affiliated**, one level deep,
 ### Rename
 
 `PATCH /v1/orgs/{org} {name}` (admin) renames the org and its roll code owner together. The old
-name keeps redirecting until someone takes it: `GET /v1/orgs/{old}` and
+name keeps redirecting until someone takes it, which nobody else can for 90 days ([Names](#names)): `GET /v1/orgs/{old}` and
 `GET /v1/code/owners/{old}` answer 301 `{redirect: new}`, and every repo `old/…` 301s to
 `new/…` (the dashboard's public pages turn these into 308s, as for renamed repos).
 
@@ -320,7 +337,7 @@ name keeps redirecting until someone takes it: `GET /v1/orgs/{old}` and
 
 `DELETE /v1/orgs/{org}` (owner) only when the org is empty: no projects in its namespace and no
 repos under its code owner (409 `not_empty` naming what's left). Its members, invites and code
-owner (with its tokens) go with it, and its name is free again.
+owner (with its tokens) go with it, and its name is kept for whoever deleted it for 90 days ([Names](#names)).
 
 ## The billing seam
 
@@ -357,7 +374,7 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | route | catalogue | answer |
 | --- | --- | --- |
 | `GET /v1/orgs` | workspace `read`, list | `Org[]`: the caller's (the operator: every org) |
-| `POST /v1/orgs {name, display_name?}` | a person's own | 201 `Org`; 409 taken, 400 invalid or reserved |
+| `POST /v1/orgs {name, display_name?}` | a person's own | 201 `Org`; 409 taken, 400 invalid or reserved, 429 `too_fast` |
 | `GET /v1/orgs/{org}` | `read` `{org}` | `Org`; 404 to non-members; an old name 301 `{redirect}` |
 | `PATCH /v1/orgs/{org} {name?, display_name?, base_repo_permission?, base_project_role?, member_machines?}` | `admin` | `Org` |
 | `DELETE /v1/orgs/{org}` | `delete` | 204; 409 `not_empty` |
@@ -373,9 +390,9 @@ OrgInvite = {id /* oin_… */, org, org_name, handle: string | null, email: stri
 | `GET /v1/orgs/{org}/groups` | `admin` | `OrgGroup[]` |
 | `PUT /v1/orgs/{org}/groups/{group} {role}` | `admin`, and an owner's rules | `OrgGroup`; 400 `owner` or not a SCIM group; 403 not an owner, or not in the group; 404 no group; 409 `limit` |
 | `DELETE /v1/orgs/{org}/groups/{group}` | `admin`, and an owner's rules | 204; 403 not an owner; 404 not linked |
-| `GET /v1/orgs/{org}/affiliated` | `read` | `{parent: Affiliation \| null, orgs: Affiliation[], asks: Ask[], most?}`: those the caller may know of; `asks` and `most` (how many the plan takes; not with a parent) for its owners and admins |
-| `POST /v1/orgs/{org}/affiliated {name, display_name?, public?, pays?, access?}` | `admin` | 201 `Org`; 409 taken or `plan_limit`; unset: `false`, `true`, `everyone` |
-| `PUT /v1/orgs/{org}/affiliated/{other} {as?, public?, pays?, access?}` | `admin`, and an owner's rules | `{affiliation: Affiliation \| null, ask: Ask \| null}`. `as`: what `other` is to this org (`parent`, or `child`, the default) where they aren't linked yet; 403 not an owner; 409 `conflict`, `plan_limit`, `has_plan`, `last_owner` |
+| `GET /v1/orgs/{org}/affiliated` | `read` | `{parent: Affiliation \| null, orgs: Affiliation[], asks: Ask[]}`: those the caller may know of; `asks` for its owners and admins |
+| `POST /v1/orgs/{org}/affiliated {name, display_name?, public?, pays?, access?}` | `admin` | 201 `Org`; 409 taken, 429 `too_fast`; unset: `false`, `true`, `everyone` |
+| `PUT /v1/orgs/{org}/affiliated/{other} {as?, public?, pays?, access?}` | `admin`, and an owner's rules | `{affiliation: Affiliation \| null, ask: Ask \| null}`. `as`: what `other` is to this org (`parent`, or `child`, the default) where they aren't linked yet; 403 not an owner; 409 `conflict`, `has_plan`, `last_owner` |
 | `DELETE /v1/orgs/{org}/affiliated/{other}` | `admin`, and an owner's rules | 204: it ends |
 | `POST /v1/orgs/{org}/affiliated/asks/{ask}/accept` | `admin`, and an owner's rules | as `GET …/affiliated` |
 | `DELETE /v1/orgs/{org}/affiliated/asks/{ask}` | `admin`, and an owner's rules | 204: declined, or taken back |
@@ -421,6 +438,8 @@ orgs(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
      code_owner TEXT, base_repo TEXT NOT NULL DEFAULT 'read', base_project TEXT NOT NULL DEFAULT 'viewer',
      created_by TEXT NOT NULL, created_at INTEGER NOT NULL, member_machines INTEGER NOT NULL DEFAULT 1);
 org_names(name TEXT PRIMARY KEY, org_id TEXT NOT NULL);       -- old names, for redirects
+org_name_holds(name TEXT PRIMARY KEY, org_id, person, until); -- names given up, kept for the org or whoever deleted it
+org_name_pace(person TEXT PRIMARY KEY, at INTEGER);           -- when a person's new names are made up for
 org_members(org_id, user_id, role, added_by, added_at, public INTEGER NOT NULL DEFAULT 0, direct,
             PRIMARY KEY (org_id, user_id));
   -- direct: NULL when it's role (invited, or the maker), 'none' when only linked groups hold them

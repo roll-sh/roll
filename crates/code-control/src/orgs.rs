@@ -103,6 +103,13 @@ pub trait OrgReach: Send + Sync {
         Ok(None)
     }
 
+    /// Why `name`, which no owner has, is nobody's to take but whose it was until lately (an org's,
+    /// renamed or deleted; docs/orgs.md, "Names"), in words; `None` when it's free, or was
+    /// `viewer`'s (a person's roll code owner).
+    fn name_kept(&self, _name: &str, _viewer: Option<&str>) -> std::result::Result<Option<String>, String> {
+        Ok(None)
+    }
+
     /// Make an org named `name` for the person whose roll code owner is `code_owner`, as them (the
     /// workspace's `POST /v1/orgs` with their own account as its maker and owner, docs/orgs.md):
     /// only ever on that person's own yes in their signed-in session (docs/code/bots.md §4.7).
@@ -248,6 +255,14 @@ impl Code {
             403 | 429 => Error::Coded(e.status, "refused", e.message),
             _ => Error::Unavailable(e.message),
         })
+    }
+
+    /// Why `name` is kept from `viewer` ([`OrgReach::name_kept`]), now.
+    pub(crate) fn name_kept(&self, name: &str, viewer: Option<&str>) -> Result<Option<String>> {
+        match self.org_reach.get() {
+            None => Ok(None),
+            Some(r) => r.name_kept(name, viewer).map_err(|e| Error::Unavailable(format!("reading orgs: {e}"))),
+        }
     }
 
     /// Whether `name` could be a new org's owner: `Unprocessable` when it isn't a valid owner name

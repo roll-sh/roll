@@ -512,11 +512,6 @@ impl Billing {
         })
     }
 
-    /// How many orgs may be affiliated with `account`, by the plan it's on.
-    pub fn affiliated_orgs(&self, account: &str) -> Result<u32> {
-        Ok(self.terms_of(account)?.plan.affiliated_orgs)
-    }
-
     /// The machines quotas account `account` is held to now (`free`'s without a row).
     pub fn quotas_of(&self, account: &str) -> Result<Quotas> {
         Ok(self.limits_of(account)?.1)
