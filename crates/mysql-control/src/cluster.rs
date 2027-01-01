@@ -161,7 +161,7 @@ impl Seal {
         let mut number = [0; 16];
         io.read_exact(&mut number).await?;
         let sign = || hmac::sign(&self.0, &Self::message(&number, me, node, resume.database(), &bytes));
-        let mac = if bytes.len() < MUCH_TO_SIGN { sign() } else { steps::aside(sign) };
+        let mac = if bytes.len() < MUCH_TO_SIGN { sign() } else { steps::computes_aside(sign) };
         io.write_all(mac.as_ref()).await?;
         io.write_u16(len).await?;
         io.write_all(me.as_bytes()).await?;
@@ -187,7 +187,7 @@ impl Seal {
         let mut bytes = len.to_le_bytes().to_vec();
         io.take(len.into()).read_to_end(&mut bytes).await?;
         let verify = || hmac::verify(&self.0, &Self::message(&number, &from, me, db, &bytes), &mac);
-        let verified = if bytes.len() < MUCH_TO_SIGN { verify() } else { steps::aside(verify) };
+        let verified = if bytes.len() < MUCH_TO_SIGN { verify() } else { steps::computes_aside(verify) };
         verified.map_err(|_| refused("it isn't this cluster's, or not for this connection, node and database"))?;
         let resume = Resume::receive(&mut &bytes[..]).await?;
         if resume.database() != db {

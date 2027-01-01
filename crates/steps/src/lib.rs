@@ -7,6 +7,8 @@
 
 use std::cell::Cell;
 use std::future::Future;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 thread_local! {
@@ -35,6 +37,24 @@ pub fn aside<T>(f: impl FnOnce() -> T) -> T {
         }
         _ => f(),
     }
+}
+
+/// How many compute aside ([`computes_aside`]).
+static COMPUTING: AtomicUsize = AtomicUsize::new(0);
+
+/// [`aside`] for what computes, and doesn't wait: as many at a time as there are cores. One more would only be one more thread that wants
+/// them, of those that files need too; so whoever finds no room computes where it is.
+pub fn computes_aside<T>(f: impl FnOnce() -> T) -> T {
+    static CORES: LazyLock<usize> = LazyLock::new(|| std::thread::available_parallelism().map_or(2, |n| n.get()));
+    struct Place;
+    impl Drop for Place {
+        fn drop(&mut self) {
+            COMPUTING.fetch_sub(1, Relaxed);
+        }
+    }
+    // (Counted before it's known whether there is room: two who come at once don't both take the last place.)
+    let (before, _place) = (COMPUTING.fetch_add(1, Relaxed), Place);
+    if before < *CORES { aside(f) } else { f() }
 }
 
 /// One that has begun. It ends on the thread that it began on.
@@ -86,6 +106,7 @@ pub async fn longest<F: Future>(f: F) -> (F::Output, Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::thread::sleep;
 
     const MS: Duration = Duration::from_millis(1);
@@ -116,6 +137,31 @@ mod tests {
         .await
         .unwrap();
         assert!(held >= MS * 100, "{held:?}");
+    }
+
+    /// Many who compute at once don't take a thread each, and all get done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_more_compute_aside_than_there_are_cores() {
+        let cores = std::thread::available_parallelism().unwrap().get();
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let all: Vec<_> = (0..cores * 8 + 40)
+            .map(|_| {
+                let (now, most) = (now.clone(), most.clone());
+                tokio::spawn(async move {
+                    computes_aside(|| {
+                        most.fetch_max(now.fetch_add(1, Relaxed) + 1, Relaxed);
+                        sleep(MS * 5);
+                        now.fetch_sub(1, Relaxed);
+                    });
+                })
+            })
+            .collect();
+        for a in all {
+            a.await.unwrap();
+        }
+        // (Beside those that are aside, each of the runtime's two threads may have one that found no room.)
+        assert!(most.load(Relaxed) <= cores + 2, "{} at once", most.load(Relaxed));
+        assert_eq!(COMPUTING.load(Relaxed), 0);
     }
 
     /// A step inside a step: each counts what it held, and what goes aside in the inner one frees the outer one's thread too.
