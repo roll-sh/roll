@@ -13,13 +13,27 @@
 //! Reading, evaluating and dropping one goes a level deeper on the stack for each level it nests, so
 //! [`parse`] refuses more than [`MAX_NESTING`] levels and [`MAX_OPERATORS`] operators. Every
 //! expression goes through it, when it's saved and each time a stored one is used.
+//!
+//! Evaluating one reads the event where it is and copies only what it makes. A text it makes has at most
+//! [`MAX_TEXT`] bytes and all of it takes at most [`MAX_STEPS`] steps, both asked before the work is
+//! done; beyond that there's no value but an error ([`Expr::eval`]).
 
 use serde_json::{Number, Value};
+use std::borrow::Cow;
+use std::io::Write;
 
 /// How deep parentheses, `!` and a minus sign may nest.
 pub const MAX_NESTING: usize = 32;
 /// The most operators between values (`a && b == c` has two). `a + b + c + …` is a level deeper with each.
 pub const MAX_OPERATORS: usize = 250;
+/// The longest an expression may be, in bytes: it's read again for each event.
+pub const MAX_SOURCE: usize = 64 << 10;
+/// The longest text an expression may make, in bytes. (A field that's longer can still be compared, or be the
+/// whole result: that one is there already.)
+pub const MAX_TEXT: usize = 1 << 20;
+/// The most steps one evaluation takes: one for each operator and each value inside an object or a list that's
+/// compared or written out, and one for each 64 bytes of text. All of them take about 10 ms.
+pub const MAX_STEPS: usize = 1 << 19;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
@@ -265,6 +279,9 @@ pub fn quoted(src: &str) -> String {
 }
 
 pub fn parse(src: &str) -> Result<Expr, String> {
+    if src.len() > MAX_SOURCE {
+        return Err(format!("the expression is too long: it can have {MAX_SOURCE} bytes"));
+    }
     let mut p = Parser { toks: lex(src)?, pos: 0, nesting: 0, operators: 0 };
     if p.toks.is_empty() {
         return Err("empty expression".into());
@@ -309,50 +326,181 @@ fn num(f: f64) -> Value {
     }
 }
 
-fn equal(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
-        _ => a == b,
+/// What an expression reads: the names its paths begin with.
+pub type Names<'a> = [(&'a str, &'a Value)];
+
+/// What's left of an evaluation's steps.
+struct Steps(usize);
+
+impl Steps {
+    fn take(&mut self, n: usize) -> Result<(), String> {
+        match self.0.checked_sub(n) {
+            Some(left) => {
+                self.0 = left;
+                Ok(())
+            }
+            None => Err("the expression takes too long on this much data".into()),
+        }
+    }
+
+    fn text(&mut self, bytes: usize) -> Result<(), String> {
+        self.take(1 + bytes / 64)
     }
 }
 
-fn order(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+fn equal(a: &Value, b: &Value, steps: &mut Steps) -> Result<bool, String> {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x.as_f64()?.partial_cmp(&y.as_f64()?),
-        (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
-        _ => None,
+        (Value::Number(x), Value::Number(y)) => Ok(x.as_f64() == y.as_f64()),
+        _ => same(a, b, steps),
     }
+}
+
+/// `a == b`, counted as it goes.
+fn same(a: &Value, b: &Value, steps: &mut Steps) -> Result<bool, String> {
+    steps.take(1)?;
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => {
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            steps.text(x.len())?;
+            Ok(x == y)
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (x, y) in x.iter().zip(y) {
+                if !same(x, y, steps)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (k, x) in x {
+                steps.text(k.len())?;
+                let Some(y) = y.get(k) else { return Ok(false) };
+                if !same(x, y, steps)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(a == b),
+    }
+}
+
+fn order(a: &Value, b: &Value, steps: &mut Steps) -> Result<Option<std::cmp::Ordering>, String> {
+    Ok(match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64().zip(y.as_f64()).and_then(|(x, y)| x.partial_cmp(&y)),
+        (Value::String(x), Value::String(y)) => {
+            steps.text(x.len().min(y.len()))?;
+            Some(x.cmp(y))
+        }
+        _ => None,
+    })
+}
+
+/// A text being made, which refuses to get longer than it may.
+struct Text<'s> {
+    made: Vec<u8>,
+    steps: &'s mut Steps,
+    refused: Option<String>,
+}
+
+impl Text<'_> {
+    fn add(&mut self, more: &[u8]) -> Result<(), String> {
+        if self.made.len() + more.len() > MAX_TEXT {
+            return Err(format!("the expression makes a text longer than {MAX_TEXT} bytes"));
+        }
+        self.steps.text(more.len())?;
+        self.made.extend_from_slice(more);
+        Ok(())
+    }
+
+    /// [`key_string`] of `v`, at the end of it.
+    fn add_value(&mut self, v: &Value) -> Result<(), String> {
+        match v {
+            Value::String(s) => self.add(s.as_bytes()),
+            Value::Null => Ok(()),
+            other => serde_json::to_writer(&mut *self, other).map_err(|e| self.refused.take().unwrap_or_else(|| e.to_string())),
+        }
+    }
+}
+
+impl Write for Text<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.add(buf) {
+            Ok(()) => Ok(buf.len()),
+            Err(e) => {
+                self.refused = Some(e);
+                Err(std::io::ErrorKind::Other.into())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `l` and `r` as one text. (A text made by the step before is continued, not copied.)
+fn join(l: Cow<Value>, r: &Value, steps: &mut Steps) -> Result<Value, String> {
+    let mut text = Text { made: Vec::new(), steps, refused: None };
+    match l {
+        Cow::Owned(Value::String(s)) => text.made = s.into_bytes(),
+        l => text.add_value(&l)?,
+    }
+    text.add_value(r)?;
+    String::from_utf8(text.made).map(Value::String).map_err(|e| e.to_string())
 }
 
 impl Expr {
-    pub fn eval(&self, ctx: &Value) -> Value {
-        match self {
-            Expr::Lit(v) => v.clone(),
-            Expr::Path(segs) => get_path(ctx, segs).cloned().unwrap_or(Value::Null),
-            Expr::Not(e) => Value::Bool(!truthy(&e.eval(ctx))),
-            Expr::Neg(e) => e.eval(ctx).as_f64().map(|f| num(-f)).unwrap_or(Value::Null),
+    /// Its value for `names`, or why it has none: it makes or looks at too much.
+    pub fn eval<'a>(&'a self, names: &Names<'a>) -> Result<Cow<'a, Value>, String> {
+        self.value(names, &mut Steps(MAX_STEPS))
+    }
+
+    fn value<'a>(&'a self, names: &Names<'a>, steps: &mut Steps) -> Result<Cow<'a, Value>, String> {
+        steps.take(1)?;
+        let made = match self {
+            Expr::Lit(v) => return Ok(Cow::Borrowed(v)),
+            Expr::Path(segs) => {
+                steps.take(segs.len())?;
+                let found = match segs.split_first() {
+                    Some((Seg::Key(name), rest)) => names.iter().find(|(n, _)| n == name).and_then(|(_, v)| get_path(v, rest)),
+                    _ => None,
+                };
+                return Ok(found.map_or(Cow::Owned(Value::Null), Cow::Borrowed));
+            }
+            Expr::Not(e) => Value::Bool(!truthy(&*e.value(names, steps)?)),
+            Expr::Neg(e) => e.value(names, steps)?.as_f64().map(|f| num(-f)).unwrap_or(Value::Null),
             Expr::Bin(Op::And, a, b) => {
-                let l = a.eval(ctx);
-                if truthy(&l) { b.eval(ctx) } else { l }
+                let l = a.value(names, steps)?;
+                return if truthy(&l) { b.value(names, steps) } else { Ok(l) };
             }
             Expr::Bin(Op::Or, a, b) => {
-                let l = a.eval(ctx);
-                if truthy(&l) { l } else { b.eval(ctx) }
+                let l = a.value(names, steps)?;
+                return if truthy(&l) { Ok(l) } else { b.value(names, steps) };
             }
             Expr::Bin(op, a, b) => {
-                let (l, r) = (a.eval(ctx), b.eval(ctx));
+                let (l, r) = (a.value(names, steps)?, b.value(names, steps)?);
                 use std::cmp::Ordering::*;
                 match op {
-                    Op::Eq => Value::Bool(equal(&l, &r)),
-                    Op::Ne => Value::Bool(!equal(&l, &r)),
-                    Op::Lt => Value::Bool(order(&l, &r) == Some(Less)),
-                    Op::Le => Value::Bool(matches!(order(&l, &r), Some(Less | Equal))),
-                    Op::Gt => Value::Bool(order(&l, &r) == Some(Greater)),
-                    Op::Ge => Value::Bool(matches!(order(&l, &r), Some(Greater | Equal))),
-                    Op::Add => match (&l, &r) {
+                    Op::Eq => Value::Bool(equal(&l, &r, steps)?),
+                    Op::Ne => Value::Bool(!equal(&l, &r, steps)?),
+                    Op::Lt => Value::Bool(order(&l, &r, steps)? == Some(Less)),
+                    Op::Le => Value::Bool(matches!(order(&l, &r, steps)?, Some(Less | Equal))),
+                    Op::Gt => Value::Bool(order(&l, &r, steps)? == Some(Greater)),
+                    Op::Ge => Value::Bool(matches!(order(&l, &r, steps)?, Some(Greater | Equal))),
+                    Op::Add => match (&*l, &*r) {
                         (Value::Number(x), Value::Number(y)) => num(x.as_f64().unwrap_or(0.0) + y.as_f64().unwrap_or(0.0)),
                         (Value::Null, Value::Null) => Value::Null,
-                        _ => Value::String(format!("{}{}", key_string(&l), key_string(&r))),
+                        _ => join(l, &r, steps)?,
                     },
                     Op::Sub | Op::Mul | Op::Div | Op::Rem => match (l.as_f64(), r.as_f64()) {
                         (Some(x), Some(y)) => match op {
@@ -367,26 +515,27 @@ impl Expr {
                     Op::And | Op::Or => unreachable!(),
                 }
             }
+        };
+        Ok(Cow::Owned(made))
+    }
+
+    pub fn test(&self, names: &Names) -> Result<bool, String> {
+        Ok(truthy(&*self.eval(names)?))
+    }
+
+    /// Its value as a key: a text as it is, `null` as an empty one, everything else as JSON.
+    pub fn key(&self, names: &Names) -> Result<String, String> {
+        let mut steps = Steps(MAX_STEPS);
+        match self.value(names, &mut steps)? {
+            Cow::Owned(Value::String(s)) => Ok(s),
+            Cow::Borrowed(Value::String(s)) => Ok(s.clone()),
+            v => {
+                let mut text = Text { made: Vec::new(), steps: &mut steps, refused: None };
+                text.add_value(&v)?;
+                String::from_utf8(text.made).map_err(|e| e.to_string())
+            }
         }
     }
-
-    pub fn test(&self, ctx: &Value) -> bool {
-        truthy(&self.eval(ctx))
-    }
-}
-
-/// How a value reads as a key: strings as themselves, everything else as JSON.
-pub fn key_string(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
-/// Evaluate `src` against `ctx`; a bad expression is `null`.
-pub fn eval_str(src: &str, ctx: &Value) -> Result<Value, String> {
-    Ok(parse(src)?.eval(ctx))
 }
 
 /// A `match` path like `data.order_id` (relative to an event).
@@ -412,8 +561,13 @@ mod tests {
         })
     }
 
+    fn of(src: &str, ctx: &Value) -> Result<Value, String> {
+        let names: Vec<(&str, &Value)> = ctx.as_object().unwrap().iter().map(|(k, v)| (k.as_str(), v)).collect();
+        parse(src)?.eval(&names).map(|v| v.into_owned())
+    }
+
     fn ev(s: &str) -> Value {
-        parse(s).unwrap_or_else(|e| panic!("{s}: {e}")).eval(&ctx())
+        of(s, &ctx()).unwrap_or_else(|e| panic!("{s}: {e}"))
     }
 
     #[test]
@@ -464,7 +618,7 @@ mod tests {
     /// more is refused, and so is far more.
     #[test]
     fn nesting_and_length_are_limited() {
-        let within = |src: String| std::thread::Builder::new().stack_size(1 << 20).spawn(move || parse(&src).map(|e| e.eval(&ctx()))).unwrap().join().unwrap();
+        let within = |src: String| std::thread::Builder::new().stack_size(1 << 20).spawn(move || of(&src, &ctx())).unwrap().join().unwrap();
         let brackets = |n: usize| format!("{}1{}", "(".repeat(n), ")".repeat(n));
         let sum = |n: usize| format!("1{}", " + 1".repeat(n));
         assert_eq!(within(brackets(MAX_NESTING)), Ok(json!(1.0)));
@@ -473,12 +627,12 @@ mod tests {
         assert_eq!(within(format!("{}{}{}", "(".repeat(MAX_NESTING), sum(MAX_OPERATORS), ")".repeat(MAX_NESTING))), Ok(json!(MAX_OPERATORS + 1)));
         // Beside one another they don't add up.
         assert_eq!(within(vec!["!(1 == 2)"; 100].join(" && ")), Ok(json!(true)));
-        for n in [MAX_NESTING + 1, 100_000] {
+        for n in [MAX_NESTING + 1, MAX_SOURCE / 3] {
             for src in [brackets(n), "(".repeat(n), format!("{}1", "!".repeat(n)), format!("{}1", "-".repeat(n))] {
                 assert!(within(src).unwrap_err().contains("nests too deep"), "{n}");
             }
         }
-        for n in [MAX_OPERATORS + 1, 100_000] {
+        for n in [MAX_OPERATORS + 1, MAX_SOURCE / 5] {
             assert!(within(sum(n)).unwrap_err().contains("is too long"), "{n}");
         }
         assert!(quoted(&"(".repeat(100_000)).len() < 300);
@@ -486,9 +640,9 @@ mod tests {
 
     #[test]
     fn keys_and_match_paths() {
-        assert_eq!(key_string(&json!("x")), "x");
-        assert_eq!(key_string(&json!(5)), "5");
-        assert_eq!(key_string(&json!({"a": 1})), "{\"a\":1}");
+        for (v, key) in [(json!("x"), "x"), (json!(5), "5"), (json!(null), ""), (json!({"a": 1}), "{\"a\":1}")] {
+            assert_eq!(parse("event").unwrap().key(&[("event", &v)]).unwrap(), key);
+        }
         assert_eq!(parse_match_path("data.id").unwrap(), vec![Seg::Key("data".into()), Seg::Key("id".into())]);
         assert_eq!(parse_match_path("event.data.id").unwrap().len(), 2);
         assert!(parse_match_path("data.id == 1").is_err());

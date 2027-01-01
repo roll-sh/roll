@@ -21,7 +21,7 @@
 
 use crate::dispatch::{Done, json_body};
 use crate::engine::{KIND_APP, NewMessage, OWN_IDS, Once, QueueUpdate, Result, TaskError, Tasks, invalid, own_id};
-use crate::expr::{self, key_string};
+use crate::expr;
 use crate::ids::new_id;
 use crate::model::*;
 use crate::store::{self, Expect, RunQuery, Write};
@@ -182,8 +182,43 @@ fn fn_queue(id: &str) -> String {
 }
 
 fn eval_key(src: &str, event: &Value) -> Result<String> {
-    let v = expr::eval_str(src, &json!({ "event": event })).map_err(|e| TaskError::Invalid(format!("key {}: {e}", expr::quoted(src))))?;
-    Ok(key_string(&v))
+    expr::parse(src).and_then(|e| e.key(&[("event", event)])).map_err(|e| TaskError::Invalid(format!("key {}: {e}", expr::quoted(src))))
+}
+
+/// Whether every key `def` makes of `event` can be made. Asked before the event takes anything (a place in a
+/// batch, a debounce, a rate limit's token), so one that can't holds up none of the others.
+async fn check_keys(def: &FunctionDef, event: &Value) -> Result<()> {
+    let keys = [
+        def.rate_limit.as_ref().and_then(|r| r.key.as_ref()),
+        def.idempotency.as_ref(),
+        def.singleton.as_ref().and_then(|s| s.key.as_ref()),
+        def.debounce.as_ref().and_then(|d| d.key.as_ref()),
+        def.batch.as_ref().and_then(|b| b.key.as_ref()),
+        def.throttle.as_ref().and_then(|t| t.key.as_ref()),
+    ];
+    let mut turn = Turn::begins();
+    for key in keys.into_iter().flatten().chain(def.concurrency.iter().filter_map(|c| c.key.as_ref())) {
+        eval_key(key, event)?;
+        turn.rest().await;
+    }
+    Ok(())
+}
+
+/// For a loop over as many functions, keys or runs as somebody has: others get the thread whenever it went on
+/// for a few milliseconds, however little each round takes.
+struct Turn(std::time::Instant);
+
+impl Turn {
+    fn begins() -> Self {
+        Turn(std::time::Instant::now())
+    }
+
+    async fn rest(&mut self) {
+        if self.0.elapsed() > std::time::Duration::from_millis(5) {
+            tokio::task::yield_now().await;
+            *self = Self::begins();
+        }
+    }
 }
 
 fn validate_function(f: &FunctionDef) -> Result<()> {
@@ -535,11 +570,13 @@ impl Tasks {
         self.resolve_waits(&ev, &json).await?;
         let matching = self.cache.read().unwrap().registry.matching(&ev.name);
         let mut runs = Vec::new();
+        let mut turn = Turn::begins();
         for (fid, cond) in matching {
+            turn.rest().await;
             if let Some(cond) = cond {
-                match expr::parse(&cond) {
-                    Ok(c) if c.test(&json!({ "event": json })) => {}
-                    Ok(_) => continue,
+                match expr::parse(&cond).and_then(|c| c.test(&[("event", &json)])) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
                     Err(e) => {
                         warn!(function = fid, error = e, "bad trigger condition");
                         continue;
@@ -620,6 +657,7 @@ impl Tasks {
         if def.paused {
             return Ok(None);
         }
+        check_keys(&def, json).await?;
         if let Some(rl) = &def.rate_limit {
             let key = match &rl.key {
                 Some(k) => eval_key(k, json)?,
@@ -855,6 +893,20 @@ impl Tasks {
         };
         let mut extra = opts.extra;
 
+        // Before the singleton, which may end the run that's going on: nothing would take its place if one of
+        // these keys can't be made.
+        let mut flows = Vec::new();
+        let mut turn = Turn::begins();
+        for c in def.concurrency.iter().filter(|c| c.key.is_some()) {
+            turn.rest().await;
+            let k = eval_key(c.key.as_deref().unwrap(), &first)?;
+            flows.push(Flow { key: format!("fn:{}:c:{}:{k}", def.id, c.key.as_deref().unwrap()), parallelism: Some(c.limit), rate: None });
+        }
+        if let Some(t) = def.throttle.as_ref().filter(|t| t.key.is_some()) {
+            let k = eval_key(t.key.as_deref().unwrap(), &first)?;
+            flows.push(Flow { key: format!("fn:{}:t:{k}", def.id), parallelism: None, rate: Some(Rate { limit: t.limit, period_ms: t.period_ms }) });
+        }
+
         if let Some(s) = &def.singleton {
             let key = format!(
                 "singleton:{}:{}",
@@ -913,19 +965,10 @@ impl Tasks {
             run.keys.insert("singleton".into(), key);
         }
 
-        let mut flows = Vec::new();
-        for c in def.concurrency.iter().filter(|c| c.key.is_some()) {
-            let k = eval_key(c.key.as_deref().unwrap(), &first)?;
-            flows.push(Flow { key: format!("fn:{}:c:{}:{k}", def.id, c.key.as_deref().unwrap()), parallelism: Some(c.limit), rate: None });
-        }
-        if let Some(t) = def.throttle.as_ref().filter(|t| t.key.is_some()) {
-            let k = eval_key(t.key.as_deref().unwrap(), &first)?;
-            flows.push(Flow { key: format!("fn:{}:t:{k}", def.id), parallelism: None, rate: Some(Rate { limit: t.limit, period_ms: t.period_ms }) });
-        }
         let mut due = now + opts.delay_ms;
         if let Some(p) = &def.priority {
-            let v = expr::eval_str(p, &json!({ "event": first })).unwrap_or(Value::Null);
-            due -= (v.as_f64().unwrap_or(0.0) as i64).clamp(-600, 600) * 1000;
+            let v = expr::parse(p).ok().and_then(|p| p.eval(&[("event", &first)]).ok()?.as_f64());
+            due -= (v.unwrap_or(0.0) as i64).clamp(-600, 600) * 1000;
         }
 
         let inv = self.prepare(self.invocation(&run, def, due, flows.clone())).await?;
@@ -1041,12 +1084,17 @@ impl Tasks {
                 }
             }
         }
+        let mut turn = Turn::begins();
         for w in candidates {
+            turn.rest().await;
             if let Some(cond) = &w.if_ {
-                let ctx = json!({ "event": w.origin, "async": json });
-                match expr::parse(cond) {
-                    Ok(e) if e.test(&ctx) => {}
-                    _ => continue,
+                match expr::parse(cond).and_then(|c| c.test(&[("event", &w.origin), ("async", json)])) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => {
+                        warn!(run = w.run_id, error = e, "bad condition of a wait");
+                        continue;
+                    }
                 }
             }
             match w.kind {
@@ -1193,13 +1241,20 @@ impl Tasks {
         let cond = cond.map(expr::parse).transpose().map_err(TaskError::Invalid)?;
         let mut q = RunQuery { function_id: Some(function_id.into()), limit: 500, ..Default::default() };
         let mut n = 0;
+        let mut turn = Turn::begins();
         loop {
             let page = self.store.run_list(&q).await?;
             for r in page.items.iter().filter(|r| !r.status.is_final()) {
-                if let Some(c) = &cond
-                    && !c.test(&json!({ "event": r.events.first() }))
-                {
-                    continue;
+                turn.rest().await;
+                if let Some(c) = &cond {
+                    match c.test(&[("event", r.events.first().unwrap_or(&Value::Null))]) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(e) => {
+                            warn!(run = r.id, error = e, "the condition can't be asked of this run");
+                            continue;
+                        }
+                    }
                 }
                 if self.cancel_run(&r.id, reason).await.is_ok() {
                     n += 1;

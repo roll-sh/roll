@@ -219,7 +219,7 @@ The function config also takes:
 - `timeouts: { start, finish }`
 - `singleton: { mode: "skip" | "cancel", key }`
 
-The expressions in `if`, `key`, `idempotency` and `priority` can nest parentheses, `!` and `-` 32 levels deep, and can have 250 operators.
+The expressions in `if`, `key`, `idempotency` and `priority` can nest parentheses, `!` and `-` 32 levels deep, and can have 250 operators and 64 KB. A text one makes can have up to 1 MB. If an event is too much for an expression, that function doesn't start for it: your other functions still get the event.
 
 ### Managing functions and runs
 
