@@ -1,13 +1,13 @@
 //! The worker processes of a node.
 
 use budget::cores::Cores;
-use budget::{Budget, Hold, Share, Who};
+use budget::{Budget, Full, Hold, Share, Who};
 use crate::control::{self, Order};
 use crate::db::Error;
 use crate::wire::{FRAME, MAX_ROW};
 use crate::turns::{AtWork, Seats};
 use crate::worker::READY;
-use crate::{Limits, MARK};
+use crate::{FIRST, Limits, MARK};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -19,6 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 /// What to start as a worker: a program whose `main` begins with `if is_worker() { worker_main() }`.
@@ -43,13 +44,18 @@ impl Program {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     pub program: Program,
     pub limits: Limits,
     /// Workers at a time: the databases that can be in use. (One database has a second for the moment in which its first, which
     /// was given up, goes.) Fewer if the system doesn't allow this process so many tasks: see [`Pool::new`].
     pub workers: Share,
+    /// Bytes that all workers hold at a time: [`FIRST`] each, and what they asked for.
+    pub held: Share,
+    /// What is free of the node: no more than that is given away of these bytes, and of what clients send, whatever the bounds are. (Answers and
+    /// what moves don't ask: that is five eighths of `memory`.)
+    pub free: Option<Arc<budget::free::Free>>,
     /// Bytes that rolld holds at a time for these databases and their clients, all together: see [`Room`].
     pub memory: Share,
     /// How long a request waits for a connection or a worker.
@@ -69,6 +75,8 @@ impl Config {
             program,
             limits: Limits::default(),
             workers: Share { node: 512, owner: 64, database: 4 },
+            held: Share { node: 2048 * MB, owner: 1024 * MB, database: 272 * MB },
+            free: None,
             memory: Share { node: 1024 * MB, owner: 512 * MB, database: 256 * MB },
             wait: Duration::from_secs(5),
             settle: Duration::from_secs(30),
@@ -85,9 +93,9 @@ struct Room {
     /// What clients sent: bodies, their values, messages that wait, SQL that's stored.
     sent: Share,
     /// Answers, until the client has them. An answer has room before it's made: as much as the first of these says before its
-    /// statement starts, and as much as the next says before it grows beyond that. The last is as large as an answer can be here,
-    /// and an owner has one of them at a time: two clients that read slowly aren't all that a node has room for.
-    answers: [(usize, Share); 3],
+    /// statement starts, and as much as the next says before it grows beyond that. The last is as large as an answer can be.
+    /// An owner has one of each of the two largest at a time: two clients that read slowly aren't all that a node has room for.
+    answers: [(usize, Share); 4],
     /// Bytes on their way between rolld and workers: pages, and copies of SQL.
     moving: Share,
 }
@@ -102,17 +110,22 @@ impl Room {
             let database = database.min(all.database).min(node);
             Share { node, owner: owner.max(database).min(all.owner).min(node), database }
         };
-        // (With 666 MB, on a node of 8 GB, a BLOB of the largest size still fits an answer.)
-        let largest = (all.node / 24).clamp(MB, MAX_ROW + FRAME);
-        let places = all.node / 4 / largest;
-        let middle = (4 * MB).min(largest / 2);
+        // A quarter for large answers: three places for those up to 12 MB, which don't wait for the largest, and the rest for these. (One on a
+        // node of 4 GB, which has 316 MB here: a BLOB of the largest size fits.)
+        let quarter = all.node / 4;
+        let largest = (MAX_ROW + FRAME).min(quarter / 2);
+        let large = (12 * MB).min(largest / 2);
+        let middle = (4 * MB).min(large / 2);
+        let places = |of: usize, size: usize| Share { node: of / size * size, owner: size, database: size };
+        let the_largest = places(quarter.saturating_sub(3 * large).max(largest), largest);
         let answers = [
             (128 * KB, share(eighth, eighth / 4, eighth / 4)),
             (middle, share(eighth, eighth / 4, middle.max(eighth / 8))),
-            (largest, Share { node: places * largest, owner: largest, database: largest }),
+            (large, places(quarter - the_largest.node, large)),
+            (largest, the_largest),
         ];
         let moving = share(eighth, eighth / 4, 16 * MB);
-        let sent = all.node.saturating_sub(3 * eighth + places * largest).max(eighth);
+        let sent = all.node.saturating_sub(moving.node + answers.iter().map(|(_, share)| share.node).sum::<usize>()).max(eighth);
         // (The largest request, with what is made of it, fits a database.)
         Room { sent: share(sent, sent / 4, 64 * MB), answers, moving }
     }
@@ -140,8 +153,10 @@ pub(crate) struct Lane {
 pub struct Pool {
     pub(crate) cfg: Config,
     workers: Arc<Budget>,
+    held: Arc<Budget>,
+    pub(crate) tight: Arc<Tight>,
     memory: Arc<Budget>,
-    pub(crate) answers: [Lane; 3],
+    pub(crate) answers: [Lane; 4],
     pub(crate) moving: Arc<Budget>,
     running: Arc<AtomicUsize>,
     seats: Arc<Seats>,
@@ -160,6 +175,34 @@ struct Kept {
     started: u64,
 }
 
+/// Somebody needs memory that the node hasn't: the workers that nobody uses go at once.
+#[derive(Default)]
+pub(crate) struct Tight {
+    pub unused: Notify,
+    last: Mutex<Option<Instant>>,
+    /// Workers that wait for room.
+    waiting: AtomicUsize,
+}
+
+impl Tight {
+    /// Whether that is so now, or was a moment ago.
+    pub fn is(&self) -> bool {
+        self.waiting.load(Ordering::Relaxed) > 0 || self.last.lock().is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+    }
+
+    /// (Once in a second: one who asks all the time doesn't keep all others from a worker that is still there.)
+    fn says(&self, full: Full) {
+        let (mut last, now) = (self.last.lock(), Instant::now());
+        if full == Full::Node && last.is_none_or(|at| now >= at + Duration::from_secs(1)) {
+            *last = Some(now);
+            self.unused.notify_waiters();
+        }
+    }
+}
+
+/// What a database may have whatever its owner's plan: the largest value fits, on its way in and out.
+const LEAST: usize = 80 << 20;
+
 impl Pool {
     /// Every worker has all its threads from its start ([`Limits::connections`] and a few), and they count wherever the system
     /// bounds a process's tasks: the control group it runs in, its user, the kernel. So there are never more workers than three
@@ -171,6 +214,8 @@ impl Pool {
             tracing::warn!(tasks, each, workers = most, wanted = cfg.workers.node, "the system allows this process few tasks: fewer databases can be in use at a time");
             cfg.workers.node = most;
         }
+        let free = cfg.free.clone();
+        let beside = move |b: Arc<Budget>| free.iter().fold(b, |b, free| b.beside(free));
         let room = Room::of(cfg.memory);
         let mut lane = 0..;
         let answers = room.answers.map(|(size, share)| {
@@ -178,8 +223,9 @@ impl Pool {
             let half = (most / 2).max(1);
             Lane { size, room: Budget::of_parts(share, size), waiting: Budget::of_parts(Share { node: most, owner: half, database: half }, 1) }
         });
-        cfg.limits.answer_bytes = cfg.limits.answer_bytes.min((room.answers[2].0 - FRAME) as u64);
-        Arc::new(Pool { workers: Budget::new(cfg.workers), memory: Budget::new(room.sent), answers, moving: Budget::new(room.moving), seats: Seats::new(cfg.cores.clone()), cfg, running: Arc::default(), nursery: Default::default() })
+        cfg.limits.answer_bytes = cfg.limits.answer_bytes.min((room.answers[3].0 - FRAME) as u64);
+        cfg.limits.memory_bytes = cfg.limits.memory_bytes.min(cfg.held.database as u64);
+        Arc::new(Pool { workers: Budget::new(cfg.workers), held: beside(Budget::for_plans(cfg.held, LEAST)), tight: Arc::default(), memory: beside(Budget::new(room.sent)), answers, moving: Budget::new(room.moving), seats: Seats::new(cfg.cores.clone()), cfg, running: Arc::default(), nursery: Default::default() })
     }
 
     /// How many workers there can be at a time.
@@ -197,14 +243,34 @@ impl Pool {
         &self.memory
     }
 
+    /// Bytes that are counted for the workers now.
+    pub fn held(&self) -> usize {
+        self.held.held()
+    }
+
     /// Processes there are: the workers and their nursery.
     pub fn running(&self) -> usize {
         self.running.load(Ordering::Relaxed)
     }
 
     /// `tell` hears of the working time that nobody asked about when the worker ends.
-    pub(crate) async fn take(self: &Arc<Self>, who: &Who, tell: Tell) -> Result<Worker, Error> {
-        let slot = self.workers.wait(who, 1, Instant::now() + self.cfg.wait).await.map_err(Error::Full)?;
+    pub(crate) async fn take(self: &Arc<Self>, who: &Who, tell: Tell, until: Instant) -> Result<Worker, Error> {
+        let slot = self.workers.wait(who, 1, until).await.map_err(Error::Full)?;
+        let held = match self.held.take(who, FIRST) {
+            Err(full) => {
+                struct Waits<'a>(&'a AtomicUsize);
+                impl Drop for Waits<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+                self.tight.says(full);
+                self.tight.waiting.fetch_add((full == Full::Node) as usize, Ordering::Relaxed);
+                let _waits = (full == Full::Node).then(|| Waits(&self.tight.waiting));
+                self.held.wait(who, FIRST, until).await.map_err(Error::Full)?
+            }
+            Ok(held) => held,
+        };
         let mut kept = self.nursery.lock().await;
         kept.started += 1;
         // (It is there, unless something killed it: then its workers are gone too, and a new one starts.)
@@ -241,6 +307,7 @@ impl Pool {
             }
         }
         (worker.slot, worker.tell) = (Some(slot), Some(tell));
+        worker.memory = Mutex::new(Some(Memory { may: held.size(), held, said: vec![], most: self.cfg.limits.memory_bytes as usize, top: FIRST, over: None, tight: self.tight.clone() }));
         Ok(worker)
     }
 }
@@ -285,6 +352,8 @@ struct Nursery {
     pid: u32,
     /// Taken when it's dropped.
     child: Option<Child>,
+    /// What it holds itself. That is counted as each worker's too.
+    holds: usize,
     running: Arc<AtomicUsize>,
     processes: Mutex<Processes>,
 }
@@ -308,18 +377,21 @@ impl Nursery {
         let (orders, theirs) = pair(Duration::from_secs(2))?;
         let mut command = Command::new(&cfg.program.path);
         // (mimalloc, which rolld has, maps its first gigabyte at once, and the system counts it whether it's used or not. What the
-        // worker's own code takes out of that would be bounded by nothing.)
-        command.args(&cfg.program.args).env_clear().env(MARK, cfg.limits.format()).env("MIMALLOC_ARENA_EAGER_COMMIT", "0").stdin(Stdio::from(OwnedFd::from(theirs))).stdout(Stdio::null()).stderr(Stdio::null());
+        // worker's own code takes out of that would be bounded by nothing. And what it's given back it keeps for a while, unless it's told not to.)
+        command.args(&cfg.program.args).env_clear().env(MARK, cfg.limits.format()).env("MIMALLOC_ARENA_EAGER_COMMIT", "0").env("MIMALLOC_PURGE_DELAY", "0").stdin(Stdio::from(OwnedFd::from(theirs))).stdout(Stdio::null()).stderr(Stdio::null());
         std::os::unix::process::CommandExt::arg0(&mut command, "roll-sqlite-workers");
         let child = command.spawn()?;
         // (It has the other end of the socket: rolld wouldn't see the nursery end.)
         drop(command);
         running.fetch_add(1, Ordering::Relaxed);
-        let mut nursery = Nursery { orders, pid: child.id(), child: Some(child), running, processes: Mutex::default() };
+        let mut nursery = Nursery { orders, pid: child.id(), child: Some(child), holds: 0, running, processes: Mutex::default() };
         nursery.orders.set_read_timeout(Some(READY_IN))?;
         let said = line(&nursery.orders).map_err(|e| io::Error::other(format!("it wasn't ready within {} s ({e})", READY_IN.as_secs())))?;
         match said.as_str() {
-            READY => Ok(nursery),
+            READY => {
+                nursery.holds = holds(nursery.pid).unwrap_or(0);
+                Ok(nursery)
+            }
             "" => {
                 let ended = nursery.child.as_mut().map(Child::wait).transpose()?;
                 Err(io::Error::other(format!("it ended before it was ready ({})", ended.map_or_else(String::new, |s| s.to_string()))))
@@ -335,20 +407,28 @@ impl Nursery {
         self.running.fetch_add(1, Ordering::Relaxed);
         // (So that what it says is never too much for its socket.)
         drop(self.hear());
-        Ok(Worker { id, orders, nursery: self, dead: AtomicBool::new(false), slot: None, worked: Mutex::default(), at_work: Mutex::default(), awaken: Arc::default(), seats: seats.clone(), tell: None })
+        Ok(Worker { id, orders, nursery: self, dead: AtomicBool::new(false), slot: None, memory: Mutex::default(), worked: Mutex::default(), at_work: Mutex::default(), awaken: Arc::default(), seats: seats.clone(), tell: None })
     }
 
     fn hear(&self) -> parking_lot::MutexGuard<'_, Processes> {
         let mut p = self.processes.lock();
         let (more, ended) = control::processes(&self.orders, &mut p.said);
-        for (id, pid) in more {
-            if !p.over.remove(&id) {
+        for (id, pid, how) in more {
+            if how != 0 {
+                say_how(how);
+            } else if !p.over.remove(&id) {
                 p.of.insert(id, pid);
             }
         }
         p.ended |= ended;
         p
     }
+}
+
+/// A worker ended by itself: a signal is a crash of it (SIGABRT: Rust had no memory), or the kernel's doing when the node has none (SIGKILL).
+fn say_how(how: i32) {
+    let (signal, exit) = (libc::WIFSIGNALED(how).then(|| libc::WTERMSIG(how)), libc::WIFEXITED(how).then(|| libc::WEXITSTATUS(how)));
+    tracing::error!(signal, exit, "a worker of SQLite's ended by itself: its database's connections were lost");
 }
 
 /// How long a nursery may take until it has tried out a worker.
@@ -373,9 +453,16 @@ fn pair(wait: Duration) -> io::Result<(UnixStream, UnixStream)> {
 impl Drop for Nursery {
     fn drop(&mut self) {
         let (Some(mut child), running) = (self.child.take(), self.running.clone()) else { return };
-        let _ = child.kill();
-        // (It's gone in a moment. Nothing here waits for that.)
+        // (It ends its last workers, says how they ended, and is gone in a moment. Nothing here waits for that.)
+        let _ = self.orders.shutdown(std::net::Shutdown::Write);
+        let (orders, mut said) = (self.orders.try_clone(), std::mem::take(&mut self.processes.lock().said));
         let reap = std::thread::Builder::new().name("sqlite-reap".into()).spawn(move || {
+            if let Ok(mut orders) = orders {
+                let _ = orders.set_read_timeout(Some(Duration::from_secs(1)));
+                let _ = orders.read_to_end(&mut said);
+                control::said(&said).iter().filter(|(.., how)| *how != 0).for_each(|(.., how)| say_how(*how));
+            }
+            let _ = child.kill();
             let _ = child.wait();
             running.fetch_sub(1, Ordering::Relaxed);
         });
@@ -390,6 +477,7 @@ pub(crate) struct Worker {
     nursery: Arc<Nursery>,
     dead: AtomicBool,
     slot: Option<Hold>,
+    memory: Mutex<Option<Memory>>,
     worked: Mutex<Worked>,
     tell: Option<Tell>,
     /// Its statements, which [`crate::turns`] looks after, and what wakes that when one begins.
@@ -397,6 +485,23 @@ pub(crate) struct Worker {
     pub awaken: Arc<tokio::sync::Notify>,
     pub seats: Arc<Seats>,
 }
+
+/// What is counted of a worker's memory, which is all that it may hold.
+struct Memory {
+    held: Hold,
+    /// What it may hold. Less than `held` for as long as what it gave back hasn't left its process: that stays counted.
+    may: usize,
+    /// The beginning of what it says next.
+    said: Vec<u8>,
+    most: usize,
+    /// The most it ever might hold, and since when it really holds far more than that.
+    top: usize,
+    over: Option<Instant>,
+    tight: Arc<Tight>,
+}
+
+/// What a worker may really hold beyond one and a half times the most that it was given: an allocator keeps some, and has holes.
+const BESIDE: usize = 64 << 20;
 
 #[derive(Default)]
 struct Worked {
@@ -449,6 +554,51 @@ impl Worker {
         let new = more(before, now?);
         w.had += new;
         Some(new)
+    }
+
+    /// Answer what it asked for, and see what it really holds: one that has far more than it may have isn't SQLite any more.
+    pub fn hold(&self) {
+        // (Before it is known which process it is, nothing it says is read.)
+        let Some((pid, _)) = self.worked.lock().clock else { return };
+        let mut m = self.memory.lock();
+        let Some(Memory { held, may, said, most, top, over, tight }) = &mut *m else { return };
+        if let Some((number, wants)) = control::wanted(&self.orders, said) {
+            let (has, wants) = (held.size(), usize::try_from(wants).unwrap_or(usize::MAX));
+            let most = held.of_database().0.min(*most);
+            if wants <= *may {
+                *may = wants.max(FIRST);
+            } else if wants <= has {
+                *may = has;
+            } else if wants <= most {
+                // (Twice as much, or half of that step, and so on: it doesn't ask for every little, also of the last that there is.)
+                let (needs, plenty) = (wants - has, (2 * has).max(wants).min(most) - has);
+                let step = std::iter::successors(Some(plenty), |n| Some(n / 2)).take_while(|n| *n > needs).find(|n| held.fits(*n));
+                if !step.is_some_and(|n| held.grow(n).is_ok())
+                    && let Err(full) = held.grow(needs)
+                {
+                    tight.says(full);
+                }
+                *may = held.size();
+            }
+            let _ = self.order(if wants > most.max(has) { Order::Never { number, most: most as u64 } } else { Order::May { number, bytes: *may as u64 } }, None);
+        }
+        let really = if self.dead() { None } else { holds(pid) }.map_or(0, |n| n.saturating_sub(self.nursery.holds));
+        // (An allocator keeps some of what it's given back, and gives it to the system when it likes: that counts too, as far as there is room.)
+        held.shrink_to(really.max(*may).min(held.size()));
+        let more = really.min(held.of_database().0).saturating_sub(held.size());
+        if more > 0 {
+            let _ = held.grow(more);
+        }
+        *top = (*top).max(*may);
+        // (By what it was given itself, not by what there was room to count: nobody is ended because others hold much.)
+        let most = *top / 2 * 3 + BESIDE;
+        let since = if really > most { Some(*over.get_or_insert_with(Instant::now)) } else { None };
+        *over = since;
+        drop(m);
+        if since.is_some_and(|at| at.elapsed() >= Duration::from_millis(200) || really > most + 3 * BESIDE) && !self.nursery.hear().ended {
+            tracing::error!(really_mb = really >> 20, most_mb = most >> 20, "a worker of SQLite's holds far more memory than it may, and is ended");
+            self.kill();
+        }
     }
 
     /// Whoever pays for it hears of so much working time.
@@ -564,6 +714,22 @@ fn processor_us(pid: u32) -> Option<u64> {
     read.then_some(t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1_000)
 }
 
+/// What the process `pid` holds of memory that isn't a file's, in bytes. (Every program has some of its own file: a system that says it has
+/// none doesn't tell the two apart, as gVisor.)
+#[cfg(target_os = "linux")]
+fn holds(pid: u32) -> Option<usize> {
+    let said = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let mut pages = said.split(' ').skip(1).map(|n| n.parse::<usize>().ok());
+    let (all, files) = (pages.next()??, pages.next()??);
+    (files > 0).then(|| all.saturating_sub(files) * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize)
+}
+
+/// Development only.
+#[cfg(not(target_os = "linux"))]
+fn holds(_: u32) -> Option<usize> {
+    None
+}
+
 /// Development only.
 #[cfg(not(target_os = "linux"))]
 fn processor_us(_: u32) -> Option<u64> {
@@ -672,9 +838,9 @@ mod tests {
             }
         };
         let ((orders, mut says), (to_worker, mut worker_says)) = (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
-        let nursery = Arc::new(Nursery { orders, pid, child: None, running: Arc::default(), processes: Mutex::default() });
+        let nursery = Arc::new(Nursery { orders, pid, child: None, holds: 0, running: Arc::default(), processes: Mutex::default() });
         let worker = Arc::new(Worker {
-            id: 1, orders: to_worker, nursery, dead: AtomicBool::new(false), slot: None, worked: Mutex::default(), at_work: Mutex::default(),
+            id: 1, orders: to_worker, nursery, dead: AtomicBool::new(false), slot: None, memory: Mutex::default(), worked: Mutex::default(), at_work: Mutex::default(),
             awaken: Arc::default(), seats: Seats::new(Cores::new(1)), tell: None,
         });
         let statement = |request| Working::new(&worker, 1, request, Instant::now() + Duration::from_secs(60), Duration::ZERO, || Box::new(|| None));
@@ -703,7 +869,7 @@ mod tests {
     fn the_parts_are_the_whole() {
         for (node, r) in nodes() {
             println!("{node} MB: {r:?}");
-            let parts = [r.sent, r.moving, r.answers[0].1, r.answers[1].1, r.answers[2].1];
+            let parts: Vec<Share> = [r.sent, r.moving].into_iter().chain(r.answers.map(|(_, share)| share)).collect();
             assert!(parts.iter().map(|s| s.node).sum::<usize>() <= node * MB);
             assert!(parts.iter().all(|s| s.database <= s.owner && s.owner <= s.node));
             // The largest request there is, pages of the largest transaction's piece, and an answer of each size.
@@ -734,10 +900,10 @@ mod tests {
             let mut held = vec![];
             let requests = [16 * MB, MB, 64 << 10].map(|needs| fill(&sent, &mut held, needs));
             let answers = r.answers.map(|(size, share)| fill(&Budget::of_parts(share, size), &mut vec![], size));
-            let waiting = [1, 2].map(|n| r.waiting(n));
-            println!("{node} MB: {waiting:?} may wait for larger room; owners until one more is refused: requests of 16 MB, then 1 MB, then 64 KB: {requests:?}; answers up to {} KB, {} MB, {} MB: {answers:?}", r.answers[0].0 >> 10, r.answers[1].0 >> 20, r.answers[2].0 >> 20);
+            let waiting = [1, 2, 3].map(|n| r.waiting(n));
+            println!("{node} MB: {waiting:?} may wait for larger room; owners until one more is refused: requests of 16 MB, then 1 MB, then 64 KB: {requests:?}; answers up to {} KB, {} MB, {} MB, {} MB: {answers:?}", r.answers[0].0 >> 10, r.answers[1].0 >> 20, r.answers[2].0 >> 20, r.answers[3].0 >> 20);
             assert!(requests[0] >= 1 && requests[1] >= 5 && requests[2] >= 100, "{node} MB: {requests:?}");
-            assert!(answers[0] >= 50 && answers[1] >= 5 && answers[2] >= 6, "{node} MB: {answers:?}");
+            assert!(answers[0] >= 50 && answers[1] >= 5 && answers[2] >= 3 && answers[3] >= 1, "{node} MB: {answers:?}");
         }
     }
 }

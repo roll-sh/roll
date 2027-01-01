@@ -18,6 +18,9 @@
 //! When every request holding memory is waiting for more, nobody would ever release, so waiting
 //! could only end in timeouts: the youngest of them fails at once as busy instead, and the older
 //! ones, which have done more, go on.
+//!
+//! Nor do plans that take long keep others waiting: once somebody else has waited for a while, and those hold more than half of the budget,
+//! the one of them that was known last fails, one at a time.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -59,19 +62,24 @@ struct State {
     busy: u64,
 }
 
+/// How often who has waited for a while looks again.
+const AGAIN: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 struct Slot {
     held: u64,
     /// Charges of this lease currently waiting.
     waiting: u32,
     cancelled: bool,
+    /// What it's for takes long ([`Lease::is_long`]): the later that was known, the higher.
+    long: Option<u64>,
 }
 
 enum Decision {
     Grant,
     Wait,
     Fail(BudgetError),
-    /// Fail that (younger) lease and wait.
+    /// Fail that lease and wait.
     Doom(u64),
 }
 
@@ -153,7 +161,8 @@ impl Inner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn decide(&self, st: &State, id: u64, n: u64) -> Decision {
+    /// `waited`: for a third of what it may.
+    fn decide(&self, st: &State, id: u64, n: u64, waited: bool) -> Decision {
         let Some(slot) = st.leases.get(&id) else { return Decision::Fail(BudgetError::Busy) };
         if slot.cancelled {
             return Decision::Fail(BudgetError::Busy);
@@ -165,6 +174,17 @@ impl Inner {
         let limit = if after <= self.small { self.total } else { self.per_request };
         if st.used.saturating_add(n) <= limit {
             return Decision::Grant;
+        }
+        if waited && slot.long.is_none() {
+            let long = || st.leases.iter().filter(|(_, s)| s.long.is_some() && s.held > 0);
+            if long().any(|(_, s)| s.cancelled) {
+                return Decision::Wait;
+            }
+            if long().map(|(_, s)| s.held).sum::<u64>() > self.total / 2
+                && let Some((&last, _)) = long().max_by_key(|(_, s)| s.long)
+            {
+                return Decision::Doom(last);
+            }
         }
         // Someone who holds memory and isn't blocked on the budget will release some eventually
         // (a cancelled lease is about to).
@@ -185,9 +205,9 @@ impl Inner {
     }
 
     /// Decides under the lock; on `Wait`, marks the lease waiting.
-    fn try_charge(&self, id: u64, n: u64, then_wait: bool) -> Option<Result<(), BudgetError>> {
+    fn try_charge(&self, id: u64, n: u64, then_wait: bool, waited: bool) -> Option<Result<(), BudgetError>> {
         let mut st = self.lock();
-        let decision = match self.decide(&st, id, n) {
+        let decision = match self.decide(&st, id, n, waited) {
             Decision::Doom(victim) => {
                 st.leases.get_mut(&victim).expect("lease").cancelled = true;
                 // Wake it to fail; this charge waits for what it releases.
@@ -241,20 +261,24 @@ impl Lease {
         if bytes == 0 {
             return Ok(());
         }
-        let deadline = tokio::time::Instant::now() + self.inner.wait;
+        let began = tokio::time::Instant::now();
+        let (patience, deadline) = (began + self.inner.wait / 3, began + self.inner.wait);
         loop {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
             // Registered before deciding, so a release between the decision and the wait wakes us.
             notified.as_mut().enable();
-            if let Some(r) = self.inner.try_charge(self.id, bytes, true) {
+            let waited = tokio::time::Instant::now() >= patience;
+            if let Some(r) = self.inner.try_charge(self.id, bytes, true, waited) {
                 return r;
             }
             let waiting = Waiting(self);
-            let timed_out = tokio::time::timeout_at(deadline, notified).await.is_err();
+            // (Once it has waited it looks again now and then: what the others hold grows, and nobody says so.)
+            let next = if waited { deadline.min(tokio::time::Instant::now() + AGAIN) } else { patience };
+            let timed_out = tokio::time::timeout_at(next, notified).await.is_err();
             drop(waiting);
-            if timed_out {
-                return match self.inner.try_charge(self.id, bytes, false) {
+            if timed_out && next == deadline {
+                return match self.inner.try_charge(self.id, bytes, false, false) {
                     Some(r) => r,
                     None => {
                         self.inner.lock().busy += 1;
@@ -267,7 +291,7 @@ impl Lease {
 
     /// [`Lease::charge`] from a blocking thread (not inside the runtime).
     pub fn charge_blocking(&self, bytes: u64, handle: &tokio::runtime::Handle) -> Result<(), BudgetError> {
-        match self.inner.try_charge(self.id, bytes, false) {
+        match self.inner.try_charge(self.id, bytes, false, false) {
             Some(r) => r,
             None => handle.block_on(self.charge(bytes)),
         }
@@ -293,6 +317,16 @@ impl Lease {
 
     pub fn held(&self) -> u64 {
         self.inner.lock().leases.get(&self.id).map_or(0, |s| s.held)
+    }
+
+    /// Whether what it's for takes long: then it may have to fail for others.
+    pub(crate) fn is_long(&self, long: bool) {
+        let mut st = self.inner.lock();
+        let last = st.next;
+        st.next += 1;
+        if let Some(s) = st.leases.get_mut(&self.id) {
+            s.long = long.then_some(last);
+        }
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -335,7 +369,7 @@ impl Charge {
     /// for the current entry while the next batch is being read.
     pub fn spare(lease: &Arc<Lease>, bytes: u64, headroom: u64) -> Option<Charge> {
         let mut st = lease.inner.lock();
-        if !matches!(lease.inner.decide(&st, lease.id, bytes.saturating_add(headroom)), Decision::Grant) {
+        if !matches!(lease.inner.decide(&st, lease.id, bytes.saturating_add(headroom), false), Decision::Grant) {
             return None;
         }
         Inner::grant(&mut st, lease.id, bytes);
@@ -476,6 +510,39 @@ mod tests {
         old.charge(30).await.unwrap();
         assert_eq!(yw.await.unwrap(), Err(BudgetError::Busy));
         assert_eq!((old.held(), b.used()), (70, 70));
+    }
+
+    /// Of plans that take long and hold more than half together, the last fails for whoever has waited for memory, and only that one: not
+    /// the first, unless it holds as much alone, and none for one that takes long itself.
+    #[tokio::test]
+    async fn what_takes_long_leaves_memory_to_others() {
+        let b = MemoryBudget::new(100, 80, Duration::from_millis(600));
+        let has = async |n: u64| {
+            let l = b.lease();
+            l.charge(n).await.unwrap();
+            l
+        };
+        let (first, last, other) = (has(30).await, has(28).await, b.lease());
+        [&first, &last].into_iter().for_each(|l| l.is_long(true));
+        other.is_long(true);
+        assert_eq!(other.charge(30).await, Err(BudgetError::Busy), "it takes long too");
+        other.is_long(false);
+        let began = std::time::Instant::now();
+        let (got, ()) = tokio::join!(other.charge(30), async {
+            while !last.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            last.release(28);
+        });
+        got.unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(200), "it waited first");
+        // The first holds less than half: it goes on.
+        assert_eq!(b.lease().charge(30).await, Err(BudgetError::Busy));
+        assert!(!first.is_cancelled());
+        drop(other);
+        first.charge(30).await.unwrap();
+        assert_eq!(b.lease().charge(30).await, Err(BudgetError::Busy));
+        assert!(first.is_cancelled());
     }
 
     #[tokio::test]

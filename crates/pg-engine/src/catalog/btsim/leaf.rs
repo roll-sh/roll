@@ -481,6 +481,34 @@ impl Leaf {
     /// no item unpacked. Returns (TIDs removed, TIDs left, the items' bytes now).
     pub fn retain_tids(&mut self, keep: impl Fn(Tid) -> bool) -> (usize, usize, usize) {
         let (mut removed, mut left, mut used) = (0, 0, 0);
+        // (A plain page's items move up where they are.)
+        if let n @ 1.. = self.stride as usize {
+            let mut to = 0;
+            for i in 0..self.len() {
+                let it = self.get(i);
+                if !keep(it.tids.first()) {
+                    removed += 1;
+                    continue;
+                }
+                left += 1;
+                used += it.key.size();
+                if to != i {
+                    self.buf.copy_within(i * n..(i + 1) * n, to * n);
+                }
+                to += 1;
+            }
+            self.buf.truncate(to * n);
+            self.live = to as u32;
+            if to == 0 {
+                *self = Leaf::default();
+            } else if self.buf.len() * 2 < self.buf.capacity() {
+                self.buf.shrink_to_fit();
+            }
+            return (removed, left, used);
+        }
+        if let Some(r) = self.retain_as_plain(&keep) {
+            return r;
+        }
         let mut out = Leaf::with_capacity(self.packed_len(), self.len());
         let mut tids = Vec::new();
         for it in self.iter() {
@@ -512,6 +540,50 @@ impl Leaf {
         out.plain();
         *self = out;
         (removed, left, used)
+    }
+
+    /// `retain_tids` of a page laid out item by item whose items left make a plain one (`plain`):
+    /// written as that at once. None: they don't, nothing changed.
+    fn retain_as_plain(&mut self, keep: &impl Fn(Tid) -> bool) -> Option<(usize, usize, usize)> {
+        if self.live as usize != self.at.len() {
+            return None;
+        }
+        let (mut buf, mut n) = (Vec::new(), 0);
+        let (mut removed, mut left, mut used) = (0, 0, 0);
+        for it in self.iter() {
+            // (A posting list may be left one TID, an UPDATE's row's.)
+            let mut one = None;
+            for bytes in it.tids.bytes().as_chunks::<6>().0 {
+                if !keep(Tids(bytes).first()) {
+                    removed += 1;
+                } else if one.replace(bytes).is_some() {
+                    return None;
+                }
+            }
+            let Some(tid) = one else { continue };
+            let key = it.key.as_bytes();
+            if left == 0 {
+                n = 6 + key.len();
+                if n > u16::MAX as usize {
+                    return None;
+                }
+                buf.reserve_exact(n * self.at.len());
+            } else if n != 6 + key.len() {
+                return None;
+            }
+            buf.extend_from_slice(tid);
+            buf.extend_from_slice(key);
+            left += 1;
+            used += it.key.size();
+        }
+        if buf.len() * 2 < buf.capacity() {
+            buf.shrink_to_fit();
+        }
+        *self = match left {
+            0 => Leaf::default(),
+            _ => Leaf { buf, live: left as u32, stride: n as u32, ..Leaf::default() },
+        };
+        Some((removed, left, used))
     }
 
     /// The buffer without the bytes no item holds.

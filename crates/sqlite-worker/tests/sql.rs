@@ -296,6 +296,25 @@ async fn large_transactions() {
     assert_eq!(one(&mut other, "PRAGMA integrity_check").await, text("ok"));
 }
 
+/// A commit that the database can't store in time is busy, as SQLite says it: nothing of it is there, and it can be made again.
+#[tokio::test]
+async fn a_commit_that_waits_too_long_is_busy() {
+    let db = open(|c| c.wait = Duration::from_millis(300)).await;
+    let mut c = db.connect().await.unwrap();
+    run(&mut c, "CREATE TABLE t(n)").await.unwrap();
+    let other = db.store().write(None, Duration::from_secs(1)).await.unwrap();
+    let e = run(&mut c, "INSERT INTO t VALUES (1)").await.unwrap_err();
+    assert_eq!((code_name(e.code), e.message.as_str()), ("SQLITE_BUSY", "the database has more writes than it can store at the moment: try again"));
+    // To try COMMIT again wouldn't bring back what was in the transaction: that isn't "busy".
+    run(&mut c, "BEGIN").await.unwrap();
+    run(&mut c, "INSERT INTO t VALUES (2)").await.unwrap();
+    let e = run(&mut c, "COMMIT").await.unwrap_err();
+    assert_eq!((code_name(e.code), e.message.as_str()), ("SQLITE_ABORT_ROLLBACK", "the database has more writes than it can store at the moment: the transaction was rolled back, begin it again"));
+    drop(other);
+    run(&mut c, "INSERT INTO t VALUES (3)").await.unwrap();
+    assert_eq!(one(&mut c, "SELECT group_concat(n) FROM t").await, text("3"));
+}
+
 #[tokio::test]
 async fn a_connection_leaves_nothing_to_the_next() {
     let db = open(|c| c.limits.connections = 1).await;
@@ -358,7 +377,7 @@ async fn a_database_that_may_not_grow() {
     let pages = db.store().snapshot().unwrap().pages();
     // (Said again and again it isn't more each time.)
     for _ in 0..3 {
-        db.may_grow(false);
+        db.may_grow(Some(0));
         for c in [&mut c, &mut other] {
             let e = run(c, &fill(500)).await.unwrap_err();
             assert_eq!((code_name(e.code), e.message.starts_with("the database may not grow any further")), ("SQLITE_FULL", true), "{e}");
@@ -383,7 +402,7 @@ async fn a_database_that_may_not_grow() {
     assert!(now <= most, "{pages} pages, then {now}");
     run(&mut c, "VACUUM").await.unwrap();
     assert_eq!(one(&mut c, "PRAGMA integrity_check").await, text("ok"));
-    db.may_grow(true);
+    db.may_grow(None);
     run(&mut c, &fill(3000)).await.unwrap();
     c.settle().await.unwrap();
     drop((c, other));
@@ -394,12 +413,35 @@ async fn a_database_that_may_not_grow() {
         let store = db.store().clone();
         assert!(db.try_close());
         db = Db::open(&Pool::new(Config::new(Program::test())), store, |_| {}).unwrap();
-        db.may_grow(false);
+        db.may_grow(Some(0));
         let mut c = db.connect().await.unwrap();
         while run(&mut c, "INSERT INTO t(b) VALUES (randomblob(3000))").await.is_ok() {}
         c.settle().await.unwrap();
         assert!(db.store().snapshot().unwrap().pages() <= most);
     }
+}
+
+/// What is left of an account's storage is an end that a statement comes to in the middle: nothing of it stays.
+#[tokio::test]
+async fn a_database_grows_by_what_is_left() {
+    let db = open(|_| {}).await;
+    let mut c = db.connect().await.unwrap();
+    let fill = |n: u32| format!("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {n}) INSERT INTO t(b) SELECT randomblob(1000) FROM s");
+    c.sequence(format!("CREATE TABLE t(id INTEGER PRIMARY KEY, b); {}", fill(200)), BOUNDS).await.unwrap();
+    c.settle().await.unwrap();
+    let before = db.store().snapshot().unwrap().pages();
+    db.may_grow(Some(1 << 20));
+    let e = run(&mut c, &fill(2000)).await.unwrap_err();
+    assert_eq!(code_name(e.code), "SQLITE_FULL", "{e}");
+    assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, int(200));
+    run(&mut c, &fill(500)).await.unwrap();
+    while run(&mut c, &fill(10)).await.is_ok() {}
+    c.settle().await.unwrap();
+    let grown = (db.store().snapshot().unwrap().pages() - before) * 4;
+    assert!((900..=1024 + 64).contains(&grown), "{grown} KB");
+    run(&mut c, "DELETE FROM t").await.unwrap();
+    db.may_grow(None);
+    run(&mut c, &fill(3000)).await.unwrap();
 }
 
 /// While nothing may be written, what is there can be read, and a transaction that had begun to write goes on to its end.
@@ -413,7 +455,7 @@ async fn a_database_that_may_not_be_written() {
     assert_eq!(one(&mut reads, "SELECT count(*) FROM t").await, int(1));
     for _ in 0..2 {
         // (It answers before the other one, too.)
-        db.may_grow(false);
+        db.may_grow(Some(0));
         db.may_write(false);
     }
     run(&mut c, "INSERT INTO t VALUES (3)").await.unwrap();

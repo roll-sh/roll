@@ -8,7 +8,7 @@ use budget::Who;
 use budget::cores::Tells;
 use futures::future::BoxFuture;
 use kv_store::Store;
-use mysql_engine::{Options, Work};
+use mysql_engine::{Before, Options, Work};
 use mysql_proto::response::Change;
 use mysql_server::engine::Interrupt;
 use mysql_server::{Config, Connections, Field, Known, Node, OpenError, Prepared, Results, Sent, Served, Settings, SqlError, Start};
@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tenant_control::{Catalog, Closed, Database, Error, Fut, Payer, Result, Room, SizeNow, Usage, Used, count, lease_key};
+use tenant_control::{Catalog, Closed, Control, Database, Entry, Error, Fut, Payer, Result, Room, RoomNow, SizeNow, Usage, Used, count, lease_key};
 use tenant_log::{At, Log};
 use tokio::sync::Semaphore;
 
@@ -38,7 +38,7 @@ pub struct Engine {
     pub node: Arc<Node<Stored>>,
     users: Users,
     pays: Pays,
-    rooms: Rooms,
+    control: Limits,
     /// [`MAX_QUERIES`], but in tests.
     queries: Arc<AtomicUsize>,
     opened: Opened,
@@ -57,13 +57,15 @@ pub struct Signals {
     pub memory: usize,
     /// Of what commits may take until they are in tables, in percent.
     pub unflushed: usize,
+    /// From how many networks somebody tried wrong passwords of one user within a day, where it's most.
+    pub guessed_from: usize,
 }
 
 /// Whose leases say which databases are this node's. Without one all are.
 type Leases = Arc<OnceLock<Arc<Cluster>>>;
 
-/// What an account's databases may do, asked when one is opened.
-type Rooms = Arc<OnceLock<Box<dyn Fn(&str) -> Room + Send + Sync>>>;
+/// Says what a database may do that is opened, once it's there.
+type Limits = Arc<OnceLock<Weak<Control>>>;
 
 /// The databases that are open here.
 type Opened = Arc<Mutex<HashMap<String, Here>>>;
@@ -88,10 +90,10 @@ type Pays = Arc<OnceLock<Box<dyn Fn(&str) -> Payer + Send + Sync>>>;
 impl Engine {
     /// `work` is what all statements of the node sort and keep rows in; `cfg` says where clients connect and what they are told; `usage` counts what databases did.
     pub fn start(log: Arc<Log>, store: Arc<Store>, work: Arc<Work>, cfg: Config, catalog: Catalog, usage: Arc<Usage>, users: Users) -> Arc<Self> {
-        let (pays, rooms, opened, cluster) = (Pays::default(), Rooms::default(), Opened::default(), Leases::default());
+        let (pays, control, opened, cluster) = (Pays::default(), Limits::default(), Opened::default(), Leases::default());
         let queries = Arc::new(AtomicUsize::new(MAX_QUERIES));
-        let stored = Stored { store: store.clone(), work: work.clone(), catalog, usage, users: users.clone(), pays: pays.clone(), rooms: rooms.clone(), queries: queries.clone(), opened: opened.clone(), cluster: cluster.clone() };
-        Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins { users: users.clone(), pays: pays.clone() }), stored), users, pays, rooms, queries, opened, cluster })
+        let stored = Stored { store: store.clone(), work: work.clone(), catalog, usage, users: users.clone(), pays: pays.clone(), control: control.clone(), queries: queries.clone(), opened: opened.clone(), cluster: cluster.clone() };
+        Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins { users: users.clone(), pays: pays.clone() }), stored), users, pays, control, queries, opened, cluster })
     }
 
     /// Whose part of the node's memory a database's connections and statements take. Set once.
@@ -99,9 +101,9 @@ impl Engine {
         let _ = self.pays.set(Box::new(f));
     }
 
-    /// What the databases an account pays for may do ([`Control::room`](tenant_control::Control::room)). Set once.
-    pub fn rooms(&self, f: impl Fn(&str) -> Room + Send + Sync + 'static) {
-        let _ = self.rooms.set(Box::new(f));
+    /// `control` says what the databases an account pays for may do ([`Control::room_soon`]). Set once.
+    pub fn limited_by(&self, control: &Arc<Control>) {
+        let _ = self.control.set(Arc::downgrade(control));
     }
 
     /// So many queries over HTTP at a time for each database that is opened from now on, instead of the usual 500: a test fills them all.
@@ -120,7 +122,7 @@ impl Engine {
             let idle = b.spare().saturating_sub(b.nothing(&budget::Who::new("", "")).spare_in_use().node);
             b.held().saturating_sub(idle) * 100 / b.share().node.max(1)
         };
-        Signals { told: mysql_server::told_so_far(), open: self.node.loaded(), memory: part(&self.node.cfg.memory), unflushed: part(&self.store.unflushed) }
+        Signals { told: mysql_server::told_so_far(), open: self.node.loaded(), memory: part(&self.node.cfg.memory), unflushed: part(&self.store.unflushed), guessed_from: self.node.guessed_from() }
     }
 
     /// Databases are served here only while this node holds their leases. Once, before any is opened.
@@ -137,7 +139,8 @@ impl Engine {
 
 /// What a database may do from now on.
 fn tell(db: &mysql_engine::Engine, room: Room) {
-    db.may_grow(room.grows);
+    db.may_grow(room.left);
+    db.is_over(room.over);
     db.may_write(room.writes);
 }
 
@@ -155,6 +158,21 @@ impl mysql_server::Catalog for Logins {
         })
     }
 
+    fn lookups<'a>(&'a self, of: Vec<(String, String)>) -> BoxFuture<'a, anyhow::Result<Vec<Known>>> {
+        Box::pin(async move {
+            let known = |logins: Option<_>| logins.map_or_else(Known::default, |logins| Known { logins, max_connections: MAX_CONNECTIONS });
+            Ok(self.users.records_of(&of)?.into_iter().map(known).collect())
+        })
+    }
+
+    fn tried_old<'a>(&'a self, db: &'a str, id: u64, before: &'a Before) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(e) = self.users.tried_old(db, id, before) {
+                tracing::warn!(db, error = %e, "mysql: that an old password is still in use couldn't be written");
+            }
+        })
+    }
+
     fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<Who>> {
         Box::pin(async move { self.pays.get().map(|f| f(db)).map(|p| Who::new(&p.account, db).with_percent(p.percent)) })
     }
@@ -168,17 +186,47 @@ pub struct Stored {
     usage: Arc<Usage>,
     users: Users,
     pays: Pays,
-    rooms: Rooms,
+    control: Limits,
     queries: Arc<AtomicUsize>,
     opened: Opened,
     cluster: Leases,
 }
 
+impl Stored {
+    /// What a database may do that is opened: `account` is the one that its bill last went to.
+    ///
+    /// Who pays for it is asked for when a client logs in or wakes, right before it's opened, and a connection from another node brings it
+    /// along, where it was looked at every [`PAYER`]. So it isn't asked again if somebody said it within that time and the catalog's row
+    /// names the same account. A project that went to another account since, and of which nobody has heard, is heard of as if that were a
+    /// moment after the opening: by the look at every open database, and with the minute's count after that its limits are the new one's.
+    async fn room(&self, id: &str, account: Option<&str>, connections: &Connections) -> RoomNow {
+        let (Some(pays), Some(control)) = (self.pays.get().map(|_| self.pays.clone()), self.control.get().and_then(Weak::upgrade)) else {
+            return RoomNow { room: Room::default(), later: None };
+        };
+        // (A database that nobody pays for is its own payer.)
+        let may_pay = account.unwrap_or(id).to_string();
+        let known = connections.payer(PAYER).is_some_and(|w| *w.owner == *may_pay);
+        let (of, account) = (id.to_string(), may_pay.clone());
+        let payer = async move {
+            if known {
+                return account;
+            }
+            let asked = tokio::task::spawn_blocking(move || pays.get().map(|f| f(&of).account)).await;
+            asked.ok().flatten().unwrap_or(account)
+        };
+        control.room_soon(&may_pay, payer).await
+    }
+}
+
+/// How often who pays for an open database is looked at ([`Config::look_again`]), and for so long it's good to know.
+const PAYER: Duration = Duration::from_secs(30);
+
 impl mysql_server::Engine for Stored {
     type Database = Open;
 
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Open> {
-        let tenant = self.catalog.live(id)?.tenant;
+        let Entry { database: d, account } = self.catalog.entry(id).await?;
+        let (keeps, tenant, counted) = (d.keeps(), d.tenant, d.size_bytes);
         let directory = Arc::new(users::Logins { users: self.users.clone(), db: id.to_string() });
         // (It is this node's while this runs. If it isn't any more, somebody else may have it: then too it is claimed. The
         // stay is read before what is known of it: only the one that this began in is settled, never one that began since.)
@@ -187,30 +235,57 @@ impl mysql_server::Engine for Stored {
             let tenure = c.tenure(&key);
             (c.unheld(&key) != Some(true), tenure, c, key)
         });
-        let served = Served::open(self.store.clone(), self.work.clone(), tenant.clone(), connections, directory, stay.as_ref().is_some_and(|s| s.0)).await?;
-        if let Some((_, Some(tenure), c, key)) = &stay {
-            c.settle(key, *tenure);
-        }
+        let opening = async {
+            let served = Served::open(self.store.clone(), self.work.clone(), tenant.clone(), connections.clone(), directory, stay.as_ref().is_some_and(|s| s.0)).await?;
+            if let Some((_, Some(tenure), c, key)) = &stay {
+                c.settle(key, *tenure);
+            }
+            anyhow::Ok(served)
+        };
+        // (Both wait: one for storage, the other for the catalog. One that can't be opened waits for nobody.)
+        let (served, now) = tokio::try_join!(opening, async { Ok(self.room(id, account.as_deref(), &connections).await) })?;
+        served.0.keeps(keeps);
         let (usage, of) = (self.usage.clone(), id.to_string());
         served.0.meter(move |u| {
             usage.add(&of, Used { rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
         });
-        if let (Some(pays), Some(rooms)) = (self.pays.get(), self.rooms.get()) {
-            tell(&served.0, rooms(&pays(id).account));
+        let was = served.0.size_now() as i64;
+        let (room, control) = (now.room.after(was - counted), self.control.get().cloned());
+        tell(&served.0, room);
+        if let Some(c) = control.as_ref().and_then(Weak::upgrade) {
+            c.told(id, room);
         }
-        let here = Here { db: Arc::downgrade(&served.0), was: served.0.size_now() as i64, tenant: tenant.clone(), stay: stay.map_or(Some(0), |s| s.1) };
+        if let Some(later) = now.later {
+            let (db, id) = (Arc::downgrade(&served.0), id.to_string());
+            tokio::spawn(async move {
+                if let Ok(room) = later.await && let Some(db) = db.upgrade() {
+                    let room = room.after(db.size_now() as i64 - counted);
+                    tell(&db, room);
+                    if let Some(c) = control.and_then(|c| c.upgrade()) {
+                        c.told(&id, room);
+                    }
+                }
+            });
+        }
+        let here = Here { db: Arc::downgrade(&served.0), was, tenant: tenant.clone(), stay: stay.map_or(Some(0), |s| s.1) };
         self.opened.lock().insert(id.to_string(), here);
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
         let works: Tells = {
             let (usage, id) = (self.usage.clone(), id.to_string());
             Arc::new(move |work| usage.add(&id, Used { work_us: work.as_micros() as i64, ..Default::default() }))
         };
-        Ok(Open { served, id: id.to_string(), tenant, catalog: self.catalog.clone(), usage: self.usage.clone(), works, opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone(), queries: Arc::new(Semaphore::new(self.queries.load(Ordering::Relaxed))), own_queries: Arc::new(Semaphore::new(OWN_QUERIES)) })
+        Ok(Open { served, id: id.to_string(), tenant, usage: self.usage.clone(), works, opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone(), control: self.control.get().cloned(), queries: Arc::new(Semaphore::new(self.queries.load(Ordering::Relaxed))), own_queries: Arc::new(Semaphore::new(OWN_QUERIES)) })
     }
 
     async fn is_current(&self, id: &str, db: &Open) -> bool {
-        match self.catalog.live(id) {
-            Ok(d) => d.tenant == db.tenant,
+        match self.catalog.entry(id).await {
+            Ok(Entry { database: d, .. }) => {
+                let same = d.tenant == db.tenant;
+                if same {
+                    db.served.0.keeps(d.keeps());
+                }
+                same
+            }
             Err(Error::NotFound(_) | Error::Conflict { .. }) => false,
             // Nobody knows: what is open goes on.
             Err(e) => {
@@ -231,7 +306,6 @@ pub struct Open {
     id: String,
     /// Where its data was when it was opened.
     tenant: String,
-    catalog: Catalog,
     usage: Arc<Usage>,
     /// Counts its statements' working time.
     works: Tells,
@@ -239,6 +313,7 @@ pub struct Open {
     /// In good order: nothing of it is on its way to storage any more.
     closed: AtomicBool,
     cluster: Leases,
+    control: Option<Weak<Control>>,
     /// Places for queries over HTTP.
     queries: Arc<Semaphore>,
     own_queries: Arc<Semaphore>,
@@ -279,17 +354,25 @@ impl mysql_server::Database for Open {
         Ok(self.counted(session))
     }
 
+    fn unwritten(&self) -> usize {
+        self.served.unwritten()
+    }
+
     async fn close(&self) -> anyhow::Result<()> {
-        if let Ok(Some(d)) = self.catalog.find(&self.id) {
-            self.served.0.keeps(d.keeps());
-        }
         self.served.close().await?;
         self.closed.store(true, Ordering::Release);
         // How large it is, and what of what it needs, its history too, is its own.
         let stored_bytes = self.served.0.stored_bytes().map(|(own, _)| own as i64);
         let closed = Closed { tenant: self.tenant.clone(), size_bytes: Some(self.served.0.size_now() as i64), stored_bytes };
         self.usage.add(&self.id, Used { closed: vec![closed], ..Default::default() });
+        if let Some(c) = self.control.as_ref().and_then(Weak::upgrade) {
+            c.closed(&self.id);
+        }
         Ok(())
+    }
+
+    fn is_at_work(&self) -> bool {
+        self.served.0.makes_room()
     }
 
     async fn lost(&self) {
@@ -425,6 +508,10 @@ impl tenant_control::Engine for Engine {
         }
     }
 
+    fn keeps(&self, id: &str, tenant: &str, keeps: Duration) {
+        self.opened(id, |o, db| (o.tenant == tenant).then(|| db.keeps(keeps)));
+    }
+
     fn size_now(&self, id: &str, tenant: &str, keeps: Duration) -> Option<SizeNow> {
         let now = stay(&self.cluster, id)?;
         let (db, was) = self.opened(id, |o, db| (o.stay == Some(now) && o.tenant == tenant).then_some((db, o.was)))?;
@@ -438,6 +525,10 @@ impl tenant_control::Engine for Engine {
 
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()> {
         users::forget(c, id)
+    }
+
+    fn tidy(&self) -> Result<()> {
+        self.users.forget_old()
     }
 
     fn inherit(&self, from: &str, to: &str) -> Result<()> {

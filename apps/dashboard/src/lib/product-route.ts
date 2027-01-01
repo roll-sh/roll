@@ -1,13 +1,10 @@
-import { pageHead } from "./head";
-
 /**
- * What every product page's route has beside its page: its name and description from
- * `lib/marketing.ts`, which loads with the page and not in the entry every dashboard page downloads.
+ * What the route of a public page has beside the page: its head from `lib/site-pages.ts`, which
+ * loads with the page and not in the entry every dashboard page downloads.
  */
-export const productRoute = (slug: string, description?: string) => ({
-  loader: async () => {
-    const p = (await import("./marketing")).productBySlug(slug)!;
-    return { title: p.name, description: description ?? `${p.tagline} ${p.blurb}` };
-  },
-  head: ({ loaderData }: { loaderData?: { title: string; description: string } }) => (loaderData ? pageHead(loaderData) : {}),
+export const siteRoute = (path: string) => ({
+  loader: async () => (await import("./site-pages")).siteHead(path),
+  head: ({ loaderData }: { loaderData?: Awaited<ReturnType<typeof import("./site-pages").siteHead>> }) => loaderData ?? {},
 });
+
+export const productRoute = (slug: string) => siteRoute(`/products/${slug}`);

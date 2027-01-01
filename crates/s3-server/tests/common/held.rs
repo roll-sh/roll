@@ -20,6 +20,8 @@ const TAKEOVER: &[u8] = br#""kind":"takeover""#;
 /// a new owner's entry in the metadata log.
 pub struct Held {
     inner: Arc<dyn Backend>,
+    /// How often somebody asked for an entry of the metadata's log: a standby, as a rule.
+    pub entries: AtomicUsize,
     /// This many blobs wait before they're stored, until `blobs_go`.
     pub blobs: AtomicUsize,
     pub blobs_waiting: AtomicUsize,
@@ -50,6 +52,7 @@ impl Held {
         let f = Fleet::start_held(kind, name, 3, (handoff, open_wait), |inner| {
             let h = Arc::new(Held {
                 inner,
+                entries: AtomicUsize::new(0),
                 blobs: AtomicUsize::new(0),
                 blobs_waiting: AtomicUsize::new(0),
                 blobs_go: watch::channel(false).0,
@@ -106,6 +109,9 @@ impl Backend for Held {
     }
 
     async fn get_blob(&self, key: &str, range: Option<Range<u64>>, sse: Option<&BlobSse>) -> anyhow::Result<Option<(u64, ByteStream)>> {
+        if key.contains("/wal/") {
+            self.entries.fetch_add(1, Ordering::SeqCst);
+        }
         let got = self.inner.get_blob(key, range, sse).await?;
         if !self.reads.load(Ordering::SeqCst) {
             return Ok(got);

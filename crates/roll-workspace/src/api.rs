@@ -95,11 +95,13 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/workspace/projects/{id}/members/{user}", patch(set_role).delete(remove_member))
         .route("/v1/workspace/projects/{id}/invites", get(invites).post(invite))
         .route("/v1/workspace/projects/{id}/invites/{invite}", delete(revoke_invite))
+        .route("/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}", put(share_thing).delete(unshare_thing))
         .route("/v1/workspace/projects/{id}/homes", get(homes))
         .route("/v1/workspace/projects/{id}/homes/{kind}/{ref}", put(set_home))
         .route("/v1/workspace/projects/{id}/groups", get(project_groups))
         .route("/v1/workspace/projects/{id}/elevation-policy", get(elevation_policy).put(set_elevation_policy))
         .route("/v1/workspace/projects/{id}/groups/{group}", put(set_group_role).delete(remove_group_role))
+        .route("/v1/workspace/projects/{id}/orgs/{org}", put(share_with_org).delete(unshare_with_org))
         .route("/v1/workspace/groups", get(groups).post(create_group))
         .route("/v1/workspace/groups/{group}", get(group).patch(update_group).delete(delete_group))
         .route("/v1/workspace/groups/{group}/members", get(group_members))
@@ -122,6 +124,12 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/orgs/{org}/invites/{invite}/resend", post(resend_org_invite))
         .route("/v1/orgs/{org}/groups", get(org_groups))
         .route("/v1/orgs/{org}/groups/{group}", put(link_org_group).delete(unlink_org_group))
+        .route("/v1/orgs/{org}/shared/{project}", delete(end_org_share))
+        .route("/v1/orgs/{org}/affiliated", get(affiliated).post(create_affiliated))
+        .route("/v1/orgs/{org}/affiliated/{other}", put(affiliate).delete(end_affiliation))
+        .route("/v1/orgs/{org}/affiliated/asks/{ask}", delete(drop_affiliation_ask))
+        .route("/v1/orgs/{org}/affiliated/asks/{ask}/accept", post(accept_affiliation))
+        .route("/v1/org-names/{name}/proof", post(prove_name))
         .route("/v1/org-invites", get(my_org_invites))
         .route("/v1/org-invites/{invite}/accept", post(accept_org_invite))
         .route("/v1/org-invites/{invite}/decline", post(decline_org_invite))
@@ -200,7 +208,7 @@ struct InviteBody {
 }
 
 async fn list(State(ws): S, me: Caller) -> crate::Result<Response> {
-    Ok(Json(blocking(ws, move |ws| Ok(told(ws, &me, ws.list(me.scope())?))).await?).into_response())
+    Ok(Json(blocking(ws, move |ws| told(ws, &me, ws.list(me.scope())?)).await?).into_response())
 }
 
 async fn create(State(ws): S, me: Caller, b: Bytes) -> crate::Result<Response> {
@@ -240,13 +248,14 @@ async fn transfer(State(ws): S, me: Caller, Path(id): Path<String>, b: Bytes) ->
 }
 
 async fn get_one(State(ws): S, me: Caller, Path(id): Path<String>) -> crate::Result<Response> {
-    Ok(Json(blocking(ws, move |ws| Ok(told(ws, &me, vec![ws.get(me.scope(), &id)?]).remove(0))).await?).into_response())
+    Ok(Json(blocking(ws, move |ws| Ok(told(ws, &me, vec![ws.get(me.scope(), &id)?])?.remove(0))).await?).into_response())
 }
 
 /// `projects` as they're answered: each card with what this caller may know of where its resource
-/// belongs ([`crate::belongs`]).
-fn told(ws: &Workspace, me: &Caller, projects: Vec<crate::Project>) -> Vec<Value> {
+/// belongs ([`crate::belongs`]), and what's shared with them one by one ([`crate::thing_shares`]).
+fn told(ws: &Workspace, me: &Caller, projects: Vec<crate::Project>) -> crate::Result<Vec<Value>> {
     let belongs = ws.belongs(&me.actor(), &projects);
+    let shares = ws.shares_of(&me.actor(), &projects)?;
     let with = |(project, belongs): (crate::Project, Vec<crate::belongs::Belongs>)| {
         let mut project = json!(project);
         for (card, b) in project["resources"].as_array_mut().into_iter().flatten().zip(belongs) {
@@ -256,7 +265,36 @@ fn told(ws: &Workspace, me: &Caller, projects: Vec<crate::Project>) -> Vec<Value
         }
         project
     };
-    projects.into_iter().zip(belongs).map(with).collect()
+    let all = projects.into_iter().zip(belongs).map(with).zip(shares.here.into_iter().zip(shares.out));
+    Ok(all
+        .map(|(mut project, (here, out))| {
+            crate::thing_shares::told(&mut project, here, out);
+            project
+        })
+        .collect())
+}
+
+/// What one thing is shared for, and where its card goes on the other canvas (left out: a free place).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareBody {
+    access: String,
+    #[serde(default)]
+    at: Option<crate::Spot>,
+}
+
+async fn share_thing(State(ws): S, me: Caller, Path((id, kind, r#ref, with)): Path<(String, String, String, String)>, b: Bytes) -> crate::Result<Response> {
+    let kind = Kind::parse(&kind)?;
+    let ShareBody { access, at } = body(&b)?;
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.share_thing(&actor, &id, (kind, &r#ref), &with, &access, at)).await?).into_response())
+}
+
+async fn unshare_thing(State(ws): S, me: Caller, Path((id, kind, r#ref, with)): Path<(String, String, String, String)>) -> crate::Result<StatusCode> {
+    let kind = Kind::parse(&kind)?;
+    let actor = me.actor();
+    blocking(ws, move |ws| ws.unshare_thing(&actor, &id, kind, &r#ref, &with)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn text(o: &mut Map<String, Value>, k: &str) -> crate::Result<Option<String>> {
@@ -278,7 +316,7 @@ async fn update(State(ws): S, me: Caller, Path(id): Path<String>, b: Bytes) -> c
     if let Some(k) = o.keys().next() {
         return Err(Error::BadRequest(format!("unknown field {k}")));
     }
-    Ok(Json(blocking(ws, move |ws| Ok(told(ws, &me, vec![ws.update(me.scope(), &id, &change)?]).remove(0))).await?).into_response())
+    Ok(Json(blocking(ws, move |ws| Ok(told(ws, &me, vec![ws.update(me.scope(), &id, &change)?])?.remove(0))).await?).into_response())
 }
 
 /// A product may refuse (roll secrets: `409 project_holds_secrets` until a secrets admin passes
@@ -637,6 +675,26 @@ async fn remove_group_role(State(ws): S, me: Caller, Path((id, group)): Path<(St
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Share a project with an org (docs/orgs.md, "Sharing a project").
+async fn share_with_org(State(ws): S, me: Caller, Path((id, org)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let GroupRoleBody { role, environments } = body(&b)?;
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.share_with_org(&actor, &id, &org, &role, environments)).await?).into_response())
+}
+
+async fn unshare_with_org(State(ws): S, me: Caller, Path((id, org)): Path<(String, String)>) -> crate::Result<StatusCode> {
+    let actor = me.actor();
+    blocking(ws, move |ws| ws.unshare_with_org(&actor, &id, &org)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The org's side of it: a project shared with it goes out of it.
+async fn end_org_share(State(ws): S, me: Caller, Path((org, project)): Path<(String, String)>) -> crate::Result<StatusCode> {
+    let actor = me.actor();
+    blocking(ws, move |ws| ws.end_org_share(&actor, &org, &project)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn elevation_policy(State(ws): S, me: Caller, Path(id): Path<String>) -> crate::Result<Response> {
     Ok(Json(blocking(ws, move |ws| ws.elevation_policy(me.scope(), &id)).await?).into_response())
 }
@@ -649,7 +707,7 @@ async fn set_elevation_policy(State(ws): S, me: Caller, Path(id): Path<String>, 
 
 // ── Orgs (docs/orgs.md): rolld's gate decides `/v1/orgs/{org}…` from the person's org role (its
 // catalogue rows), lets a person make an org (a person's own), and lets only a person's session
-// answer an invite (`/v1/org-invites`, no row); each write here checks the caller's rules again. ──
+// answer an invite (`/v1/org-invites`, no row) or prove a name (`/v1/org-names`); each write here checks the caller's rules again. ──
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -701,6 +759,20 @@ async fn create_org(State(ws): S, me: Caller, b: Bytes) -> crate::Result<Respons
     let maker = me.person.as_ref().map(|p| p.user.clone());
     let org = blocking(ws, move |ws| ws.create_org(&actor, maker.as_deref(), &name, display_name.as_deref())).await?;
     Ok((StatusCode::CREATED, Json(org)).into_response())
+}
+
+/// The record that proves a well-known name is the caller's to take, looked for when it was asked
+/// for before: a person's session's, as taking the name is theirs.
+async fn prove_name(State(ws): S, me: Caller, Path(name): Path<String>) -> crate::Result<Response> {
+    let person = me.session_person()?.to_string();
+    let who = person.clone();
+    let (mut proof, look) = blocking(ws.clone(), move |ws| ws.name_record(&who, &name)).await?;
+    if look && let Some(txt) = ws.txt_lookup.get() && txt(proof.dns.name.clone()).await.iter().any(|v| v.trim() == proof.dns.value) {
+        let name = proof.name.clone();
+        blocking(ws, move |ws| ws.name_proved(&person, &name)).await?;
+        proof.proved = true;
+    }
+    Ok(Json(proof).into_response())
 }
 
 async fn org(State(ws): S, me: Caller, Path(org): Path<String>) -> crate::Result<Response> {
@@ -797,6 +869,84 @@ async fn link_org_group(State(ws): S, me: Caller, Path((org, group)): Path<(Stri
 async fn unlink_org_group(State(ws): S, me: Caller, Path((org, group)): Path<(String, String)>) -> crate::Result<StatusCode> {
     let actor = me.actor();
     blocking(ws, move |ws| ws.unlink_org_group(&actor, &org, &group)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Who the org is affiliated with, and which orgs with it (docs/orgs.md, "Affiliated
+/// organisations").
+async fn affiliated(State(ws): S, me: Caller, Path(org): Path<String>) -> crate::Result<Response> {
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.affiliated(&actor, &org)).await?).into_response())
+}
+
+/// A new org affiliated with this one. What it says nothing of is as a company making a name for
+/// one of its projects wants it: paid for and open to its people, and not shown publicly.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewAffiliated {
+    name: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    public: bool,
+    #[serde(default = "yes")]
+    pays: bool,
+    #[serde(default = "everyone")]
+    access: crate::AffiliateAccess,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn everyone() -> crate::AffiliateAccess {
+    crate::AffiliateAccess::Everyone
+}
+
+async fn create_affiliated(State(ws): S, me: Caller, Path(org): Path<String>, b: Bytes) -> crate::Result<Response> {
+    let NewAffiliated { name, display_name, public, pays, access } = body(&b)?;
+    let actor = me.actor();
+    let maker = me.person.as_ref().map(|p| p.user.clone());
+    let terms = crate::AffiliateTerms { public, pays, access };
+    let made = blocking(ws, move |ws| ws.create_affiliated_org(&actor, &org, maker.as_deref(), &name, display_name.as_deref(), terms)).await?;
+    Ok((StatusCode::CREATED, Json(made)).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AffiliateBody {
+    #[serde(rename = "as", default)]
+    side: Option<crate::AffiliateSide>,
+    #[serde(default)]
+    public: Option<bool>,
+    #[serde(default)]
+    pays: Option<bool>,
+    #[serde(default)]
+    access: Option<crate::AffiliateAccess>,
+}
+
+/// Affiliate two orgs, or change what their link does; where it takes the other's owners, ask them.
+async fn affiliate(State(ws): S, me: Caller, Path((org, other)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let AffiliateBody { side, public, pays, access } = body(&b)?;
+    let actor = me.actor();
+    let change = crate::AffiliateChange { public, pays, access };
+    Ok(Json(blocking(ws, move |ws| ws.affiliate(&actor, &org, &other, side, change)).await?).into_response())
+}
+
+async fn end_affiliation(State(ws): S, me: Caller, Path((org, other)): Path<(String, String)>) -> crate::Result<StatusCode> {
+    let actor = me.actor();
+    blocking(ws, move |ws| ws.end_affiliation(&actor, &org, &other)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn accept_affiliation(State(ws): S, me: Caller, Path((org, ask)): Path<(String, String)>) -> crate::Result<Response> {
+    let actor = me.actor();
+    Ok(Json(blocking(ws, move |ws| ws.accept_affiliation(&actor, &org, &ask)).await?).into_response())
+}
+
+async fn drop_affiliation_ask(State(ws): S, me: Caller, Path((org, ask)): Path<(String, String)>) -> crate::Result<StatusCode> {
+    let actor = me.actor();
+    blocking(ws, move |ws| ws.drop_affiliation_ask(&actor, &org, &ask)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

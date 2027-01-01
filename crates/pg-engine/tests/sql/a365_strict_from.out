@@ -1,0 +1,450 @@
+> CREATE SCHEMA a365_sf
+-- CREATE SCHEMA
+
+> SET search_path = a365_sf
+-- SET
+
+> CREATE TABLE t(k int, a int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 1), (2, NULL), (3, 4)
+-- INSERT 0 3
+
+> CREATE TABLE lg(id serial, m text)
+-- CREATE TABLE
+
+> CREATE TYPE c2 AS (x int, y int)
+-- CREATE TYPE
+
+> ANALYZE t
+-- ANALYZE
+
+> CREATE FUNCTION seen() RETURNS text LANGUAGE plpgsql AS $$DECLARE r text; BEGIN SELECT string_agg(m, ' ' ORDER BY id) INTO r FROM lg; DELETE FROM lg; RETURN r; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION w(int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$BEGIN INSERT INTO lg(m) VALUES (coalesce($1::text, 'null')); RETURN 7; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION st(int) RETURNS int LANGUAGE plpgsql STRICT AS 'BEGIN RETURN $1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sq(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT $1 + 1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION loose(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT coalesce($1, 5)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v1(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT st(w($1))'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v2(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT st(1 + w($1))'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v3(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT w($1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v4(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT sq(sq(w($1)))'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v5(int) RETURNS int LANGUAGE sql STRICT STABLE AS 'SELECT sq(loose($1))'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v6(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT v1($1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION v7(int) RETURNS int LANGUAGE sql STRICT AS 'SELECT sq($1)'
+-- CREATE FUNCTION
+
+> SELECT k, v FROM t, LATERAL v1(a) v ORDER BY k
+k:int4 | v:int4
+1 | 7
+2 | NULL
+3 | 7
+-- SELECT 3
+
+> SELECT seen()
+seen:text
+1 4
+-- SELECT 1
+
+> SELECT k, v FROM t, v2(a) v ORDER BY k
+k:int4 | v:int4
+1 | 8
+2 | NULL
+3 | 8
+-- SELECT 3
+
+> SELECT seen()
+seen:text
+1 4
+-- SELECT 1
+
+> SELECT k, v FROM t, v3(a) v ORDER BY k
+k:int4 | v:int4
+1 | 7
+2 | NULL
+3 | 7
+-- SELECT 3
+
+> SELECT seen()
+seen:text
+1 4
+-- SELECT 1
+
+> SELECT k, v FROM t, v4(a) v ORDER BY k
+k:int4 | v:int4
+1 | 9
+2 | NULL
+3 | 9
+-- SELECT 3
+
+> SELECT seen()
+seen:text
+1 4
+-- SELECT 1
+
+> SELECT k, v FROM t, v5(a) v ORDER BY k
+k:int4 | v:int4
+1 | 2
+2 | NULL
+3 | 5
+-- SELECT 3
+
+> SELECT k, v FROM t, v6(a) v ORDER BY k
+k:int4 | v:int4
+1 | 7
+2 | NULL
+3 | 7
+-- SELECT 3
+
+> SELECT seen()
+seen:text
+1 4
+-- SELECT 1
+
+> SELECT k, v FROM t, v7(a) v ORDER BY k
+k:int4 | v:int4
+1 | 2
+2 | NULL
+3 | 5
+-- SELECT 3
+
+> SELECT k, v FROM t LEFT JOIN LATERAL v1(a) v ON true ORDER BY k
+k:int4 | v:int4
+1 | 7
+2 | NULL
+3 | 7
+-- SELECT 3
+
+> SELECT seen()
+seen:text
+1 4
+-- SELECT 1
+
+> SELECT * FROM v1(NULL)
+v1:int4
+NULL
+-- SELECT 1
+
+> SELECT * FROM v1(3)
+v1:int4
+7
+-- SELECT 1
+
+> SELECT * FROM v2((SELECT a FROM t WHERE k = 2))
+v2:int4
+NULL
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+3
+-- SELECT 1
+
+> SELECT k, v, o FROM t, v1(a) WITH ORDINALITY z(v, o) ORDER BY k
+k:int4 | v:int4 | o:int8
+1 | 7 | 1
+2 | NULL | 1
+3 | 7 | 1
+-- SELECT 3
+
+> SELECT seen()
+seen:text
+1 4
+-- SELECT 1
+
+> SELECT * FROM ROWS FROM (v1(NULL), v1(2), generate_series(1, 2))
+v1:int4 | v1:int4 | generate_series:int4
+NULL | 7 | 1
+NULL | NULL | 2
+-- SELECT 2
+
+> SELECT seen()
+seen:text
+2
+-- SELECT 1
+
+> SELECT k FROM t WHERE EXISTS (SELECT FROM v1(a) v WHERE v IS NULL)
+k:int4
+2
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1 4
+-- SELECT 1
+
+> SELECT k, (SELECT v FROM v1(a) v), v1(a) FROM t ORDER BY k
+k:int4 | v:int4 | v1:int4
+1 | 7 | 7
+2 | NULL | NULL
+3 | 7 | 7
+-- SELECT 3
+
+> SELECT seen()
+seen:text
+1 1 4 4
+-- SELECT 1
+
+> CREATE FUNCTION s1(int) RETURNS SETOF int LANGUAGE sql STRICT AS 'SELECT st(w($1)) UNION ALL SELECT 8'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION s2(int) RETURNS SETOF int LANGUAGE sql STRICT STABLE AS 'SELECT sq(loose($1))'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tb(int, int) RETURNS TABLE(x int, y int) LANGUAGE sql STRICT AS 'SELECT st(w($1)), sq(loose($2))'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION co(int) RETURNS c2 LANGUAGE sql STRICT AS 'SELECT st(w($1)), 8'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION oo(int, OUT x int, OUT y int) LANGUAGE sql STRICT AS 'SELECT st(w($1)), loose($1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION o1(int, OUT x int) LANGUAGE sql STRICT AS 'SELECT st(w($1))'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tw(int, int) RETURNS int LANGUAGE sql STRICT AS 'SELECT st(w($1)) + sq(loose($2))'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vd(int) RETURNS void LANGUAGE sql STRICT AS 'SELECT st(w($1))'
+-- CREATE FUNCTION
+
+> SELECT k, v FROM t, s1(a) v ORDER BY k, v
+k:int4 | v:int4
+1 | 7
+1 | 8
+3 | 7
+3 | 8
+-- SELECT 4
+
+> SELECT seen()
+seen:text
+1 4
+-- SELECT 1
+
+> SELECT * FROM s1(NULL)
+s1:int4
+-- SELECT 0
+
+> SELECT k, v FROM t LEFT JOIN LATERAL s2(a) v ON true ORDER BY k
+k:int4 | v:int4
+1 | 2
+2 | NULL
+3 | 5
+-- SELECT 3
+
+> SELECT k, z.* FROM t, tb(a, k) z ORDER BY k
+k:int4 | x:int4 | y:int4
+1 | 7 | 2
+3 | 7 | 4
+-- SELECT 2
+
+> SELECT k, z.* FROM t, tb(k, a) z ORDER BY k
+k:int4 | x:int4 | y:int4
+1 | 7 | 2
+3 | 7 | 5
+-- SELECT 2
+
+> SELECT * FROM tb(1, NULL)
+x:int4 | y:int4
+-- SELECT 0
+
+> SELECT seen()
+seen:text
+1 4 1 3
+-- SELECT 1
+
+> SELECT k, z.*, z IS NULL n FROM t, co(a) z ORDER BY k
+k:int4 | x:int4 | y:int4 | n:bool
+1 | 7 | 8 | f
+2 | NULL | NULL | t
+3 | 7 | 8 | f
+-- SELECT 3
+
+> SELECT * FROM co(NULL)
+x:int4 | y:int4
+NULL | NULL
+-- SELECT 1
+
+> SELECT k, z.* FROM t, oo(a) z ORDER BY k
+k:int4 | x:int4 | y:int4
+1 | 7 | 1
+2 | NULL | NULL
+3 | 7 | 4
+-- SELECT 3
+
+> SELECT k, x FROM t, o1(a) ORDER BY k
+k:int4 | x:int4
+1 | 7
+2 | NULL
+3 | 7
+-- SELECT 3
+
+> SELECT seen()
+seen:text
+1 4 1 4 1 4
+-- SELECT 1
+
+> SELECT k, v FROM t, tw(a, k) v ORDER BY k
+k:int4 | v:int4
+1 | 9
+2 | NULL
+3 | 11
+-- SELECT 3
+
+> SELECT k, v FROM t, tw(k, a) v ORDER BY k
+k:int4 | v:int4
+1 | 9
+2 | NULL
+3 | 12
+-- SELECT 3
+
+> SELECT * FROM tw(1, NULL)
+tw:int4
+NULL
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+1 4 1 3
+-- SELECT 1
+
+> SELECT k, v IS NULL n FROM t, vd(a) v ORDER BY k
+k:int4 | n:bool
+1 | t
+2 | t
+3 | t
+-- SELECT 3
+
+> SELECT seen()
+seen:text
+1 4
+-- SELECT 1
+
+> PREPARE p(int) AS SELECT * FROM v1($1)
+-- PREPARE
+
+> EXECUTE p(1)
+v1:int4
+7
+-- SELECT 1
+
+> EXECUTE p(NULL)
+v1:int4
+NULL
+-- SELECT 1
+
+> PREPARE q(int) AS SELECT * FROM s1($1)
+-- PREPARE
+
+> EXECUTE q(1)
+s1:int4
+7
+8
+-- SELECT 2
+
+> EXECUTE q(NULL)
+s1:int4
+-- SELECT 0
+
+> SELECT seen()
+seen:text
+1 1
+-- SELECT 1
+
+> DO $$DECLARE r int; n int; BEGIN SELECT * INTO r FROM v1(n); RAISE NOTICE 'r %', r; FOR r IN SELECT * FROM s1(n) LOOP RAISE NOTICE 'row %', r; END LOOP; SELECT * INTO r FROM v1(2); RAISE NOTICE 'r %', r; END$$
+NOTICE 00000: r <NULL>
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+NOTICE 00000: r 7
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> SELECT seen()
+seen:text
+2
+-- SELECT 1
+
+> CREATE VIEW vw AS SELECT k, v FROM t, LATERAL v1(a) v
+-- CREATE VIEW
+
+> SELECT * FROM vw ORDER BY k
+k:int4 | v:int4
+1 | 7
+2 | NULL
+3 | 7
+-- SELECT 3
+
+> SELECT seen()
+seen:text
+1 4
+-- SELECT 1
+
+> DELETE FROM t USING v1(NULL) v WHERE v = 7
+-- DELETE 0
+
+> SELECT count(*) FROM t
+count:int8
+3
+-- SELECT 1
+
+> SELECT seen()
+seen:text
+NULL
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT k, v FROM t, LATERAL v1(a) v
+QUERY PLAN:text
+Nested Loop
+  Output: t.k, v.v
+  ->  Seq Scan on a365_sf.t
+        Output: t.k, t.a
+  ->  Function Scan on a365_sf.v1 v
+        Output: v.v
+        Function Call: v1(t.a)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT k, v FROM t, LATERAL v7(a) v
+QUERY PLAN:text
+Nested Loop
+  Output: t.k, v.v
+  ->  Seq Scan on a365_sf.t
+        Output: t.k, t.a
+  ->  Function Scan on v
+        Output: v.v
+        Function Call: (t.a + 1)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM v5(1)
+QUERY PLAN:text
+Function Scan on a365_sf.v5
+  Output: v5
+  Function Call: v5(1)
+-- EXPLAIN
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_sf CASCADE
+-- DROP SCHEMA
+

@@ -11,7 +11,7 @@
 //! [`serve_plain`] is the plain-HTTP listener: ACME HTTP-01 answers and redirects to HTTPS.
 
 use crate::acme::Http01;
-use crate::drain::{Drain, GOODBYE};
+use crate::drain::{Drain, GOODBYE, Route};
 use crate::hosts::{Host, Hostnames};
 use crate::listener::{self, Accepted, ListenOptions};
 use crate::trusted::TrustedProxies;
@@ -64,7 +64,35 @@ pub struct ViaEdge;
 
 /// Sees every response the listener sends (it may wrap the body, e.g. to log when it ends).
 pub trait Observe: Send + Sync + 'static {
+    /// What a log calls requests for `host` whose route it doesn't know.
+    fn name(&self, host: &Host) -> &'static str;
+
     fn observe(&self, host: &Host, method: &Method, started: Instant, resp: Response<Body>) -> Response<Body>;
+
+    /// The client of a request left before its answer began: there is no response to see. `route`: its pattern, where it's known.
+    /// `stopping`: this node was, which may have ended it.
+    fn left(&self, host: &Host, method: &Method, started: Instant, route: Option<&str>, stopping: bool);
+}
+
+/// A request until its answer begins: dropped before, its client left.
+struct Waiting<'a> {
+    observe: Option<&'a dyn Observe>,
+    host: &'a Host,
+    method: &'a Method,
+    started: Instant,
+    route: Option<Route>,
+    drain: &'a Drain,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        // (A handler's panic drops it as well, and speaks for itself.)
+        if let Some(o) = self.observe
+            && !std::thread::panicking()
+        {
+            o.left(self.host, self.method, self.started, self.route.as_ref().and_then(Route::pattern), self.drain.is_draining());
+        }
+    }
 }
 
 pub struct HttpsConfig {
@@ -119,11 +147,12 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
             // Held by each request too, until its answer's last byte.
             let requests = Arc::new(());
             let request = Arc::downgrade(&requests);
-            let svc = hyper::service::service_fn(move |req| {
+            let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
                 let (cfg, routes, accepted, stopping, held) = (cfg.clone(), routes.clone(), accepted.clone(), stopping.clone(), request.upgrade());
                 async move {
                     let asked = stopping.asked().request(req.method());
-                    let mut resp = handle(req, &accepted, &cfg, routes.as_ref()).await;
+                    req.extensions_mut().insert(asked.route());
+                    let mut resp = handle(req, &accepted, &cfg, routes.as_ref(), &stopping).await;
                     close_with_answer(&stopping, &mut resp);
                     let asked = stopping.asked().answer(asked, resp.status(), resp.headers());
                     Ok::<_, Infallible>(until_sent(resp, (held, asked)))
@@ -136,6 +165,8 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
                 if Arc::strong_count(&requests) == 1 {
                     drain.finishing().await;
                 }
+                // What arrived by now is read first, as a rule: the runtime hears of sockets before it looks at its timers.
+                tokio::time::sleep(Duration::from_millis(1)).await;
             };
             let mut conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -145,6 +176,7 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
             // Closed with nothing asked on it: whatever still comes is a request that's lost.
             let mut silent = false;
             let result = tokio::select! {
+                biased;
                 r = &mut conn => r,
                 _ = last => {
                     silent = Arc::strong_count(&requests) == 1;
@@ -276,15 +308,20 @@ fn text(status: StatusCode, msg: &'static str) -> Response<Body> {
 
 const FORWARDING_HEADERS: &[&str] = &["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-real-ip", "forwarded"];
 
-async fn handle(req: Request<Incoming>, accepted: &Accepted, cfg: &HttpsConfig, routes: &dyn Routes) -> Response<Body> {
+async fn handle(req: Request<Incoming>, accepted: &Accepted, cfg: &HttpsConfig, routes: &dyn Routes, drain: &Drain) -> Response<Body> {
     let started = Instant::now();
     let method = req.method().clone();
     let host_name = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().authority().map(|a| a.to_string()));
     let host = host_name.as_deref().map_or(Host::Unknown, |h| cfg.hosts.classify(h));
+    if let (Some(o), Some(r)) = (&cfg.observe, req.extensions().get::<Route>()) {
+        r.on(o.name(&host));
+    }
+    let mut waiting = Waiting { observe: cfg.observe.as_deref(), host: &host, method: &method, started, route: req.extensions().get::<Route>().cloned(), drain };
     let resp = match host_name {
         Some(name) => route(req, accepted, cfg, routes, &host, &name).await,
         None => text(StatusCode::BAD_REQUEST, "no Host header\n"),
     };
+    waiting.observe = None;
     match &cfg.observe {
         Some(o) => o.observe(&host, &method, started, resp),
         None => resp,
@@ -424,7 +461,7 @@ impl Upstream {
                 let upstream_side = hyper::upgrade::on(&mut resp);
                 tokio::spawn(async move {
                     if let (Ok(c), Ok(u)) = tokio::join!(client_side, upstream_side) {
-                        let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(c), &mut TokioIo::new(u)).await;
+                        let _ = roll_net::both_ways::both_ways(&mut TokioIo::new(c), &mut TokioIo::new(u)).await;
                     }
                 });
             }

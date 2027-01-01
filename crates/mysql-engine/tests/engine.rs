@@ -133,6 +133,114 @@ async fn a_session_sleeps_and_wakes_as_it_was() {
     assert_eq!(out.lines, ["7|5"]);
 }
 
+/// What a variable has that a statement gives a value and reads is stored for a few shapes only. Of any other MySQL's own answer hangs on
+/// its plan: a DELETE would take other rows.
+#[tokio::test]
+async fn only_what_numbers_one_table_stores_what_a_variable_has() {
+    let s = Server::start().await;
+    let mut a = s.connect(Some("test")).await;
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT); INSERT INTO t VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7); CREATE TABLE w (id INT, a INT, b INT); CREATE VIEW v AS SELECT * FROM t; CREATE TABLE k (id INT PRIMARY KEY, g INT, KEY (g)); INSERT INTO k VALUES (1, 2), (2, 1); CREATE TABLE h (id INT PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 3; SET @n = 0, @l = 0, @p = NULL").await;
+    for q in [
+        // In conditions, groups, windows, an order, and what is sorted by it.
+        "SELECT id, @n := @n + 1, 0 FROM t WHERE @n < 2", "SELECT id, @n, 0 FROM t WHERE (@n := @n + 1) < 3", "SELECT id, @n := @n + 1 AS r, 0 FROM t HAVING r < 3", "SELECT g, @n := @n + SUM(x), 0 FROM t GROUP BY g",
+        "SELECT g, SUM(@n := x), @n FROM t GROUP BY g", "SELECT id, @n := SUM(x) OVER (ORDER BY id), @n FROM t", "SELECT id, @n, 0 FROM t ORDER BY (@n := x)", "SELECT id, @n := @n + 1 AS r, 0 FROM t ORDER BY r DESC", "SELECT DISTINCT g, @n := @n + 1, 0 FROM t",
+        // Over more than one table, and a query around the one that gives the value.
+        "SELECT t.id, @n := @n + 1, 0 FROM t JOIN t u ON u.g = t.g", "SELECT t.id, @n := @n + 1, 0 FROM t LEFT JOIN w ON w.id = t.id", "SELECT id, @n := @n + 1, 0 FROM (SELECT t.id FROM t JOIN t u ON u.g = t.g) v", "SELECT id, @n := @n + 1, 0 FROM v",
+        "SELECT id, r, @n FROM (SELECT id, @n := @n + 1 r FROM t) v", "SELECT id, @n := @n + 1, 0 FROM t UNION ALL SELECT id, @n, 1 FROM t", "SELECT id, (SELECT @n := @n + 1), 0 FROM t", "SELECT id, 0, 0 FROM t WHERE (@n := id) AND EXISTS (SELECT 1 FROM w WHERE w.id = @n)",
+        "SELECT * FROM (SELECT g, @n := @n + SUM(x) s, 0 FROM t GROUP BY g) v",
+        // And where another index could give the rows in another order.
+        "SELECT id, @n := @n + 1, 0 FROM k WHERE g > 0", "SELECT id, @n := @n + 1, 0 FROM h", "SELECT id, @n := @n + 1, 0 FROM t WHERE id IN (SELECT g FROM k) ORDER BY id",
+        "SELECT id, @n := @n + 1, 0 FROM (SELECT * FROM t WHERE id IN (SELECT g FROM k) ORDER BY id) v",
+        // And where it may not be given one, as a NULL stands before it.
+        "SELECT id, IF(x > 5 AND (@n := x) > 0, 1, 0), @n FROM t", "SELECT id, x * (@n := x), @n FROM t", "SELECT id, x IN (1, @n := x), @n FROM t", "SELECT id, x BETWEEN 1 AND (@n := x), @n FROM t", "SELECT id, LEAST(@n := @n + 1, 5), @n FROM t",
+        // What starts a variable is joined otherwise than row by row, and an order that is none.
+        "SELECT id, @n := @n + 1, 0 FROM t LEFT JOIN (SELECT @n := 0) i ON 1 = 1 ORDER BY id DESC", "SELECT id, @n := @n + 1, 0 FROM t STRAIGHT_JOIN (SELECT @n := 0) i ORDER BY id DESC", "SELECT id, @n := @n + 1, 0 FROM k ORDER BY NULL",
+    ] {
+        for how in ["INSERT INTO w", "REPLACE INTO w", "CREATE TABLE c"] {
+            let said = a.run(&format!("{how} {}", if how.starts_with("CREATE") { format!("SELECT * FROM ({q}) q (id, a, b)") } else { q.into() })).await;
+            assert!(said.starts_with("1235 ") && said.contains("@n given a value and read"), "{how} {q}: {said}");
+        }
+        assert!(!a.run(q).await.contains("1235 "), "{q} may be shown");
+    }
+    for q in [
+        "DELETE FROM t WHERE (@n := @n + 1) > 2", "DELETE FROM t WHERE (@n := @n + 1) > 2 ORDER BY id DESC", "DELETE FROM t ORDER BY (@n := @n + 1) DESC LIMIT 1", "DELETE FROM t WHERE (SELECT @n := @n + 1) > 2", "DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE (@n := @n + 1) > 2) q)",
+        "UPDATE t SET x = (@n := @n + 1) WHERE @n < 2", "UPDATE k SET g = (@n := @n + 1) WHERE g > 0", "UPDATE k SET g = (@n := @n + 1) WHERE g > 0 ORDER BY 1 + 1", "UPDATE k SET g = (@n := @n + 1) ORDER BY NULL", "UPDATE t SET x = @n WHERE (@n := id) > 1", "UPDATE t JOIN t u ON u.g = t.g SET t.x = (@n := @n + 1)", "UPDATE t JOIN (SELECT g, @n := @n + SUM(x) s FROM t GROUP BY g) v USING (g) SET t.x = v.s",
+        "INSERT INTO w VALUES (1, (SELECT MAX(s) FROM (SELECT @n := @n + SUM(x) s FROM t GROUP BY g) v), 0)", "INSERT INTO w SELECT id, @n := @n + 1, 0 FROM t ON DUPLICATE KEY UPDATE a = @n",
+    ] {
+        assert!(a.run(q).await.starts_with("1235 "), "{q}");
+    }
+    assert_eq!(a.run("SELECT COUNT(*) FROM w; SHOW TABLES LIKE 'c'; SELECT COUNT(*), SUM(x) FROM t").await, "0\n3|18");
+    // The shapes, and what only gives a variable a value or only reads it.
+    a.run("SET @n = 0, @one = 1").await;
+    for (q, left) in [
+        ("INSERT INTO w SELECT id, @n := @n + 1, x FROM t ORDER BY x DESC", "1|3|5\n2|2|6\n3|1|7"), ("INSERT INTO w SELECT g, s, @m := @m + s FROM (SELECT g, SUM(x) s FROM t GROUP BY g) v, (SELECT @m := 0) i ORDER BY g", "1|11|11\n2|7|18"),
+        ("INSERT INTO w SELECT v.id, v.r, 0 FROM t JOIN (SELECT id, @k := @k + 1 r FROM t, (SELECT @k := 0) i ORDER BY x DESC) v USING (id)", "1|3|0\n2|2|0\n3|1|0"), ("INSERT INTO w WITH v AS (SELECT id, @c := IFNULL(@c, 0) + 1 r FROM t ORDER BY id) SELECT id, r, 0 FROM v", "1|1|0\n2|2|0\n3|3|0"),
+        ("INSERT INTO w SELECT id, @o := IFNULL(@o, 0) + 1, 0 FROM k WHERE g > 0 ORDER BY g", "1|2|0\n2|1|0"), ("INSERT INTO w VALUES (1, @q := 5, @q), (2, @q := @q + 1, @q)", "1|5|5\n2|6|6"), ("INSERT INTO w SELECT id, CONCAT('1', LPAD(@r := IFNULL(@r, 0) + 1, 3, '0')), @r FROM t ORDER BY id", "1|1001|1\n2|1002|2\n3|1003|3"), ("INSERT INTO w SELECT g, @l := SUM(x), 0 FROM t GROUP BY g", "1|11|0\n2|7|0"), ("INSERT INTO w SELECT id, 0, 0 FROM t WHERE (@seen := id) > @one", "2|0|0\n3|0|0"),
+    ] {
+        assert!(a.run(q).await.starts_with("ok"), "{q}");
+        assert_eq!(a.run("SELECT * FROM w ORDER BY id").await, left, "{q}");
+        a.run("DELETE FROM w").await;
+    }
+    // A table that is numbered in a condition is numbered once, and not for each row that is asked about.
+    a.run("SET @n = 0").await;
+    assert_eq!(a.run("DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id, @n := @n + 1 r FROM t ORDER BY id DESC) q WHERE r > 2); SELECT id FROM t ORDER BY id; SELECT @n").await, "ok 1\n2\n3\n3");
+    assert_eq!(a.run("SET @n = 10; UPDATE t SET x = (@n := @n + 1) ORDER BY id DESC; SELECT id, x FROM t ORDER BY id").await, "ok 0\nok 2\n2|12\n3|11");
+}
+
+/// What a function or a trigger does with a variable counts where it is called, also through another program, and a view isn't changed with `:=`.
+#[tokio::test]
+async fn what_programs_do_with_a_variable_counts_too() {
+    let s = Server::start().await;
+    let mut a = s.connect(Some("test")).await;
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, x INT); INSERT INTO t VALUES (1, 5), (2, 6), (3, 7); CREATE TABLE w (id INT, a INT, b INT); CREATE TABLE tr (id INT, a INT); CREATE VIEW v AS SELECT * FROM t; SET @n = 0").await;
+    a.run("CREATE FUNCTION up(a INT) RETURNS INT NO SQL BEGIN SET @n = IFNULL(@n, 0) + a; RETURN @n; END; CREATE FUNCTION far(a INT) RETURNS INT NO SQL RETURN `up`(a) + 0; CREATE FUNCTION plain(a INT) RETURNS INT NO SQL RETURN a + @one /* @n = 1 */").await;
+    a.run("CREATE TRIGGER g BEFORE INSERT ON tr FOR EACH ROW SET @n = @n + 1").await;
+    a.run("CREATE PROCEDURE one_more() SET @n = @n + 1; CREATE TABLE tc LIKE tr; CREATE TRIGGER c BEFORE INSERT ON tc FOR EACH ROW CALL /* not seen in the trigger */ `test`.one_more").await;
+    a.run("CREATE VIEW numbered AS SELECT up(1) r, id, x FROM t; CREATE VIEW vtr AS SELECT * FROM tr; CREATE TABLE td LIKE tr; CREATE TRIGGER d AFTER INSERT ON td FOR EACH ROW INSERT INTO tr VALUES (NEW.id, 0); CREATE TABLE tv LIKE tr; CREATE TRIGGER e AFTER INSERT ON tv FOR EACH ROW INSERT INTO `vtr` (id, a) VALUES (NEW.id, 0)").await;
+    a.run("SET sql_mode = 'ANSI_QUOTES'; CREATE TABLE ta LIKE tr; CREATE TRIGGER h AFTER INSERT ON ta FOR EACH ROW INSERT INTO \"tr\" VALUES (NEW.id, 0); SET sql_mode = DEFAULT").await;
+    for q in [
+        "DELETE FROM t WHERE up(1) > 2", "DELETE FROM t WHERE far(1) > 2 ORDER BY id DESC", "DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE up(1) > 2) q)", "UPDATE t SET x = @n WHERE up(1) > 1", "UPDATE t SET x = up(1) WHERE @n < 2",
+        "INSERT INTO w SELECT id, @n, up(1) FROM t WHERE up(0) < 20", "INSERT INTO w SELECT t.id, far(1), 0 FROM t JOIN t u ON u.x >= t.x", "INSERT INTO tr SELECT id, x FROM t WHERE @n < 2", "INSERT INTO tc SELECT id, x FROM t WHERE @n < 2", "INSERT INTO tr SELECT id, @n := @n + 1 FROM t WHERE @n < 9",
+        // A view or a derived table may be taken into the query around it, and the function is called then for the rows that stay.
+        "INSERT INTO w SELECT id, r, 0 FROM numbered WHERE x > 5", "INSERT INTO w SELECT id, r, 0 FROM (SELECT up(1) r, id, x FROM t ORDER BY x DESC) q WHERE x > 5", "INSERT INTO w WITH q AS (SELECT up(1) r, id FROM t) SELECT id, r, r FROM q",
+        "DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id, r FROM numbered) q WHERE r > 1)",
+        // What only a program gives is compared once for all rows, if it's NULL before the first.
+        "INSERT INTO w SELECT id, up(1), IF(@n = id, 1, 0) FROM t ORDER BY id", "INSERT INTO tr SELECT id, @n > 2 FROM t ORDER BY id",
+        // A trigger that sets off another one, also through a view; and a table that is filled from itself.
+        "INSERT INTO td SELECT id, a FROM (SELECT id, @n a FROM t ORDER BY id) q", "INSERT INTO tv SELECT id, MAX(@n) FROM t GROUP BY id", "INSERT INTO ta SELECT id, MAX(@n) FROM t GROUP BY id", "INSERT INTO tr SELECT id + 9, @n := @n + 1 FROM tr ORDER BY id",
+    ] {
+        assert!(a.run(q).await.starts_with("1235 @n given") || a.run(q).await.contains("@n given a value and read"), "{q}");
+    }
+    for (q, verb) in [("UPDATE v SET x = (@n := @n + 1)", "UPDATE"), ("UPDATE v SET x = 1 WHERE (@last := id) = 1", "UPDATE"), ("DELETE FROM v WHERE (@last := id) = 1", "DELETE")] {
+        assert_eq!(a.run(q).await, format!("1288 The target table v of the {verb} is not updatable"), "{q}");
+    }
+    assert_eq!(a.run("SELECT COUNT(*), SUM(x) FROM t; SELECT COUNT(*) FROM w; SELECT COUNT(*) FROM tr").await, "3|18\n0\n0");
+    a.run("SET @n = 0, @one = 1").await;
+    assert_eq!(a.run("INSERT INTO w SELECT id, up(1), @n FROM t ORDER BY id DESC; SELECT * FROM w ORDER BY id; UPDATE t SET x = far(1) ORDER BY id; SELECT x FROM t ORDER BY id").await, "ok 3\n1|3|3\n2|2|2\n3|1|1\nok 3\n4\n5\n6");
+    assert_eq!(a.run("DELETE FROM t WHERE plain(id) > 3; UPDATE v SET x = 9 WHERE id = @one; INSERT INTO tr SELECT id, @n FROM t; SELECT * FROM tr ORDER BY id").await, "ok 1\nok 1\nok 2\n1|6\n2|7");
+}
+
+/// What sleeps doesn't say of which type a variable was when a statement was prepared that takes it so. A NULL has its variable's type still.
+#[tokio::test]
+async fn a_session_sleeps_when_its_prepared_statements_need_no_more_than_their_text() {
+    let s = Server::start().await;
+    let mut a = s.connect(Some("test")).await;
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, x DECIMAL(5,2)); INSERT INTO t VALUES (1, 2.50), (2, 1.00); SET @l = 0; PREPARE p FROM 'SELECT id, @l, @l := x FROM t ORDER BY id'").await;
+    let asleep = a.0.sleep().ok().unwrap();
+    let mut a = support::Client(s.engine.wake(asleep, Access::Full).await.unwrap());
+    assert_eq!(a.run("EXECUTE p").await, "1|0|2.50\n2|3|1.00");
+    let (why, session) = *a.0.sleep().err().unwrap();
+    assert_eq!(why, Awake::VariableType);
+    a.0 = session;
+    a.run("DEALLOCATE PREPARE p; SET @i = 1, @u = CAST(1 AS UNSIGNED), @d = 1.25, @r = 1e0, @s = _latin1'x' COLLATE latin1_bin; SET @i = NULL, @u = NULL, @d = NULL, @r = NULL, @s = NULL, @never = NULL").await;
+    let typed = "CREATE TABLE z AS SELECT @i i, @u u, @d d, @r r, @s s, @never n; SELECT COLUMN_TYPE, COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_NAME = 'z' ORDER BY ORDINAL_POSITION; SELECT * FROM z; DROP TABLE z";
+    let before = a.run(typed).await;
+    assert!(before.contains("bigint|NULL\nbigint unsigned|NULL\ndecimal") && before.contains("latin1_bin"), "{before}");
+    let asleep = a.0.sleep().ok().unwrap();
+    let mut a = support::Client(s.engine.wake(asleep, Access::Full).await.unwrap());
+    assert_eq!(a.run(typed).await, before);
+}
+
 #[tokio::test]
 async fn a_reader_only_reads() {
     let s = Server::start().await;
@@ -1059,6 +1167,137 @@ async fn long_lists_find_what_short_ones_do() {
     }
 }
 
+/// The values of a DISTINCT and the rows of a window that are more than a statement may keep in memory: the answers are those of
+/// one that may keep them all.
+#[tokio::test]
+async fn distinct_values_and_windows_need_no_more_memory_than_there_is() {
+    let (small, large) = (Server::with(|o| (o.statement_memory, o.statement_most) = (64 << 10, 1 << 20)).await, Server::start().await);
+    let (mut a, mut b) = (small.connect(Some("test")).await, large.connect(Some("test")).await);
+    for c in [&mut a, &mut b] {
+        c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT, r DOUBLE, s VARCHAR(60) COLLATE utf8mb4_0900_ai_ci, at TIMESTAMP)").await;
+        c.run("SET cte_max_recursion_depth = 20000, time_zone = '+00:00', group_concat_max_len = 15000").await;
+        // (The hours in which the clocks of Berlin go back are in it.)
+        let rows = "WITH RECURSIVE q AS (SELECT 0 n UNION ALL SELECT n + 1 FROM q WHERE n < 5999) SELECT n, n % 5, IF(n % 40 = 0, NULL, n * 7919 % 4500), n * 7919 % 4501 / 7, \
+                    CONCAT(IF(n % 3, 'someone.', 'SomeOne.'), n * 31 % 4999, '@example.com'), TIMESTAMP '2024-10-26 00:00:00' + INTERVAL n * 20 SECOND FROM q";
+        assert_eq!(c.run(&format!("INSERT INTO t {rows}")).await, "ok 6000");
+        c.run("SET time_zone = 'Europe/Berlin'").await;
+    }
+    let windows = |over: &str, of: &str| format!("SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS(',', id, {}))), MAX(a), MAX(b) FROM (SELECT id, {of} FROM t WINDOW w AS ({over})) x", if of.contains(" c") { "a, b, c" } else { "a, b" });
+    let mut asked: Vec<String> = [
+        "SELECT COUNT(DISTINCT s), COUNT(DISTINCT id), COUNT(DISTINCT n, g), SUM(DISTINCT n), AVG(DISTINCT n), SUM(DISTINCT r), COUNT(*) FROM t",
+        "SELECT g, COUNT(DISTINCT s), SUM(DISTINCT n), COUNT(n), MAX(DISTINCT s) FROM t GROUP BY g ORDER BY g",
+        "SELECT g, id % 3 k, COUNT(DISTINCT s), COUNT(DISTINCT n) FROM t GROUP BY g, k WITH ROLLUP",
+        "SELECT id % 2000 k, COUNT(DISTINCT s), COUNT(DISTINCT n) FROM t GROUP BY k ORDER BY k",
+        "SELECT MD5(GROUP_CONCAT(DISTINCT s)), MD5(GROUP_CONCAT(DISTINCT s, g ORDER BY n DESC, id SEPARATOR '')), MD5(GROUP_CONCAT(s ORDER BY n, id)), MD5(GROUP_CONCAT(DISTINCT n)) FROM t",
+        "SELECT g, MD5(GROUP_CONCAT(DISTINCT LEFT(s, 12))) FROM t GROUP BY g ORDER BY g; SHOW WARNINGS",
+        // (Each group has fewer rows than it looks at by itself.)
+        "SET group_concat_max_len = 200; SELECT id % 20 k, MD5(GROUP_CONCAT(s ORDER BY n DESC, id)), MD5(GROUP_CONCAT(DISTINCT s, n ORDER BY s, id)), COUNT(*) FROM t GROUP BY k ORDER BY k",
+    ].map(str::to_string).into();
+    for (over, of) in [
+        ("ORDER BY id", "SUM(n) OVER w a, AVG(r) OVER w b, MIN(s) OVER w c"),
+        ("ORDER BY n", "SUM(id) OVER w a, COUNT(n) OVER w b, LAST_VALUE(n) OVER w c"),
+        ("ORDER BY n DESC", "RANK() OVER w a, DENSE_RANK() OVER w b, CUME_DIST() OVER w c"),
+        ("ORDER BY id", "ROW_NUMBER() OVER w a, NTILE(7) OVER w b, PERCENT_RANK() OVER w c"),
+        ("ORDER BY id", "LAG(s, 3, 'none') OVER w a, LEAD(n, 2500) OVER w b, NTH_VALUE(s, 9) OVER w c"),
+        ("", "SUM(n) OVER w a, COUNT(*) OVER w b, MAX(s) OVER w c"),
+        ("PARTITION BY id < 4500", "SUM(n) OVER w a, COUNT(*) OVER w b, FIRST_VALUE(g) OVER w c"),
+        ("ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING", "SUM(n) OVER w a, MIN(s) OVER w b, FIRST_VALUE(n) OVER w c"),
+        ("ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 7 FOLLOWING", "SUM(n) OVER w a, COUNT(*) OVER w b, LAST_VALUE(s) OVER w c"),
+        ("ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 4 PRECEDING", "SUM(n) OVER w a, COUNT(*) OVER w b"),
+        ("ORDER BY n RANGE BETWEEN 9 PRECEDING AND 5 FOLLOWING", "SUM(id) OVER w a, COUNT(*) OVER w b, FIRST_VALUE(n) OVER w c"),
+        ("ORDER BY n DESC RANGE BETWEEN 9 PRECEDING AND 5 PRECEDING", "SUM(id) OVER w a, COUNT(*) OVER w b, NTH_VALUE(n, 2) OVER w c"),
+        ("ORDER BY at RANGE BETWEEN INTERVAL 10 MINUTE PRECEDING AND INTERVAL 1 MINUTE FOLLOWING", "SUM(id) OVER w a, COUNT(*) OVER w b, FIRST_VALUE(id) OVER w c"),
+        ("ORDER BY n RANGE BETWEEN UNBOUNDED PRECEDING AND 100 FOLLOWING", "SUM(id) OVER w a, COUNT(*) OVER w b"),
+    ] {
+        asked.push(windows(over, of));
+    }
+    let mut wrong = Vec::new();
+    for sql in asked {
+        let (x, y) = (a.run(&sql).await, b.run(&sql).await);
+        if x != y || y.contains(" SQL syntax") || y.starts_with("1235 ") {
+            wrong.push(format!("{sql}\n{}\n---\n{}", x.chars().take(300).collect::<String>(), y.chars().take(300).collect::<String>()));
+        }
+        assert_eq!((small.work.used(), large.work.used()), ((0, 0), (0, 0)), "{sql}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    // A long frame that moves is much work for each row. It ends when its time is over.
+    let began = std::time::Instant::now();
+    let moves = "SELECT MAX(a) FROM (SELECT MIN(s) OVER (ORDER BY id ROWS 3000 PRECEDING) a FROM t) x";
+    assert!(a.run(&format!("SET max_execution_time = 200; {moves}")).await.starts_with("ok 0\n3024 "));
+    assert!(began.elapsed() < std::time::Duration::from_secs(5) && small.work.used() == (0, 0));
+}
+
+/// Sums, counts and averages of frames that move are those that a subquery makes of the same rows, in memory and on disk.
+#[tokio::test]
+async fn a_frame_that_moves_has_the_sum_of_its_rows() {
+    let (small, large) = (Server::with(|o| (o.statement_memory, o.statement_most) = (32 << 10, 1 << 20)).await, Server::start().await);
+    let (mut a, mut b) = (small.connect(Some("test")).await, large.connect(Some("test")).await);
+    for c in [&mut a, &mut b] {
+        c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT, u BIGINT UNSIGNED, d DECIMAL(40,9), KEY (g))").await;
+        // (Runs of NULLs, so that a frame has nothing else.)
+        let rows = "WITH RECURSIVE q AS (SELECT 0 k UNION ALL SELECT k + 1 FROM q WHERE k < 799) SELECT k, k DIV 3 * 2, IF(k DIV 20 % 4 = 0, NULL, k * 7919 % 1000 - 500), 18446744073709551615 - k, \
+                    IF(k % 2, 1, -1) * (k * 104729 % 1000003) * 1000000007 / 1024 FROM q";
+        assert_eq!(c.run(&format!("INSERT INTO t {rows}")).await, "ok 800");
+    }
+    let edge = |n: i32| match n {
+        0 => "CURRENT ROW".to_string(),
+        n if n < 0 => format!("{} PRECEDING", -n),
+        n => format!("{n} FOLLOWING"),
+    };
+    let what = |over: &str| ["COUNT(*)", "COUNT(n)", "SUM(n)", "AVG(n)", "SUM(u)", "SUM(d)", "AVG(d)"].map(|f| format!("{f} {over}")).join(", ");
+    for (from, to) in [(-3, 0), (-1, 1), (0, 5), (2, 4), (-9, -7), (3, 1), (-1, -4), (-300, 200), (0, 100_000)] {
+        for (unit, by) in [("ROWS", "id"), ("RANGE", "g")] {
+            if unit == "RANGE" && from > to {
+                continue;
+            }
+            let windows = format!("SELECT id, {} FROM t WINDOW w AS (ORDER BY {by} {unit} BETWEEN {} AND {}) ORDER BY id", what("OVER w"), edge(from), edge(to));
+            let sums = format!("SELECT t.id, s.* FROM t, LATERAL (SELECT {} FROM t x WHERE x.{by} BETWEEN t.{by} + {from} AND t.{by} + {to}) s ORDER BY t.id", what(""));
+            let is = b.run(&sums).await;
+            assert_eq!(is.lines().count(), 800, "{sums}: {is}");
+            for c in [&mut a, &mut b] {
+                let said = c.run(&windows).await;
+                let other = said.lines().zip(is.lines()).find(|(x, y)| x != y);
+                assert!(said.lines().count() == 800 && other.is_none(), "{windows}: {other:?}");
+            }
+        }
+    }
+}
+
+/// A function whose value is known as the rows go by has the value it has from the whole partition, which LEAD asks for beside it: in
+/// memory and on disk, where many rows are equal in the order and where none are.
+#[tokio::test]
+async fn functions_say_the_same_of_rows_that_go_by() {
+    let (small, large) = (Server::with(|o| (o.statement_memory, o.statement_most) = (16 << 10, 1 << 20)).await, Server::start().await);
+    let (mut a, mut b) = (small.connect(Some("test")).await, large.connect(Some("test")).await);
+    for c in [&mut a, &mut b] {
+        c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT, r DOUBLE, f FLOAT, s VARCHAR(60), d DECIMAL(20,4), x INT)").await;
+        let rows = "WITH RECURSIVE q AS (SELECT 0 n UNION ALL SELECT n + 1 FROM q WHERE n < 399) SELECT n, IF(n < 250, 1, n % 7), IF(n % 20 = 0, NULL, n * 7919 % 450), n * 7919 % 451 / 7, n / 3, \
+                    REPEAT(CONCAT('someone.', n * 31 % 499), 3), n * 31 % 997 / 16, n DIV 150 FROM q";
+        assert_eq!(c.run(&format!("INSERT INTO t {rows}")).await, "ok 400");
+    }
+    let of = [
+        "SUM(n) OVER w, AVG(d) OVER w, COUNT(n) OVER w, COUNT(*) OVER w", "SUM(r) OVER w, MIN(s) OVER w, MAX(f) OVER w, STDDEV(n) OVER w", "MD5(JSON_ARRAYAGG(id) OVER w)", "ROW_NUMBER() OVER w, RANK() OVER w, DENSE_RANK() OVER w",
+        "LAG(s) OVER w, LAG(n, 3, -1) OVER w, LAG(d, 0) OVER w, LAG(id, 200, id) OVER w, LAG(f, 7, r) OVER w", "FIRST_VALUE(s) OVER w, FIRST_VALUE(n) OVER w, SUM(id) OVER w, RANK() OVER w, LAG(id, 2) OVER w",
+    ];
+    // (Where the order leaves rows equal, which of them comes first is the same each time.)
+    for over in ["ORDER BY id", "ORDER BY x", "ORDER BY n DESC, id", "", "PARTITION BY g", "PARTITION BY g ORDER BY n", "PARTITION BY x, g ORDER BY r DESC, s", "PARTITION BY id", "ORDER BY n ROWS UNBOUNDED PRECEDING",
+        "PARTITION BY g ORDER BY id ROWS UNBOUNDED PRECEDING", "PARTITION BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING", "ORDER BY g RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"]
+    {
+        for of in of {
+            let sql = |more: &str| format!("SELECT id, {of}{more} FROM t WINDOW w AS ({over}) ORDER BY id");
+            let whole = sql(", LEAD(id) OVER w");
+            let is: Vec<String> = b.run(&whole).await.lines().map(|l| l.rsplit_once('|').map_or(l, |(l, _)| l).to_string()).collect();
+            assert_eq!(is.len(), 400, "{whole}: {is:?}");
+            for c in [&mut a, &mut b] {
+                let said = c.run(&sql("")).await;
+                let other = said.lines().zip(&is).find(|(x, y)| x != y);
+                assert!(said.lines().count() == 400 && other.is_none(), "{}: {other:?}", sql(""));
+            }
+            assert_eq!((small.work.used(), large.work.used()), ((0, 0), (0, 0)), "{}", sql(""));
+        }
+    }
+}
+
 /// Many rows in many partitions, and many in one: what doesn't fit in memory is on disk.
 #[tokio::test]
 async fn windows_over_more_rows_than_fit_in_memory() {
@@ -1492,7 +1731,7 @@ async fn a_full_database_reads_and_makes_room() {
     let mut c = s.connect(Some("test")).await;
     c.run("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3); CREATE TABLE u LIKE t; CREATE TABLE r (id INT) PARTITION BY HASH (id) PARTITIONS 2; INSERT INTO r VALUES (1), (2)").await;
     assert_eq!(c.run("BEGIN; INSERT INTO t VALUES (4, 4)").await, "ok 0\nok 1");
-    s.engine.may_grow(false);
+    s.engine.may_grow(Some(0));
     for (sql, table) in [
         ("INSERT INTO t VALUES (5, 5)", "t"), ("REPLACE INTO t VALUES (1, 5)", "t"), ("INSERT INTO u SELECT * FROM t", "u"), ("UPDATE t SET v = 0", "t"), ("INSERT INTO t VALUES (1, 1) ON DUPLICATE KEY UPDATE v = 9", "t"),
     ] {
@@ -1502,14 +1741,50 @@ async fn a_full_database_reads_and_makes_room() {
     for (sql, table) in [
         ("CREATE TABLE w SELECT * FROM t", "w"), ("ALTER TABLE t ADD KEY (v)", "t"), ("CREATE INDEX v ON t (v)", "t"), ("ALTER TABLE t MODIFY v BIGINT", "t"), ("ALTER TABLE r COALESCE PARTITION 1", "r"),
     ] {
-        assert_eq!(c.run(sql).await, format!("1114 The table '{table}' is full"), "{sql}");
+        // (And why what was deleted makes no room yet.)
+        let said = c.run(sql).await;
+        assert!(said.starts_with(&format!("1114 The table '{table}' is full")), "{sql}: {said}");
     }
     for sql in ["CREATE TABLE fresh (id INT)", "ALTER TABLE t ADD n INT", "ALTER TABLE t DROP n", "ALTER TABLE t RENAME TO t9", "TRUNCATE t9", "ALTER TABLE r TRUNCATE PARTITION p0", "DROP TABLE t9, u", "CREATE USER x", "SELECT COUNT(*) FROM r"] {
         let said = c.run(sql).await;
         assert!(!said.starts_with("1114"), "{sql}: {said}");
     }
-    s.engine.may_grow(true);
+    s.engine.may_grow(None);
     assert_eq!(c.run("INSERT INTO fresh VALUES (1); CREATE INDEX i ON fresh (id)").await, "ok 1\nok 0");
+}
+
+/// What is left of an account's storage is an end that a statement comes to in the middle: nothing of it stays, and its transaction goes on.
+#[tokio::test]
+async fn a_database_grows_by_what_is_left() {
+    let s = Server::start().await;
+    let (mut c, mut d) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    for c in [&mut c, &mut d] {
+        c.run("SET cte_max_recursion_depth = 5000").await;
+    }
+    // (Without the number that its first row got.)
+    let plain = |said: String| said.lines().map(|l| l.split(" id ").next().unwrap()).collect::<Vec<_>>().join("\n");
+    let rows = |n: u32| format!("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < {n}) SELECT RANDOM_BYTES(1000) FROM r");
+    c.run("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, b BLOB); CREATE TABLE child (id INT PRIMARY KEY, t INT, FOREIGN KEY (t) REFERENCES t (id) ON DELETE SET NULL)").await;
+    assert_eq!(plain(c.run(&format!("INSERT INTO t (b) {}; INSERT INTO child VALUES (1, 1), (2, 2)", rows(200))).await), "ok 200\nok 2");
+    s.engine.may_grow(Some(1 << 20));
+    let full = "1114 The table 't' is full";
+    // Alone it's too large, and with what others have open.
+    assert_eq!(c.run(&format!("INSERT INTO t (b) {}", rows(2000))).await, full);
+    assert_eq!(plain(c.run(&format!("BEGIN; INSERT INTO t (b) {}", rows(600))).await), "ok 0\nok 600");
+    assert_eq!(d.run(&format!("INSERT INTO t (b) {}", rows(600))).await, full);
+    assert_eq!(c.run(&format!("INSERT INTO t (b) {}", rows(600))).await, full);
+    assert_eq!(c.run("SELECT COUNT(*) FROM t; ROLLBACK").await, "800\nok 0");
+    // What was undone is there again for others.
+    assert_eq!(plain(d.run(&format!("INSERT INTO t (b) {}", rows(600))).await), "ok 600");
+    for (sql, table) in [(format!("CREATE TABLE w {}", rows(600)), "w"), ("ALTER TABLE t ADD KEY (b(700))".into(), "t"), ("ALTER TABLE t MODIFY b LONGBLOB".into(), "t"), ("UPDATE t SET b = RANDOM_BYTES(1000)".into(), "t")] {
+        assert_eq!(c.run(&sql).await, format!("1114 The table '{table}' is full"), "{sql}");
+    }
+    assert_eq!(c.run("SHOW TABLES LIKE 'w'; SELECT COUNT(*) FROM t").await, "800");
+    // It makes room, whatever it changes on its way.
+    s.engine.may_grow(Some(1));
+    assert_eq!(c.run("DELETE FROM t WHERE id = 1; SELECT t FROM child WHERE id = 1; CREATE TABLE fresh (id INT)").await, "ok 1\nNULL\nok 0");
+    s.engine.may_grow(None);
+    assert_eq!(plain(c.run(&format!("INSERT INTO t (b) {}", rows(2000))).await), "ok 2000");
 }
 
 /// What a program's variable, a parameter or a function's answer is given is as strict as a column; what is only
@@ -1734,7 +2009,7 @@ async fn a_database_that_takes_no_writes() {
     c.run("CREATE TEMPORARY TABLE own (id INT)").await;
     let mut none = s.connect(Some("test")).await;
     assert_eq!(none.run("BEGIN; UPDATE t SET v = 9 WHERE id = 99").await, "ok 0\nok 0");
-    s.engine.may_grow(false);
+    s.engine.may_grow(Some(0));
     s.engine.may_write(false);
     assert!(none.run("UPDATE t SET v = 9 WHERE id = 1").await.starts_with("1290 "));
     assert_eq!(none.run("ROLLBACK").await, "ok 0");
@@ -1748,7 +2023,7 @@ async fn a_database_that_takes_no_writes() {
     assert!(read.run("INSERT INTO t VALUES (7, 7)").await.starts_with("1290 "));
     assert_eq!(c.run("SELECT COUNT(*) FROM w; SET @a = 1; BEGIN; SELECT id FROM t WHERE id = 1 FOR UPDATE; COMMIT; USE test").await, "3\nok 0\nok 0\n1\nok 0\nok 0");
     assert!(!c.run("SHOW TABLES").await.starts_with("1290"));
-    s.engine.may_grow(true);
+    s.engine.may_grow(None);
     assert_eq!(had.run("UPDATE t SET v = 40 WHERE id = 4; COMMIT; SELECT v FROM t WHERE id = 4").await, "ok 1\nok 0\n40");
     assert!(had.run("DELETE FROM t WHERE id = 4").await.starts_with("1290 "));
     assert_eq!(c.run("INSERT INTO own VALUES (1), (2); SELECT COUNT(*) FROM own").await, "ok 2\n2");
@@ -1844,7 +2119,7 @@ async fn a_trigger_changes_the_variable_a_statement_reads() {
     c.run("CREATE TRIGGER i BEFORE INSERT ON t FOR EACH ROW BEGIN DECLARE x INT; SET x = bump(); END").await;
     let rows = "INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0)";
     for (q, left) in [
-        ("UPDATE t SET d = @a WHERE n >= @a ORDER BY id", "1|1\n2|2\n3|3"), ("UPDATE v SET d = @a ORDER BY id", "1|1\n2|2\n3|3"), ("INSERT INTO t VALUES (4, 4, @a), (5, 5, @a)", "1|0\n2|0\n3|0\n4|1\n5|2"),
+        ("UPDATE t SET d = @a ORDER BY id", "1|1\n2|2\n3|3"), ("UPDATE v SET d = @a ORDER BY id", "1|1\n2|2\n3|3"), ("INSERT INTO t VALUES (4, 4, @a), (5, 5, @a)", "1|0\n2|0\n3|0\n4|1\n5|2"),
         ("REPLACE INTO t VALUES (1, 1, @a), (2, 2, @a)", "1|1\n2|2\n3|0"),
     ] {
         c.run(&format!("DELETE FROM t; {rows}")).await;
@@ -1963,23 +2238,7 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
         ("u", "SELECT id, @a FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
         ("u", "SELECT id, @a FROM t ORDER BY n", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
         ("u", "SELECT id, @a FROM t ORDER BY n LIMIT 3", "5/1/1 4/11/11 3/21/21|31"),
-        ("u", "SELECT id, @a FROM t ORDER BY @a, id DESC", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
-        ("u", "SELECT n, @a + 1 FROM t WHERE id > @a / 10", "5/2/1 4/12/11 3/22/21 2/32/31 1/42/41|51"),
-        ("u", "SELECT id, @a FROM t WHERE @a < 25 ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
-        ("u", "SELECT id, @a FROM t WHERE @a < 25 ORDER BY n", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
-        ("u", "SELECT g, @a FROM t GROUP BY g", "1/1/1 2/11/11 3/21/21|31"),
-        ("u", "SELECT g, SUM(n) + @a FROM t GROUP BY g", "1/10/1 2/16/11 3/22/21|31"),
-        ("u", "SELECT g, SUM(n + @a) FROM t GROUP BY g", "1/11/1 2/7/11 3/2/21|31"),
-        ("u", "SELECT g, MAX(n) FROM t GROUP BY g HAVING @a < 15", "1/5/1 2/3/11 3/1/21|31"),
-        ("u", "SELECT DISTINCT g, @a FROM t", "1/1/1 2/11/11 3/21/21|31"),
-        ("u", "SELECT id, @a FROM t WHERE id < 3 UNION ALL SELECT id, @a FROM t WHERE id > 3", "1/1/1 2/1/11 4/1/21 5/1/31|41"),
-        ("u", "SELECT id, @a FROM t WHERE id < 3 UNION SELECT id, @a FROM t WHERE id > 3", "1/1/1 2/1/11 4/1/21 5/1/31|41"),
-        ("u", "SELECT id, x FROM (SELECT id, @a AS x FROM t LIMIT 10) d", "1/1/1 2/1/11 3/1/21 4/1/31 5/1/41|51"),
         ("u", "SELECT id, @a FROM (SELECT id FROM t LIMIT 10) d", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
-        ("u", "SELECT id, ROW_NUMBER() OVER (ORDER BY id) + @a FROM t", "1/2/1 2/13/11 3/24/21 4/35/31 5/46/41|51"),
-        ("u", "SELECT id, (SELECT @a) FROM t", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
-        ("u", "SELECT id, (SELECT @a + x.n FROM t x WHERE x.id = t.id) FROM t", "1/6/1 2/15/11 3/24/21 4/33/31 5/42/41|51"),
-        ("u", "SELECT id, @a FROM w ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
         ("u", "SELECT id, f(1) FROM t ORDER BY id", "1/2/2 2/13/13 3/24/24 4/35/35 5/46/46|56"),
         ("u", "SELECT id, r() FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
         ("u", "SELECT id, r() FROM t ORDER BY n", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
@@ -1987,11 +2246,6 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
         ("u", "SELECT id, c() FROM t ORDER BY n", "5/0/1 4/1/11 3/2/21 2/3/31 1/4/41|51"),
         ("u", "SELECT id, @a := id FROM t ORDER BY id", "1/1/1 2/2/2 3/3/3 4/4/4 5/5/5|15"),
         ("u", "SELECT id, @a := @a + 1 FROM t ORDER BY n", "5/2/2 4/13/13 3/24/24 2/35/35 1/46/46|56"),
-        ("u", "SELECT t.id, @a FROM t JOIN t y ON y.id = t.id ORDER BY t.id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
-        ("u", "SELECT t.id, @a FROM t JOIN t y ON y.n = t.n ORDER BY t.id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
-        ("u", "SELECT k + 5, @a FROM u ORDER BY k", "7/0 8/10 6/1/1 7/11/11|21"),
-        ("u", "SELECT k, @a FROM u ORDER BY a", "7/0 8/10 1/1/1 2/11/11|21"),
-        ("u", "SELECT id, IF(@a > 20, 1, 0) FROM t ORDER BY id", "1/0/1 2/0/11 3/1/21 4/1/31 5/1/41|51"),
         ("u", "SELECT id, CONCAT(@a, '') FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
         ("u", "SELECT SQL_BUFFER_RESULT id, @a FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
         ("plain", "SELECT id, @a FROM t", "1/1 2/1 3/1 4/1 5/1|1"),
@@ -2001,9 +2255,6 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
         ("plain", "SELECT id, @a := @a + 1 FROM t ORDER BY n", "5/2 4/3 3/4 2/5 1/6|6"),
     ] {
         c.run("TRUNCATE u; TRUNCATE plain; SET @a = 0").await;
-        if q.contains("FROM u") {
-            c.run("INSERT INTO u (a) VALUES (7), (8)").await;
-        }
         c.run("SET @a = 1").await;
         let said = c.run(&format!("INSERT INTO {into} (a, b) {q}")).await;
         let is = c.run(&format!("SELECT GROUP_CONCAT(CONCAT_WS('/', a, b, seen) ORDER BY k SEPARATOR ' '), @a FROM {into}")).await;
@@ -2013,7 +2264,6 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
     }
     let all = "SELECT GROUP_CONCAT(CONCAT_WS('/', k, IFNULL(a, '-'), IFNULL(b, '-'), IFNULL(seen, '-')) ORDER BY k SEPARATOR ' '), @a FROM u";
     for (q, left) in [
-        ("INSERT INTO u (k, a) SELECT id, @a FROM t ORDER BY id ON DUPLICATE KEY UPDATE b = @a, seen = VALUES(a)", "1/1/11/1 2/2/21/11 3/3/31/21 4/31/-/31 5/41/-/41|51"),
         ("REPLACE INTO u (k, a) SELECT id, @a FROM t ORDER BY id", "1/1/-/1 2/11/-/11 3/21/-/21 4/31/-/31 5/41/-/41|51"),
     ] {
         c.run("TRUNCATE u; INSERT INTO u (k, a) VALUES (1, 1), (2, 2), (3, 3); SET @a = 1").await;
@@ -2024,6 +2274,27 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+    // What the trigger changes is read in a condition, an order, beside groups or over a join, or the table is filled from itself: that hangs on the plan, and isn't stored.
+    for q in [
+        "SELECT id, IF(@a > 20, 1, 0) FROM t ORDER BY id",
+        "SELECT k + 5, @a FROM u ORDER BY k",
+        "SELECT k, @a FROM u ORDER BY a",
+        "SELECT id, @a FROM t WHERE id < 3 UNION ALL SELECT id, @a FROM t WHERE id > 3",
+        "SELECT id, @a FROM t WHERE id < 3 UNION SELECT id, @a FROM t WHERE id > 3",
+        "SELECT g, @a FROM t GROUP BY g",
+        "SELECT g, SUM(n) + @a FROM t GROUP BY g",
+        "SELECT g, SUM(n + @a) FROM t GROUP BY g",
+        "SELECT DISTINCT g, @a FROM t",
+        "SELECT id, x FROM (SELECT id, @a AS x FROM t LIMIT 10) d",
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY id) + @a FROM t",
+        "SELECT id, (SELECT @a) FROM t",
+        "SELECT id, (SELECT @a + x.n FROM t x WHERE x.id = t.id) FROM t",
+        "SELECT id, @a FROM w ORDER BY id",
+        "SELECT t.id, @a FROM t JOIN t y ON y.id = t.id ORDER BY t.id",
+        "SELECT t.id, @a FROM t JOIN t y ON y.n = t.n ORDER BY t.id",
+        "SELECT id, @a FROM t ORDER BY @a, id DESC", "SELECT n, @a + 1 FROM t WHERE id > @a / 10", "SELECT id, @a FROM t WHERE @a < 25 ORDER BY id", "SELECT id, @a FROM t WHERE @a < 25 ORDER BY n", "SELECT g, MAX(n) FROM t GROUP BY g HAVING @a < 15"] {
+        assert!(c.run(&format!("INSERT INTO u (a, b) {q}")).await.starts_with("1235 "), "{q}");
+    }
 }
 
 /// An expression makes a text of an ENUM and a SET: it sorts, compares and is stored as one. (MIN and MAX in groups
@@ -2223,9 +2494,9 @@ async fn a_parameter_has_the_type_of_what_stands_beside_it() {
     c.run("CREATE TRIGGER au BEFORE UPDATE ON a FOR EACH ROW BEGIN SET @seen = CONCAT_WS('/', NEW.b, NEW.m, NEW.s); SET @p = @p + 1; END").await;
     for (q, v, seen) in [
         ("b = ?", "'2.5'", "3/12345678901234567.8800/3"), ("b = b + ?", "'9007199254740993'", "18014398509481986/12345678901234567.8800/3"), ("b = fb(?)", "'9007199254740993'", "9007199254740994/12345678901234567.8800/3"),
-        ("m = m + ? WHERE @p >= 1", "'2.5'", "9007199254740993/12345678901234570.3800/3"), ("m = m + ? * @p", "'2.5'", "9007199254740993/12345678901234570.3800/3"), ("s = ?", "'9007199254740993'", "9007199254740993/12345678901234567.8800/9007199254740993"),
+        ("m = m + ? WHERE @q >= 1", "'2.5'", "9007199254740993/12345678901234570.3800/3"), ("m = m + ? * @p", "'2.5'", "9007199254740993/12345678901234570.3800/3"), ("s = ?", "'9007199254740993'", "9007199254740993/12345678901234567.8800/9007199254740993"),
     ] {
-        c.run(&format!("SET @v = {v}, @p = 1; PREPARE s FROM 'UPDATE a SET {q}'; BEGIN")).await;
+        c.run(&format!("SET @v = {v}, @p = 1, @q = 1; PREPARE s FROM 'UPDATE a SET {q}'; BEGIN")).await;
         let said = c.run("EXECUTE s USING @v").await;
         c.run("ROLLBACK").await;
         assert_eq!(c.run("SELECT @seen").await, seen, "{q} with {v}: {said}");
@@ -2648,4 +2919,58 @@ async fn a_list_is_the_same_for_everybody_who_reads_it() {
     c.run(&format!("CREATE VIEW v AS SELECT id, n, n IN (id, id + 2, 6) AS x, n IN ({long}) AS y FROM l")).await;
     assert_eq!(c.run("SELECT GROUP_CONCAT(a.x, b.x, a.y, b.y ORDER BY a.id) FROM v a JOIN v b ON b.id = a.id + 1").await, "1101,1110,1001,0111");
     assert_eq!(c.run("SELECT GROUP_CONCAT(id ORDER BY id) FROM v WHERE x AND y").await, "2,5");
+}
+
+/// Where MySQL looks for a text in each branch by one collation, and here the set is made first by another: nothing is changed or stored.
+#[tokio::test]
+async fn a_change_refuses_a_set_of_texts_with_another_collation() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(9), b VARCHAR(9) COLLATE utf8mb4_bin, i INT); INSERT INTO t VALUES (1, 'a', 'a', 1), (2, 'A', 'A', 2); CREATE TABLE r LIKE t; INSERT INTO r SELECT * FROM t").await;
+    let asks = |c: &str| [format!("DELETE FROM t WHERE {c}"), format!("UPDATE t SET i = 3 WHERE {c}"), format!("INSERT INTO r SELECT id + 5, s, b, i FROM t WHERE {c}"), format!("CREATE TABLE n AS SELECT id FROM t WHERE {c}")];
+    for refused in [
+        "b NOT IN (SELECT s FROM r INTERSECT SELECT s FROM r)", "b IN (SELECT s FROM r EXCEPT SELECT 'b')", "b = ANY (SELECT s FROM r EXCEPT ALL SELECT s FROM r)",
+        "s <> ALL (SELECT s FROM r UNION SELECT b FROM r)", "s IN (SELECT b FROM r UNION SELECT s FROM r)", "(i, b) IN (SELECT i, s FROM r INTERSECT SELECT i, s FROM r)",
+        "b IN ((SELECT s FROM r INTERSECT SELECT s FROM r) UNION SELECT 'x')",
+    ] {
+        for sql in asks(refused) {
+            let said = c.run(&sql).await;
+            assert!(said.starts_with("1235 ") && said.contains("COLLATE"), "{sql}: {said}");
+        }
+        assert!(!c.run(&format!("SELECT id FROM t WHERE {refused}")).await.starts_with("1235 "), "{refused}");
+    }
+    assert_eq!(c.run("SELECT GROUP_CONCAT(id, i) FROM t").await, "11,22");
+    for done in [
+        "b NOT IN (SELECT s COLLATE utf8mb4_bin FROM r INTERSECT SELECT s COLLATE utf8mb4_bin FROM r)", "b IN (SELECT s FROM r UNION SELECT 'none')", "b NOT IN (SELECT s FROM r UNION SELECT b FROM r)", "s IN (SELECT s FROM r EXCEPT SELECT s FROM r)",
+        "b IN (SELECT b FROM r INTERSECT SELECT b FROM r)", "i IN (SELECT i FROM r EXCEPT SELECT i FROM r)", "b IN (SELECT DISTINCT s FROM r)", "b IN (SELECT x.s FROM (SELECT s FROM r EXCEPT SELECT 'b') x)",
+    ] {
+        for sql in asks(done) {
+            let said = c.run(&format!("START TRANSACTION; {sql}; ROLLBACK; DROP TABLE IF EXISTS n")).await;
+            assert!(!said.contains("1235 "), "{sql}: {said}");
+        }
+    }
+}
+
+/// `(g, i / 3) NOT IN (…)`: a pair that is there isn't deleted because one side has more digits than the other shows. With IN in a condition the
+/// shown ones count, as on MySQL with fresh statistics.
+#[tokio::test]
+async fn all_digits_of_a_pair_count_where_false_isnt_unknown() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, i INT); INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3), (4, 2, 4), (5, 3, 5), (6, 3, 6); CREATE TABLE r LIKE t; INSERT INTO r SELECT * FROM t").await;
+    for (none, sql) in [("ok 0", "DELETE FROM t WHERE {}"), ("ok 0", "UPDATE t SET g = 9 WHERE {}"), ("0", "SELECT COUNT(*) FROM t WHERE {}"), ("0", "SELECT SUM({}) FROM t")] {
+        for pair in ["(g, i / 3) NOT IN (SELECT g, i / 3 FROM r)", "NOT ((g, i / 3) IN (SELECT DISTINCT g, i / 3 FROM r))", "(g, i / 3) <> ALL (SELECT g, i / 3 FROM r WHERE r.g = t.g)", "(id, g, i / 3) NOT IN (SELECT id, g, i / 3 FROM r)", "((g, i / 3) NOT IN (SELECT g, i / 3 FROM r) OR g > 7)"] {
+            let sql = sql.replace("{}", pair);
+            assert!(c.run(&sql).await.starts_with(none), "{sql}");
+        }
+    }
+    for (found, sql) in [
+        ("6", "SELECT SUM({}) FROM t"), ("6", "SELECT COUNT(*) FROM t WHERE CASE WHEN {} THEN 1 ELSE 0 END = 1"), ("6", "SELECT COUNT(*) FROM t WHERE ({}) = 1"),
+        ("2", "SELECT COUNT(*) FROM t WHERE NOT ((g, i / 3) NOT IN (SELECT g, i / 3 FROM r)) OR id < 0"), ("4", "SELECT COUNT(*) FROM t WHERE ((g, i / 3) NOT IN (SELECT g, i / 3 FROM r)) IS NOT FALSE"),
+        ("2", "SELECT COUNT(*) FROM t WHERE {} OR id < 0"), ("2", "SELECT COUNT(*) FROM (SELECT id, g, i FROM t HAVING {}) x"), ("2", "SELECT COUNT(*) FROM t WHERE IF({}, 1, 0)"),
+        ("4", "SELECT COUNT(*) FROM t WHERE ({}) IS NOT TRUE"), ("4", "SELECT COUNT(*) FROM t WHERE (NOT ({})) IS NOT FALSE"), ("2", "SELECT COUNT(*) FROM t WHERE NOT (NOT ({})) OR id < 0"), ("ok 2", "DELETE FROM t WHERE {} OR id < 0"),
+    ] {
+        let sql = sql.replace("{}", "(g, i / 3) IN (SELECT g, i / 3 FROM r)");
+        assert!(c.run(&sql).await.starts_with(found), "{sql}");
+    }
 }

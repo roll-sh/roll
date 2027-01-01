@@ -756,6 +756,32 @@ async fn packet_too_large() {
 }
 
 #[tokio::test]
+async fn large_packets_that_stop_halfway_leave_room_for_others() {
+    // The vhost has room for 64 MiB of what is under way.
+    let bc = BrokerConfig { memory: 1 << 30, ..Default::default() };
+    let h = Harness::start_with(mq_mqtt::Config::default(), bc, "127.0.0.1:0").await;
+    let large = |size: usize| Packet::Publish(Publish { dup: false, qos: 1, retain: false, topic: "big".into(), packet_id: 1, props: Props::default(), payload: Bytes::from(vec![0u8; size]) });
+    let half = large(15 << 20).to_bytes(packet::V311);
+    let mut others = Vec::new();
+    for n in 0..5 {
+        let (mut c, _) = Raw::connect(h.addr, connect_packet(packet::V311, &format!("half-{n}"), true)).await;
+        c.send_bytes(&half[..12 << 20]).await;
+        others.push(c);
+    }
+    wait_for(|| h.broker.inflow.held() > 55 << 20).await;
+    let (mut c, _) = Raw::connect(h.addr, connect_packet(packet::V311, "whole", true)).await;
+    c.send(&large(15 << 20)).await;
+    assert!(matches!(c.recv().await, Some(Packet::PubAck { id: 1, .. })));
+    // The others get to their end too.
+    for mut c in others {
+        c.send_bytes(&half[12 << 20..]).await;
+        assert!(matches!(c.recv().await, Some(Packet::PubAck { id: 1, .. })));
+    }
+    drop(c);
+    wait_for(|| h.broker.inflow.held() == 0).await;
+}
+
+#[tokio::test]
 async fn interop_with_amqp() {
     use futures_util::StreamExt;
     use lapin::options::*;

@@ -1,15 +1,23 @@
 //! Window functions: the rows of each partition in the window's order, and a value for each.
+//!
+//! Where the functions' values are known as the rows go by, they are made then ([`passing`]). Else a partition is in memory while there is room
+//! for it, and a larger one goes to disk and is gone through there ([`disk`]).
 
+mod disk;
+mod passing;
+
+use super::aggregate::ROW;
 use super::sort::{Sorter, compare};
-use super::spill::{Kept, List, Reader};
+use super::spill::{List, Reader};
 use super::work::{Charge, in_blocks};
-use super::{Block, Cx, one_key, stored};
+use super::{Block, Cursor, Cx, one_key, stored};
 use crate::plan::{Edge, Expr, ExprKind, Order, Window, WindowFunction, WindowKind};
 use crate::typing;
 use mysql_types::agg::{State, Window as Ranking};
-use mysql_types::{Collation, Error, Result, Row, Type, Value, cast};
+use mysql_types::{Collation, Env, Error, Result, Row, Type, Value, cast};
+use std::cmp::Ordering;
+use passing::Passing;
 use std::ops::Range;
-use std::sync::Arc;
 
 /// A row, and what the window asks of it.
 struct Asked {
@@ -19,18 +27,41 @@ struct Asked {
     args: Vec<(Row, [Value; 2])>,
 }
 
-/// The rows with each function's value in its slot. They are sorted on disk when they are many; only
-/// the rows of one partition are in memory together.
-pub async fn run(windows: &[Window], mut rows: Arc<Kept>, cx: &mut Cx<'_>, block: &mut Block) -> Result<Arc<Kept>> {
+impl Asked {
+    /// All of it in one row, as it came from the sort: the row, the functions' arguments and edges, the order.
+    fn whole(self) -> Row {
+        let mut row = self.row;
+        for (args, edges) in self.args {
+            row.extend(args);
+            row.extend(edges);
+        }
+        row.extend(self.order);
+        row
+    }
+}
+
+/// The rows of `input` with each function's value in its slot. They are sorted on disk when they are many.
+pub async fn run(windows: &[Window], input: &mut Cursor, cx: &mut Cx<'_>, block: &mut Block) -> Result<Reader> {
+    // What the window before gave. (The first one takes its rows from the input.)
+    let mut given: Option<Reader> = None;
     let last = windows.iter().flat_map(|w| &w.functions).map(|f| f.slot).max().unwrap_or(0);
     for w in windows {
         // The partition's key as bytes, and then the window's order.
         let key = typing::column(0, Type::varchar(0, Collation::BINARY), false);
         let by: Vec<Order> = std::iter::once(Order { expr: key, desc: false }).chain(w.order.iter().cloned()).collect();
         let mut sorter = Sorter::new(usize::MAX, &cx.budget);
-        let mut each = Reader::new(rows);
         let mut width = 0;
-        while let Some(mut row) = each.next().await? {
+        let mut batch = Vec::new().into_iter();
+        loop {
+            let Some(mut row) = batch.next() else {
+                let next = match &mut given {
+                    Some(rows) => rows.batch().await?,
+                    None => input.next(cx, block).await?,
+                };
+                let Some(next) = next else { break };
+                batch = next.into_iter();
+                continue;
+            };
             cx.step().await?;
             row.resize(row.len().max(last + 1), Value::Null);
             width = row.len();
@@ -63,19 +94,43 @@ pub async fn run(windows: &[Window], mut rows: Arc<Kept>, cx: &mut Cx<'_>, block
             row.append(&mut asked);
             sorter.push(key, row, &by).await?;
         }
+        // (What is on disk of them is there once more now.)
+        drop(given.take());
         let mut sorted = sorter.finish(&by).await?;
         let mut out = List::new(&cx.budget);
+        if let Some(mut passing) = Passing::new(w, width, cx) {
+            while let Some(batch) = sorted.pairs(&by).await? {
+                for (key, row) in batch {
+                    cx.step().await?;
+                    passing.push(key, row, &mut out, cx).await?;
+                }
+            }
+            passing.give(&mut out, cx).await?;
+            given = Some(Reader::new(out.finish().await?));
+            continue;
+        }
         let (mut here, mut its, mut charge) = (Vec::new(), Value::Null, cx.charge());
+        // The partition, once it doesn't fit in memory.
+        let mut large: Option<List> = None;
         while let Some(batch) = sorted.pairs(&by).await? {
             cx.step().await?;
             for (mut key, mut row) in batch {
-                let order = key.split_off(1);
+                let mut order = key.split_off(1);
                 let partition = key.pop().expect("it is the first");
-                if partition != its && !here.is_empty() {
-                    give(std::mem::take(&mut here), w, &mut out, cx).await?;
-                    charge.clear();
+                if partition != its {
+                    if let Some(all) = large.take() {
+                        disk::give(all.finish().await?, w, width, &mut out, cx).await?;
+                    } else if !here.is_empty() {
+                        give(std::mem::take(&mut here), w, &mut out, cx).await?;
+                        charge.clear();
+                    }
                 }
                 its = partition;
+                if let Some(all) = &mut large {
+                    row.append(&mut order);
+                    all.push(row).await?;
+                    continue;
+                }
                 // (Their blocks count for the sort, which is there as long as its rows are.)
                 charge.add(in_blocks(&row) + in_blocks(&order))?;
                 let mut rest = row.split_off(width).into_iter();
@@ -84,12 +139,23 @@ pub async fn run(windows: &[Window], mut rows: Arc<Kept>, cx: &mut Cx<'_>, block
                     (values, [rest.next().unwrap_or(Value::Null), rest.next().unwrap_or(Value::Null)])
                 }).collect();
                 here.push(Asked { row, order, args });
+                if charge.is_full() {
+                    let mut all = List::new(&cx.budget);
+                    for a in std::mem::take(&mut here) {
+                        all.push(a.whole()).await?;
+                    }
+                    charge.clear();
+                    large = Some(all);
+                }
             }
         }
-        give(here, w, &mut out, cx).await?;
-        rows = out.finish().await?;
+        match large {
+            Some(all) => disk::give(all.finish().await?, w, width, &mut out, cx).await?,
+            None => give(here, w, &mut out, cx).await?,
+        }
+        given = Some(Reader::new(out.finish().await?));
     }
-    Ok(rows)
+    Ok(given.expect("there is a window"))
 }
 
 impl WindowFunction {
@@ -97,6 +163,13 @@ impl WindowFunction {
         match &self.kind {
             WindowKind::Aggregate(a) => &a.args,
             WindowKind::Ranking(_, args, _) => args,
+        }
+    }
+
+    fn ty(&self) -> &Type {
+        match &self.kind {
+            WindowKind::Aggregate(a) => &a.func.as_ref().expect("a function").0.ty,
+            WindowKind::Ranking(_, _, ty) => ty,
         }
     }
 }
@@ -107,13 +180,9 @@ async fn give(mut rows: Vec<Asked>, w: &Window, out: &mut List, cx: &mut Cx<'_>)
     let (mut charge, mut met) = (cx.charge(), 0);
     for (n, f) in w.functions.iter().enumerate() {
         let values = partition(&rows, &w.order, n, f, &mut charge, cx).await?;
-        let ty = match &f.kind {
-            WindowKind::Aggregate(a) => &a.func.as_ref().expect("a function").0.ty,
-            WindowKind::Ranking(_, _, ty) => ty,
-        };
         for (a, mut v) in rows.iter_mut().zip(values) {
             cx.row(&mut met).await?;
-            stored(&mut v, ty);
+            stored(&mut v, f.ty());
             a.row[f.slot] = v;
         }
     }
@@ -129,7 +198,8 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
     let mut out = Vec::with_capacity(rows.len());
     let mut peers = 0..0;
     let mut groups = 0u64;
-    // An aggregate goes on from the frame before when that only grew at its end.
+    let mut edges = [0; 2];
+    // An aggregate goes on from the frame before when that only grew at its end, or what left at its start can be taken off.
     let mut running: Option<(Range<usize>, State)> = None;
     for at in 0..rows.len() {
         cx.step().await?;
@@ -140,13 +210,22 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
         let args = &rows[at].args[n].0;
         let mut value = match &f.kind {
             WindowKind::Aggregate(a) => {
-                let frame = frame(rows, by, n, f, at, &peers, cx)?;
+                let frame = frame(rows, by, n, f, at, &peers, &mut edges, cx)?;
                 let func = &a.func.as_ref().expect("a function").0;
-                let (seen, mut state) = match running.take() {
-                    Some((r, s)) if r.start == frame.start && r.end <= frame.end => (r.end, s),
-                    _ => (frame.start, func.state()),
-                };
                 cx.turn().await?;
+                let mut goes_on = None;
+                if let Some((r, mut s)) = running.take() && goes_on_from(&r, &frame, func) {
+                    let mut gone = rows[r.start..frame.start].iter();
+                    let all = loop {
+                        cx.env.work.step(ROW)?;
+                        match gone.next() {
+                            None => break true,
+                            Some(g) => if !s.take_off(func, &g.args[n].0, cx.env)? { break false },
+                        }
+                    };
+                    goes_on = all.then_some((r.end, s));
+                }
+                let (seen, mut state) = goes_on.unwrap_or_else(|| (frame.start, func.state()));
                 for r in &rows[seen..frame.end] {
                     state.add(func, &r.args[n].0, cx.env)?;
                 }
@@ -156,30 +235,13 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
             }
             WindowKind::Ranking(w, exprs, ty) => match w {
                 Ranking::Lag | Ranking::Lead | Ranking::FirstValue | Ranking::LastValue | Ranking::NthValue => {
-                    let frame = if w.uses_frame() { frame(rows, by, n, f, at, &peers, cx)? } else { 0..rows.len() };
-                    let count = match (w, args.get(1)) {
-                        (Ranking::NthValue, Some(v)) => positive(v, "nth_value")?,
-                        (_, Some(v)) => whole(v, w)?,
-                        (_, None) => 1,
-                    };
-                    match w.source(at as u64, rows.len() as u64, &(frame.start as u64..frame.end as u64), count) {
-                        Some(from) => {
-                            let v = &rows[from as usize].args[n].0[0];
-                            if exprs[0].ty == *ty || v.is_null() { v.clone() } else { cast::cast(v, &exprs[0].ty, ty, cx.env)? }
-                        }
-                        None => match args.get(2) {
-                            Some(v) if !v.is_null() => cast::cast(v, &exprs[2].ty, ty, cx.env)?,
-                            _ => Value::Null,
-                        },
+                    let frame = if w.uses_frame() { frame(rows, by, n, f, at, &peers, &mut edges, cx)? } else { 0..rows.len() };
+                    match source(*w, args, at, rows.len(), &frame)? {
+                        Some(from) => from_row(&rows[from].args[n].0[0], exprs, ty, cx.env)?,
+                        None => default(args, exprs, ty, cx.env)?,
                     }
                 }
-                _ => {
-                    let buckets = match args.first() {
-                        Some(v) => positive(v, "ntile")?,
-                        None => 1,
-                    };
-                    w.number(at as u64, rows.len() as u64, &(peers.start as u64..peers.end as u64), groups, buckets)
-                }
+                _ => number(*w, args, at, rows.len(), &peers, groups)?,
             },
         };
         value.keep();
@@ -187,6 +249,11 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
         out.push(value);
     }
     Ok(out)
+}
+
+/// Whether what an aggregate made of one frame can become that of the next.
+fn goes_on_from(before: &Range<usize>, frame: &Range<usize>, f: &mysql_types::agg::Aggregate) -> bool {
+    before.end <= frame.end && (before.start == frame.start || f.gives_back() && before.start < frame.start && frame.start <= before.end)
 }
 
 fn positive(v: &Value, name: &str) -> Result<u64> {
@@ -205,48 +272,85 @@ fn whole(v: &Value, w: &Ranking) -> Result<u64> {
     }
 }
 
-/// The rows of a row's frame.
-fn frame(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, at: usize, peers: &Range<usize>, cx: &mut Cx<'_>) -> Result<Range<usize>> {
-    let len = rows.len();
-    let step = |by: i64| (at as i64).saturating_add(by).clamp(0, len as i64) as usize;
-    let null = f.frame.rows || by.first().is_none_or(|_| rows[at].order[0].is_null());
-    let start = match &f.frame.start {
-        Edge::Unbounded => 0,
-        Edge::Current => if f.frame.rows { at } else { peers.start },
-        Edge::Rows(n) => step(*n),
-        // NULL is as far from any value as it is: its peers alone.
-        Edge::Value(..) if null => peers.start,
-        Edge::Value(_, c) => {
-            let edge = &rows[at].args[n].1[0];
-            first(rows, |r| Ok(match c.0.compare(&r.order[0], edge, cx.env)? {
-                Some(o) => if by[0].desc { o.is_le() } else { o.is_ge() },
-                // NULLs are before the values, or after them when these descend.
-                None => by[0].desc,
-            }))?
-        }
+/// The row that LAG and its like take their value from.
+fn source(w: Ranking, args: &[Value], at: usize, rows: usize, frame: &Range<usize>) -> Result<Option<usize>> {
+    let count = match (w, args.get(1)) {
+        (Ranking::NthValue, Some(v)) => positive(v, "nth_value")?,
+        (_, Some(v)) => whole(v, &w)?,
+        (_, None) => 1,
     };
-    let end = match &f.frame.end {
-        Edge::Unbounded => len,
-        Edge::Current => if f.frame.rows { at + 1 } else { peers.end },
-        Edge::Rows(n) => step(n.saturating_add(1)),
-        Edge::Value(..) if null => peers.end,
-        Edge::Value(_, c) => {
-            let edge = &rows[at].args[n].1[1];
-            first(rows, |r| Ok(match c.0.compare(&r.order[0], edge, cx.env)? {
-                Some(o) => if by[0].desc { o.is_lt() } else { o.is_gt() },
-                None => by[0].desc,
-            }))?
-        }
-    };
-    Ok(start.min(end)..end)
+    Ok(w.source(at as u64, rows as u64, &(frame.start as u64..frame.end as u64), count).map(|from| from as usize))
 }
 
-/// The first row that `is`, of rows where all after such a one are.
-fn first(rows: &[Asked], mut is: impl FnMut(&Asked) -> Result<bool>) -> Result<usize> {
-    let (mut low, mut high) = (0, rows.len());
-    while low < high {
-        let middle = (low + high) / 2;
-        if is(&rows[middle])? { high = middle } else { low = middle + 1 }
+/// Their value: of that row, or what stands for one that isn't there.
+fn from_row(v: &Value, exprs: &[Expr], ty: &Type, env: &mut Env) -> Result<Value> {
+    if exprs[0].ty == *ty || v.is_null() { Ok(v.clone()) } else { cast::cast(v, &exprs[0].ty, ty, env) }
+}
+
+fn default(args: &[Value], exprs: &[Expr], ty: &Type, env: &mut Env) -> Result<Value> {
+    match args.get(2) {
+        Some(v) if !v.is_null() => cast::cast(v, &exprs[2].ty, ty, env),
+        _ => Ok(Value::Null),
     }
-    Ok(low)
+}
+
+/// What the others make of a row's place alone.
+fn number(w: Ranking, args: &[Value], at: usize, rows: usize, peers: &Range<usize>, groups: u64) -> Result<Value> {
+    let buckets = match args.first() {
+        Some(v) => positive(v, "ntile")?,
+        None => 1,
+    };
+    Ok(w.number(at as u64, rows as u64, &(peers.start as u64..peers.end as u64), groups, buckets))
+}
+
+/// Where a frame's edge is. `None`: that goes by a value, and has to be looked for. `null`: the row has none, and is as far from any as it
+/// is: its frame is its peers alone.
+fn known(edge: &Edge, end: bool, rows: bool, at: usize, len: usize, peers: &Range<usize>, null: bool) -> Option<usize> {
+    let peers = if end { peers.end } else { peers.start };
+    Some(match edge {
+        Edge::Unbounded => if end { len } else { 0 },
+        Edge::Current => if rows { at + end as usize } else { peers },
+        Edge::Rows(n) => (at as i64).saturating_add(n.saturating_add(end as i64)).clamp(0, len as i64) as usize,
+        Edge::Value(..) if rows || null => peers,
+        Edge::Value(..) => return None,
+    })
+}
+
+/// Of a row and an edge's value, as they compare: the row is in the frame that begins there, or behind (`end`) the one that ends there.
+fn is_reached(o: Option<Ordering>, desc: bool, end: bool) -> bool {
+    match o.map(|o| if desc { o.reverse() } else { o }) {
+        Some(o) => if end { o.is_gt() } else { o.is_ge() },
+        // NULLs are before the values, or after them when these descend.
+        None => desc,
+    }
+}
+
+/// The rows of a row's frame. `edges`: where those of the row before are, that go by a value.
+#[allow(clippy::too_many_arguments, reason = "a row's place, and what the frame hangs on")]
+fn frame(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, at: usize, peers: &Range<usize>, edges: &mut [usize; 2], cx: &mut Cx<'_>) -> Result<Range<usize>> {
+    let null = by.is_empty() || rows[at].order[0].is_null();
+    let mut found = [0; 2];
+    for (i, edge) in [&f.frame.start, &f.frame.end].into_iter().enumerate() {
+        found[i] = match (known(edge, i == 1, f.frame.rows, at, rows.len(), peers, null), edge) {
+            (Some(at), _) => at,
+            (None, Edge::Value(_, c)) => {
+                let to = &rows[at].args[n].1[i];
+                first(rows, &mut edges[i], |r| Ok(is_reached(c.0.compare(&r.order[0], to, cx.env)?, by[0].desc, i == 1)))?
+            }
+            (None, _) => unreachable!("only a value is looked for"),
+        };
+    }
+    Ok(found[0].min(found[1])..found[1])
+}
+
+/// The first row that `is`, where all after such a one are, from the one that was found for the row before (`from`). A partition on disk is gone
+/// through in the same way, and it shows: where a clock was set back the moments go on and their local times don't.
+fn first(rows: &[Asked], from: &mut usize, mut is: impl FnMut(&Asked) -> Result<bool>) -> Result<usize> {
+    if *from > 0 && is(&rows[*from - 1])? {
+        *from = 0;
+    }
+    while *from < rows.len() && !is(&rows[*from])? {
+        *from += 1;
+    }
+    Ok(*from)
 }

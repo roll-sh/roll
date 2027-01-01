@@ -220,7 +220,10 @@ pub struct Counts {
 
 pub(crate) const FULL: &str = "the database may not grow any further: what is there can be read, deleted and dropped";
 
-pub(crate) const NO_WRITES: &str = "this account's databases store too much with their history, so nothing can be written for now: keep a shorter history, delete a database for good, or change the plan";
+/// Its writes wait for storage longer than a transaction may. Nothing of it is there, and SQLite calls it busy.
+pub(crate) const BUSY: &str = "the database has more writes than it can store at the moment";
+
+pub(crate) const NO_WRITES: &str = "this account's databases store too much with their history, so nothing can be written for now: keep a shorter history, or delete a database for good";
 
 /// How a request left its connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -231,6 +234,8 @@ pub struct State {
     pub writing: bool,
     /// It has temporary tables or settings that the next user of the connection mustn't get.
     pub session: bool,
+    /// The request wasn't even begun, for want of memory: what came along with it is to come again.
+    pub not_begun: bool,
     pub counts: Counts,
     /// The newest version it read or wrote.
     pub version: Version,
@@ -446,14 +451,40 @@ pub(crate) fn send(to: &mut impl Write, message: &impl Serialize) -> io::Result<
 
 /// The worker's side: blocking.
 pub(crate) fn receive(from: &mut impl Read) -> io::Result<(ToWorker, Vec<u8>)> {
+    head(from)?.receive(from)
+}
+
+/// How long a message is that comes next.
+pub(crate) fn head(from: &mut impl Read) -> io::Result<Head> {
     let mut head = [0; 8];
     from.read_exact(&mut head)?;
     let (message, raw) = lengths(head, MAX_REQUEST, MAX_READ * PAGE)?;
-    let mut buf = vec![0; message];
-    from.read_exact(&mut buf)?;
-    let mut pages = vec![0; raw];
-    from.read_exact(&mut pages)?;
-    Ok((decode(&buf)?, pages))
+    Ok(Head { message, raw })
+}
+
+pub(crate) struct Head {
+    message: usize,
+    raw: usize,
+}
+
+impl Head {
+    pub fn message(&self) -> usize {
+        self.message
+    }
+
+    pub fn receive(self, from: &mut impl Read) -> io::Result<(ToWorker, Vec<u8>)> {
+        let mut buf = vec![0; self.message];
+        from.read_exact(&mut buf)?;
+        let mut pages = vec![0; self.raw];
+        from.read_exact(&mut pages)?;
+        Ok((decode(&buf)?, pages))
+    }
+
+    /// Read it away.
+    pub fn skip(self, from: &mut impl Read) -> io::Result<()> {
+        let all = (self.message + self.raw) as u64;
+        if io::copy(&mut from.take(all), &mut io::sink())? == all { Ok(()) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
+    }
 }
 
 #[cfg(test)]

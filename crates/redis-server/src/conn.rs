@@ -92,6 +92,8 @@ pub struct Conn {
     spare_args: Vec<Vec<Bytes>>,
     out: BytesMut,
     skip_next: bool,
+    /// A command whose answer waits until it's carried out ([`carry_out`]).
+    unanswered: Option<(Vec<Bytes>, Reply)>,
     close_after: bool,
     /// Blocked until this Unix ms (0 = forever) or an unblock message.
     blocked: Option<i64>,
@@ -193,6 +195,7 @@ where
         spare_args: Vec::new(),
         out: BytesMut::new(),
         skip_next: false,
+        unanswered: None,
         close_after: false,
         blocked: None,
         more: false,
@@ -519,6 +522,7 @@ impl Conn {
             spare_args: Vec::new(),
             out: BytesMut::new(),
             skip_next: false,
+            unanswered: None,
             close_after: false,
             blocked: None,
             more: false,
@@ -994,7 +998,11 @@ impl Conn {
                 _ => None,
             });
             if !actions.is_empty() {
-                self.server_actions(&db, actions);
+                let done = carry_out(&db, actions, self.listening_port()).await;
+                // Answered now that it's done, or isn't.
+                if let Some((args, r)) = self.unanswered.take() {
+                    self.emit(&args, done.err().unwrap_or(r));
+                }
             }
             if let Some(delay_ms) = restart {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
@@ -1052,6 +1060,10 @@ impl Conn {
             s.user = self.client.user.clone();
         }
         match out {
+            Outcome::Reply(r) if actions.iter().any(|a| matches!(a, ServerAction::NoOne | ServerAction::ReplicaOf { .. })) => {
+                self.unanswered = Some((args.to_vec(), r));
+                false
+            }
             Outcome::Reply(r) => {
                 let quit = eq(&args[0], "quit");
                 self.emit(args, r);
@@ -1219,6 +1231,9 @@ impl Conn {
             if !self.out.is_empty() {
                 return Some(Reply::error("ERR SYNC and PSYNC are invalid with pending output"));
             }
+            if let Err(r) = psync::accept_failover(&db, &args).await {
+                return Some(r);
+            }
             return Some(match psync::start(&db, &args, &self.repl_conf) {
                 Ok(start) => {
                     self.sync = Some(start);
@@ -1228,45 +1243,6 @@ impl Conn {
             });
         }
         None
-    }
-
-    /// Carry out what the engine asked for after a command (REPLICAOF).
-    fn server_actions(&mut self, db: &Arc<Database>, actions: Vec<ServerAction>) {
-        for action in actions {
-            match &action {
-                ServerAction::Restart { .. } | ServerAction::LdbFork { .. } => continue,
-                ServerAction::ChangeReplId => {
-                    *db.replid.lock() = crate::database::new_replid();
-                    *db.replid2.lock() = None;
-                    continue;
-                }
-                ServerAction::Replicate(args) => {
-                    db.publish_raw(&args.iter().map(|a| &a[..]).collect::<Vec<_>>());
-                    continue;
-                }
-                _ => {}
-            }
-            let upstream = db.upstream.lock().clone();
-            if let Some(f) = upstream.as_ref().and_then(|u| u.follower.upgrade()) {
-                match action {
-                    ServerAction::NoOne => f.promote(),
-                    ServerAction::ReplicaOf { .. } => f.stop(),
-                    _ => {}
-                }
-            }
-            match action {
-                ServerAction::NoOne => {
-                    *db.upstream.lock() = None;
-                    psync::shift_replid(db);
-                }
-                ServerAction::ReplicaOf { host, port } => {
-                    psync::follow(db, host, port, self.listening_port());
-                }
-                _ => {}
-            }
-            // Replicas reconnect to learn the new history.
-            db.replicas_reset.notify_waiters();
-        }
     }
 
     /// Stream the database's writes to a replica that SYNC/PSYNC accepted, reading its acks.
@@ -1691,6 +1667,24 @@ fn parse_timeout(b: &[u8]) -> Result<Duration, Reply> {
     }
 }
 
+/// Carry out what the engine asked for after a command (REPLICAOF). `listening_port`: this server's, which a
+/// primary lists. An error is the command's answer: it wasn't done.
+pub(crate) async fn carry_out(db: &Arc<Database>, actions: Vec<ServerAction>, listening_port: u16) -> Result<(), Reply> {
+    for action in actions {
+        match action {
+            ServerAction::Restart { .. } | ServerAction::LdbFork { .. } => {}
+            ServerAction::ChangeReplId => {
+                *db.replid.lock() = crate::database::new_replid();
+                *db.replid2.lock() = None;
+            }
+            ServerAction::Replicate(args) => db.publish_raw(&args.iter().map(|a| &a[..]).collect::<Vec<_>>()),
+            ServerAction::NoOne => psync::switch(db, None, listening_port).await?,
+            ServerAction::ReplicaOf { host, port } => psync::switch(db, Some((host, port)), listening_port).await?,
+        }
+    }
+    Ok(())
+}
+
 /// Run `f` for `args`, letting the runtime move this worker's other tasks elsewhere first if the
 /// command can run for long (a script: until it ends or is killed from another connection, which
 /// must get scheduled meanwhile; MIGRATE: waits on the target over the network; DEBUG: SLEEP,
@@ -1701,7 +1695,7 @@ pub(crate) fn long_running<R>(args: &[Bytes], f: impl FnOnce() -> R) -> R {
 }
 
 fn blocking<R>(long: bool, f: impl FnOnce() -> R) -> R {
-    if long && ldb_runtime().is_some() { tokio::task::block_in_place(f) } else { f() }
+    if long { steps::aside(f) } else { f() }
 }
 
 /// The multi-thread runtime, where a call may block in place (and do blocking socket I/O).

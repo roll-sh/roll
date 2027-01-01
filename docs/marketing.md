@@ -17,7 +17,8 @@ Everything a page says about a product comes from `apps/dashboard/src/lib/market
   the mono label over it. Don't set a width or a gutter of your own.
 - The home page (`components/marketing/home/`) follows one lamp shop: a bot builds it, another changes it, it
   breaks at night and is fixed, and a month of it is paid for. The products, the price of CI and a place to
-  ask for something of your own are its other sections.
+  ask for something of your own are its other sections. Before the last one it says in plain words what roll
+  is and answers what people ask (`home/questions.tsx`).
 - `/products`: every product as a thing on a shelf, then finding one by what you need (see "The All
   products page").
 - Every product has a page made for it (see "The product pages").
@@ -86,8 +87,7 @@ compute rates for E2B, Daytona and Modal (`other-sandboxes.ts`). Verify those pr
 their date. Another company's price isn't shown in dollars there, since it reads as roll's own: say how
 many times as much it is (`timesOurs`). The CI section is the one place that has them (below).
 Sleep is free there because the sandbox's 8 GB is within every plan's free sleeping disk
-(`ASLEEP_FREE_GB` in `lib/marketing.ts`, the plans' `asleep_free_gb`): keep the amounts next to
-the claim, and change both together.
+(`ASLEEP_FREE_GB`, from `lib/plans.ts`): keep the amounts next to the claim.
 
 The hero uses the `valley` setting of `DitherScape` to frame the bots with hills.
 
@@ -97,6 +97,52 @@ Around the words float the logos of subscriptions people can bring (`PLANS`), in
 The hills come with the page as a still (`.stage-land`, 6 KB, preloaded) until their canvas has drawn
 its first frame. After changing `DitherScape`'s valley, make it again with
 `apps/dashboard/scripts/marketing-shots/land.mjs`.
+
+## Links, search and assistants
+
+What a public page says about itself to a search engine, an AI assistant or whoever is sent a link to it is
+`lib/site-pages.ts`: its title, its description, its picture, its one address (`canonical`) and the facts as
+data (schema.org). A route takes it with `siteRoute` (`lib/product-route.ts`), so none of it is in the entry.
+
+- A title says what the page is for somebody who has never heard of roll, in under 60 characters with
+  " · roll"; a description is one or two plain sentences. What customers can't have yet says "Not open yet."
+  by itself (`status` in `lib/marketing.ts`).
+- The pictures are `public/opengraph-image/`, made from the pages' own drawings by
+  `scripts/marketing-shots/link-cards.mjs`. Few words and one drawing: a chat shows them 400 px wide.
+- `lib/questions.ts` is what roll is and what people ask, in answers that make sense on their own, because
+  assistants quote them. The home page shows them (`#questions`). Every number in them comes from the same
+  constant as on the rest of the site.
+- Every page is there as Markdown too, for agents: at its address with `.md`, at its own address when a request
+  would rather have Markdown than HTML (`Accept`), and all of them in `/llms-full.txt`. `lib/site-text.ts` makes them from the
+  data the pages show, and `start.ts` answers with them.
+- A family of pages beside the products (`FAMILIES` in `lib/site-pages.ts`) brings its pages' titles and, in `TEXTS`
+  (`lib/site-text.ts`), what they say as text. Its pages are then in the sitemap, `llms.txt` and
+  `llms-full.txt`; a page without its text fails the test. Keep long text out of the family itself: that loads in the browser.
+- `public/sitemap.xml`, `public/llms.txt` and what agents look for by themselves (`public/.well-known/`: the skill
+  `SKILL.md` is, and where the MCP server says what it is) are written by `site-pages.test.ts` (`-u`); the test
+  fails when they fall behind. `public/robots.txt` is by hand, and lets everyone read what's public, assistants
+  and their crawlers by name.
+- `favicon.ico` and `apple-touch-icon.png` come from `pnpm --filter @roll/brand export`.
+
+## The docs
+
+`/docs` is how customers use roll.sh, for people and for coding agents. The rest of this folder is for those who
+build roll or run their own server. The docs are not.
+
+- A page is a Markdown file in `apps/dashboard/src/content/docs/<section>/`, with a `title`, a `description` and, when the
+  sidebar needs a shorter one, a `name`. `lib/docs.ts` has the sections and their order. The list of pages loads with the
+  docs, a page's text only with that page (`docs-front.ts`, `lib/docs-server.ts`).
+- Only what works on roll.sh today goes in. When a product opens to customers, its page changes in the
+  same pull request.
+- `{{name}}` in a page is a price or a limit from the site's own constants (`lib/docs-text.ts`). A number without one was
+  read from the code, so change it there and here together.
+- The command line's pages (`content/docs/cli/`) are made from the help of the released `roll`. Run
+  `node apps/dashboard/scripts/docs-cli.mjs` after every release of it, never edit them by hand.
+- `lib/docs.test.ts` fails on a link or an anchor that isn't there, and on a `roll` command or option in a guide that the
+  command line's pages don't have.
+- For machines: `/docs/llms.txt`, `/docs/apps-openapi.json` (`docs/apps/openapi.json` with roll.sh's address) and
+  `/.well-known/api-catalog`, all from `lib/docs-openapi.ts` and `lib/docs-text.ts`. The image's build copies that OpenAPI
+  file in by name (`deploy/cloud/Dockerfile`).
 
 ## The sign-in page
 
@@ -177,6 +223,70 @@ one thing you remember from its page: the gelato shop, the building, the plug, t
   letter wrong. It answers nothing rather than guess.
 - A new product needs a drawing in `THINGS`, a place in `ORDER` (count the headline's "Fifteen"), its few words in `FOR`, its
   `WORDS`, and a phrase in `SAID`. Every class starts with `al-`.
+
+## The pricing page
+
+`/pricing` (`components/marketing/pricing/`, every class starts with `ps-`) says what roll costs: the plans with a dot
+for every sandbox that may be awake at once, a month somebody puts on a shop's scale, every price, the spend cap and
+what people ask. All of its words and numbers are `lib/pricing.ts`, and its Markdown (`lib/pricing-text.ts`) is made
+from the same.
+
+- `lib/plans.ts` are the plans for every public page, the home page's schema.org offers too. `pricing.test.ts` fails
+  when they, or the rates, differ from `crates/roll-billing`.
+- Three constants say what's true today. `PLANS_OPEN` (`lib/plans.ts`) is false until billing is on at api.roll.sh:
+  turning it on takes away "can't be bought yet" and "nobody is charged" everywhere. Beside it,
+  `SANDBOXES_TODAY` is how many sandboxes an account has until then, and `CI_OPEN` who has CI.
+- A product with no price says so ("No charge today"). Never put AWS's cost of it there, and never a price for a
+  product customers can't use yet.
+- Prices are by the month. The ones by the hour, the second and the gigabyte are in the folded table and the Markdown.
+- A month on the scale is at list price, with every bot awake at the same time and the website's visits spread over the
+  month, which is the most they can cost. The needle and the bill are one plan's total, the cheapest that fits.
+
+## The comparison pages
+
+`/compare`, `/compare/roll-vs-<company>` and `/alternatives/<company>` (`components/marketing/compare/`, data in `lib/compare/`)
+answer "roll vs Railway" and "Upstash alternatives". They're honest first: each says when to take the other one and
+what roll hasn't got, and only what people can use on roll.sh today is compared.
+
+- **One record a company** (`records.ts`): the answer, the table's rows, when to take which, the move, questions and
+  sources. The page, its Markdown (`text.ts`) and its schema.org come from it. `others.ts` is the same for the alternatives.
+  `pages.ts` has only names, titles and descriptions, because every public page loads it.
+- **Every fact about somebody else is read on their own page**, which is in `sources`, on the day `CHECKED_ON` says. What
+  isn't there is left out, and a row one side has no answer for isn't shown. Move the date only after reading all of them
+  again. What 2 vCPUs cost elsewhere is `components/marketing/other-sandboxes.ts`, for the home page too.
+- **When roll changes, change `ROWS`** (roll's side of every table) and read the records' `has` and `theirs`: Postgres,
+  disks, plans people can buy, a published price or a second place to run make many of them wrong.
+- **The picture is a horizon** (`horizon.tsx`): them above the line in their colour, roll below it in the logo's bands, both
+  put to the same made-up day, month or team by their own rules (`scene.ts`). What differs is what doesn't mirror, also
+  where the other one wins (Vercel is on for less time than roll). It says it's made up by what you can change in it.
+- On an alternatives page everyone stands on that line, and whoever hasn't what you ask for goes under it.
+- Other companies' marks are in `marks.tsx` and only name them; every page says roll isn't connected to them.
+- A new company needs an entry in `COMPANIES`, a record and a mark. An unknown address is a real 404. Every class starts with `cp-`.
+
+## The free tools
+
+`/tools` and ten pages under it (`routes/tools/`, `components/marketing/tools/`, `lib/tools/`) each do one small
+job somebody searches for: MCP configs, the price of a GitHub Actions workflow, cron, a `.env` check, secrets,
+JWTs, AI crawlers, `llms.txt`, Dockerfiles and Redis memory. They're free and need no account.
+
+What has to stay true:
+
+- **Nothing leaves the browser.** A tool makes no request, and the page says so. What's in the address (`hash.ts`) is
+  settings only: never a token, a key, a `.env` or a header's value. MCP's `inLink` leaves the server out as soon as
+  any of it could be a secret.
+- A tool opens with an example in it and its answer in the server's HTML, so it reads without JavaScript.
+- A page loads its own tool and no other. `/tools` gets its ten answers from `lib/tools/bench.ts` in the loader, and the
+  drawings both use (`dial`, `receipt`, `bytes`, `heads`) know nothing about the tools. A tool's route holds only its name (`toolRoute`): every page of the site downloads the routes.
+- The page and its Markdown say the same: the words are `lib/tools/words/<slug>.ts`, and `lib/tools/text.ts` adds what the
+  tool answers for its example.
+- Other companies' facts (prices, crawlers' names, where a client keeps its file) have the page they were read on and the
+  day beside them. Read them again before changing the day.
+- Redis memory is a model checked against real servers: `memory.measured.json` is what Redis 7.2 and Valkey 9.2 said, and
+  the test holds the model to it. Redis 7.4 and later is never read for it.
+- One quiet line about roll a page, only where roll does that job, and only about what customers can have.
+
+`/tools` is a bench the tools lie on, never a grid of cards, and each page is laid out for its own job. Every class starts with
+`tl-`. A new tool needs its entry in `TOOLS`, its words, its text, its route, and its own thing on the bench (and the headline's "Ten").
 
 ## The agents page
 

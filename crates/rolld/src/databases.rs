@@ -7,6 +7,7 @@
 
 use crate::Args;
 use crate::products::{Product, Products};
+use crate::supervise::Another;
 use mysql_control::Mysql;
 use mysql_control::cluster::Front;
 use pg_storage::StorageConfig;
@@ -15,14 +16,16 @@ use sqlite_control::Sqlite;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 use tenant_control::{Catalog, Control, Usage};
 use tenant_log::{Log, LogConfig};
 use tokio::net::TcpListener;
 
 pub struct Databases {
     log: Arc<Log>,
+    /// What others leave of the node's memory.
+    free: Arc<budget::free::Free>,
     pub sqlite: Option<Arc<Sqlite>>,
     pub mysql: Option<Arc<Mysql>>,
     /// rolld's own port of the data API, bound at start, until it's served.
@@ -32,16 +35,19 @@ pub struct Databases {
     pub mysql_front: Option<Arc<Front>>,
     /// rolld's own port of MySQL's protocol, bound at start, until it's served.
     pub mysql_listener: Option<TcpListener>,
+    own: Arc<Own>,
 }
 
 /// What the two products may hold of this node's memory, whatever clients ask: up to two fifths of it
 /// for both together, beside what else rolld runs (docs/databases/README.md, "What a node gives away").
+/// That's the most. What others leave free may be less ([`free`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Room {
     /// What rolld holds for roll sqlite's clients: node, owner, database.
     clients: sqlite_worker::Share,
-    /// SQLite's processes, which are databases in use.
+    /// SQLite's processes, which are databases in use, and what they hold.
     workers: sqlite_worker::Share,
+    held: sqlite_worker::Share,
     /// Each of roll sqlite's pages, roll mysql's blocks, and its commits that aren't in tables yet.
     cache: usize,
     /// What roll mysql writes tables in: flushes, merges, large transactions.
@@ -60,15 +66,30 @@ impl Room {
         let mysql = (mb / 16).clamp(192, 2048);
         let mysql_database = (mysql / 8).clamp(96, 192);
         let asleep = (mb / 64).clamp(32, 512);
-        let workers = (mb / 8 / WORKER_MB).clamp(16, 512);
+        // (One may have all that a worker ever takes, and another may begin while it ends.)
+        let most = (sqlite_worker::Limits::default().memory_bytes as usize + sqlite_worker::FIRST) >> 20;
+        let held = (mb / 8).clamp(most, 4096);
+        let workers = held / (sqlite_worker::FIRST >> 20);
         Room {
             clients: sqlite_worker::Share { node: node << 20, owner: (node / 2).max(database) << 20, database: database << 20 },
             workers: sqlite_worker::Share { node: workers, owner: (workers / 4).max(4), database: 4 },
+            held: sqlite_worker::Share { node: held << 20, owner: (held / 2).max(most) << 20, database: most << 20 },
             cache: (mb / 48).clamp(32, 256) << 20,
             work: (mb / 32).clamp(128, 1024) << 20,
             mysql: budget::Share { node: mysql << 20, owner: (mysql / 4).max(mysql_database) << 20, database: mysql_database << 20 },
             mysql_asleep: budget::Share { node: asleep << 20, owner: (asleep / 8).max(8) << 20, database: (asleep / 16).max(8) << 20 },
         }
+    }
+
+    /// How large roll mysql's tables get: a merge takes two and 32 MB, and half of `work` is for merges.
+    fn table(&self) -> usize {
+        ((self.work / 2).saturating_sub(32 << 20) / 2).clamp(16 << 20, 32 << 20)
+    }
+
+    /// What of roll mysql's asks for no memory, as it frees some or is only bounded: its blocks, its commits that aren't in tables yet (there may be twice
+    /// as many), what writes tables (half as much again while uploads hang), and sessions that sleep.
+    fn never_asks(&self) -> usize {
+        self.cache * 2 + self.work / 2 * 3 + self.mysql_asleep.node
     }
 }
 
@@ -76,25 +97,41 @@ impl Room {
 /// megabytes, as dumps have them.
 const MYSQL_LEAST: usize = 32 << 20;
 
-/// A node of 8 GB, as its kernel counts it: on less, the parts of a few accounts are most of what there is.
-const LEAST_MB: u64 = 7_000;
+/// What stays free beside both products, so that a release can start a second rolld: that much, or what this one holds of its own and a little more. It's what the
+/// supervisor asks for then ([`crate::supervise::second_needs`]). What a budget gives away when nothing is free comes on top.
+const SECOND: usize = 1 << 30;
+/// And so much beside that, or where there never is one.
+const SPARE: usize = 256 << 20;
+/// What the one log of both may hold: what is on its way, and what it keeps for flushes and closings.
+const LOG: usize = 128 << 20;
 
-/// Whether this node is too small for either: where nobody names them they're left out then (`Products::released`).
-pub fn small(anyway: bool) -> bool {
-    !anyway && crate::supervise::total_memory_mb().is_some_and(|mb| mb < LEAST_MB)
-}
-
-fn large_enough(memory_mb: Option<u64>, anyway: bool) -> anyhow::Result<()> {
-    match memory_mb {
-        Some(mb) if mb < LEAST_MB && !anyway => anyhow::bail!("roll sqlite and roll mysql need a node with 8 GB of memory; this one has {mb} MB. ROLL_DATABASES_ON_SMALL_NODES=true (--databases-on-small-nodes) starts them anyway, for trying them out"),
-        Some(mb) if mb < LEAST_MB => tracing::warn!(memory_mb = mb, "roll sqlite and roll mysql on a node with less than 8 GB: a few accounts can use up what it gives them"),
-        _ => {}
+/// What stays free where a supervisor is, for a release's other process, beside this one that holds `own`. `least`: what the budgets that go by
+/// this give away though nothing is free.
+fn stays(another: Option<Another>, own: u64, least: usize) -> usize {
+    match another {
+        None => crate::supervise::second_needs(SECOND as u64, own) as usize + least,
+        // (It has only just begun, and takes the rest soon.)
+        Some(Another::Next(holds)) => SPARE + SECOND.saturating_sub(holds as usize),
+        Some(Another::Before) => SPARE,
     }
-    Ok(())
 }
 
-/// What a worker of a small database holds that no other shares.
-const WORKER_MB: usize = 8;
+/// What the two may still be given of the node's memory: what is free of it now, without what has to stay free, and without what those take
+/// that don't ask (`rest`: the caches, and what writes tables, up to their bounds). (`least`: [`stays`].)
+fn free(swaps: bool, least: usize, rest: impl Fn() -> usize + Send + Sync + 'static) -> Arc<budget::free::Free> {
+    budget::free::Free::new(move || {
+        let stays = if swaps { stays(crate::supervise::another(), crate::supervise::own_memory(std::process::id()).unwrap_or(0), least) } else { SPARE };
+        // (Files that aren't on disk yet may lie in what stays for the second: they're there before it is.)
+        let (free, now) = crate::supervise::free_memory()?;
+        Some(free.saturating_sub(stays).min(now.saturating_sub(SPARE)).saturating_sub(rest()))
+    })
+}
+
+/// A plan whose limits both products have (`ROLL_DATABASES_PLAN`): one that has none isn't one. (Empty is as if it weren't set.)
+pub fn a_plan(s: &str) -> Result<String, String> {
+    let has = |product| tenant_control::Limits::of(product, s).is_some();
+    if s.is_empty() || has(sqlite_control::PRODUCT) && has(mysql_control::PRODUCT) { Ok(s.into()) } else { Err("free, pro, team or scale; leave it out for no limits".into()) }
+}
 
 /// A product's catalog: a file of this node's, or a schema of the cluster's system database.
 fn catalog(args: &Args, home: &Path, clustered: bool, product: tenant_control::Product) -> anyhow::Result<Catalog> {
@@ -117,6 +154,14 @@ fn account_of(ws: &Workspace, project: &str) -> Result<Option<String>, String> {
         Namespace::Operator => None,
         Namespace::Person(a) | Namespace::Org(a) => Some(a),
     })
+}
+
+/// Whose a database of `kind` is: the account of the project it's at home in.
+pub fn accounts(ws: Arc<Workspace>, kind: Kind) -> impl Fn(&str) -> Option<String> + Send + Sync {
+    move |id| {
+        let project = ws.home_of(kind, id).ok().flatten()?;
+        account_of(&ws, &project).ok().flatten()
+    }
 }
 
 /// Who hears of what an account's databases do: the person, or the org's owners and admins who can sign in.
@@ -154,14 +199,25 @@ impl Databases {
         }
         // (`None` where the kernel doesn't say: a developer's machine.)
         let memory_mb = crate::supervise::total_memory_mb();
-        large_enough(memory_mb, args.databases_on_small_nodes)?;
         let clustered = cluster.backend_name() != "memory";
         anyhow::ensure!(!clustered || !matches!(storage, StorageConfig::Local(_)), "roll sqlite and roll mysql in a cluster need S3 (--s3-bucket): the other nodes can't read a local directory");
         let home = home.join("databases");
         std::fs::create_dir_all(&home)?;
         let node = if clustered { cluster.node_id().to_string() } else { args.node.clone() };
-        let log = Log::start(&node, pg_storage::Objects::new(storage)?, LogConfig::default()).await?;
-        let room = Room::of(memory_mb.unwrap_or(16 << 10));
+        let log = Log::start(&node, pg_storage::Objects::new_durable(storage)?, LogConfig::default()).await?;
+        let memory_mb = memory_mb.unwrap_or(16 << 10);
+        let room = Room::of(memory_mb);
+        // What the two take without asking: up to their bounds, less what's there already.
+        let rest: Arc<OnceLock<Weak<kv_store::Store>>> = Arc::default();
+        let (mysql_store, mysql_most) = (rest.clone(), if on.on(Product::Mysql) { room.never_asks() } else { 0 });
+        let sqlite_most = if on.on(Product::Sqlite) { room.cache } else { 0 };
+        // (roll mysql has that, and as much again for small things. roll sqlite has it for its workers, none of which is small. What its clients
+        // send and are told isn't in this: it's there for seconds, and `SPARE` is enough for it.)
+        let least = budget::FLOOR * (2 * on.on(Product::Mysql) as usize + on.on(Product::Sqlite) as usize);
+        let free = free(crate::listen::supervised(), least, move || {
+            let held = mysql_store.get().and_then(Weak::upgrade).map_or(0, |s| { let s = s.stats(); s.cache.memory_bytes + s.unflushed_bytes });
+            LOG + sqlite_most + mysql_most.saturating_sub(held)
+        });
         // One for both: an owner who is busy in the one has had as much less in the other.
         let cores = budget::cores::Cores::of_machine();
         let domain = |product: &str| args.edge.enabled.then(|| args.edge.hostnames().product_domain(product));
@@ -172,13 +228,13 @@ impl Databases {
             let catalog = catalog(args, &home, clustered, sqlite_control::PRODUCT)?;
             let cache = home.join("sqlite-cache");
             let store = sqlite_store::Store::start(log.clone(), sqlite_store::StoreConfig { memory_bytes: room.cache, disk: Some((cache, args.sqlite_cache_mb << 20)), ..Default::default() })?;
-            let worker = sqlite_worker::Config { workers: room.workers, memory: room.clients, cores: cores.clone(), ..sqlite_worker::Config::new(sqlite_worker::Program::this()?) };
+            let worker = sqlite_worker::Config { workers: room.workers, held: room.held, free: Some(free.clone()), memory: room.clients, cores: cores.clone(), ..sqlite_worker::Config::new(sqlite_worker::Program::this()?) };
             let address = match domain("sqlite") {
                 Some(d) => sqlite_control::Address::Domain(d),
                 None => sqlite_control::Address::Shared(format!("http://{}:{}", args.public_host, args.sqlite.port())),
             };
             sqlite_listener = Some(crate::listen::bind(args.sqlite)?);
-            Some(Sqlite::new(catalog, store, worker, sqlite_control::engine::IDLE, region, address)?)
+            Some(Sqlite::new(catalog, store, worker, sqlite_control::engine::IDLE, region, address, budget::counts::connections(memory_mb / 2))?)
         } else {
             None
         };
@@ -198,14 +254,16 @@ impl Databases {
                 statement_disk: disk / 4,
                 ..mysql_engine::WorkOptions::new(&scratch)
             })?;
-            let options = kv_store::StoreOptions { spill_bytes: disk / 4, spill_bytes_all: disk, cache_bytes: room.cache, memtables_bytes: room.cache / 2, work_bytes: room.work, disk_cache: Some((home.join("mysql-cache"), args.mysql_cache_mb << 20)), spill_dir: Some(home.join("mysql-spill")), ..Default::default() };
+            let options = kv_store::StoreOptions { spill_bytes: disk / 4, spill_bytes_all: disk, cache_bytes: room.cache, memtables_bytes: room.cache / 2, work_bytes: room.work, table_bytes: room.table(), disk_cache: Some((home.join("mysql-cache"), args.mysql_cache_mb << 20)), spill_dir: Some(home.join("mysql-spill")), ..Default::default() };
             let store = kv_store::Store::new(log.clone(), options)?;
+            _ = rest.set(Arc::downgrade(&store));
             let address = match domain("mysql") {
                 Some(d) => mysql_control::Address::Domain(d),
                 None => mysql_control::Address::Shared { host: args.public_host.clone(), port: args.mysql.port(), tls: false },
             };
-            // Behind the edge passwords and data only go over TLS.
-            let cfg = mysql_server::Config { lookups: args.db_budget()?.databases.saturating_sub(1), domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST), asleep: room.mysql_asleep, cores, ..Default::default() };
+            // Behind the edge passwords and data only go over TLS. (How many look up users at once isn't set here: they share questions,
+            // mysql-server's `together.rs`, so they take few of the catalog's connections however many they are.)
+            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST).beside(&free), asleep: room.mysql_asleep, connections: budget::counts::connections(memory_mb), cores, ..Default::default() };
             let users = mysql_control::users::Users::open(catalog.clone(), address.clone())?;
             let engine = mysql_control::engine::Engine::start(log.clone(), store, work, cfg, catalog.clone(), usage.clone(), users);
             mysql_front = Some(Front::new(&engine, clustered.then(|| cluster.clone()))?);
@@ -213,14 +271,13 @@ impl Databases {
             let mysql = Mysql::new(catalog, usage, log.clone(), engine.clone(), region, address)?;
             let control = Arc::downgrade(&mysql.control);
             engine.paid_by(move |id| control.upgrade().map_or_else(|| tenant_control::Payer { account: id.into(), percent: 100 }, |c| c.payer(id)));
-            let control = Arc::downgrade(&mysql.control);
+            engine.limited_by(&mysql.control);
             mysql_engine = Some(engine.clone());
-            engine.rooms(move |account| control.upgrade().map_or_else(Default::default, |c| c.room(account)));
             Some(mysql)
         } else {
             None
         };
-        let me = Databases { log, sqlite, mysql, sqlite_listener, mysql_engine, mysql_front, mysql_listener };
+        let me = Databases { log, free, sqlite, mysql, sqlite_listener, mysql_engine, mysql_front, mysql_listener, own: Arc::default() };
         if clustered {
             me.controls().iter().for_each(|(_, c)| c.join(cluster.clone()));
         }
@@ -257,14 +314,18 @@ impl Databases {
     }
 
     /// The account that pays for a database is its project's: a person, or an org. Its plan says how much
-    /// of a node it may take. Without billing every account has the whole of one account's share.
-    pub fn paid_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>) {
+    /// of a node it may take. Without billing that's `plan`'s (`ROLL_DATABASES_PLAN`), and the whole of one account's share for roll's own
+    /// once this node has heard that they are ([`Own`]), and for everybody where there's no plan.
+    pub fn paid_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>, plan: Option<&str>) {
         for (kind, control) in self.controls() {
-            let (ws, plans) = (workspace.clone(), billing.clone());
+            let (ws, plans, own, for_all) = (workspace.clone(), billing.clone(), self.own.clone(), plan.map(str::to_string));
             control.paid_by(Box::new(move |id| {
                 let Some(project) = ws.home_of(kind, id).map_err(|e| e.to_string())? else { return Ok(None) };
                 let Some(account) = account_of(&ws, &project)? else { return Ok(None) };
-                let plan = plans.as_ref().map(|b| b.terms_of(&account).map(|t| t.plan.id)).transpose().map_err(|e| e.to_string())?;
+                let plan = match &plans {
+                    Some(b) => Some(b.terms_of(&account).map_err(|e| e.to_string())?.plan.id),
+                    None => for_all.clone().filter(|_| !own.has(&account)),
+                };
                 Ok(Some(tenant_control::Payer { account, percent: percent_of(plan.as_deref()) }))
             }));
             let ws = workspace.clone();
@@ -297,13 +358,38 @@ impl Databases {
         }
     }
 
-    /// What an account may have is its plan's, of each product by itself. Without billing nothing is limited, nor are
-    /// roll's own accounts.
-    pub fn limited_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>) {
+    /// What an account may have is its plan's, of each product by itself. Without billing it's what `plan` has, for every account
+    /// (`ROLL_DATABASES_PLAN`), or nothing is limited. roll's own accounts never are: `orgs` knows them with billing and without.
+    pub fn limited_by(&self, workspace: &Arc<Workspace>, billing: Option<Arc<roll_billing::Billing>>, orgs: &Arc<crate::billing::Orgs>, plan: Option<&str>) {
+        use roll_billing::Directory;
         use tenant_control::{Allowance, For, Limits, PRICES};
-        let Some(billing) = billing else { return };
+        /// An account's plan, what it may have, and whether it's at its spend cap.
+        type Terms = Arc<dyn Fn(tenant_control::Product, &str) -> Result<(String, Option<Limits>, bool), String> + Send + Sync>;
+        let terms: Terms = match (billing, plan) {
+            (Some(billing), _) => Arc::new(move |product, account| {
+                let terms = billing.terms_of(account).map_err(|e| e.to_string())?;
+                let limits = if billing.is_unlimited(account, &terms) { None } else { Limits::of(product, &terms.plan.id) };
+                // (What isn't charged for is under no cap.)
+                let capped = PRICES.is_some() && match billing.check_spend(account) {
+                    Ok(()) => false,
+                    Err(roll_billing::Error::SpendCap(_)) => true,
+                    Err(e) => return Err(e.to_string()),
+                };
+                Ok((terms.plan.id, limits, capped))
+            }),
+            (None, Some(plan)) => {
+                let (orgs, plan, known) = (orgs.clone(), plan.to_string(), self.own.clone());
+                Arc::new(move |product, account| {
+                    // (Neither a person nor an org: a database that nobody pays for, which only the operator makes.)
+                    let own = roll_billing::kind_of(account) == "other" || orgs.internal(account)?.is_some();
+                    known.heard(account, own);
+                    Ok((plan.clone(), if own { None } else { Limits::of(product, &plan).map(Limits::for_all) }, false))
+                })
+            }
+            (None, None) => return,
+        };
         for (kind, control) in self.controls() {
-            let (ws, billing) = (workspace.clone(), billing.clone());
+            let (ws, terms) = (workspace.clone(), terms.clone());
             let product = control.product();
             control.allowances(Box::new(move |of| {
                 let project = match of {
@@ -319,14 +405,7 @@ impl Databases {
                         Some(a) => a,
                     },
                 };
-                let plan = billing.terms_of(&account).map_err(|e| e.to_string())?.plan.id;
-                let limits = if billing.unlimited(&account).map_err(|e| e.to_string())? { None } else { Limits::of(product, &plan) };
-                // (What isn't charged for is under no cap.)
-                let capped = PRICES.is_some() && match billing.check_spend(&account) {
-                    Ok(()) => false,
-                    Err(roll_billing::Error::SpendCap(_)) => true,
-                    Err(e) => return Err(e.to_string()),
-                };
+                let (plan, limits, capped) = terms(product, &account)?;
                 Ok(Some(Allowance { account, plan, limits, capped }))
             }));
         }
@@ -442,9 +521,10 @@ impl Databases {
 
     /// What whoever runs roll has to hear of (docs/databases/README.md, "What to watch"). Asks the catalog.
     pub fn signals(&self) -> impl Fn() -> crate::logs::DatabaseSignals + Send + Sync + 'static {
-        let (log, controls, mysql) = (self.log.clone(), self.controls(), self.mysql_engine.clone());
+        let (log, free, controls, mysql) = (self.log.clone(), self.free.clone(), self.controls(), self.mysql_engine.clone());
         move || crate::logs::DatabaseSignals {
-            mysql: mysql.as_ref().map(|m| m.signals()),
+            node_full: free.full_since_last(),
+            mysql: mysql.as_ref().map(|m| (m.signals(), mysql_server::worst_since_last())),
             store_wait: log.waiting_for().unwrap_or_default(),
             garbage_stopped_ms: controls.iter().filter_map(|(_, c)| c.catalog.garbage_stopped_ms().ok().flatten()).min(),
         }
@@ -465,6 +545,32 @@ impl Databases {
         }
         self.log.flush().await?;
         Ok(())
+    }
+}
+
+/// Which accounts are roll's own, where there's no billing to say so. Who pays for a database is asked at every login: this answers
+/// without asking anybody. Whoever asks what an account may do ([`Databases::limited_by`]), as each database that is opened does and
+/// about every minute after it, remembers here what they heard.
+#[derive(Default)]
+struct Own(Mutex<HashMap<String, Instant>>);
+
+impl Own {
+    /// How long it's remembered.
+    const KNOWN: Duration = Duration::from_secs(3600);
+
+    fn heard(&self, account: &str, own: bool) {
+        let now = Instant::now();
+        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        known.retain(|_, until| *until > now);
+        if own {
+            known.insert(account.to_string(), now + Self::KNOWN);
+        } else {
+            known.remove(account);
+        }
+    }
+
+    fn has(&self, account: &str) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(account).is_some_and(|until| *until > Instant::now())
     }
 }
 
@@ -577,17 +683,23 @@ pub fn branch_follows(ws: Arc<Workspace>, kind: Kind) -> impl Fn(&str, &str) -> 
                 other => Err(roll_workspace::Error::Conflict(format!("its home is {other:?}, not {project}"))),
             }
         };
-        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(home),
-            _ => home(),
-        }
-        .map_err(|e| e.to_string())
+        steps::aside(home).map_err(|e| e.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Room stays for the next release's process, and for what it still takes once it's there. The one before takes nothing more.
+    #[test]
+    fn what_stays_free_is_for_who_still_takes_memory() {
+        let mb = |n: u64| n << 20;
+        let stay = |another, own| stays(another, mb(own), 2 * budget::FLOOR) >> 20;
+        assert_eq!((stay(None, 300), stay(None, 1_350)), (1_024 + 128, 1_414 + 128));
+        assert_eq!((stay(Some(Another::Next(mb(80))), 1_350), stay(Some(Another::Next(mb(1_200))), 1_350)), (256 + 944, 256));
+        assert_eq!(stay(Some(Another::Before), 300), 256);
+    }
 
     /// What a statement of roll mysql builds while it is bound is bounded by what the allocator counted.
     #[test]
@@ -613,11 +725,10 @@ mod tests {
     fn what_a_node_gives_away_fits_it() {
         for mb in [3_800, 8_000, 16_000, 64_000] {
             let r = Room::of(mb);
-            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.work >> 20) * 3 / 2 + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
+            let all = (r.clients.node >> 20) + (r.held.node >> 20) + 3 * (r.cache >> 20) + (r.work >> 20) * 3 / 2 + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
             assert!(all as u64 <= mb * 40 / 100, "{all} MB of {mb}");
             assert!(r.mysql.database >= 96 << 20 && r.mysql.owner >= r.mysql.database && r.mysql.node >= 2 * r.mysql.owner);
-            assert!(mb < LEAST_MB || r.mysql.owner > r.mysql.database, "a plan's part is one of the owner's");
-            assert_eq!(large_enough(Some(mb), false).is_ok(), mb > 7_500);
+            assert!(r.work / 2 >= 2 * r.table() + (32 << 20), "a merge has room in its part");
             // The largest request there is, with its values and its answer.
             assert!(r.clients.database >= 128 << 20 && r.clients.owner >= r.clients.database && r.clients.node >= r.clients.owner);
         }

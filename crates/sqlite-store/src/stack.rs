@@ -67,12 +67,16 @@ impl Mem {
         self.0.read().size
     }
 
+    /// What it takes to keep these.
+    pub fn takes(pages: &[(u32, Change)]) -> usize {
+        pages.iter().map(|(_, Change::Full(b) | Change::Delta(b))| b.len() + 64).sum()
+    }
+
     /// `was`: the database's size before the commit. `pages` are at most `count`.
     pub fn commit(&self, version: Version, was: u32, count: u32, pages: Vec<(u32, Change)>) {
         let m = &mut *self.0.write();
+        m.size.bytes += Self::takes(&pages);
         for (page, change) in pages {
-            let (Change::Full(b) | Change::Delta(b)) = &change;
-            m.size.bytes += b.len() + 64;
             m.pages.entry(page).or_default().push((version, change));
         }
         if count < was {
@@ -200,6 +204,11 @@ impl Stack {
 
     pub fn layers(&self) -> impl Iterator<Item = &Arc<Layer>> {
         self.runs.iter().filter_map(Run::layer).chain(&self.parts)
+    }
+
+    /// Bytes of commits that are only in memory and the log.
+    pub fn in_memory(&self) -> usize {
+        self.runs.iter().filter_map(Run::mem).map(|m| m.size().bytes).sum()
     }
 
     /// What of it object storage has without the log: all from the bottom up to the first commits

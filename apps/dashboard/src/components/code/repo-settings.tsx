@@ -3,6 +3,7 @@ import { useEffect, useId, useState, type ReactNode } from "react";
 import { codeApi, validRepoName, type AuditEntry, type CodeInfo, type LandMethod, type Collaborator, type LandPolicy, type Queue, type Repo, type RepoPicture, type Visibility } from "@/lib/code-api";
 import { remoteHost } from "@/lib/hosts";
 import { useSiteHost } from "@/lib/site";
+import { useOrgs } from "@/lib/org-scope";
 import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
 import { auditLabel, canManageRepo } from "@/lib/queue";
 import { Picker } from "../agents/ui/picker";
@@ -27,7 +28,7 @@ import { CiStatusesPanel, WebhooksPanel } from "./webhooks";
 
 const SECTIONS = [
   { id: "general", label: "General", icon: SlidersHorizontal, about: "Its name, who can read it and where it's kept." },
-  { id: "collaborators", label: "Collaborators", icon: Users, about: "People outside its owner given read or write on this repository, once they accept." },
+  { id: "collaborators", label: "Collaborators", icon: Users, about: "People and organisations outside its owner who can read or write this repository." },
   { id: "landing", label: "Landing", icon: GitMerge, about: "How a pull request gets onto the default branch." },
   { id: "reviews", label: "Reviews", icon: MessagesSquare, about: "Who has to approve a pull request before it lands." },
   { id: "reviewer", label: "roll reviewer", icon: Sparkles, about: "roll's own review of each pull request, and what it has learned here." },
@@ -193,8 +194,9 @@ function standing(c: Collaborator): string {
 }
 
 /** A repo's collaborators (docs/code/collaborators.md): people outside its owner given read or
- *  write once they accept, and the invitations waiting. Its admins invite by name, change a level
- *  and take someone off; read once the section opens. */
+ *  write once they accept, the invitations waiting, and the organisations it's shared with. Its
+ *  admins invite by name, share it with an organisation they're in, change a level and take
+ *  someone off; read once the section opens. */
 export function CollaboratorsPanel({ repo }: { repo: string }) {
   const [list, setList] = useState<Collaborator[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -210,6 +212,8 @@ export function CollaboratorsPanel({ repo }: { repo: string }) {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repo]);
+  const { orgs } = useOrgs();
+  const shareable = orgs.filter((o) => o.role && o.name !== repo.split("/")[0] && !list?.some((c) => c.name === o.name));
   const act = async (key: string, f: () => Promise<unknown>) => {
     setBusy(key);
     setError(null);
@@ -224,9 +228,15 @@ export function CollaboratorsPanel({ repo }: { repo: string }) {
       setBusy(null);
     }
   };
+  const share = async (o: Org) => {
+    const called = o.display_name || o.name;
+    const may = level === "write" ? "read it and push to it" : "read it";
+    if (await confirmAction(`Share ${repo} with ${called}? Everybody in it can ${may}, whoever joins later too. It stays where it is, and you can stop at any time.`, { action: "Share", danger: false }))
+      await act(`share:${o.name}`, () => codeApi.inviteCollaborator(repo, o.name, level));
+  };
   const remove = async (c: Collaborator) => {
-    const what = c.state === "invited" ? `Withdraw ${c.name}'s invitation?` : c.state === "paused" ? `Remove ${c.name}? They have no access to ${repo} now, and a higher role in ${through(c) ?? "its project"} won't bring it back.` : `Remove ${c.name}? They lose access to ${repo} at once.`;
-    if (await confirmAction(what, { action: c.state === "invited" ? "Withdraw" : "Remove", danger: true })) 
+    const what = c.kind === "org" ? `Stop sharing ${repo} with ${c.display_name || c.name}? Its people lose access at once, unless they have it another way.` : c.state === "invited" ? `Withdraw ${c.name}'s invitation?` : c.state === "paused" ? `Remove ${c.name}? They have no access to ${repo} now, and a higher role in ${through(c) ?? "its project"} won't bring it back.` : `Remove ${c.name}? They lose access to ${repo} at once.`;
+    if (await confirmAction(what, { action: c.state === "invited" ? "Withdraw" : c.kind === "org" ? "Stop sharing" : "Remove", danger: true })) 
       await act(`remove:${c.name}`, () =>
         codeApi.removeCollaborator(repo, c.name).catch(async (e) => {
           // Not in just now: taken out by somebody else, or let in by a project's invite this minute and not written down yet.
@@ -261,7 +271,17 @@ export function CollaboratorsPanel({ repo }: { repo: string }) {
           {busy === "invite" ? <span className="shimmer">Inviting…</span> : "Invite"}
         </button>
       </form>
-      <p className="px-5 pt-2 text-[12px] text-subtle">They get the repo once they accept (from their inbox); an invitation lasts a week. Collaborators never change its settings.</p>
+      {shareable.length > 0 && (
+        <div className="flex flex-wrap gap-2 px-5 pt-3">
+          {shareable.map((o) => (
+            <button type="button" key={o.id} disabled={busy !== null} onClick={() => void share(o)} className={`${btn} inline-flex min-w-0 items-center gap-2`}>
+              <Portrait name={o.name} size={16} org />
+              <span className="truncate">Everybody in {o.display_name || o.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      <p className="px-5 pt-2 text-[12px] text-subtle">A person gets the repo once they accept (from their inbox); an invitation lasts a week. An organisation gets it at once. Collaborators never change its settings.</p>
       {error && (
         <p role="alert" className="px-5 pt-2 text-[12px] text-danger">
           {error}
@@ -276,11 +296,12 @@ export function CollaboratorsPanel({ repo }: { repo: string }) {
             const named = !!c.display_name && c.display_name !== c.name;
             return (
               <li key={c.name} className="flex min-w-0 flex-wrap items-center gap-3 px-5 py-2.5 text-[13px]">
-                <Portrait name={c.name} size={24} />
+                <Portrait name={c.name} size={24} org={c.kind === "org"} />
                 <div className="min-w-0 flex-1 max-sm:basis-[calc(100%-36px)]">
                   <p className="truncate text-fg">{c.display_name || c.name}</p>
                   <p className={`text-[12px] text-subtle ${named ? "" : "first-letter:uppercase"} ${c.state === "invited" || c.state === "accepted" ? "truncate" : ""}`}>
                     {named && <><span className="font-mono">{c.name}</span> · </>}
+                    {c.kind === "org" && "everybody in it, "}
                     {standing(c)}
                   </p>
                 </div>
@@ -294,7 +315,7 @@ export function CollaboratorsPanel({ repo }: { repo: string }) {
                     ]}
                   />
                   <button type="button" disabled={busy !== null} onClick={() => void remove(c)} className={`${btn} min-h-6 hover:text-danger`}>
-                    {c.state === "invited" ? "Withdraw" : "Remove"}
+                    {c.state === "invited" ? "Withdraw" : c.kind === "org" ? "Stop sharing" : "Remove"}
                   </button>
                 </div>
               </li>

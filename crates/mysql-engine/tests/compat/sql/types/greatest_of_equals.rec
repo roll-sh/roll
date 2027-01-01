@@ -1,0 +1,62 @@
+>>> 9106644f s1 CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(9), z VARCHAR(9))
+  ok 0
+>>> 3cef55e6 s1 INSERT INTO t VALUES (1, 'a', 'A'), (2, 'b', 'B')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 07a53587 s1 CREATE TABLE w (id INT PRIMARY KEY, a VARCHAR(90), b VARCHAR(90), c VARCHAR(90), d VARCHAR(90))
+  ok 0
+>>> 84565300 s1 SET @n = 5, @s = 'A', @m = 5.0
+  ok 0
+>>> 1046bbed s1 INSERT INTO w (id, a, b, c, d) SELECT 1, GREATEST(@n, 5.00), GREATEST(5.00, @n), LEAST(@n, 5.00), LE
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d2503cdf s1 INSERT INTO w (id, a, b, c, d) SELECT 2, GREATEST(@n, 5.00, @m), GREATEST(@m, @n, 4), LEAST(@n, @m, 
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3975a760 s1 INSERT INTO w (id, a, b, c, d) SELECT id + 2, GREATEST(s, z), GREATEST(z, s), LEAST(s, z), LEAST(z, 
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e1797d34 s1 INSERT INTO w (id, a, b, c, d) SELECT id + 4, GREATEST(s, @s), GREATEST(@s, s), LEAST(s, @s), LEAST(
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> abed39cb s1 INSERT INTO w (id, a, b, c, d) VALUES (7, GREATEST('a', 'A', 'a'), GREATEST('A', 'a'), LEAST('a', 'A
+  ok 1
+>>> e0f5381d s1 SELECT * FROM w ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.w
+# a var_string(360) charset 255 from test.w
+# b var_string(360) charset 255 from test.w
+# c var_string(360) charset 255 from test.w
+# d var_string(360) charset 255 from test.w
+  = id | a | b | c | d
+  1 | 5.00 | 5 | 5 | 5.00
+  2 | 5.0 | 5 | 5 | 5.00
+  3 | A | a | a | A
+  4 | B | b | b | B
+  5 | A | a | a | A
+  6 | b | b | A | A
+  7 | a | a | a | A
+  rows 7
+>>> 72b34ac6 s1 SELECT GREATEST(s, z), GREATEST(z, s), LEAST(s, z), LEAST(z, s), GREATEST(1.5, 1.500), LEAST(1.5, 1.
+# GREATEST(s, z) var_string(36,31) charset 255
+# GREATEST(z, s) var_string(36,31) charset 255
+# LEAST(s, z) var_string(36,31) charset 255
+# LEAST(z, s) var_string(36,31) charset 255
+# GREATEST(1.5, 1.500) newdecimal(6,3) charset 63 not_null binary
+# LEAST(1.5, 1.500) newdecimal(6,3) charset 63 not_null binary
+  = GREATEST(s, z) | GREATEST(z, s) | LEAST(s, z) | LEAST(z, s) | GREATEST(1.5, 1.500) | LEAST(1.5, 1.500)
+  A | a | a | A | 1.500 | 1.500
+  B | b | b | B | 1.500 | 1.500
+  rows 2
+>>> e5b8f775 s1 SELECT id FROM t WHERE BINARY GREATEST('a', s) = 'a' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  rows 1
+  warning 1287 'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+>>> 98a77f25 s1 UPDATE t SET s = GREATEST(s, z), z = LEAST(z, 'b')
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# s var_string(36) charset 255 from test.t
+# z var_string(36) charset 255 from test.t
+  = id | s | z
+  1 | A | A
+  2 | B | B
+  rows 2
+>>> b8432616 s1 DROP TABLE t, w
+  ok 0

@@ -343,6 +343,8 @@ response, with the header `Idempotent-Replayed: true`, and publishes nothing.
 - Using a key again with a different body gives `422`.
 - Using it while the first request is still running gives `409`.
 - Failed requests aren't stored, so you can fix the request and retry with the same key.
+- On a single machine without a shared metadata store, a power cut can take the last stored responses. A request repeated
+  after it may then be carried out again, so give its messages an `id` that your consumers know.
 
 ```sh
 curl -u guest:guest $ROLL/v1/vhosts/%2F/queues/orders/messages \

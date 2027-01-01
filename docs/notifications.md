@@ -22,7 +22,7 @@ everything of its own that's wrong each time that changes:
     notify.sync(account, "gateway:own_…:", &[Notice { topic, key, title, text, people, … }])
 
 - A key that wasn't there opens a problem and is told once. The same again tells nobody.
-- A key that's gone closes it, and whoever heard of it hears "Solved: …".
+- A key that's gone closes it, and whoever heard of it hears "Solved: …". `forget` closes what's over without having been solved, and tells nobody.
 - `wait_ms` holds a problem back; one that closes before that was nobody's.
 - `people` are who it's about; `admins` adds the account's owners and admins. When none of the people
   is in the account any more, the admins stand in for them.
@@ -35,7 +35,9 @@ Never put a credential in a notice, or text a stranger can write without limit.
 | `gateway.no_account` | No account of a provider works on the model gateway, for a minute | critical |
 | `gateway.signed_out` | An account's sign-in ended | warning |
 | `gateway.refused` | A provider keeps refusing an account that is still signed in: its plan may have ended | warning |
+| `org.name_unused` | Nothing was in an org for 30 days: its name comes free in 14 more | warning |
 
+docs/orgs.md, "Names", says when an org is unused.
 docs/code/gateway.md, "When an account stops working", says how the gateway decides. A new topic goes
 in `TOPICS`; the page and the API list what's there.
 

@@ -1,0 +1,10 @@
+{
+  "specVersion": "1.0",
+  "entries": [
+    {
+      "identifier": "urn:air:roll.sh:mcp:roll",
+      "type": "application/mcp-server-card+json",
+      "url": "https://api.roll.sh/v1/mcp/server-card"
+    }
+  ]
+}

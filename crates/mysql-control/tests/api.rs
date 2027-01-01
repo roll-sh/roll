@@ -151,6 +151,13 @@ async fn a_user_is_let_in_by_its_password_until_it_changes() {
     };
     assert!(login("app").unwrap() == (Verifier::Is(verifier(password)), Access::Full));
     assert!(n.mysql.users.records("my-other", "app").unwrap().is_none());
+    // Several at a time, in their order. What can't be a name doesn't spoil the question for the others.
+    let long = "x".repeat(300);
+    let of = [(id, "app"), ("my-other", "app"), (id, "a\0b"), ("my\0", "app"), (id, long.as_str()), (id, "nobody"), (id, "\"'\\"), (id, "app")];
+    let all = n.mysql.users.records_of(&of.map(|(db, user)| (db.to_string(), user.to_string()))).unwrap();
+    let found: Vec<_> = all.iter().map(|r| r.as_ref().map(|r| r.len())).collect();
+    assert_eq!(found, [Some(1), None, None, None, None, Some(0), Some(0), Some(1)]);
+    assert!(n.mysql.users.records_of(&[]).unwrap().is_empty());
 
     let users = format!("/v1/mysql/databases/{id}/users");
     let r = n.ok("POST", &users, json!({ "name": "report", "access": "read_only" })).await;
@@ -239,7 +246,7 @@ async fn a_users_connections_end_also_when_nobody_waits_for_that() {
     let d = n.ok("POST", "/v1/mysql/databases", json!({ "name": "shop" })).await;
     let id = d["id"].as_str().unwrap();
     let sql = Logins { users: n.mysql.users.clone(), db: id.into() };
-    sql.put(LoginRecord { id: 7, user: "ann".into(), host: "%".into(), verifier: Verifier::Is([9; 32]), locked: false, require_tls: false, max_connections: 0, owners: false }).await.unwrap();
+    sql.put(LoginRecord { id: 7, user: "ann".into(), host: "%".into(), verifier: Verifier::Is([9; 32]), locked: false, require_tls: false, max_connections: 0, owners: false, before: None }).await.unwrap();
     n.told.unsure.store(true, Relaxed);
     let (status, _) = n.call("POST", &format!("/v1/mysql/databases/{id}/users/ann/password"), Value::Null).await;
     assert_eq!((status, n.told.ended.lock().unwrap().pop()), (StatusCode::INTERNAL_SERVER_ERROR, Some(format!("ann.{id}"))));
@@ -266,7 +273,7 @@ async fn users_made_in_sql_are_the_same_records() {
     let id = d["id"].as_str().unwrap();
     let users = format!("/v1/mysql/databases/{id}/users");
     let sql = Logins { users: n.mysql.users.clone(), db: id.into() };
-    let record = |verifier, locked| LoginRecord { id: 7, user: "o'neil".into(), host: "10.%".into(), verifier, locked, require_tls: true, max_connections: 3, owners: false };
+    let record = |verifier, locked| LoginRecord { id: 7, user: "o'neil".into(), host: "10.%".into(), verifier, locked, require_tls: true, max_connections: 3, owners: false, before: None };
     sql.put(record(Verifier::Is([9; 32]), false)).await.unwrap();
     // Locked, with the password it had.
     sql.put(record(Verifier::Unchanged, true)).await.unwrap();

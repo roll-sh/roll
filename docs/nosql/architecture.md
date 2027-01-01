@@ -258,7 +258,10 @@ appended to the node's commit log buffer. The buffer ships to object storage as 
 
 **Flush.** A memtable over its size budget, or any memtable at unload, is written as an
 SSTable, uploaded, and recorded in a new manifest version. The manifest's replay position moves
-past the flushed frames.
+past the flushed frames. The SSTable joins the table once the log has its rows too (both are stored
+at the same time), so after a crash the writes that are left, batches too, are those up to one
+moment in every table. `TRUNCATE`, `DROP` and a bulk load are recorded without the log: one of them
+can be stored while an older write to another table isn't.
 
 **SSTables** use our own format, designed for range reads from object storage:
 
@@ -303,12 +306,30 @@ nosql/db/<db>/sst/<table-id>/<sst-id>.index   SSTable index, filter and statisti
 
 A manifest lists, per table, its SSTables (with the owning database's key prefix, so a branch
 can reference its parent's objects) and the commit log frames to replay. A garbage collector
-deletes objects that no manifest, including retained history, references.
+deletes objects that no manifest, including retained history, references. Of a node's log it also
+keeps what comes after a manifest's `after_seq`, which the manifest doesn't list yet: every
+manifest's, or with `ROLL_NOSQL_GC_OLD_LOG=true` only a current one's. Nothing looks for log after an
+older version's or a snapshot's position. Without the setting, what only those keep is counted and
+logged at each pass.
+
+*Turning it on* is a step of its own, once all three are so:
+
+1. Every server has run for a while with the setting known but off: a branch that takes too long is
+   refused, an archive has the log its manifest didn't list, and the hour between two passes is a
+   whole one. An older server beside it still does without these.
+2. The longest history window has passed since then, or the archives made before were looked at: one
+   of a database that didn't open may lack its last stretch of log, which then goes.
+3. The counted figures of some days were read (`kept_by_old` in the "nosql storage gc" line, and the
+   lines by node and database), and they are what's expected.
+
+`ROLL_NOSQL_GC_OLD_LOG=false` goes back at any time. What's gone by then is gone.
 
 **Point-in-time restore.** Older manifest versions and segments are kept for
 `history_retention` (default 7 days). Every frame carries its wall-clock time. To restore to T,
 take the last manifest version flushed before T and replay frames up to T. Restore runs in
-place, archiving the replaced state, or into a new database.
+place, archiving the replaced state, or into a new database. If a piece of the log that the last
+manifest didn't list yet is damaged and may have had writes of the database, a restore goes only to
+moments before it, and says which is the last; the archive keeps the piece.
 
 The roles go back too, so a password that was changed since would be valid again. The manifest of a
 state made from an earlier one therefore carries the initial superuser's login of now (its hash,

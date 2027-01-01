@@ -128,3 +128,23 @@ async fn subscribe_sse() {
     }
     panic!("subscription leaked");
 }
+
+/// REPLICAOF over HTTP is done when it's answered, and before what comes after it in a pipeline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_follows_and_stops_over_http() {
+    let (_outside, out) = start(None).await;
+    let up = redis_server::start_single(out, None).await.unwrap();
+    let (url, db) = start(None).await;
+    let pipeline = format!("{url}/pipeline");
+    let (_, r) = post(&pipeline, None, json!([["SET", "own", "1"], ["REPLICAOF", "127.0.0.1", up.port().to_string()], ["SET", "own", "2"], ["ROLE"]])).await;
+    assert_eq!((&r[1], &r[3]["result"][0]), (&json!({"result": "OK"}), &json!("slave")), "{r}");
+    assert!(r[2]["error"].as_str().is_some_and(|e| e.starts_with("READONLY")), "{r}");
+    assert!(db.upstream.lock().is_some());
+    let (_, r) = post(&pipeline, None, json!([["REPLICAOF", "NO", "ONE"], ["SET", "own", "3"], ["ROLE"]])).await;
+    assert_eq!((&r[1], &r[2]["result"][0]), (&json!({"result": "OK"}), &json!("master")), "{r}");
+    assert!(db.upstream.lock().is_none());
+    // Not in a transaction: it's answered once it's stored.
+    let (_, r) = post(&format!("{url}/multi-exec"), None, json!([["SET", "own", "4"], ["REPLICAOF", "127.0.0.1", up.port().to_string()]])).await;
+    assert_eq!(r, json!([{"result": "OK"}, {"error": "ERR REPLICAOF isn't possible inside a transaction"}]));
+    assert!(db.upstream.lock().is_none());
+}

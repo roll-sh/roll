@@ -23,6 +23,7 @@ pub struct Products<'a> {
     pub nosql: Option<Arc<nosql_control::Control>>,
     pub databases: Option<&'a crate::databases::Databases>,
     pub streams: Option<Arc<stream_broker::Broker>>,
+    pub queues: Option<Arc<mq_core::Broker>>,
     pub code: Option<&'a Arc<code_control::Code>>,
     pub secrets: SecretsEnvs,
     pub apps: Option<Arc<apps_control::Apps>>,
@@ -63,6 +64,17 @@ impl roll_access::follow::Repos for RepoNames {
     fn name(&self, id: &str) -> Result<Option<String>, String> {
         self.0.repo_name(id).map_err(|e| e.to_string())
     }
+}
+
+/// What a vhost goes by, in rules and in what people read, and what a rule may have for it too. That's its name, and its id beside it. If
+/// somebody else could have had the name before, only its id: a rule with that name isn't meant for it.
+fn vhost_names(broker: &mq_core::Broker, given: &str) -> Option<(String, Option<String>)> {
+    let v = broker.find_vhost(given)?;
+    let by_name = broker.goes_by_name(&v);
+    Some(match v.id {
+        Some(id) if !by_name => (id, None),
+        id => (v.name, id),
+    })
 }
 
 fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Resolvers {
@@ -135,6 +147,9 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     }
     if let Some(broker) = p.streams {
         r.look_fn("stream", move |id: &str| Ok(broker.look_up_stream(id).map_err(|e| e.to_string())?.map(|s| s.id.clone())));
+    }
+    if let Some(broker) = p.queues {
+        r.named_fn("vhost", move |given: &str| vhost_names(&broker, given));
     }
     if let Some(search) = p.search {
         // A cluster by its id, also when a path names it.
@@ -345,7 +360,7 @@ pub fn open(args: &crate::Args, room: &Arc<budget::room::Room>, home: &std::path
         Some(url) => code_sql::Target::Postgres { url: url.to_string(), schema: "access".into() },
         None => code_sql::Target::Sqlite(home.join("access.db")),
     };
-    let pg = code_sql::PgOptions { max_connections: args.db_budget()?.workspace, ca: args.code.code_db_ca.clone(), ..Default::default() };
+    let pg = code_sql::PgOptions { max_connections: args.db_budget()?.access, ca: args.code.code_db_ca.clone(), ..Default::default() };
     let config = roll_access::Config {
         api_url: api_url(args),
         web_url: args.web_url.trim_end_matches('/').to_string(),
@@ -372,7 +387,7 @@ pub fn open(args: &crate::Args, room: &Arc<budget::room::Room>, home: &std::path
         tracing::info!("the access audit log isn't chained or signed: it needs ROLL_SECRET_KEY");
     }
     let resolvers = resolvers(products, workspace.clone());
-    let access = tokio::task::block_in_place(|| Access::open(&target, pg, config, resolvers))?;
+    let access = steps::aside(|| Access::open(&target, pg, config, resolvers))?;
     // People's sessions are their memberships' grants (docs/members.md); a membership change goes
     // in the audit log, and a removal revokes the person's tokens confined to the project (D7).
     let _ = access.workspace.set(workspace.clone());
@@ -421,8 +436,7 @@ pub fn open(args: &crate::Args, room: &Arc<budget::room::Room>, home: &std::path
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             tick.tick().await;
-            let a = a.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a.sweep_elevations()).await {
+            if let Err(e) = a.in_background(|a| a.sweep_elevations()).await {
                 tracing::warn!(error = %e, "sweeping time-boxed elevations");
             }
         }
@@ -454,12 +468,10 @@ pub fn open(args: &crate::Args, room: &Arc<budget::room::Room>, home: &std::path
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
         loop {
             tick.tick().await;
-            let a = a.clone();
-            let b = a.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a.store.sweep_audit_chain(a.config.audit_days, rotate_days)).await {
+            if let Err(e) = a.in_background(move |a| a.store.sweep_audit_chain(a.config.audit_days, rotate_days)).await {
                 tracing::warn!(error = %e, "signing the access audit log");
             }
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || b.sweep_events_key(rotate_days)).await {
+            if let Err(e) = a.in_background(move |a| a.sweep_events_key(rotate_days)).await {
                 tracing::warn!(error = %e, "MCP Events' signing key schedule");
             }
         }
@@ -471,21 +483,16 @@ pub fn open(args: &crate::Args, room: &Arc<budget::room::Room>, home: &std::path
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
         loop {
             tick.tick().await;
-            let a = a.clone();
-            let days = a.config.audit_days;
-            let a2 = a.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a2.store.prune(days)).await {
+            if let Err(e) = a.in_background(|a| a.store.prune(a.config.audit_days)).await {
                 tracing::warn!(error = %e, "pruning the access store");
             }
             // The checkup's new findings, for the operator's alert feed (one node an hour).
-            let a3 = a.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a3.checkup_alerts()).await {
+            if let Err(e) = a.in_background(|a| a.checkup_alerts()).await {
                 tracing::warn!(error = %e, "looking for the checkup's new findings");
             }
             // Access reviews (the policy's `reviews`): sponsors told of what's due, missed ones
             // suspended. One write decides, so every node may look.
-            let a4 = a.clone();
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a4.review_scan()).await {
+            if let Err(e) = a.in_background(|a| a.review_scan()).await {
                 tracing::warn!(error = %e, "running access reviews");
             }
             // Tokens about to expire, once a day, where approvals go.
@@ -1124,6 +1131,23 @@ impl roll_mcp::ToolSet for CodeTools {
 
 #[cfg(test)]
 mod tests {
+    /// People read a vhost's name, whichever of the two a request has, until it could be a stranger's.
+    #[tokio::test]
+    async fn a_vhost_goes_by_its_name_for_as_long_as_that_is_good() {
+        let b = mq_core::Broker::start(Default::default(), mq_core::meta::MemMeta::new(), mq_core::log::MemStore::new()).await.unwrap();
+        b.make_vhost(mq_core::vhost::VHostInfo { name: "shop".into(), ..Default::default() }, None).await.unwrap();
+        let id = b.vhost_info("shop").unwrap().id.unwrap();
+        for given in ["shop", id.as_str()] {
+            assert_eq!(super::vhost_names(&b, given), Some(("shop".into(), Some(id.clone()))));
+        }
+        b.meta.put("vhost_ids", "opened", &serde_json::json!({ "at": 1 })).await.unwrap();
+        b.apply_change("vhost_ids", "opened").await.unwrap();
+        for given in ["shop", id.as_str()] {
+            assert_eq!(super::vhost_names(&b, given), Some((id.clone(), None)));
+        }
+        assert_eq!(super::vhost_names(&b, "nowhere"), None);
+    }
+
     /// A chat card has Approve on it only when it shows who asks to do what, to which thing, where. A
     /// long name is shortened in the title and said whole under it; what doesn't fit takes the yes away.
     #[test]

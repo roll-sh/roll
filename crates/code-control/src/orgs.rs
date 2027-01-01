@@ -6,6 +6,7 @@
 use crate::model::{Owner, OwnerKind, RepoRow};
 use crate::db::now;
 use crate::{Caller, Code, Error, Result, names, new_id};
+use code_sql::OptionalExtension;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -50,6 +51,14 @@ impl Orgs {
     }
 }
 
+/// Why a name nobody has isn't somebody's to take ([`OrgReach::name_kept`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameKept {
+    pub message: String,
+    /// A well-known one: whoever proves that this domain is theirs takes it.
+    pub domain: Option<String>,
+}
+
 /// What a signed-in person (`usr_…`) reaches of each org they're in, as the workspace has it now
 /// (rolld answers). Asked on every request roll code serves them; a failed lookup is a 503.
 pub trait OrgReach: Send + Sync {
@@ -70,8 +79,9 @@ pub trait OrgReach: Send + Sync {
 
     /// [`OrgReach::orgs_of_owner`] for a bot's person cap only (docs/code/bots.md §4.1): roll's
     /// admin there also owns roll's own orgs, which their session reaches only as the operator.
-    /// Beside it, only naming commits' authors reads it (`authors.rs`): every other later act of a
-    /// person's keeps their memberships alone.
+    /// Beside it, only naming commits' authors (`authors.rs`) and keeping a repo shared with an org
+    /// while its owner is in it (`collaborators.rs`) read it: every other later act of a person's
+    /// keeps their memberships alone.
     fn bot_orgs_of_owner(&self, code_owner: &str) -> std::result::Result<Orgs, String> {
         self.orgs_of_owner(code_owner)
     }
@@ -89,10 +99,23 @@ pub trait OrgReach: Send + Sync {
         Ok(OrgPeople::default())
     }
 
+    /// The orgs the one whose roll code owner is `code_owner` is affiliated with, for its page
+    /// (docs/orgs.md, "Affiliated organisations"): those it shows to everyone, and for `viewer` (a
+    /// person's roll code owner) also those they may know of.
+    fn affiliations(&self, _code_owner: &str, _viewer: Option<&str>) -> std::result::Result<Affiliations, String> {
+        Ok(Affiliations::default())
+    }
+
     /// Whether the org whose roll code owner is `code_owner` lets its members' own machines work
     /// on its repos (the org's setting, default on; docs/code/agents.md, "Agents in roll code");
     /// `None` for an owner that's no org's. Asked on every grant and every use of one.
     fn member_machines(&self, _code_owner: &str) -> std::result::Result<Option<bool>, String> {
+        Ok(None)
+    }
+
+    /// Why `name`, which no owner has, isn't `viewer`'s (a person's roll code owner) to take
+    /// (docs/orgs.md, "Names"): an org had it until lately, or it's a well-known one.
+    fn name_kept(&self, _name: &str, _viewer: Option<&str>) -> std::result::Result<Option<NameKept>, String> {
         Ok(None)
     }
 
@@ -121,6 +144,25 @@ pub struct OrgRefusal {
     pub status: u16,
     pub code: String,
     pub message: String,
+}
+
+/// The orgs an org is affiliated with, as its page shows them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Affiliations {
+    /// The one it's affiliated with.
+    pub parent: Option<AffiliatedOrg>,
+    /// Those affiliated with it, by name.
+    pub orgs: Vec<AffiliatedOrg>,
+}
+
+/// An org on another's page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffiliatedOrg {
+    /// Its roll code owner (`own_…`).
+    pub code_owner: String,
+    pub members: u64,
+    /// Everyone sees it there; `false`: only this viewer and others who may know.
+    pub public: bool,
 }
 
 /// An org's people, as its page shows them.
@@ -224,6 +266,14 @@ impl Code {
         })
     }
 
+    /// Why `name` is kept from `viewer` ([`OrgReach::name_kept`]), now.
+    pub(crate) fn name_kept(&self, name: &str, viewer: Option<&str>) -> Result<Option<NameKept>> {
+        match self.org_reach.get() {
+            None => Ok(None),
+            Some(r) => r.name_kept(name, viewer).map_err(|e| Error::Unavailable(format!("reading orgs: {e}"))),
+        }
+    }
+
     /// Whether `name` could be a new org's owner: `Unprocessable` when it isn't a valid owner name
     /// or is reserved (roll's own names are the `operator`'s), `Conflict` when an owner has it.
     pub fn check_org_owner_name(&self, name: &str, operator: bool) -> Result<String> {
@@ -273,6 +323,21 @@ impl Code {
             return Err(Error::Conflict(format!("{n} is taken")));
         }
         self.redirect_roll_own(id, &n)
+    }
+
+    /// Whether something real is under owner `id`: code in a repo, a bot, or a machine (its agents',
+    /// its sandboxes', its model gateway's).
+    pub fn owner_in_use(&self, id: &str) -> Result<bool> {
+        let any = |t: &str, live: &str| self.db.sql().query_row(&format!("SELECT 1 FROM {t} WHERE owner_id = ?{live} LIMIT 1"), [id], |r| r.get::<_, i64>(0)).optional();
+        if any("bots", "")?.is_some() || any("agent_machines", " AND revoked_at IS NULL")?.is_some() {
+            return Ok(true);
+        }
+        for r in self.db.repos(Some(id))? {
+            if self.head(&r)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// How many repos owner `id` holds.

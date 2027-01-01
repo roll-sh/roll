@@ -1690,7 +1690,7 @@ dependencies = [
  "regex",
  "rustc-hash 2.1.3",
  "shlex 2.0.1",
- "syn 3.0.9",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1838,6 +1838,7 @@ dependencies = [
  "http-body-util",
  "parking_lot",
  "rustix 1.1.5",
+ "steps",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2266,6 +2267,8 @@ dependencies = [
  "http-body-util",
  "hyper 1.12.0",
  "hyper-util",
+ "libc",
+ "memchr",
  "object_store",
  "parking_lot",
  "percent-encoding",
@@ -2287,6 +2290,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "steps",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -2474,6 +2478,7 @@ dependencies = [
  "roll-tls",
  "rusqlite",
  "rustls-native-certs",
+ "steps",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2488,6 +2493,7 @@ name = "code-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bytes",
  "code-sql",
  "diffy",
@@ -6134,6 +6140,7 @@ dependencies = [
  "mq-amqp",
  "mq-core",
  "parking_lot",
+ "roll-net",
  "rumqttc",
  "serde_json",
  "tempfile",
@@ -6287,6 +6294,7 @@ dependencies = [
  "roll-edge",
  "serde",
  "serde_json",
+ "steps",
  "tempfile",
  "tenant-control",
  "tenant-log",
@@ -6325,6 +6333,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stacker",
+ "steps",
  "tempfile",
  "tenant-log",
  "thread-heap",
@@ -6381,6 +6390,7 @@ dependencies = [
  "roll-tls",
  "serde_json",
  "socket2 0.6.5",
+ "steps",
  "tempfile",
  "tenant-log",
  "thread-heap",
@@ -6585,6 +6595,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-edge",
+ "roll-net",
  "roll-sign-in",
  "rusqlite",
  "serde",
@@ -6679,6 +6690,7 @@ dependencies = [
  "parking_lot",
  "rcgen",
  "reqwest",
+ "roll-net",
  "roll-sign-in",
  "roll-tls",
  "scylla",
@@ -7635,7 +7647,6 @@ dependencies = [
  "blake2 0.10.6",
  "bytes",
  "chrono",
- "chrono-tz",
  "clap",
  "crc32fast",
  "crossbeam-skiplist",
@@ -7703,6 +7714,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "getrandom 0.4.3",
+ "roll-net",
  "serde",
  "tokio",
  "tracing",
@@ -7716,6 +7728,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "humantime",
  "libc",
  "object_store",
  "pg-storage",
@@ -8819,6 +8832,7 @@ dependencies = [
  "code-sql",
  "futures",
  "getrandom 0.4.3",
+ "hex",
  "pg-storage",
  "redis-engine",
  "redis-proto",
@@ -8826,7 +8840,10 @@ dependencies = [
  "reqwest",
  "roll-auth",
  "roll-cluster",
+ "roll-crypto",
  "roll-edge",
+ "roll-keyring",
+ "roll-net",
  "roll-sign-in",
  "serde",
  "serde_json",
@@ -8837,6 +8854,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -8898,6 +8916,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2 0.6.5",
+ "steps",
  "tokio",
  "tokio-rustls 0.26.6",
  "tracing",
@@ -9087,6 +9106,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "steps",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -9296,6 +9316,7 @@ dependencies = [
  "reqwest",
  "roll-auth",
  "roll-crypto",
+ "roll-net",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -9323,6 +9344,7 @@ dependencies = [
  "ring",
  "rsa 0.9.10",
  "sha1 0.10.7",
+ "sha1 0.11.0",
  "sha2 0.10.9",
  "zeroize",
 ]
@@ -9368,6 +9390,7 @@ dependencies = [
  "roll-crypto",
  "roll-dns-update",
  "roll-keyring",
+ "roll-net",
  "roll-sign-in",
  "roll-tls",
  "serde",
@@ -9929,6 +9952,7 @@ dependencies = [
  "sqlite-control",
  "sqlite-store",
  "sqlite-worker",
+ "steps",
  "stream-broker",
  "tasks",
  "tempfile",
@@ -10506,6 +10530,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.10.7",
+ "steps",
  "tempfile",
  "tokio",
  "tower",
@@ -10894,6 +10919,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "socket2 0.6.5",
+ "steps",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
@@ -10987,6 +11013,7 @@ dependencies = [
  "search-painless",
  "search-store",
  "serde_json",
+ "steps",
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.6",
@@ -11297,6 +11324,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+ "sha2-asm",
 ]
 
 [[package]]
@@ -11308,6 +11336,15 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -11595,6 +11632,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "futures",
  "http-body-util",
@@ -11627,6 +11665,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "crc32c",
  "futures",
@@ -11774,6 +11813,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "steps"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "storage-check"
 version = "0.1.0"
 dependencies = [
@@ -11819,6 +11865,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-crypto",
+ "roll-net",
  "roll-sign-in",
  "roll-tls",
  "rustls-pemfile",

@@ -967,7 +967,7 @@ static TOOLS: &[Tool] = &[
     t("workspace_remove_member", "Remove a member", "Take a person out of a project: their session and tokens stop reaching it at once, and their tokens confined to it are revoked. The last owner can't be removed.", "workspace", "DELETE", "/v1/workspace/projects/{id}/members/{user}", &[WS, req("user", "The member (usr_…)")]).destructive(),
     // Groups (docs/members-v1-1.md): a group's members get its role on a project, added to their
     // own. Making groups and their members is the operator's (or the IdP's, through SCIM).
-    t("workspace_list_groups", "List a project's groups", "The groups with a role on a workspace project: each group's role, a developer role's environments and how many members it has. A member's access is the union of their own role and their groups'.", "workspace", "GET", "/v1/workspace/projects/{id}/groups", &[WS]),
+    t("workspace_list_groups", "List a project's groups", "The groups with a role on a workspace project, and the orgs it's shared with (source org:<org id>): each one's role, a developer role's environments and how many members it has. A member's access is the union of their own role and their groups'.", "workspace", "GET", "/v1/workspace/projects/{id}/groups", &[WS]),
     t(
         "workspace_set_group_role",
         "Give a group a role",
@@ -979,11 +979,34 @@ static TOOLS: &[Tool] = &[
     )
     .destructive(),
     t("workspace_remove_group_role", "Take a group's role away", "Take a group's role on a project away: its members keep only their own roles (and other groups'), at once.", "workspace", "DELETE", "/v1/workspace/projects/{id}/groups/{group}", &[WS, req("group", "The group (grp_…)")]).destructive(),
+    t(
+        "workspace_share_project",
+        "Share a project with an org",
+        "Give everyone in an org a role on a project, or change it. The project stays its owner's, who pays for it; whoever joins the org is in and whoever leaves is out, at once. Never owner, never more than the caller's own role, and only an org the caller is in.",
+        "workspace",
+        "PUT",
+        "/v1/workspace/projects/{id}/orgs/{org}",
+        &[WS, ORG, breq("role", Ty::Choice(&["viewer", "developer", "admin"]), "What the org's people may do in the project"), b("environments", Ty::Arr, "A developer role's environments (default: every environment that isn't protected)")],
+    )
+    .destructive(),
+    t("workspace_unshare_project", "Stop sharing a project with an org", "Take a project away from an org it's shared with: the org's people are out at once, except those who are in the project another way.", "workspace", "DELETE", "/v1/workspace/projects/{id}/orgs/{org}", &[WS, ORG]).destructive(),
+    t(
+        "workspace_share_resource",
+        "Share one thing with another project",
+        "Put one thing of a project (a database, a search cluster, an app) on another project's canvas too, and let that project's people work with it, without the rest of the project it belongs to; or change what it's shared for. It stays where it is and its owner goes on paying for it. access view: they see it and read what a viewer may. access use: each works with it by their role in their project (reading, writing and its password), never deleting it or changing its settings; an app is shared to view only. Needs an admin of the project it belongs to, who is an admin or owner of the other project too.",
+        "workspace",
+        "PUT",
+        "/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}",
+        &[WS, req_choice("kind", &["postgres", "redis", "sqlite", "mysql", "search", "mcp_upstream", "service"], "What it is"), req("ref", "Its id"), req("with", "The other project (prj_…)"), breq("access", Ty::Choice(&["view", "use"]), "What the other project's people may do with it"), b("at", Ty::Obj, "Where it stands on the other canvas, {x, y} (default: beside what's there)")],
+    )
+    .destructive(),
+    t("workspace_unshare_resource", "Stop sharing one thing with a project", "Stop sharing one thing of a project with another project: its people are out at once. Whoever copied its password still has it, so change the password where that matters.", "workspace", "DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}", &[WS, req_choice("kind", &["postgres", "redis", "sqlite", "mysql", "search", "mcp_upstream", "service"], "What it is"), req("ref", "Its id"), req("with", "The other project (prj_…)")]).destructive(),
     // Orgs (docs/orgs.md): reading them is a tool; making, inviting, changing roles and moving
     // things are a person's calls in the dashboard or `roll org`.
     t("workspace_list_orgs", "List orgs", "The orgs the caller is in: name, display name, their role (member, admin, owner), the base repo permission and base project role members get, and the member count.", "workspace", "GET", "/v1/orgs", &[]),
     t("workspace_get_org", "Get an org", "One org by name or id (org_…): its settings and the caller's role in it.", "workspace", "GET", "/v1/orgs/{org}", &[ORG]),
     t("workspace_list_org_members", "List an org's members", "Who is in an org: handle, role (member, admin, owner), who added them and when.", "workspace", "GET", "/v1/orgs/{org}/members", &[ORG]),
+    t("workspace_list_affiliated_orgs", "List an org's affiliated orgs", "The org this one is affiliated with (parent), and the orgs affiliated with it (orgs): each one's name, member count, the caller's role in it, and what the link does: public (both pages say so), pays (the parent pays for it) and access (none, admins or everyone of the parent's people are in it). asks are the open ones, for its owners and admins.", "workspace", "GET", "/v1/orgs/{org}/affiliated", &[ORG]),
     // An org's billing (docs/billing.md): reading it is a tool; the spend cap is money and Checkout
     // and the portal answer a Stripe link, so they're a person's calls.
     t("workspace_get_org_billing", "Get an org's billing", "Where an org's billing stands this month: its plan, price, included usage, usage so far at list prices, overage past the included amount, the spend cap and whether it's reached, and whether it's past due. Amounts are US dollars as decimal strings with nine places.", "workspace", "GET", "/v1/orgs/{org}/billing", &[ORG]),
@@ -1245,7 +1268,7 @@ static TOOLS: &[Tool] = &[
     t("queues_queue_rates", "One queue's rates", "A queue's publish, deliver and acknowledge rates and depth over the last seconds (5-300, default 300), as points.", "queues", "GET", "/v1/queues/vhosts/{vhost}/queues/{queue}/rates", &[VHOST, QUEUE, q("seconds", Ty::Int, "How far back, 5-300 (default 300)")]),
     t("queues_list_exchanges", "List exchanges", "A virtual host's exchanges, their types and arguments.", "queues", "GET", "/v1/queues/vhosts/{vhost}/exchanges", &[VHOST]),
     t("queues_list_bindings", "List bindings", "A virtual host's bindings: which exchange routes to which queue by which key. Why a message went nowhere.", "queues", "GET", "/v1/queues/vhosts/{vhost}/bindings", &[VHOST]),
-    t("queues_declare_exchange", "Declare an exchange", "Make an exchange in a virtual host (idempotent: the same declaration again is a no-op, a different one a 409; amq.* names are reserved). Bind queues to it with queues_bind: a fanout or topic exchange bound to several queues is SNS-style fan-out.", "queues", "POST", "/v1/queues/vhosts/{vhost}/exchanges", &[VHOST, breq("name", Ty::Str, "Exchange name"), breq("type", Ty::Choice(&["direct", "fanout", "topic", "headers", "x-consistent-hash", "x-random", "x-local-random", "x-message-deduplication", "x-delayed-message"]), "Exchange type (x-delayed-message needs an x-delayed-type argument, and isn't dependable yet: a message can arrive more than once or not at all)"), b("durable", Ty::Bool, "Survive a restart (default true)"), b("auto_delete", Ty::Bool, "Go once nothing is bound to it"), b("internal", Ty::Bool, "Only other exchanges publish to it"), b("arguments", Ty::Obj, "e.g. alternate-exchange, x-delayed-type")]),
+    t("queues_declare_exchange", "Declare an exchange", "Make an exchange in a virtual host (idempotent: the same declaration again is a no-op, a different one a 409; amq.* names are reserved). Bind queues to it with queues_bind: a fanout or topic exchange bound to several queues is SNS-style fan-out.", "queues", "POST", "/v1/queues/vhosts/{vhost}/exchanges", &[VHOST, breq("name", Ty::Str, "Exchange name"), breq("type", Ty::Choice(&["direct", "fanout", "topic", "headers", "x-consistent-hash", "x-random", "x-local-random", "x-message-deduplication", "x-delayed-message"]), "Exchange type (x-delayed-message needs an x-delayed-type argument; after a server failed, a delayed message can arrive late, or twice)"), b("durable", Ty::Bool, "Survive a restart (default true)"), b("auto_delete", Ty::Bool, "Go once nothing is bound to it"), b("internal", Ty::Bool, "Only other exchanges publish to it"), b("arguments", Ty::Obj, "e.g. alternate-exchange, x-delayed-type")]),
     t("queues_delete_exchange", "Delete an exchange", "Delete an exchange and its bindings (the amq.* ones can't be).", "queues", "DELETE", "/v1/queues/vhosts/{vhost}/exchanges/{exchange}", &[VHOST, req("exchange", "Exchange name")]),
     t("queues_bind", "Bind a queue to an exchange", "Route an exchange's messages to a queue (or another exchange) by a binding key: a no-op if the binding exists. queues_list_bindings shows them.", "queues", "POST", "/v1/queues/vhosts/{vhost}/bindings", &[VHOST, breq("source", Ty::Str, "The exchange messages come from"), breq("destination", Ty::Str, "The queue (or exchange) they go to"), b("destination_type", Ty::Choice(&["queue", "exchange"]), "What destination is (default queue)"), b("routing_key", Ty::Str, "The binding key, e.g. order.# for a topic exchange"), b("arguments", Ty::Obj, "e.g. x-match for a headers exchange")]),
     t("queues_unbind", "Remove a binding", "Stop routing an exchange's messages to a queue by that key (the same fields as queues_bind; no error if there was none).", "queues", "DELETE", "/v1/queues/vhosts/{vhost}/bindings", &[VHOST, breq("source", Ty::Str, "The exchange messages come from"), breq("destination", Ty::Str, "The queue (or exchange) they go to"), b("destination_type", Ty::Choice(&["queue", "exchange"]), "What destination is (default queue)"), b("routing_key", Ty::Str, "The binding key, e.g. order.# for a topic exchange"), b("arguments", Ty::Obj, "e.g. x-match for a headers exchange")]),
@@ -2734,6 +2757,8 @@ mod tests {
                 v
             };
             let roles: Vec<String> = roll_auth::roles::Role::ALL.iter().map(|r| r.as_str().to_string()).collect();
+            let below_owner: Vec<String> = roles.iter().filter(|r| *r != "owner").cloned().collect();
+            let shared: Vec<String> = roll_workspace::thing_shares::KINDS.iter().map(|k| k.as_str().to_string()).collect();
             let actions: Vec<String> = roll_auth::scope::Action::ALL.iter().map(|a| a.as_str().to_string()).collect();
             let sets: Vec<(&str, &str, Vec<String>)> = vec![
                 ("workspace_place_resource", "kind", workspace.clone()),
@@ -2753,8 +2778,12 @@ mod tests {
                 ("search_link_stream", "start", stream_list("STARTS")),
                 ("search_link_stream", "id_from", stream_list("ID_FROM")),
                 ("workspace_invite_member", "role", roles.clone()),
-                ("workspace_set_member_role", "role", roles.clone()),
-                ("workspace_set_group_role", "role", roles.into_iter().filter(|r| r != "owner").collect()),
+                ("workspace_set_member_role", "role", roles),
+                ("workspace_set_group_role", "role", below_owner.clone()),
+                ("workspace_share_project", "role", below_owner),
+                ("workspace_share_resource", "kind", shared.clone()),
+                ("workspace_unshare_resource", "kind", shared),
+                ("workspace_share_resource", "access", roll_auth::roles::Access::ALL.iter().map(|a| a.as_str().to_string()).collect()),
                 ("access_request_access", "action", actions.clone()),
                 ("access_who_can", "action", actions),
                 ("access_request", "role", roll_workspace::elevation::ROLES.iter().map(|r| r.as_str().to_string()).collect()),

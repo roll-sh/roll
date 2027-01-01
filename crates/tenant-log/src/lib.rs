@@ -230,9 +230,18 @@ use tenant::{Held, Shared, Spare, Step};
 use tuning::{HashSet, Moment, tuning};
 
 pub use failure::{Newer, for_the_log, is_damage, is_newer};
+pub use manifest::is_own;
 #[doc(hidden)]
 pub use tuning::Tuning;
 pub use writer::Log;
+
+/// `most`, or up to a quarter less, always the same for this id. For what a product does after so much: databases that began together
+/// (a node was replaced) and write alike would come to it at the same moment, and all their commits would wait for the processors.
+pub fn apart(id: &str, most: u64) -> u64 {
+    use std::hash::BuildHasher;
+    let of = tuning::HashMap::<(), ()>::default().hasher().hash_one(id) % 256;
+    most - (u128::from(most) * u128::from(of) / 1024) as u64
+}
 
 /// A position in a tenant's own stream of frames: 1 for its first, no gaps. 0: before any.
 pub type Lsn = u64;

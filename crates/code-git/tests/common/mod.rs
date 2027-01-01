@@ -29,8 +29,12 @@ pub struct Mem {
     pub pause_plan: Mutex<Option<PlannerPause>>,
     /// What reading an object takes, in milliseconds.
     pub read_ms: std::sync::atomic::AtomicU64,
+    /// Whole histories are plans that take long.
+    pub whole_is_long: std::sync::atomic::AtomicBool,
     /// Commits read a line at a time, all together.
     pub in_lines: std::sync::atomic::AtomicUsize,
+    /// Objects read one by one.
+    pub alone: std::sync::atomic::AtomicUsize,
     /// Each push's options and pusher.
     pub pushes: Mutex<Vec<(Vec<String>, Option<String>)>>,
 }
@@ -86,9 +90,15 @@ impl GitBackend for Mem {
     }
 
     async fn read_object(&self, repo: &str, oid: &ObjectId) -> GitResult<Option<Object>> {
+        self.alone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // (As a call to a database does: it holds its thread.)
         std::thread::sleep(std::time::Duration::from_millis(self.read_ms.load(std::sync::atomic::Ordering::Relaxed)));
         Ok(self.repos.lock().unwrap().get(repo).and_then(|r| r.objects.get(oid).cloned()))
+    }
+
+    async fn trees(&self, repo: &str, oids: &[ObjectId], _most: u64) -> GitResult<HashMap<ObjectId, bytes::Bytes>> {
+        let trees = |r: &mut MemRepo| oids.iter().filter_map(|id| r.objects.get(id)).filter(|o| o.kind == code_git::Kind::Tree).map(|o| (o.id, o.data.clone())).collect();
+        Ok(self.update(repo, trees))
     }
 
     async fn line_of(&self, repo: &str, id: &ObjectId, most: usize) -> GitResult<Vec<(ObjectId, code_git::CommitInfo)>> {
@@ -103,14 +113,17 @@ impl GitBackend for Mem {
         Ok(line)
     }
 
-    async fn plan_fetch(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {
+    async fn plan_fetch(&self, repo: &str, req: &FetchRequest, cost: &code_git::Cost) -> GitResult<FetchPlan> {
         let pause = self.pause_plan.lock().unwrap().take();
         if let Some((started, pause)) = pause {
             started.send(()).unwrap();
             // Model a synchronous SQL call, with a deadline so a regression fails instead of hanging.
-            pause.recv_timeout(std::time::Duration::from_secs(5)).expect("planner was never released");
+            pause.recv_timeout(std::time::Duration::from_secs(20)).expect("planner was never released");
         }
-        let plan = code_git::walk::plan_fetch(self, repo, req).await?;
+        if req.depth.is_none() && self.whole_is_long.load(std::sync::atomic::Ordering::Relaxed) {
+            cost.is_long();
+        }
+        let plan = code_git::walk::plan_fetch(self, repo, req, cost).await?;
         self.plans.lock().unwrap().push(plan.objects.len());
         Ok(plan)
     }

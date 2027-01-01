@@ -99,8 +99,7 @@ thread_local! {
     static SPILLED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// `f` with this thread's parallel index builds spilling their sorted runs past `bytes` a
-/// participant, not their share of maintenance_work_mem (tests: a small table's build spills).
+/// `f` with this thread's index builds spilling their sorted runs past `bytes` a participant or list, not their share of maintenance_work_mem (tests: a small table's build spills).
 pub fn with_build_spill_bytes<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
     let old = SPILL_AT.with(|c| c.replace(Some(bytes)));
     let r = f();
@@ -112,7 +111,7 @@ pub(crate) fn build_spill_bytes() -> Option<usize> {
     SPILL_AT.with(std::cell::Cell::get)
 }
 
-/// Runs this thread's parallel index builds spilled, for tests.
+/// Runs this thread's index builds spilled, for tests.
 pub fn index_build_spills() -> u64 {
     SPILLED.with(std::cell::Cell::get)
 }
@@ -461,29 +460,8 @@ impl From<Chunk> for Source {
     }
 }
 
-/// Rows in a list (a modelled heap's rows put in heap order, `ScanNode`) a fill at a time:
-/// the batch kernels take them as they take a table's.
-pub struct ListFill(pub std::vec::IntoIter<(Vec<u8>, bytes::Bytes)>);
-
-/// Reordered heap rows actually filled into batches (tests distinguish this source).
+/// Rows of a reordered heap filled into batches (`placed::PlacedFill`; tests distinguish this source).
 pub static LIST_FILL_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-impl FillRows for ListFill {
-    fn fill(&mut self, b: &mut RowBatch, max: usize) -> Result<()> {
-        let before = b.len();
-        for (k, v) in self.0.by_ref().take(max) {
-            b.push(&k, v);
-        }
-        LIST_FILL_ROWS.fetch_add((b.len() - before) as u64, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    }
-}
-
-/// Bare counts a `DisplacedFill` took without making its rows (`DisplacedFill::fill_count`; tests).
-pub static DISPLACED_COUNTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Of those, counts begun after the fills before them handed rows up (a reader of column blocks
-/// takes its first batch lazily before it counts, `Reader::can_count`; tests).
-pub static DISPLACED_COUNTS_AFTER_FILLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Rows `DisplacedFill` put in their places (tests distinguish this source).
 pub static DISPLACED_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -504,15 +482,11 @@ pub struct DisplacedFill<F> {
     done: bool,
     /// `batch`'s rows of column blocks left unmade (storage format 5: `fill_lazy`).
     lz: LazyRows,
-    /// A count under way (`fill_count`): the rows held from the fills before it still to
-    /// count, the rows passed over still ahead (each a row the source counts: `skip` holds
-    /// only keys whose row was read), and the displaced rows still to give.
-    count: Option<(usize, usize, usize)>,
 }
 
 impl<F> DisplacedFill<F> {
     pub fn new(inner: F) -> Self {
-        DisplacedFill { inner, skip: Vec::new(), put: Vec::new(), batch: RowBatch::default(), at: (0, 0), done: false, lz: LazyRows::default(), count: None }
+        DisplacedFill { inner, skip: Vec::new(), put: Vec::new(), batch: RowBatch::default(), at: (0, 0), done: false, lz: LazyRows::default() }
     }
 
     /// Apply the bitmap before restoring heap order. KeyedFill walks
@@ -542,7 +516,7 @@ impl<F: FillRows> DisplacedFill<F> {
     #[cold]
     #[inline(never)]
     fn fill_displaced_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> Result<()> {
-        let DisplacedFill { inner, skip, put, batch, at, done, lz, .. } = self;
+        let DisplacedFill { inner, skip, put, batch, at, done, lz } = self;
         // (As `fill`'s: the source's next rows are `b`'s as they are, and their unmade runs
         // `lazy`'s, when none of them is passed over and no displaced row comes before one.)
         if b.is_empty() && batch.remaining() == 0 && !*done {
@@ -649,57 +623,6 @@ impl<F: FillRows> FillRows for DisplacedFill<F> {
 
     fn fill_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> Result<()> {
         self.fill_displaced_lazy(b, lazy, max)
-    }
-
-    /// A bare count's rows: the source's own count (`FillRows::fill_count`, a store `Scan`'s
-    /// rows counted where they lie), less the rows passed over at their keys, plus the
-    /// displaced rows given before their anchors; first the rows held from the fills before
-    /// it. Each call `max` at most, nothing below 0: the rows passed over come out of what the
-    /// source counts as it counts them (each is one of its rows), the displaced ones are added
-    /// once it is done.
-    fn fill_count(&mut self, b: &mut RowBatch, max: usize) -> Result<usize> {
-        let (mut held, mut ahead, mut give) = match self.count.take() {
-            Some(c) => c,
-            // (A reader of column blocks takes its first batch through `fill_lazy` before it
-            // counts (`Reader::can_count`, `counts_after_lazy`): the rows that fill left in
-            // `batch` are still to count, and the lists stand part way.)
-            None => {
-                DISPLACED_COUNTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if self.batch.remaining() > 0 || self.at != (0, 0) {
-                    DISPLACED_COUNTS_AFTER_FILLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                let held = self.batch.remaining();
-                self.batch.clear();
-                self.lz.clear();
-                (held, self.skip.len() - self.at.0.min(self.skip.len()), self.put.len() - self.at.1.min(self.put.len()))
-            }
-        };
-        let mut n = 0;
-        while n < max {
-            let mut m = held.min(max - n);
-            held -= m;
-            if m == 0 && !self.done {
-                m = self.inner.fill_count(b, max - n)?;
-                self.done = m == 0;
-            }
-            let off = m.min(ahead);
-            ahead -= off;
-            n += m - off;
-            if self.done && held == 0 {
-                debug_assert_eq!(ahead, 0, "rows passed over that the source didn't count");
-                let g = give.min(max - n);
-                give -= g;
-                n += g;
-                break;
-            }
-        }
-        self.count = Some((held, ahead, give));
-        b.clear();
-        Ok(n)
-    }
-
-    fn counts_after_lazy(&self) -> bool {
-        self.inner.counts_after_lazy()
     }
 
     fn fill(&mut self, b: &mut RowBatch, max: usize) -> Result<()> {
@@ -845,12 +768,28 @@ impl KeySet {
     /// Undo `word` for a bitmap whose aggregate must spill the original
     /// rows. The prefix was stored in native order, the suffix left-aligned.
     pub(super) fn data_keys(&self) -> Vec<Vec<u8>> {
-        self.words.iter().map(|word| {
-            let mut k = Vec::with_capacity(self.len);
-            k.extend_from_slice(&self.prefix.to_ne_bytes());
-            k.extend_from_slice(&word.to_be_bytes()[..self.len - 8]);
-            k
-        }).collect()
+        self.words.iter().map(|word| self.key(word)).collect()
+    }
+
+    fn key(&self, word: &u128) -> Vec<u8> {
+        let mut k = Vec::with_capacity(self.len);
+        k.extend_from_slice(&self.prefix.to_ne_bytes());
+        k.extend_from_slice(&word.to_be_bytes()[..self.len - 8]);
+        k
+    }
+
+    /// The rows at most from its first key to its last: of a table keyed by row id.
+    pub(super) fn span(&self) -> Option<u64> {
+        let row = |w: Option<&u128>| crate::storage::keys::rowid_of(&self.key(w?));
+        Some(row(self.words.first())?.abs_diff(row(self.words.last())?).saturating_add(1))
+    }
+
+    /// The range its keys lie in: the first, and the end past the last. None: it has none.
+    pub(super) fn reach(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let (first, last) = (self.words.first()?, self.words.last()?);
+        let mut end = self.key(last);
+        end.push(0);
+        Some((self.key(first), end))
     }
 
     /// Whether `key` is one of the set's. `at`: the first of its words not below the last

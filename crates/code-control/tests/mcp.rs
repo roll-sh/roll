@@ -266,7 +266,7 @@ async fn modern_clients_need_no_session() {
     let (s, _, v) = c.post(rpc(6, "initialize", json!({})), &headers("initialize", None)).await;
     assert_eq!((s, v["id"].as_u64(), v["error"]["code"].as_i64()), (StatusCode::NOT_FOUND, Some(6), Some(-32601)), "{v}");
     let (s, _, v) = Client::new(&a, Some("rlc_never_issued")).post(rpc(7, "tools/list", json!({})), &headers("tools/list", None)).await;
-    assert_eq!((s, v["id"].as_u64()), (StatusCode::UNAUTHORIZED, Some(7)), "{v}");
+    assert_eq!((s, &v["id"]), (StatusCode::UNAUTHORIZED, &Value::Null), "nothing of it was read: {v}");
 
     // Lockdown holds on this revision too.
     let (_, _, v) = c.post(rpc(8, "server/discover", json!({})), &[headers("server/discover", None), vec![("x-mcp-lockdown", "1")]].concat()).await;
@@ -450,10 +450,97 @@ async fn requests_have_limits() {
     let (s, _, v) = admin.post(batch(100), &[]).await;
     assert_eq!((s, v.as_array().map(Vec::len)), (StatusCode::OK, Some(100)));
     assert_eq!(admin.post(batch(101), &[]).await.0, StatusCode::BAD_REQUEST);
-    for token in [None, Some("rlc_nobodys")] {
+    for (token, says) in [(None, "64 KiB"), (Some("rlc_nobodys"), "isn't valid")] {
         let (s, _, v) = Client::new(&a, token).post(text(64 << 10), &[]).await;
-        assert!(s == StatusCode::UNAUTHORIZED && v["error"]["message"].as_str().unwrap().contains("64 KiB"), "{token:?} {s} {v}");
+        assert!(s == StatusCode::UNAUTHORIZED && v["error"]["message"].as_str().unwrap().contains(says), "{token:?} {s} {v}");
     }
+}
+
+/// A batch goes on until its answers take what one may, which is less without a valid token: what comes after that doesn't run, and
+/// says so.
+#[tokio::test]
+async fn a_batch_ends_once_its_answers_are_large_together() {
+    let a = app(Some("admin-secret"));
+    let admin = Some("admin-secret");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), admin).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "pub", "visibility": "public" })), admin).await;
+    let files = json!({ "message": "long", "files": { "long.txt": { "content": "x".repeat(3 << 20) }, "a.txt": { "content": "a" } } });
+    let (s, v) = a.req("POST", "/v1/code/repos/acme/pub/land", Some(files), admin).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let batch = |path: &str, n: usize| Value::Array((0..n).map(|id| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "read_file", "arguments": { "repo": "acme/pub", "path": path } } })).collect());
+    for (token, path, least, most) in [(None, "a.txt", 30, 30), (None, "long.txt", 1, 3), (admin, "long.txt", 8, 22)] {
+        let mut c = Client::new(&a, token);
+        c.initialize("2025-06-18").await;
+        let (s, _, out) = c.post(batch(path, 30), &[]).await;
+        let out = out.as_array().unwrap();
+        assert_eq!((s, out.len()), (StatusCode::OK, 30));
+        assert!(out.iter().enumerate().all(|(n, a)| a["id"] == n), "each has its own answer");
+        let ran = out.iter().take_while(|a| a["result"]["isError"] == false).count();
+        assert!((least..=most).contains(&ran), "{token:?} {path}: {ran}");
+        // (Without a token what's left may be too little for this file, and enough for a shorter one; and so may the room there is.)
+        let full = |a: &Value| a["error"]["data"] == json!({ "code": "batch_full", "ran": false }) || token.is_none() && ["answer_too_long", "busy"].iter().any(|c| a["result"]["structuredContent"]["code"] == *c);
+        assert!(out[ran..].iter().all(full), "{}", out[ran]);
+    }
+}
+
+/// Without a valid token the answers of a request have 8 MiB together, and what's longer says so and how to get it.
+#[tokio::test]
+async fn an_answer_without_a_token_has_a_size() {
+    let a = app(Some("admin-secret"));
+    let admin = Some("admin-secret");
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), admin).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "pub", "visibility": "public" })), admin).await;
+    for (name, n) in [("long.txt", 9 << 20), ("half.txt", 5 << 20)] {
+        let (s, v) = a.req("POST", "/v1/code/repos/acme/pub/land", Some(json!({ "message": name, "files": { name: { "content": name[..1].repeat(n) } } })), admin).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let calls = |paths: &[&str]| Value::Array(paths.iter().enumerate().map(|(id, path)| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "read_file", "arguments": { "repo": "acme/pub", "path": path, "end_line": 1 } } })).collect());
+    let codes = async |token: Option<&str>, paths: &[&str]| -> Vec<String> {
+        let mut c = Client::new(&a, token);
+        c.initialize("2025-06-18").await;
+        let (s, _, out) = c.post(calls(paths), &[]).await;
+        assert_eq!(s, StatusCode::OK);
+        out.as_array().unwrap().iter().map(|r| r["result"]["structuredContent"]["code"].as_str().unwrap_or(if r["result"]["isError"] == false { "ok" } else { "?" }).to_string()).collect()
+    };
+    assert_eq!(codes(None, &["long.txt"]).await, ["answer_too_long"]);
+    assert_eq!(codes(None, &["half.txt", "half.txt"]).await, ["ok", "answer_too_long"], "for all of a request's answers together");
+    assert_eq!(codes(None, &["half.txt", "long.txt", "half.txt", "half.txt"]).await[..2], ["ok", "answer_too_long"]);
+    assert_eq!(codes(admin, &["long.txt", "half.txt"]).await, ["ok", "ok"]);
+    let mut c = Client::new(&a, None);
+    c.initialize("2025-06-18").await;
+    let (_, _, out) = c.post(calls(&["long.txt"]), &[]).await;
+    let says = out[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(says.contains("9.0 MiB") && says.contains("token") && says.contains("git"), "{says}");
+
+    // A tool that asks for several things doesn't say that there's none of what didn't fit. The lines of a long file fill the request
+    // up to there, a KiB each.
+    let lines = format!("{}\n", "y".repeat(1023)).repeat(8_170);
+    let files = json!({ "message": "lines", "files": { "lines.txt": { "content": lines }, "empty.txt": { "content": "\n".repeat(4 << 20) } } });
+    assert_eq!(a.req("POST", "/v1/code/repos/acme/pub/land", Some(files), admin).await.0, StatusCode::OK);
+    let (_, change) = a.req("POST", "/v1/code/repos/acme/pub/changes", Some(json!({ "title": "t", "message": "t", "files": { "t.txt": { "content": "t\n" } } })), admin).await;
+    let change = change["id"].as_str().unwrap().to_string();
+    let (s, v) = a.req("POST", &format!("/v1/code/changes/{change}/threads"), Some(json!({ "path": "t.txt", "line": 1, "body": "z".repeat(30 << 10) })), admin).await;
+    assert!(s.is_success(), "{v}");
+    let call = |id: usize, name: &str, args: Value| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": args } });
+    let mut said = std::collections::BTreeSet::new();
+    for n in (8_050..8_140).step_by(6) {
+        let both = Value::Array(vec![call(0, "read_file", json!({ "repo": "acme/pub", "path": "lines.txt", "end_line": n })), call(1, "get_change", json!({ "change": change }))]);
+        let (_, _, out) = c.post(both, &[]).await;
+        assert_eq!(out[0]["result"]["structuredContent"]["end_line"], n, "{n}");
+        let r = &out[1]["result"];
+        let it = if r["isError"] == false {
+            assert_eq!(r["structuredContent"]["threads"].as_array().map(Vec::len), Some(1), "{n}: {}", r["structuredContent"]);
+            "whole"
+        } else {
+            out[1]["error"]["data"]["code"].as_str().or(r["structuredContent"]["code"].as_str()).unwrap()
+        };
+        said.insert(it.to_string());
+    }
+    assert!(said.contains("whole") && said.contains("answer_too_long"), "{said:?}");
+    // A file of nothing but line ends.
+    let (_, _, out) = c.post(json!([call(0, "read_file", json!({ "repo": "acme/pub", "path": "empty.txt", "end_line": 1 }))]), &[]).await;
+    let r = &out[0]["result"]["structuredContent"];
+    assert_eq!((r["total_lines"].as_u64(), r["content"].as_str(), r["next"].as_str()), (Some(4 << 20), Some(""), Some("more: start_line=2")), "{r}");
 }
 
 /// A token that was never valid gets 401 on initialize and ends a session it's used on; a
@@ -466,6 +553,12 @@ async fn invalid_tokens_and_foreign_sessions() {
     assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
     assert!(v["error"]["message"].as_str().unwrap().contains("isn't valid"), "{v}");
     assert!(!h.contains_key("mcp-session-id"));
+
+    // Its answer is there before its body is.
+    let never = Body::from_stream(futures::stream::pending::<Result<axum::body::Bytes, std::io::Error>>());
+    let req = Request::post(MCP).header("authorization", "Bearer rlc_never_issued").body(never).unwrap();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), a.send(req)).await.expect("it doesn't wait for the body");
+    assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
 
     // A garbage token on a live session: 401, and the session is gone for its owner too.
     let mut root = Client::new(&a, Some("root"));

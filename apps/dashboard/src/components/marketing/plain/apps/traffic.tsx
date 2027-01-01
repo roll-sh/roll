@@ -97,8 +97,8 @@ export function Traffic() {
         <ul aria-hidden className="pl-week-days">{DAYS.map((d) => <li key={d}>{d}</li>)}</ul>
         <p className="mt-8 max-w-[44rem] text-[14px] leading-relaxed text-pretty text-muted">
           {cost > APPS_FREE_USD
-            ? `There’s no bill for apps yet. Every account has $${APPS_FREE_USD} of them a month for free, so this week’s would be paused before the month is over.`
-            : `There’s no bill for apps yet. Every account has $${APPS_FREE_USD} of them a month for free, and this fits in it.`}
+            ? `Free has $${APPS_FREE_USD} of apps a month, so this one would be paused before the month is over. On a paid plan it comes out of what the plan includes.`
+            : `Free has $${APPS_FREE_USD} of apps a month, and this fits in it.`}
           {" "}Waking up takes about 25 seconds, so the first visitor after a quiet spell waits. Don’t want that? Keep one running.
         </p>
       </div>

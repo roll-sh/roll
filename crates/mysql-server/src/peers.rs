@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
 use tokio::time::Instant as Until;
 use tokio_util::sync::CancellationToken;
 
@@ -21,11 +20,12 @@ pub struct Connections {
     pub(crate) statements: AtomicUsize,
     /// The database and who pays for it, as the last login or waking had it.
     who: Mutex<Who>,
+    /// When somebody last said who pays.
+    heard: Mutex<Option<Instant>>,
     budgets: Arc<Budgets>,
     /// A quarter of the database's memory, for the packets of its large commands: made for the first of them.
     packets: OnceLock<Arc<Budget>>,
-    /// One at a time stands in line for a look at the users.
-    pub(crate) asks: Arc<Semaphore>,
+    // (No line for a look at the users: whoever wants one is in one question with all the others, `together.rs`.)
     /// Commands they sent.
     pub(crate) questions: AtomicU64,
     pub(crate) since: Instant,
@@ -65,7 +65,8 @@ impl ByDatabase {
             c.belongs_to(who);
             return c;
         }
-        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), who: Mutex::new(who.unwrap_or_else(|| Who::new(db, db))), budgets: self.budgets.clone(), packets: OnceLock::new(), asks: Arc::new(Semaphore::new(1)), questions: AtomicU64::new(0), since: Instant::now() });
+        let heard = who.is_some().then(Instant::now);
+        let c = Arc::new(Connections { db: db.to_string(), all: Arc::downgrade(self), by_id: Mutex::default(), statements: AtomicUsize::new(0), who: Mutex::new(who.unwrap_or_else(|| Who::new(db, db))), heard: Mutex::new(heard), budgets: self.budgets.clone(), packets: OnceLock::new(), questions: AtomicU64::new(0), since: Instant::now() });
         map.insert(db.to_string(), Arc::downgrade(&c));
         c
     }
@@ -249,7 +250,13 @@ impl Connections {
     pub(crate) fn belongs_to(&self, who: Option<Who>) {
         if let Some(who) = who {
             *self.who.lock() = who;
+            *self.heard.lock() = Some(Instant::now());
         }
+    }
+
+    /// Who pays, if a login, a waking connection or one from another node said so no longer than `ago`.
+    pub fn payer(&self, ago: Duration) -> Option<Who> {
+        self.heard.lock().filter(|h| h.elapsed() <= ago).map(|_| self.who())
     }
 
     /// Nothing yet, of the node's memory.
@@ -333,7 +340,7 @@ impl Connections {
         let place = self.budgets.connections.take(&self.who.lock(), 1).map_err(|_| too_many())?;
         map.insert(id, handle.clone());
         drop(map);
-        Ok(Entry { handle, of: self.clone(), _place: place })
+        Ok(Entry { handle, of: self.clone(), place })
     }
 }
 
@@ -374,10 +381,15 @@ impl Asleep {
 pub(crate) struct Entry {
     pub handle: Arc<Handle>,
     pub of: Arc<Connections>,
-    _place: Hold,
+    place: Hold,
 }
 
 impl Entry {
+    /// Its place among the node's connections, which whoever carries it on from here keeps.
+    pub fn take_place(&mut self) -> Hold {
+        self.place.split(1)
+    }
+
     /// The connection is somebody else's from here on, if that account may have one more.
     pub fn becomes(&self, user: &str, account: u64, most: usize) -> Result<(), SqlError> {
         let all = self.of.by_id.lock();

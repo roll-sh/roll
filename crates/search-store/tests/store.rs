@@ -1640,3 +1640,18 @@ async fn copying_and_clearing_stop_when_they_may_not_go_on() {
     store.branch_while("prod", "last", None, true, &still).await.unwrap();
     assert_eq!(of("last").await.len(), all);
 }
+
+/// The wait before something goes is whole, however long the pass took that found it: it counts from
+/// when the commit points were read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_pass_doesnt_shorten_the_wait() {
+    const WAIT: Duration = Duration::from_millis(1500);
+    let objects = pg_storage::pages::slow("/i/", WAIT);
+    let store = open(&objects, &temp_dir("gc-long-pass"), fast_config("n1")).await;
+    recover(&store, "c1", &shard("idxLONG", 0)).await;
+    objects.put(&search_store::keys::wal_key("gone", 1), Bytes::from_static(b"x")).await.unwrap();
+    for (deleted, then) in [(0, Duration::ZERO), (0, WAIT), (1, Duration::ZERO)] {
+        assert_eq!(store.collect_garbage(WAIT).await.unwrap().deleted, deleted);
+        tokio::time::sleep(then).await;
+    }
+}

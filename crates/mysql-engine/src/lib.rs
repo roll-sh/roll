@@ -62,7 +62,7 @@ mod vars;
 mod views;
 mod walk;
 
-pub use access::account::{Directory, LoginRecord, Managed, ROLL, Verifier};
+pub use access::account::{Before, Directory, LoginRecord, Managed, ROLL, Verifier};
 pub use api::{
     Access, Asleep, Awake, Change, ClientOptions, Column, ColumnFlags, Done, Killer, Login, Param, Prepared, Sink, Status, Sure,
 };
@@ -77,3 +77,7 @@ pub use session::Session;
 
 /// What `SELECT VERSION()` and the handshake say.
 pub const VERSION: &str = "8.4.13";
+
+/// What a statement waits for, as the process list says it, where that is counted by itself too ([`budget::cores::Took`]).
+const MEMORY: &str = "Waiting for memory";
+const TURN: &str = "Waiting for its turn";

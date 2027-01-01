@@ -164,6 +164,21 @@ pub struct SegRef {
     pub last_ms: i64,
 }
 
+/// Segments of a database's log that couldn't be read when it was put back, and may have had frames of
+/// its: no state after them is whole.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Gap {
+    /// Kept as long as this is.
+    pub segments: Vec<SegRef>,
+    /// The last position that's there before them, and the first after (`u64::MAX`: none is).
+    pub after_lsn: u64,
+    pub until_lsn: u64,
+    /// Up to here a state needs nothing of what's between.
+    pub whole_ms: i64,
+    /// When they were found. What's written since is another timeline.
+    pub found_ms: i64,
+}
+
 /// Frames of another stream to replay first (a branch's parent, or the history an in-place
 /// restore rewound).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -206,7 +221,13 @@ pub struct Origin {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub version: u64,
+    /// When this was written, whatever for: a new login, say. States are found by it.
     pub written_ms: i64,
+    /// The moment `next_lsn`, `segments` and `after_seq` are from: what was logged by then has a position
+    /// below `next_lsn`. Only who takes those from a running database or makes a new state sets it; every
+    /// other writer carries it along. 0: written by a server from before this.
+    #[serde(default)]
+    pub logged_ms: i64,
     /// The id this database's own frames are written under.
     pub stream: String,
     /// Own frames before this were written by a timeline an in-place restore replaced.
@@ -221,6 +242,8 @@ pub struct Manifest {
     pub bases: Vec<BaseLog>,
     #[serde(default)]
     pub segments: Vec<SegRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<Gap>,
     /// The node that owned the database when this was written: its segments after
     /// `after_seq` may hold newer frames (crash recovery).
     #[serde(default)]
@@ -305,6 +328,7 @@ impl Manifest {
     pub fn prune_segments(&mut self, retain_from_ms: i64) {
         let floor = self.min_flushed().min(self.history_floor);
         self.segments.retain(|s| s.last_lsn > floor || s.last_ms >= retain_from_ms);
+        self.gaps.retain(|g| g.found_ms >= retain_from_ms);
     }
 
     /// Every object key this manifest references (SSTables' data and index, segments).
@@ -315,7 +339,7 @@ impl Manifest {
                 keep.insert(format!("{}.index", s.key));
             }
         }
-        for s in &self.segments {
+        for s in self.segments.iter().chain(self.gaps.iter().flat_map(|g| &g.segments)) {
             keep.insert(segment_key(&s.node, s.seq));
         }
         for b in &self.bases {

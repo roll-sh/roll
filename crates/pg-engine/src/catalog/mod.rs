@@ -1053,6 +1053,15 @@ pub struct ViewDef {
 }
 
 impl ViewDef {
+    /// The collation of column `i`, by name, where it isn't its type's default (attcollation). (Its domain's says something only where the
+    /// view keeps none, made before they were kept: `d COLLATE "default"` of a domain with another is of the default.)
+    pub fn collation(&self, cat: &Catalog, i: usize) -> Option<String> {
+        match self.collations.get(i) {
+            Some(c) => c.clone(),
+            None => cat.typcollation((*self.domains.get(i)?)?),
+        }
+    }
+
     /// Whether the query itself names this relation or function.
     pub fn reads(&self, oid: u32) -> bool {
         self.query.uses.users().any(|(_, o)| o == oid)
@@ -1771,6 +1780,72 @@ impl Domain {
     }
 }
 
+/// A function's text (prosrc). Its copies share it, so that a copied function costs nothing for
+/// a long one, and two of the same text are compared without reading it.
+#[derive(Clone, Debug, Eq)]
+pub struct Source(Arc<str>);
+
+impl Source {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for Source {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Source) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl PartialEq<&str> for Source {
+    fn eq(&self, other: &&str) -> bool {
+        *self.0 == **other
+    }
+}
+
+impl std::hash::Hash for Source {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.0.hash(h)
+    }
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for Source {
+    fn from(s: String) -> Source {
+        Source(s.into())
+    }
+}
+
+impl From<&str> for Source {
+    fn from(s: &str) -> Source {
+        Source(s.into())
+    }
+}
+
+impl Serialize for Source {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Source {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Source, D::Error> {
+        Ok(String::deserialize(d)?.into())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Function {
     pub oid: u32,
@@ -1780,7 +1855,7 @@ pub struct Function {
     pub ret: DataType,
     pub returns_set: bool,
     pub language: String,
-    pub body: String,
+    pub body: Source,
     pub volatility: char,
     pub strict: bool,
     /// Per input argument: its DEFAULT expression.
@@ -1946,7 +2021,7 @@ impl Function {
             ret: DataType::Trigger,
             returns_set: false,
             language: "internal".into(),
-            body: name.to_string(),
+            body: name.into(),
             volatility: 'v',
             strict: false,
             defaults: Vec::new(),

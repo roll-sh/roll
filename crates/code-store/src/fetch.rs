@@ -5,16 +5,110 @@
 use crate::{ChangesetId, EMPTY_TREE, LINE_BYTES, Kind, Mode, Oid, Store, git};
 use bytes::Bytes;
 use code_sql::{
-    ValueRef::{Blob, Text},
+    ValueRef::{Blob, Int, Text},
     params,
 };
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-pub(crate) type CloneKey = (String, Vec<Oid>, Option<u32>, bool, bool);
+pub(crate) type CloneKey = (String, Vec<Oid>, Option<u32>, bool, Files);
+
+/// What a plan is made for hears how far it is, between lookups, and ends it by an error: `rows` more were looked at, and it holds so
+/// many bytes now.
+pub trait Watch: Send + Sync {
+    fn step(&self, rows: usize, holds: usize) -> futures::future::BoxFuture<'_, anyhow::Result<()>>;
+
+    /// It turned out to be one that takes long. (It may hear so again.)
+    fn is_long(&self) {}
+}
+
+/// How many commits to read from one that isn't there yet: twice as many as the line had that ends before it, and one alone where no line
+/// does. So a long line is read in long steps, and a short branch beside it doesn't read what the long one has.
+pub struct Ahead<T = ChangesetId>(HashMap<T, usize>);
+
+impl<T> Default for Ahead<T> {
+    fn default() -> Ahead<T> {
+        Ahead(HashMap::new())
+    }
+}
+
+impl<T: Copy + Eq + std::hash::Hash> Ahead<T> {
+    pub fn from(&mut self, id: &T) -> usize {
+        self.0.remove(id).unwrap_or(1)
+    }
+
+    /// A line was read when `most` were asked for: the first `parents` of its commits, of which those before its end are `known`.
+    pub fn after(&mut self, most: usize, parents: Vec<T>, known: impl Fn(&T) -> bool) {
+        self.0.extend(parents.into_iter().filter(|p| !known(p)).map(|p| (p, (most * 2).min(PAGE))));
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.0.capacity() * 8 / 7 * (size_of::<(T, usize)>() + 1)
+    }
+}
+
+/// Nobody counts.
+impl Watch for () {
+    fn step(&self, _: usize, _: usize) -> futures::future::BoxFuture<'_, anyhow::Result<()>> {
+        Box::pin(async {
+            tokio::task::yield_now().await;
+            Ok(())
+        })
+    }
+}
+
+/// About what a list, a set and a map take.
+fn list<T>(l: &Vec<T>) -> usize {
+    l.capacity() * size_of::<T>()
+}
+
+pub(crate) fn set<T>(s: &HashSet<T>) -> usize {
+    s.capacity() * 8 / 7 * (size_of::<T>() + 1)
+}
+
+/// Commits that were read: each its place in the map, and its parents.
+fn graph_bytes(graph: &HashMap<Oid, (Oid, Vec<Oid>)>) -> usize {
+    graph.capacity() * 8 / 7 * (size_of::<(Oid, (Oid, Vec<Oid>))>() + 1) + graph.len() * 32
+}
+
+/// How much of the repo a clone has.
+#[derive(Clone, Copy, Debug)]
+pub struct Part {
+    /// So many commits from each tip.
+    pub depth: Option<u32>,
+    pub trees: bool,
+    pub files: Files,
+    /// For packs that are made ahead: no plan at all of more objects than this, nor of the whole history of a repo with more commits than
+    /// [`Part::by_pages`], of which nothing is read then.
+    pub most: Option<usize>,
+    /// If the repo has no more commits than this, a whole history is read by pages of all of them. A larger one is read by lines, from the
+    /// tips on; if it has up to eight times as many, by pages too once a sixteenth of them was read: a small branch reads only its own.
+    pub by_pages: usize,
+}
+
+/// [`Part::by_pages`], unless it's set.
+pub const BY_PAGES: usize = 250_000;
+
+impl Part {
+    /// All of it, if it has no more than `most` objects and [`BY_PAGES`] commits.
+    pub fn whole(most: usize) -> Part {
+        Part { depth: None, trees: true, files: Files::All, most: Some(most), by_pages: BY_PAGES }
+    }
+}
+
+/// The files a clone has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Files {
+    All,
+    None,
+    /// Those of so many bytes at most.
+    UpTo(u64),
+}
 
 const PAGE: usize = 256;
+/// A folder of more bytes isn't read together with others.
+const LARGE: usize = 64 << 10;
 
 #[derive(Default)]
 pub struct ClonePlan {
@@ -34,14 +128,15 @@ fn line_from(first: &str) -> String {
            SELECT 1, 0, {first}
            UNION ALL
            SELECT line.n + 1, line.before + length(line.data), substr(line.data, 3, 32), (SELECT c.data FROM changesets c WHERE c.repo = ? AND c.id = substr(line.data, 3, 32))
-           FROM line WHERE line.n < ? AND line.before + length(line.data) < {LINE_BYTES} AND substr(line.data, 2, 1) <> ?
+           FROM line WHERE line.n < ? AND line.before + length(line.data) < ? AND substr(line.data, 2, 1) <> ?
          )"
     )
 }
 
-/// [`Store::commit_line`]'s question.
-fn line_of_commits() -> String {
-    let line = line_from("k.cs, (SELECT c.data FROM changesets c WHERE c.repo = ? AND c.id = k.cs) FROM git_commits k WHERE k.repo = ? AND k.oid = ?");
+/// [`Store::commit_lines`]'s question, of `n` lines.
+fn lines_of_commits(n: usize) -> String {
+    let marks = vec!["?"; n].join(",");
+    let line = line_from(&format!("k.cs, (SELECT c.data FROM changesets c WHERE c.repo = ? AND c.id = k.cs) FROM git_commits k WHERE k.repo = ? AND k.oid IN ({marks})"));
     format!(
         "{line}, named (oid) AS MATERIALIZED (
            SELECT (SELECT g.commit_oid FROM cs_git g WHERE g.repo = ? AND g.cs = line.id) FROM line WHERE line.data IS NOT NULL
@@ -65,7 +160,7 @@ pub(crate) fn line_of_changesets() -> String {
 }
 
 impl Store {
-    fn git_rows<T: code_sql::FromValue>(&self, repo: &str, ids: &[Oid], table: &str, field: &str) -> anyhow::Result<HashMap<Oid, T>> {
+    pub(crate) fn git_rows<T: code_sql::FromValue>(&self, repo: &str, ids: &[Oid], table: &str, field: &str) -> anyhow::Result<HashMap<Oid, T>> {
         let mut rows = HashMap::new();
         for page in ids.chunks(PAGE) {
             let args = std::iter::once(Text(repo)).chain(page.iter().map(|o| Blob(&o.0))).collect::<Vec<_>>();
@@ -100,13 +195,43 @@ impl Store {
     /// Commit `id` as git has it, and up to `most` with those before it by first parents: one round trip, and a walk that needs them has
     /// them all. None if it's no commit of the repo's.
     pub fn commit_line(&self, repo: &str, id: &Oid, most: usize) -> anyhow::Result<Vec<(Oid, Bytes)>> {
-        let rows = self.db.query(&line_of_commits(), params![repo, repo, &id.0[..], repo, most as i64, &[0u8][..], repo, repo], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)))?;
+        self.commit_lines(repo, &[*id], most)
+    }
+
+    /// The same from each of `ids`, in one question; what two lines share comes with both.
+    fn commit_lines(&self, repo: &str, ids: &[Oid], most: usize) -> anyhow::Result<Vec<(Oid, Bytes)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bytes = LINE_BYTES / ids.len();
+        let mut args = vec![Text(repo), Text(repo)];
+        args.extend(ids.iter().map(|id| Blob(&id.0)));
+        args.extend([Text(repo), Int(most as i64), Int(bytes as i64), Blob(&[0]), Text(repo), Text(repo)]);
+        let rows = self.db.query(&lines_of_commits(ids.len()), args, |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)))?;
         let mut line: Vec<(Oid, Bytes)> = rows.into_iter().filter_map(|(id, data)| Some((Oid::from_bytes(&id)?, Bytes::from(data?)))).collect();
         // (Two commits of git's can be one changeset: then the line has the other one.)
-        if !line.iter().any(|(o, _)| o == id) {
-            line.extend(self.git_rows::<Vec<u8>>(repo, &[*id], "git_commits", "data")?.into_iter().map(|(o, d)| (o, Bytes::from(d))));
-        }
+        let has: HashSet<Oid> = line.iter().map(|(o, _)| *o).collect();
+        let other: Vec<Oid> = ids.iter().copied().filter(|id| !has.contains(id)).collect();
+        line.extend(self.git_rows::<Vec<u8>>(repo, &other, "git_commits", "data")?.into_iter().map(|(o, d)| (o, Bytes::from(d))));
         Ok(line)
+    }
+
+    /// How many commits the repo has, counted up to `most`.
+    fn commits_up_to(&self, repo: &str, most: usize) -> anyhow::Result<usize> {
+        let n: i64 = self.db.query_row("SELECT count(*) FROM (SELECT 1 FROM git_commits WHERE repo = ? LIMIT ?) AS c", params![repo, most as i64], |r| r.get(0))?;
+        Ok(n as usize)
+    }
+
+    /// Those of `ids` that are folders of the repo's, as git has them, as long as all of them together have no more than `most` bytes.
+    pub fn trees(&self, repo: &str, ids: &[Oid], most: u64) -> anyhow::Result<HashMap<Oid, Bytes>> {
+        let mut trees = HashMap::from([(EMPTY_TREE, Bytes::new())]);
+        let mut left = most;
+        for page in ids.chunks(PAGE) {
+            let sizes = self.git_rows::<i64>(repo, page, "trees", "length(data)")?;
+            let fit: Vec<Oid> = page.iter().copied().filter(|id| sizes.get(id).is_some_and(|n| left.checked_sub(*n as u64).map(|l| left = l).is_some())).collect();
+            trees.extend(self.git_rows::<Vec<u8>>(repo, &fit, "trees", "data")?.into_iter().map(|(id, data)| (id, Bytes::from(data))));
+        }
+        Ok(trees)
     }
 
     /// The changesets of those of `commits` that the repo has.
@@ -200,15 +325,16 @@ impl Store {
         }).buffered(2).boxed()
     }
 
-    /// Returns None for a mixed or unusual want that needs the general walk.
+    /// Returns None for a mixed or unusual want that needs the general walk, and as soon as it has more objects than it may ([`Part::most`]).
     pub async fn clone_plan(
         &self,
         repo: &str,
         wants: &[Oid],
-        depth: Option<u32>,
-        trees: bool,
-        blobs: bool,
+        part: Part,
+        watch: &dyn Watch,
     ) -> anyhow::Result<Option<Arc<ClonePlan>>> {
+        let Part { depth, trees, files: blobs, most, by_pages } = part;
+        let too_many = |n: usize| most.is_some_and(|most| n > most);
         // The graph rooted at an oid is immutable. Ref-dependent include-tag decisions
         // stay outside the cache, as does authorization.
         // Git may repeat HEAD and enumerate branch tips in a different order
@@ -219,11 +345,14 @@ impl Store {
             tips.dedup();
         }
         let key = (repo.to_owned(), tips, depth, trees, blobs);
+        if most.is_some() && depth.is_none() && self.commits_up_to(repo, by_pages + 1)? > by_pages {
+            return Ok(None);
+        }
         if let Some(plan) = self.clone_cache.get(&key) {
-            return Ok(Some(plan));
+            return Ok(Some(plan).filter(|p| !too_many(p.objects.len())));
         }
         let mut plan = ClonePlan::default();
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<Oid> = HashSet::new();
         let mut queue = VecDeque::new();
         if wants.len() > 4096 {
             // Lazy checkout can name many blobs. Check membership in pages, never
@@ -234,10 +363,11 @@ impl Store {
                     return Ok(None);
                 }
                 plan.objects.extend(page.iter().copied().filter(|id| seen.insert(*id)));
+                watch.step(page.len(), set(&seen) + list(&plan.objects)).await?;
             }
             return Ok(Some(Arc::new(plan)));
         }
-        let mut tips = self.git_rows::<Vec<u8>>(repo, wants, "git_commits", "data")?;
+        let tips = self.git_rows::<Vec<u8>>(repo, wants, "git_commits", "data")?;
         if tips.is_empty() && !wants.is_empty() {
             let sizes = self.git_rows::<i64>(repo, wants, "blobs", "size")?;
             if wants.iter().all(|id| sizes.contains_key(id)) {
@@ -265,79 +395,157 @@ impl Store {
                 return Ok(None);
             }
         }
-        let mut graph = HashMap::new();
-        if depth.is_none() && !queue.is_empty() {
-            let mut after: Vec<u8> = Vec::new();
-            loop {
-                let rows = self.db.query(
-                    "SELECT oid, data FROM git_commits WHERE repo = ? AND oid > ? ORDER BY oid LIMIT ?",
-                    params![repo, &after[..], PAGE as i64],
-                    |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
-                )?;
-                let last = rows.len() < PAGE;
-                for (id, data) in rows {
-                    let c = git::parse_commit(&Bytes::from(data))?;
-                    graph.insert(Oid::from_bytes(&id).ok_or_else(|| anyhow::anyhow!("invalid commit oid"))?, (c.tree, c.parents));
-                    after = id;
-                }
-                if last {
-                    break;
-                }
-                // Bound the extra graph held for a clone of a small branch in a huge repo.
-                if graph.len() >= 250_000 {
+        // Commits read and not come to yet.
+        let mut graph: HashMap<Oid, (Oid, Vec<Oid>)> = HashMap::new();
+        let mut gone: HashSet<Oid> = HashSet::new();
+        let mut ahead = Ahead::default();
+        // Those that aren't read yet, and how many to read from there. All of them are read together once there's nothing else to go on
+        // with. (With a depth each is read when its turn comes: how deep a commit is depends on who comes to it first.)
+        let mut missing: Vec<(Oid, u32, usize)> = Vec::new();
+        // Of each commit how far it is from the tips, and its folder, unless another has the same.
+        let mut commits: Vec<(u32, Oid, Option<Oid>)> = Vec::new();
+        let mut folders = 0;
+        for (id, data) in tips {
+            let c = git::parse_commit(&Bytes::from(data))?;
+            graph.insert(id, (c.tree, c.parents));
+        }
+        // From how many commits on the rest is read by pages, and from how many on it's one that takes long.
+        let mut pages_from: Option<usize> = None;
+        let mut long_from = usize::MAX;
+        loop {
+            while let Some((id, level)) = queue.pop_front() {
+                let Some((tree, parents)) = graph.remove(&id) else {
+                    missing.push((id, level, ahead.from(&id)));
+                    if depth.is_some() || missing.len() == PAGE { break } else { continue }
+                };
+                gone.insert(id);
+                let tree = Some(tree).filter(|t| trees && seen.insert(*t));
+                folders += tree.is_some() as usize;
+                commits.push((level, id, tree));
+                if too_many(plan.objects.len() + commits.len() + folders) {
                     return Ok(None);
                 }
-                tokio::task::yield_now().await;
-            }
-        }
-        let mut roots = Vec::new();
-        while let Some((id, level)) = queue.pop_front() {
-            let (tree, parents) = if let Some(c) = graph.remove(&id) {
-                c
-            } else {
-                let data = match tips.remove(&id) {
-                    Some(d) => d,
-                    None => self
-                        .git_rows::<Vec<u8>>(repo, &[id], "git_commits", "data")?
-                        .remove(&id)
-                        .ok_or_else(|| anyhow::anyhow!("missing commit {id}"))?,
-                };
-                let c = git::parse_commit(&Bytes::from(data))?;
-                (c.tree, c.parents)
-            };
-            plan.objects.push(id);
-            if trees && seen.insert(tree) {
-                roots.push(tree);
-            }
-            if depth == Some(level) {
-                if !parents.is_empty() {
-                    plan.shallow.push(id);
-                }
-            } else {
-                for parent in parents {
-                    if seen.insert(parent) {
-                        queue.push_back((parent, level + 1));
+                if depth == Some(level) {
+                    if !parents.is_empty() {
+                        plan.shallow.push(id);
+                    }
+                } else {
+                    for parent in parents {
+                        if seen.insert(parent) {
+                            queue.push_back((parent, level + 1));
+                        }
                     }
                 }
             }
+            if missing.is_empty() {
+                break;
+            }
+            let pages_at = match pages_from {
+                Some(n) => n,
+                None if depth.is_some() => usize::MAX,
+                None => match self.commits_up_to(repo, by_pages * 8 + 1)? {
+                    all if all <= by_pages => 0,
+                    all if all <= by_pages * 8 => {
+                        long_from = all / 16;
+                        all / 16
+                    }
+                    _ => {
+                        long_from = by_pages / 2;
+                        usize::MAX
+                    }
+                },
+            };
+            if gone.len() >= long_from {
+                watch.is_long();
+            }
+            pages_from = Some(pages_at);
+            if gone.len() >= pages_at {
+                pages_from = Some(usize::MAX);
+                let mut after: Vec<u8> = Vec::new();
+                loop {
+                    let rows = self.db.query(
+                        "SELECT oid, data FROM git_commits WHERE repo = ? AND oid > ? ORDER BY oid LIMIT ?",
+                        params![repo, &after[..], PAGE as i64],
+                        |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                    )?;
+                    let read = rows.len();
+                    for (id, data) in rows {
+                        let oid = Oid::from_bytes(&id).ok_or_else(|| anyhow::anyhow!("invalid commit oid"))?;
+                        if !gone.contains(&oid) {
+                            let c = git::parse_commit(&Bytes::from(data))?;
+                            graph.insert(oid, (c.tree, c.parents));
+                        }
+                        after = id;
+                    }
+                    let waiting = graph_bytes(&graph) + queue.capacity() * size_of::<(Oid, u32)>();
+                    watch.step(read, set(&seen) + set(&gone) + waiting + ahead.bytes() + list(&plan.objects) + list(&commits)).await?;
+                    if read < PAGE {
+                        break;
+                    }
+                }
+                for (id, level, _) in missing.drain(..).rev() {
+                    queue.push_front((id, level));
+                }
+                continue;
+            }
+            let mut from: HashMap<usize, Vec<Oid>> = HashMap::new();
+            for (id, level, most) in &missing {
+                from.entry(depth.map_or(*most, |d| (*most).min((d - level + 1) as usize))).or_default().push(*id);
+            }
+            for (most, ids) in from {
+                for ids in ids.chunks((2 * PAGE / most).min(PAGE)) {
+                    let lines = self.commit_lines(repo, ids, most)?;
+                    let read = lines.len();
+                    let mut parents = Vec::with_capacity(read);
+                    for (id, data) in lines {
+                        let c = git::parse_commit(&data)?;
+                        parents.extend(c.parents.first());
+                        if !gone.contains(&id) {
+                            graph.insert(id, (c.tree, c.parents));
+                        }
+                    }
+                    ahead.after(most, parents, |id| gone.contains(id) || graph.contains_key(id));
+                    let waiting = graph_bytes(&graph) + queue.capacity() * size_of::<(Oid, u32)>();
+                    watch.step(read, set(&seen) + set(&gone) + waiting + ahead.bytes() + list(&plan.objects) + list(&commits)).await?;
+                }
+            }
+            for (id, level, _) in missing.drain(..).rev() {
+                anyhow::ensure!(graph.contains_key(&id), "missing commit {id}");
+                queue.push_front((id, level));
+            }
         }
-        drop(graph);
+        drop((graph, gone, ahead));
+        // Neighbours are packed together: in the order of the history, however they were read.
+        commits.sort_by_key(|c| c.0);
+        plan.objects.extend(commits.iter().map(|c| c.1));
+        let mut roots: Vec<Oid> = commits.into_iter().filter_map(|c| c.2).collect();
         // Carry only a hash of the directory, so unrelated files named
         // e.g. lib.rs don't displace each other's previous version.
         let mut directories = vec![0u64; roots.len()];
-        let mut files = Vec::new();
+        let mut files: Vec<(u64, Oid)> = Vec::new();
         let mut start = 0;
         while start < roots.len() {
             let end = (start + PAGE).min(roots.len());
-            let mut page = self.git_rows::<Vec<u8>>(repo, &roots[start..end], "trees", "data")?;
+            let read = end - start;
+            // Large ones are read each by itself.
+            let mut page = self.git_rows::<Option<Vec<u8>>>(repo, &roots[start..end], "trees", &format!("CASE WHEN length(data) <= {LARGE} THEN data END"))?;
+            let mut bytes: usize = page.values().flatten().map(Vec::len).sum();
             for i in start..end {
                 let id = roots[i];
                 if id == EMPTY_TREE {
                     continue;
                 }
-                let data = page.remove(&id).ok_or_else(|| anyhow::anyhow!("missing tree {id}"))?;
+                let missing = || anyhow::anyhow!("missing tree {id}");
+                let data = match page.remove(&id).ok_or_else(missing)? {
+                    Some(data) => data,
+                    None => {
+                        let data = self.git_rows::<Vec<u8>>(repo, &[id], "trees", "data")?.remove(&id).ok_or_else(missing)?;
+                        watch.step(0, bytes + data.len() + set(&seen) + list(&plan.objects) + list(&roots) + list(&directories) + list(&files)).await?;
+                        data
+                    }
+                };
                 for entry in git::parse_tree(&Bytes::from(data))? {
-                    if !entry.is_tree() && (!blobs || entry.file_mode() == Some(Mode::Gitlink)) {
+                    if !entry.is_tree() && (blobs == Files::None || entry.file_mode() == Some(Mode::Gitlink)) {
                         continue;
                     }
                     if seen.insert(entry.oid) {
@@ -355,12 +563,28 @@ impl Store {
                 }
             }
             start = end;
-            tokio::task::yield_now().await;
+            if too_many(plan.objects.len() + roots.len() + files.len()) {
+                return Ok(None);
+            }
+            bytes += set(&seen) + list(&plan.objects) + list(&roots) + list(&directories) + list(&files);
+            watch.step(read, bytes).await?;
         }
+        drop((seen, directories));
         plan.objects.extend(roots);
         plan.blob_start = plan.objects.len();
         // Keep versions of the same file adjacent for the pack writer.
         files.sort_by_key(|x| x.0);
+        if let Files::UpTo(most) = blobs {
+            let mut small = Vec::with_capacity(files.len());
+            for page in files.chunks(PAGE) {
+                let ids: Vec<Oid> = page.iter().map(|(_, id)| *id).collect();
+                let sizes = self.blob_sizes(repo, &ids)?;
+                small.extend(page.iter().filter(|(_, id)| sizes.get(id).is_some_and(|n| *n <= most)));
+                watch.step(page.len(), list(&plan.objects) + list(&files) + list(&small)).await?;
+            }
+            files = small;
+        }
+        watch.step(0, list(&plan.objects) * 2 + list(&files) * 2).await?;
         plan.objects.extend(files.into_iter().map(|(_, id)| id));
         let plan = Arc::new(plan);
         let size = 256 + 20 * (2 * wants.len() + plan.objects.capacity() + plan.shallow.capacity());
@@ -380,7 +604,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = code_sql::Db::open_sqlite(&dir.path().join("code.db"), code_sql::SqliteOptions::default()).unwrap();
         db.ensure_schema(crate::db::SCHEMA).unwrap();
-        for (sql, looks) in [(line_of_commits(), 5), (line_of_changesets(), 7)] {
+        for (sql, looks) in [(lines_of_commits(1), 5), (lines_of_commits(9), 5), (line_of_changesets(), 7)] {
             let args = vec![Text("r"); sql.matches('?').count()];
             let steps = db.query(&format!("EXPLAIN QUERY PLAN {sql}"), args, |r| r.get::<_, String>(3)).unwrap();
             let (scans, searches): (Vec<&String>, Vec<&String>) = steps.iter().filter(|s| s.starts_with("SCAN") || s.starts_with("SEARCH")).partition(|s| s.starts_with("SCAN"));
@@ -426,9 +650,9 @@ mod tests {
         assert_eq!(line("r", 11, 256), [8, 9, 10, 11], "long enough");
         assert_eq!((line("r", 99, 256), line("other", 5, 256)), (vec![], vec![]));
 
-        assert_eq!(store.read_line("r", &ids[5], 3).unwrap(), (3, 3));
-        assert_eq!(store.read_line("r", &ids[5], 256).unwrap(), (6, 3));
-        assert_eq!(store.read_line("r", &ids[11], 256).unwrap(), (4, 4));
+        assert_eq!(store.read_line("r", &ids[5], 3).unwrap(), [ids[4], ids[3], ids[2]]);
+        assert_eq!(store.read_line("r", &ids[5], 256).unwrap().len(), 5, "the first has none");
+        assert_eq!(store.read_line("r", &ids[11], 256).unwrap(), [ids[10], ids[9], ids[8], ids[7]]);
         for (n, id) in ids.iter().enumerate().filter(|(n, _)| *n < 6 || *n > 7) {
             assert!(store.has_meta("r", id));
             let m = store.meta_or_404("r", id).unwrap();

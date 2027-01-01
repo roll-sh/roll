@@ -1,9 +1,10 @@
 //! From a fresh socket to a logged-in client: greeting, TLS, which database, the password. All of
 //! it without the database.
 
+use crate::brake::Key;
 use crate::engine::{Engine, SqlError};
 use crate::io::{Broken, Io, Wire};
-use crate::logins::Login;
+use crate::logins::{Login, network};
 use crate::node::{Account, Node};
 use crate::resume::{Resume, Rest};
 use crate::told::tell;
@@ -16,11 +17,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::SemaphorePermit;
+use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ProtocolVersion;
 use tokio_util::sync::CancellationToken;
 
+/// A login doesn't wait longer than this to hear who pays for the database.
+const PAYER_WITHIN: Duration = Duration::from_secs(1);
 /// The most a login may say: names, a password, the client's attributes (64 KB of them, of which few are kept).
 const MAX_LOGIN: usize = 80 << 10;
 /// And its second answer, which is to a nonce: it has 32 bytes.
@@ -48,7 +52,7 @@ pub fn identify(user: &str, sni: Option<&str>, domain: Option<&str>) -> Option<(
 }
 
 /// Whether it looks like a database's id. (A user's name may have a dot in it too.)
-fn is_id(s: &str) -> bool {
+pub(crate) fn is_id(s: &str) -> bool {
     s.strip_prefix("my-").is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
 
@@ -101,7 +105,7 @@ impl<E: Engine> Node<E> {
         let mut io = Some(io);
         let mut greeted = None;
         // Its own allocation: a login takes far more room than the connection does later.
-        let login = Box::pin(self.login_now(&mut io, &mut greeted, peer, tls, &place));
+        let login = Box::pin(self.login_now(&mut io, &mut greeted, peer, tls, &place, until));
         let refusal = tokio::select! {
             biased;
             _ = place.out.cancelled() => Some(too_many()),
@@ -127,7 +131,8 @@ impl<E: Engine> Node<E> {
 
     /// `io` is taken only to put another in its place or to give it back, so that there is one to
     /// refuse the client on; `seq` is the number of the next packet to it, once it is greeted.
-    async fn login_now(self: &Arc<Self>, io: &mut Option<Io>, seq: &mut Option<u8>, peer: SocketAddr, tls: Option<&TlsAcceptor>, place: &Login<'_>) -> Result<(Io, Resume), Refusal> {
+    #[allow(clippy::too_many_arguments)]
+    async fn login_now(self: &Arc<Self>, io: &mut Option<Io>, seq: &mut Option<u8>, peer: SocketAddr, tls: Option<&TlsAcceptor>, place: &Login<'_>, until: Instant) -> Result<(Io, Resume), Refusal> {
         let nonce = auth::nonce();
         // Not a counter: a connection keeps its id wherever its database goes.
         let id = u32::from_le_bytes(roll_crypto::random_array()) >> 1 | 1;
@@ -180,7 +185,7 @@ impl<E: Engine> Node<E> {
         let mut wire = Wire::new(io.take().ok_or(None)?, CancellationToken::new());
         wire.input.get_mut().packets.seq = seq.unwrap_or(0);
         wire.output.packets.seq = seq.unwrap_or(0);
-        let checked = self.check(&mut wire, peer, secured.is_some(), &db, &user, None, Some((&plugin, &had, &nonce))).await;
+        let checked = self.check(&mut wire, peer, secured.is_some(), &db, &user, false, Some((&plugin, &had, &nonce)), until).await;
         *seq = Some(wire.output.packets.seq);
         let unsent = std::mem::take(&mut wire.output.packets.out);
         let (mut stream, unread) = wire.into_io();
@@ -221,21 +226,25 @@ impl<E: Engine> Node<E> {
 
     /// Check a client's password against the catalog. `had` is what it sent with its login: the
     /// plugin it answered as, its answer, and the nonce that was for. What the client must see
-    /// before the OK is left unsent in `wire`. `line` is its database's place among customers; without, it's a stranger.
+    /// before the OK is left unsent in `wire`. A `customer` had logged in here before.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, line: Option<Arc<Semaphore>>, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
-        let turn = match line {
-            Some(its) => self.logins.customers_turn(its).await,
-            None => self.logins.strangers_turn(peer.ip()).await,
+    pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, customer: bool, had: Option<(&str, &[u8], &Nonce)>, until: Instant) -> Result<Account, Refusal> {
+        // After too many wrong ones this waits, before anybody is asked about the user.
+        let tries = Key::new(peer.ip(), db, user);
+        let mut turn = self.brake.enter(&tries, until).await.map_err(Some)?;
+        let look = async || {
+            let q = (db.to_string(), user.to_string());
+            let known = match customer {
+                true => self.customers.ask(q, None).await,
+                false => self.strangers.ask(q, Some(network(peer.ip()))).await,
+            };
+            let known = known.map_err(|e| {
+                tracing::warn!(db, error = %e, "mysql: the catalog couldn't be read");
+                Some(try_again("'s users couldn't be read", true))
+            })?;
+            Ok::<_, Refusal>(known.account(peer.ip(), tls))
         };
-        let known = self.catalog.lookup(db, user).await.map_err(|e| {
-            tracing::warn!(db, error = %e, "mysql: the catalog couldn't be read");
-            Some(try_again("'s users couldn't be read", true))
-        })?;
-        drop(turn);
-        let account = known.account(peer.ip(), tls);
-        // Nobody learns whether the database or the user exists: both look like a wrong password.
-        let verifier = account.as_ref().map_or([0; 32], |a| a.verifier);
+        let mut account = look().await?;
         let no = |password| Some(denied(user, peer, password));
         let new;
         let (nonce, answer) = match had {
@@ -249,11 +258,37 @@ impl<E: Engine> Node<E> {
         if answer.is_empty() || answer[..] == [0] {
             return Err(no(false));
         }
-        if !auth::check(&verifier, nonce, &answer) {
+        // One of its tries for the comparison, which only a wrong password costs. (Who had to wait for one looks again: that took seconds.)
+        let turn = match turn.take().or_else(|| self.brake.take(&tries)) {
+            Some(turn) => turn,
+            None => {
+                let turn = self.brake.wait(&tries, until).await.map_err(Some)?;
+                account = look().await?;
+                turn
+            }
+        };
+        // Nobody learns whether the database or the user exists: both look like a wrong password, and take as long.
+        let verifier = account.as_ref().map_or([0; 32], |a| a.verifier);
+        let right = auth::check(&verifier, nonce, &answer);
+        let before = account.as_ref().and_then(|a| Some((a.id, a.before?)));
+        let old = auth::check(&before.map_or([0; 32], |(_, b)| b.verifier), nonce, &answer);
+        let Some(mut account) = account.filter(|_| right) else {
+            if let Some((id, before)) = before.filter(|_| old) {
+                // An old worker's, as a rule. It was no guess.
+                crate::told::an_old_password();
+                let (catalog, db) = (self.catalog.clone(), db.to_string());
+                tokio::spawn(async move { catalog.tried_old(&db, id, &before).await });
+            } else {
+                self.guessed.look(db, turn.wrong());
+            }
             return Err(no(true));
-        }
-        let mut account = account.ok_or_else(|| no(true))?;
-        account.who = self.catalog.payer(db).await;
+        };
+        turn.right();
+        // (Many log in again at once when a node stops. Without an answer they come in all the same, and their first wake asks.)
+        account.who = match tokio::time::timeout(PAYER_WITHIN, self.payers.ask(db.to_string(), None)).await {
+            Ok(Ok(who)) => (*who).clone(),
+            _ => None,
+        };
         wire.output.packets.packet(|o| o.extend_from_slice(auth::FAST_OK));
         Ok(account)
     }

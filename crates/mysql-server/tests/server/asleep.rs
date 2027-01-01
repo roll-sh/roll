@@ -2,6 +2,7 @@
 //! to another node.
 
 use crate::common::*;
+use budget::Share;
 use futures::future::BoxFuture;
 use mysql_server::{Config, End, Heard, Io, Link, Node, Owner, Refused, Resume, Tenure};
 use std::collections::HashMap;
@@ -297,13 +298,17 @@ impl Owner for Member {
             Ok(Box::new(Stay(ending)) as Box<dyn Tenure>)
         })
     }
+
+    fn is_elsewhere(&self, db: &str) -> bool {
+        self.1.places.lock().get(db).is_some_and(|owner| *owner != self.0)
+    }
 }
 
 /// What the control plane does between accepting and serving: hand the connection on to its owner
 /// over a stream between the nodes.
 fn go_on(nodes: Arc<HashMap<String, Arc<Node<Fake>>>>, at: String, io: Io, resume: Resume) -> BoxFuture<'static, ()> {
     Box::pin(async move {
-        if let End::Elsewhere { node, mut io, resume } = nodes[&at].serve(io, resume, Link::default()).await {
+        if let End::Elsewhere { node, mut io, resume, place: _place } = nodes[&at].serve(io, resume, Link::default()).await {
             let (mut here, mut there) = tokio::io::duplex(1 << 16);
             let nodes = nodes.clone();
             tokio::spawn(async move {
@@ -316,8 +321,16 @@ fn go_on(nodes: Arc<HashMap<String, Arc<Node<Fake>>>>, at: String, io: Io, resum
     })
 }
 
-#[tokio::test]
-async fn a_connection_follows_its_database_from_node_to_node() {
+/// Two nodes, `a` and `b`, of a cluster in which `my-1` is `b`'s. Clients come by `a`.
+struct Two {
+    cluster: Cluster,
+    nodes: Arc<HashMap<String, Arc<Node<Fake>>>>,
+    counts: HashMap<&'static str, Arc<Counts>>,
+    users: HashMap<&'static str, Arc<Users>>,
+    addr: SocketAddr,
+}
+
+async fn two(cfg: impl Fn() -> Config) -> Two {
     let cluster = Cluster { places: Places::default(), ending: Arc::default() };
     cluster.places.lock().insert("my-1".into(), "b".into());
     let (mut nodes, mut counts, mut users) = (HashMap::new(), HashMap::new(), HashMap::new());
@@ -327,7 +340,7 @@ async fn a_connection_follows_its_database_from_node_to_node() {
         let of = Arc::new(Users::default());
         *of.owner.lock() = Some("payer".into());
         users.insert(name, of.clone());
-        let node = Node::new(Config { grace: Duration::from_secs(5), ..quick() }, of, engine);
+        let node = Node::new(cfg(), of, engine);
         node.set_owner(Arc::new(Member(name.into(), cluster.clone())));
         nodes.insert(name.to_string(), node);
     }
@@ -346,13 +359,37 @@ async fn a_connection_follows_its_database_from_node_to_node() {
             });
         }
     });
+    Two { cluster, nodes, counts, users, addr }
+}
+
+/// A connection whose database is another node's has a place at the one it came to as well, for as long as it's there.
+#[tokio::test]
+async fn who_passes_through_a_node_has_one_of_its_places() {
+    let Two { cluster, addr, .. } = two(|| Config { connections: Share { node: 2, owner: 2, database: 2 }, ..quick() }).await;
+    cluster.places.lock().insert("my-2".into(), "a".into());
+    let mut passes = Client::connect(addr, "app.my-1").await;
+    passes.query("get").await.unwrap();
+    let _stays = Client::connect(addr, "app.my-2").await;
+    let one_more = async || Client::with(TcpStream::connect(addr).await.unwrap(), CAPS, "app.my-2", None).await;
+    assert_eq!(error(&one_more().await.err().unwrap()).0, 1040);
+    drop(passes);
+    let began = std::time::Instant::now();
+    while let Err(e) = one_more().await {
+        assert!(error(&e).0 == 1040 && began.elapsed() < Duration::from_secs(5), "its place never came free");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_connection_follows_its_database_from_node_to_node() {
+    let Two { cluster, nodes, counts, users, addr } = two(|| Config { grace: Duration::from_secs(5), ..quick() }).await;
     let opened = |n: &str| counts[n].opened.load(SeqCst);
     let mut c = Client::connect(addr, "app.my-1").await;
     c.query("set kept").await.unwrap();
     assert_eq!((opened("a"), opened("b")), (0, 1));
-    // Who it is was looked up at each step, and who pays only at the login: it came along.
+    // Who it is was looked up at the login and where the database is, and who pays only at the login: it came along.
     let asked = |n: &str| (users[n].lookups.load(SeqCst), users[n].payers.load(SeqCst));
-    assert_eq!((asked("a"), asked("b")), ((2, 1), (1, 0)));
+    assert_eq!((asked("a"), asked("b")), ((1, 1), (1, 0)));
     // The connection's id is the one it was greeted with, wherever it is.
     assert_eq!(nodes["b"].connections("my-1"), 1);
 
@@ -361,8 +398,8 @@ async fn a_connection_follows_its_database_from_node_to_node() {
     cluster.places.lock().insert("my-1".into(), "a".into());
     assert_eq!(c.query("get").await.unwrap()[0], "kept");
     assert_eq!((opened("a"), opened("b")), (1, 1));
-    // One that slept asks for both, and is handed on with the answer.
-    assert_eq!((asked("a"), asked("b")), ((3, 1), (2, 1)));
+    // Where it slept nobody asks for anything any more: the database has left.
+    assert_eq!((asked("a"), asked("b")), ((2, 1), (1, 0)));
 
     // It moves while in use: what is open may end first, then the session sleeps and follows.
     c.query("begin").await.unwrap();
@@ -377,6 +414,19 @@ async fn a_connection_follows_its_database_from_node_to_node() {
     assert_eq!(c.query("get").await.unwrap()[0], "kept");
     assert_eq!(opened("b"), 2);
 
+    // It wakes, and while it waits for a slow catalog the database leaves: it goes after it, and doesn't wait for the answer.
+    until("it sleeps", || nodes["b"].loaded() == 0).await;
+    let had = asked("b").0;
+    users["b"].takes.store(5000, SeqCst);
+    c.command(b"\x03get").await;
+    until("its user is looked up", || asked("b").0 == had + 1).await;
+    cluster.places.lock().insert("my-1".into(), "a".into());
+    let left = std::time::Instant::now();
+    assert!(c.result().await.iter().all(|p| p[0] != 0xff) && left.elapsed() < Duration::from_secs(2), "{:?}", left.elapsed());
+    users["b"].takes.store(0, SeqCst);
+    until("it sleeps again", || nodes["a"].loaded() == 0).await;
+    cluster.places.lock().insert("my-1".into(), "b".into());
+
     // Storage says somebody else has it: nothing is written any more, and who used it is closed. (The
     // transaction keeps it loaded until then.)
     c.query("begin").await.unwrap();
@@ -385,6 +435,45 @@ async fn a_connection_follows_its_database_from_node_to_node() {
     assert_eq!(c.recv().await, None);
     until("it is dropped", || nodes["b"].loaded() == 0).await;
     assert_eq!(counts["b"].closed.load(SeqCst), closed);
+}
+
+/// The same for one who is told late whether the database that is open is still the current one.
+#[tokio::test]
+async fn a_slow_look_at_an_open_database_doesnt_keep_it_from_leaving() {
+    let cluster = Cluster { places: Places::default(), ending: Arc::default() };
+    cluster.places.lock().insert("my-1".into(), "a".into());
+    let s = server(Config { grace: Duration::from_secs(5), ..quick() }, None).await;
+    s.node.set_owner(Arc::new(Member("a".into(), cluster.clone())));
+    let (mut holds, mut waits) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    waits.query("get").await.unwrap();
+    holds.query("begin").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    s.counts.current_takes.store(5000, SeqCst);
+    waits.command(b"\x03get").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cluster.places.lock().insert("my-1".into(), "b".into());
+    cluster.ending.lock()["my-1"].cancel();
+    let began = std::time::Instant::now();
+    holds.query("commit").await.unwrap();
+    until("it has left", || s.node.loaded() == 0).await;
+    assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+}
+
+/// A session that slept for long doesn't bring along who paid for its database then: the next owner asks, as it may be another by now.
+#[tokio::test]
+async fn an_old_payer_isnt_taken_along() {
+    let two = two(|| Config { look_again: Duration::from_millis(100), ..quick() }).await;
+    let mut c = Client::connect(two.addr, "app.my-1").await;
+    c.query("set kept").await.unwrap();
+    until("it sleeps", || two.nodes["b"].loaded() == 0).await;
+    let asked = |n: &str| two.users[n].payers.load(SeqCst);
+    // (At the login.)
+    assert_eq!(asked("a"), 1);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let there = asked("b");
+    two.cluster.places.lock().insert("my-1".into(), "a".into());
+    assert_eq!(c.query("get").await.unwrap()[0], "kept");
+    assert!(asked("a") >= 2 && asked("b") == there, "{} {} {there}", asked("a"), asked("b"));
 }
 
 /// The engine's store rolls back what nobody uses for ten minutes: the session sleeps then.
@@ -460,6 +549,56 @@ async fn a_database_that_is_lost_is_let_go_at_once_and_nothing_written() {
         // The transaction had its time only where the database was being handed over.
         assert_eq!(began.elapsed() < Duration::from_millis(600), lost, "{:?}", began.elapsed());
     }
+}
+
+/// A database is to leave, and a transaction holds it up, so it goes on here for a while. Whoever wakes meanwhile waits for that, and
+/// is looked up then: somebody who was deleted doesn't get in by it.
+#[tokio::test]
+async fn who_wakes_while_a_database_is_leaving_is_looked_up_if_it_stays() {
+    let s = server(Config { grace: Duration::from_secs(5), ..quick() }, None).await;
+    let owner = Until::default();
+    s.node.set_owner(Arc::new(owner.clone()));
+    let (mut holds, mut stays, mut gone) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "reader.my-1").await);
+    holds.query("begin").await.unwrap();
+    for c in [&mut stays, &mut gone] {
+        c.query("get").await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    owner.ending.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    s.users.gone.lock().push("reader".into());
+    let began = std::time::Instant::now();
+    let (stays, gone) = tokio::join!(stays.query("get"), gone.query("get"));
+    assert!(stays.is_ok() && began.elapsed() < Duration::from_secs(3), "{stays:?} {:?}", began.elapsed());
+    assert_eq!(gone.unwrap_err().0, 1045);
+    holds.query("commit").await.unwrap();
+}
+
+/// It stays, and whoever woke meanwhile holds it while they wait for a slow catalog. That doesn't hold up its next move: they let go.
+#[tokio::test]
+async fn who_waits_to_be_looked_up_doesnt_keep_a_database_from_leaving() {
+    let cluster = Cluster { places: Places::default(), ending: Arc::default() };
+    cluster.places.lock().insert("my-1".into(), "a".into());
+    let s = server(Config { grace: Duration::from_secs(5), ..quick() }, None).await;
+    s.node.set_owner(Arc::new(Member("a".into(), cluster.clone())));
+    let (mut holds, mut waits) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    waits.query("get").await.unwrap();
+    holds.query("begin").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // It is to leave, and can't: from half a second on it goes on here.
+    s.users.takes.store(5000, SeqCst);
+    let had = s.users.lookups.load(SeqCst);
+    cluster.ending.lock()["my-1"].cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    waits.command(b"\x03get").await;
+    until("it's looked up, with the database open", || s.users.lookups.load(SeqCst) == had + 1).await;
+    // What was in the way is over: the second try has an eighth of a second.
+    cluster.places.lock().insert("my-1".into(), "b".into());
+    let began = std::time::Instant::now();
+    holds.query("commit").await.unwrap();
+    until("it has left", || s.node.loaded() == 0).await;
+    // (If they held on it would be after four fifths of the move's time, 4 seconds.)
+    assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
 }
 
 /// Its move waits, the others go on, and then it is lost: whoever has held it since before the move hears of that by their lease,
@@ -567,6 +706,118 @@ async fn others_go_on_while_a_transaction_holds_a_move_up() {
     assert!(began.elapsed() < ms(6500), "{:?}", began.elapsed());
     // It said nothing for 3 s, and had nothing open.
     quiet.query("get").await.unwrap();
+}
+
+/// `n` databases of this node's, with a client each.
+async fn with_clients(s: &Server, cluster: &Cluster, n: usize) -> Vec<Client> {
+    let mut clients = Vec::new();
+    for id in (1..=n).map(|n| format!("my-{n}")) {
+        cluster.places.lock().insert(id.clone(), "a".into());
+        let mut c = Client::connect(s.addr, &format!("app.{id}")).await;
+        c.query("get").await.unwrap();
+        clients.push(c);
+    }
+    clients
+}
+
+/// All databases have to leave at the same moment, and closing them takes a while. Each one's clients wait for its own close and those of a
+/// few others, not for all.
+#[tokio::test]
+async fn databases_that_leave_together_go_a_few_at_a_time() {
+    const N: usize = 40;
+    let ms = Duration::from_millis;
+    // (So much time that on a busy machine too, where a close takes several times as long, everybody gets a turn: who doesn't leaves with
+    // all others that didn't.)
+    let (s, cluster) = alone(Config { grace: ms(200_000), sleep_after: ms(60_000), unload_after: ms(60_000), ..quick() }).await;
+    let mut clients = with_clients(&s, &cluster, N).await;
+    s.counts.close_computes.store(30, SeqCst);
+    let began = std::time::Instant::now();
+    cluster.ending.lock().values().for_each(|e| e.cancel());
+    // What others had of the processor meanwhile, and not the time: on a busy machine that says little.
+    let (over, done) = (|| s.counts.closed.load(SeqCst) >= N, || s.counts.slices.load(SeqCst));
+    let waited = futures::future::join_all(clients.iter_mut().map(|c| async move {
+        let mut longest = 0;
+        while !over() {
+            let before = done();
+            c.query("get").await.unwrap();
+            longest = longest.max(done() - before);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        longest
+    }))
+    .await;
+    let (all, longest) = (done(), *waited.iter().max().unwrap());
+    println!("all had left after {:?}; nobody waited for more than {longest} of {all} steps", began.elapsed());
+    assert!(longest < all / 2, "somebody waited for {longest} of {all} steps");
+}
+
+/// A database that is at work for its clients stays open while nobody uses it, until it's done. If it has to leave it does, as any other.
+#[tokio::test]
+async fn a_database_at_work_stays_open_until_it_has_to_leave() {
+    let ms = Duration::from_millis;
+    for leaves in [false, true] {
+        let (s, cluster) = alone(quick()).await;
+        s.counts.at_work.store(true, SeqCst);
+        let clients = with_clients(&s, &cluster, 3).await;
+        drop(clients);
+        tokio::time::sleep(ms(1500)).await;
+        assert_eq!((s.node.loaded(), s.counts.closed.load(SeqCst)), (3, 0), "nobody uses them");
+        match leaves {
+            true => cluster.ending.lock().values().for_each(|e| e.cancel()),
+            false => s.counts.at_work.store(false, SeqCst),
+        }
+        let began = std::time::Instant::now();
+        until("they are closed", || s.counts.closed.load(SeqCst) == 3).await;
+        assert!(began.elapsed() < ms(4000), "{:?}", began.elapsed());
+    }
+}
+
+/// Databases whose clients don't end their transactions hold nobody else up, and are gone when their time is over, as if each left alone.
+#[tokio::test]
+async fn transactions_in_the_way_of_some_hold_no_other_database_up() {
+    let ms = Duration::from_millis;
+    let (s, cluster) = alone(Config { grace: ms(3000), idle_grace: ms(10_000), sleep_after: ms(10_000), unload_after: ms(10_000), ..quick() }).await;
+    let mut clients = with_clients(&s, &cluster, 24).await;
+    for c in &mut clients[..12] {
+        c.query("begin").await.unwrap();
+    }
+    let began = std::time::Instant::now();
+    cluster.ending.lock().values().for_each(|e| e.cancel());
+    until("those without one have left", || s.counts.closed.load(SeqCst) >= 12).await;
+    let (free, closed) = (began.elapsed(), s.counts.closed.load(SeqCst));
+    while s.counts.closed.load(SeqCst) < 24 {
+        assert!(began.elapsed() < ms(4500), "{} have left", s.counts.closed.load(SeqCst));
+        tokio::time::sleep(ms(5)).await;
+    }
+    println!("{closed} had left after {free:?}, all after {:?}", began.elapsed());
+    assert!(free < ms(1200), "{free:?}");
+}
+
+/// Who waits for their turn serves its clients only as long as the database is this node's.
+#[tokio::test]
+async fn a_database_that_is_lost_while_it_waits_for_its_turn_is_let_go_at_once() {
+    let ms = Duration::from_millis;
+    let s = server(Config { grace: ms(10_000), sleep_after: ms(10_000), unload_after: ms(10_000), ..quick() }, None).await;
+    let owner = Until::default();
+    let (lost, ending) = (owner.lost.clone(), owner.ending.clone());
+    s.node.set_owner(Arc::new(owner));
+    let mut clients = Vec::new();
+    for n in 1..=12 {
+        clients.push(Client::connect(s.addr, &format!("app.my-{n}")).await);
+    }
+    // Each of those that go first takes longer than this test.
+    s.counts.close_computes.store(60_000, SeqCst);
+    ending.cancel();
+    tokio::time::sleep(ms(100)).await;
+    let mut served = 0;
+    for c in &mut clients {
+        served += tokio::time::timeout(ms(50), c.query("get")).await.is_ok() as usize;
+    }
+    assert!(served >= 4, "{served} of those that wait were served");
+    lost.store(true, SeqCst);
+    let began = std::time::Instant::now();
+    until("those that wait are gone", || s.node.loaded() <= 8).await;
+    assert!(began.elapsed() < ms(500), "{:?}", began.elapsed());
 }
 
 /// What was in the way is over, and nothing else is: the database moves then, however busy it is.

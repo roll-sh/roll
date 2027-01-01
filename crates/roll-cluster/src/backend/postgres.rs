@@ -9,7 +9,7 @@
 //! takeable once its `expires_at` passed on that clock, and the statement that takes it checks
 //! that itself.
 
-use super::{Backend, Confirmed, Given, Holder, LATEST, Member, Registration, Timing};
+use super::{Backend, Confirmed, Given, Holder, LATEST, LeaseState, Member, Registration, Timing};
 use crate::{Error, Node, Result, clock};
 use code_sql::{Conn, Db, Isolation, OptionalExtension, params};
 use parking_lot::Mutex;
@@ -364,5 +364,11 @@ impl Backend for Postgres {
 
     fn holder(&self, key: &str) -> Result<Option<(String, i64)>> {
         Ok(self.db.read(|c| c.query_row("SELECT node_id, epoch FROM code_leases WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional())?)
+    }
+
+    fn state(&self, key: &str) -> Result<Option<LeaseState>> {
+        Ok(self.db.read(|c| {
+            c.query_row(&self.sql.lease, [key], |r| Ok(LeaseState { node: r.get(0)?, epoch: r.get(1)?, runs: r.get::<_, i64>(2)? > r.get::<_, i64>(3)? })).optional()
+        })?)
     }
 }

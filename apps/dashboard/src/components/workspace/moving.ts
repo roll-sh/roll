@@ -1,7 +1,7 @@
 import type { Service } from "@/lib/apps-api";
 import { toDo } from "@/lib/reauth";
 import { ApiError, callQuiet } from "@/lib/roll-api";
-import { canDo, workspaceApi, type MoveAsks, type PlacedResource, type ProjectCan, type ResourceKind, type RoleRules, type WorkspaceProject } from "@/lib/workspace-api";
+import { canDo, workspaceApi, type MoveAsks, type PlacedResource, type ProjectCan, type ResourceKind, type RoleRules, type SharedFrom, type WorkspaceProject } from "@/lib/workspace-api";
 import { manages } from "@/lib/workspace-members";
 import { freeSpot, KIND_PRODUCT, resourceKey, spotWithin, type ResourceView } from "@/lib/workspace-resources";
 import { workspace, workspaceState } from "@/lib/workspace-store";
@@ -21,6 +21,11 @@ const HOMED: ReadonlySet<ResourceKind> = new Set(["postgres", "redis", "sqlite",
 /** A queue host and a bucket are too, once rolld says where: until then only their card moves (docs/members.md, "Opening queues"). */
 const hasHome = (kind: ResourceKind, home: PlacedResource["home"]) => HOMED.has(kind) || ((kind === "queue" || kind === "bucket") && home !== undefined);
 
+/** Kinds whoever runs both projects hands over themselves. For the others rolld asks roll's admins. */
+const HANDED: ReadonlySet<ResourceKind> = new Set(["postgres", "redis", "sqlite", "mysql", "stream", "nosql", "search", "mcp_upstream"]);
+export const handsOver = (r: Pick<PlacedResource, "kind">, admin: boolean) => admin || HANDED.has(r.kind);
+const sameOwner = (a: WorkspaceProject, b: WorkspaceProject) => (a.owner ?? "") === (b.owner ?? "");
+
 /** Something on a project's canvas. `under`: its branches, the last ones first; they go with it. */
 export type Mover = { kind: ResourceKind; ref: string; name: string; under: readonly string[] };
 /** Every branch of something, and their branches, the last ones first. */
@@ -29,14 +34,14 @@ export const branchesOf = (all: readonly ResourceView[], kind: ResourceKind, ref
 type Asker = {
   /** What they may do in the project it's in, once rolld has said. */
   said?: ProjectCan;
-  /** rolld lets only its own admins hand something to another project yet (docs/members.md). */
+  /** One of roll's own. */
   admin: boolean;
 };
 const outright = (said: ProjectCan | undefined, key: string) => !said || ["yes", "product"].includes(canDo(said, key, undefined, "admin"));
 
 /** Of the projects it's in too, the ones it can be handed to: the person manages both. */
 export const homesFor = (project: WorkspaceProject, r: PlacedResource, seen: readonly WorkspaceProject[], { said, admin }: Asker) =>
-  admin && hasHome(r.kind, r.home) && r.home === "here" && manages(project.role) && outright(said, resourceKey(r)) ? seen.filter((p) => manages(p.role)) : [];
+  handsOver(r, admin) && hasHome(r.kind, r.home) && r.home === "here" && manages(project.role) && outright(said, resourceKey(r)) ? seen.filter((p) => manages(p.role)) : [];
 
 /**
  * It's on the canvas and at home in no project, so nobody but roll's admins can open it. Only they can tell
@@ -46,11 +51,24 @@ export const homesFor = (project: WorkspaceProject, r: PlacedResource, seen: rea
 export const letsIn = (project: WorkspaceProject, r: PlacedResource, { said, admin, products }: Asker & { products?: readonly string[] }) =>
   admin && hasHome(r.kind, r.home) && !!products?.includes(KIND_PRODUCT[r.kind]) && r.ref !== "default" && r.home === "nowhere" && !said?.resources[resourceKey(r)]?.members && !r.provisioning && manages(project.role) && outright(said, resourceKey(r));
 
-/** Where a card and what it stands for can go: the same owner's other projects. An app's admin may move it, by its own way (its settings). */
+/** Whose it is, on the card of what another project shares. */
+export const sharedSaid = ({ org, by }: SharedFrom) => (org || by ? `Shared by ${org ? org.display_name || org.name : by}` : "Shared with this project");
+/** What can be shared on its own (docs/workspace.md, "Sharing one thing"). */
+const SHARED: ReadonlySet<ResourceKind> = new Set(["postgres", "redis", "sqlite", "mysql", "search", "mcp_upstream", "service"]);
+/** It's this project's own, and the person manages that. */
+export const sharesOut = (project: WorkspaceProject, r: PlacedResource, { said }: Pick<Asker, "said">) =>
+  SHARED.has(r.kind) && !r.shared_from && (r.home === "here" || r.kind === "service") && !r.provisioning && manages(project.role) && outright(said, resourceKey(r));
+
+/**
+ * Where a card and what it stands for can go: the other projects the person runs, the same owner's first. What's at
+ * home here can become another owner's. An app goes by its own way (its settings), which has one for that too.
+ */
 export function goesTo(project: WorkspaceProject, r: PlacedResource, projects: readonly WorkspaceProject[], { said, admin }: Asker): WorkspaceProject[] {
   // Not known yet where it's at home: its home would move along unasked.
-  if ((!admin && r.kind !== "service") || r.provisioning || (HOMED.has(r.kind) && r.home === undefined) || !manages(project.role) || !outright(said, resourceKey(r))) return [];
-  return projects.filter((p) => p.id !== project.id && (p.owner ?? "") === (project.owner ?? "") && manages(p.role));
+  const home = r.home === "here" && HANDED.has(r.kind);
+  if (!(admin || home || r.kind === "service") || r.shared_from || r.provisioning || (HOMED.has(r.kind) && r.home === undefined) || !manages(project.role) || !outright(said, resourceKey(r))) return [];
+  const all = projects.filter((p) => p.id !== project.id && manages(p.role));
+  return [...all.filter((p) => sameOwner(p, project)), ...(home && project.owner ? all.filter((p) => !sameOwner(p, project)) : [])];
 }
 
 type Named = Exclude<Said, string>;
@@ -127,6 +145,7 @@ export function askOf(it: Mover, from: WorkspaceProject, to: WorkspaceProject, u
   const says: (Said | Said[] | false | "" | null | undefined)[] = [
     `Move ${it.name} to ${to.name}?`,
     rehomes(it.kind, home) && shut ? `It belongs to ${to.name} from then on. Members can't open it yet, here or there.` : rehomes(it.kind, home) ? `Everybody in ${to.name} gets in, by their role there${home === "here" ? `, and whoever is only in ${from.name} doesn't any more` : ""}.` : "Only its card moves: who can open it stays as it is.",
+    rehomes(it.kind, home) && !sameOwner(from, to) && `${to.org ? `${to.org.display_name || to.org.name} pays` : "Whoever owns that project pays"} for it from then on.`,
     // Whoever has a password gets in with it, also from the project it leaves.
     rehomes(it.kind, home) && logins !== undefined && logins !== 0 && `${logins === null ? "Its logins keep" : logins === 1 ? "1 login keeps" : `${logins} logins keep`} working after the move. Check ${logins === 1 ? "it" : "them"} in Logins.`,
     stops === null ? `roll can't tell what stops working in ${from.name} by this.` : stops,
@@ -220,7 +239,16 @@ export class CardStayed extends Error {}
 export async function moveCard(it: Mover, from: WorkspaceProject, to: WorkspaceProject, yes?: Yes): Promise<void> {
   const here = (ref: string) => from.resources.find((r) => r.kind === it.kind && r.ref === ref);
   const homes = rehomes(it.kind, here(it.ref)?.home);
-  if (homes) await handOver(it, to, yes, here(it.ref)?.home === "here" ? from : undefined);
+  if (homes)
+    try {
+      await handOver(it, to, yes, here(it.ref)?.home === "here" ? from : undefined);
+    } catch (e) {
+      // Another owner's canvas takes the card as well: what came back gets its own again, where it was.
+      if (!sameOwner(from, to)) for (const r of [...it.under, it.ref].map(here)) if (r) await workspace.place(from.id, r.kind, r.ref, r.x, r.y).catch(() => {});
+      throw e;
+    }
+  // Its card went along.
+  if (homes && !sameOwner(from, to)) return void (await Promise.all([from.id, to.id].map((id) => workspace.reread(id).catch(() => {}))));
   try {
     for (const ref of [it.ref, ...it.under]) {
       if (!here(ref)) continue;

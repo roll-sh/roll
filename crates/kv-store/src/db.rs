@@ -3,6 +3,7 @@
 use crate::cache::{Cache, CacheStats};
 use crate::codec::{Value, put_bytes};
 use crate::locks::{Locks, TxId};
+use crate::freeing::Freeing;
 use crate::merge::{Dropped, Head, NEWEST, Run};
 use crate::room::Room;
 use crate::table::{Table, TableRef};
@@ -18,12 +19,12 @@ use hashbrown::{HashMap, HashSet};
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use std::sync::{OnceLock, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use tenant_log::{Log, Opened, State, Tenant};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering::*};
+use tenant_log::{Log, Opened, State, Tenant, apart};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 
-/// Pieces of the log a wake-up would have to fetch, after which a database is written out.
+/// Pieces of the log a wake-up would have to fetch, after which a database is written out ([`tenant_log::apart`]: or a few less).
 const BACKLOG_PIECES: usize = 512;
 /// A database closes without a flush while its log holds no more bytes than this.
 const ASLEEP: u64 = 64 << 10;
@@ -42,7 +43,7 @@ const MERGES_A_TURN: usize = 4;
 /// Tables whose indexes are fetched while a database opens.
 const PREFETCH: usize = 64;
 /// Keys of the store's own: AUTO_INCREMENT counters.
-const COUNTER: &[u8] = b"\0c";
+pub(crate) const COUNTER: &[u8] = b"\0c";
 
 /// The node's store: its caches and limits. One a process; the spill and cache directories are
 /// its alone.
@@ -55,6 +56,8 @@ pub struct Store {
     merging: Semaphore,
     all_merges: Semaphore,
     pub work: Work,
+    /// Merges that make room for who has none.
+    freeing: Freeing,
     /// Commits that aren't in tables yet, of all databases.
     pub unflushed: Arc<Budget>,
     /// Who needs somebody's written out.
@@ -72,6 +75,25 @@ pub struct StoreStats {
     pub unflushed_bytes: usize,
     /// Changes of open transactions on local disk.
     pub spilled_bytes: u64,
+    /// What was written anew to make room in full databases, since the process began.
+    pub freeing_bytes: u64,
+}
+
+/// What became of what was deleted in a database that may not grow ([`Db::may_grow`]), for who is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deleted {
+    /// There is nothing that would make room.
+    Nothing,
+    /// It makes room soon, by itself.
+    Comes,
+    /// Too little for that so far: under a fiftieth of what it lies among.
+    Little,
+    /// A transaction reads from before the deletion.
+    Read,
+    /// It's another database's, of which this one is a branch: it never counted here.
+    Shared,
+    /// So much was deleted and written again that it has to wait, for an hour or longer.
+    Later,
 }
 
 impl Store {
@@ -92,6 +114,7 @@ impl Store {
             merging: Semaphore::new(options.merges.max(1)),
             all_merges: Semaphore::new(options.merges.max(1) * MERGES_A_TURN),
             work: Work::new(&options),
+            freeing: Freeing::new(options.freeing_bytes),
             unflushed: crate::unflushed::budget(&options),
             short: Mutex::default(),
             options,
@@ -162,27 +185,55 @@ impl Store {
             meter: OnceLock::new(),
             room: OnceLock::new(),
             owner: OnceLock::new(),
+            most: AtomicU64::new(u64::MAX),
+            until: AtomicI64::new(0),
+            is_full: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+            frees: AtomicBool::new(false),
+            waits: Mutex::default(),
+            freeing: AtomicU8::new(0),
         });
+        // As much as an owner that died may leave, and a commit: who takes over from one waits for no table.
+        let in_memory = self.unflushed.share().database + self.options.tx_memory;
+        let mut wrote = false;
         while let Some(frame) = replay.next().await {
             let frame = frame?;
             let c = Commit::decode(&frame.payload)?;
-            let _order = db.order.lock();
-            db.apply(frame.lsn, c.rows.into_iter(), c.drops, db.no_room());
-            db.committed.store(frame.lsn, Release);
-            if !c.tables.is_empty() {
-                db.ahead.lock().push((frame.lsn, named(&c.tables)));
-                db.add_tables(frame.lsn, c.tables);
+            {
+                let _order = db.order.lock();
+                db.apply(frame.lsn, c.rows.into_iter(), c.drops, db.no_room());
+                db.committed.store(frame.lsn, Release);
+                if !c.tables.is_empty() {
+                    db.ahead.lock().push((frame.lsn, named(&c.tables)));
+                    db.add_tables(frame.lsn, c.tables);
+                }
+            }
+            // One that goes back to an earlier moment may have a lot to replay, and only so much of it is in memory.
+            if db.unflushed() > in_memory {
+                db.visible.store(db.committed(), Release);
+                db.freeze_in_order(None);
+                db.write_out(None).await?;
+                wrote = true;
             }
         }
         db.visible.store(db.committed.load(Acquire), Release);
+        if wrote {
+            // Not before: what a commit wrote ahead is only known once that is replayed, and a state without its names would let go of
+            // it. If this dies first, the next open finds all as it was.
+            db.publish(false).await?;
+        }
         self.dbs.lock().insert(id.into(), Arc::downgrade(&db));
         db.want_flush();
+        if wrote {
+            // Nobody else starts one before something is written, and all that was written here lies in level 0.
+            db.want_merge();
+        }
         db.carry_out_drops();
         Ok(Db(db))
     }
 
     pub fn stats(&self) -> StoreStats {
-        StoreStats { cache: self.cache.stats(), open_databases: self.dbs.lock().len(), unflushed_bytes: self.unflushed.held(), spilled_bytes: self.cache.spilled.load(Relaxed) }
+        StoreStats { cache: self.cache.stats(), open_databases: self.dbs.lock().len(), unflushed_bytes: self.unflushed.held(), spilled_bytes: self.cache.spilled.load(Relaxed), freeing_bytes: self.freeing.all() }
     }
 
     pub(crate) fn now_ms(&self) -> u64 {
@@ -303,7 +354,22 @@ pub(crate) struct DbInner {
     pub room: OnceLock<Room>,
     /// [`Db::owned_by`].
     owner: OnceLock<Box<dyn Fn() -> Who + Send + Sync>>,
+    /// The size that it may have ([`Db::may_grow`]).
+    most: AtomicU64,
+    /// So many bytes may be written before anybody looks again how large it is: that goes through all of its tables.
+    until: AtomicI64,
+    /// Somebody was refused, or is from the start.
+    is_full: AtomicBool,
+    /// Somebody was, since it was opened.
+    refused: AtomicBool,
+    /// The task that merges is to do what makes room, too, and does one of those.
+    frees: AtomicBool,
+    /// Where it stood ([`DbInner::drops_now`]) when nothing was to be done about its drops for now.
+    waits: Mutex<Option<(u64, u64)>>,
+    /// The task that sees to that: 0 if there is none, 1 while it's at work, 2 if it's to look again.
+    freeing: AtomicU8,
 }
+
 
 /// What [`DbInner::state`] makes.
 struct Next {
@@ -334,6 +400,132 @@ struct Merging {
 }
 
 impl DbInner {
+    /// Whether `bytes` more, which a transaction has among its changes already, don't make it larger than it may be. What open
+    /// transactions have changed counts as if it was stored. One that isn't `held` to it is never refused, but what it writes is
+    /// gone from what is left. Not to be asked with any of their states locked, nor `order`.
+    pub(crate) fn has_room(self: &Arc<Self>, bytes: u64, held: bool) -> bool {
+        if self.most.load(Relaxed) == u64::MAX || self.until.fetch_sub(bytes as i64, Relaxed) >= bytes as i64 || !held {
+            return true;
+        }
+        // Meanwhile nothing goes from a transaction to the tree, and nobody says anything else.
+        let _order = self.order.lock();
+        let most = self.most.load(Relaxed);
+        // (What others write from here on may count twice until the next look, and never not at all.)
+        let was = self.until.load(Relaxed);
+        let open: Vec<_> = self.txs.lock().values().filter_map(Weak::upgrade).collect();
+        let size = open.iter().map(|t| t.changed_bytes()).fold(self.tree().size(), u64::saturating_add);
+        let left = most.checked_sub(size);
+        self.until.fetch_add(left.map_or(0, |n| n.min(i64::MAX as u64 / 2) as i64) - was, Relaxed);
+        if left.is_none() {
+            self.is_full.store(true, Relaxed);
+            self.refused.store(true, Relaxed);
+            self.want_room();
+        }
+        left.is_some()
+    }
+
+    /// See to it that what was deleted makes room, in the background: `freeing.rs`.
+    fn want_room(self: &Arc<Self>) {
+        if !self.is_full.load(Relaxed) || self.is_gone.load(Acquire) || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if self.freeing.swap(2, SeqCst) == 0 {
+            let db = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    db.freeing.store(1, SeqCst);
+                    let made = tokio::select! {
+                        biased;
+                        () = db.closing() => return,
+                        made = db.free() => made,
+                    };
+                    if let Err(e) = made {
+                        if db.is_gone.load(Acquire) {
+                            return;
+                        }
+                        tracing::warn!(id = db.id, error = %e, "couldn't make room of what was deleted in a full database");
+                    }
+                    if db.freeing.compare_exchange(1, 0, SeqCst, SeqCst).is_ok() {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+
+    async fn free(self: &Arc<Self>) -> Result<()> {
+        tokio::time::sleep(self.store.options.freeing_after).await;
+        let account = self.whose().owner;
+        // (All that is worth it, not just what this one needs: its account may be far over, and only hears of it after a while.)
+        while self.is_full.load(Relaxed) && !self.nothing_to_free() {
+            match self.pick_freeing(&self.tree(), self.oldest()) {
+                // (Not if the merge has to wait: small tables would pile up until they are merged as any others, each time anew.)
+                Some(Frees::Flush(cost)) if self.store.freeing.may(&account, cost) => {
+                    self.store.freeing.writes(&account, self.tree().mems().map(|m| m.row_bytes() as u64).sum());
+                    self.flush().await?;
+                    continue;
+                }
+                Some(Frees::Flush(_)) => break,
+                _ => {}
+            }
+            // A merge at a time, and then it's others' turn. What takes long doesn't hold them up either.
+            let mut turn = self.store.freeing.turn(&account).await;
+            let mut done = std::pin::pin!(self.free_some(&account));
+            let goes_on = tokio::select! {
+                biased;
+                done = &mut done => done?,
+                () = tokio::time::sleep(MERGE_TURN) => {
+                    turn.step_aside();
+                    done.await?
+                }
+            };
+            if !goes_on {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// One merge that makes room. False: there is none, or the account has had its share.
+    async fn free_some(self: &Arc<Self>, account: &Arc<str>) -> Result<bool> {
+        let freeing = &self.store.freeing;
+        for t in self.uncounted() {
+            if !freeing.may(account, t.meta.size) {
+                return Ok(false);
+            }
+            freeing.writes(account, t.meta.size);
+            let _room = self.store.work.merge(1, false).await;
+            t.count_deletions(self.store.work.window(1)).await?;
+        }
+        match self.pick_freeing(&self.tree(), self.oldest()) {
+            Some(Frees::Flush(_)) => Ok(true),
+            Some(Frees::Merge(job)) if freeing.may(account, job.bytes()) => {
+                self.frees.store(true, SeqCst);
+                self.want_merge();
+                // (The task does first what is due by itself.)
+                while self.frees.load(SeqCst) && self.merging.lock().running {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                // It may have failed, or another one was done that left nothing of this.
+                Ok(!self.frees.swap(false, SeqCst))
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Tables to read for what is deleted in them: once somebody was refused. (Opened again and again it costs nothing.)
+    fn uncounted(&self) -> Vec<Arc<Table>> {
+        if self.refused.load(Relaxed) { self.tree().uncounted() } else { Vec::new() }
+    }
+
+    fn pick_freeing(&self, t: &Tree, oldest: u64) -> Option<Frees> {
+        t.pick_freeing(oldest, &|object| tenant_log::is_own(object, &self.id))
+    }
+
+    fn nothing_to_free(&self) -> bool {
+        !self.tree().has_deletions() && self.uncounted().is_empty()
+    }
+
     pub(crate) fn count(&self, used: Used) {
         if let Some(meter) = self.meter.get()
             && used != Used::default()
@@ -425,6 +617,51 @@ impl Db {
         self.0.tree().size()
     }
 
+    /// It may get so many bytes larger than it is now; `None`: any. That holds for transactions that say so ([`crate::Tx::grows`]),
+    /// from their next change on, and until this is said again.
+    pub fn may_grow(&self, by: Option<u64>) {
+        let _order = self.0.order.lock();
+        self.0.most.store(by.map_or(u64::MAX, |n| self.size_now().saturating_add(n).min(u64::MAX - 1)), Relaxed);
+        self.0.until.store(0, Relaxed);
+        self.0.is_full.store(by == Some(0), Relaxed);
+        drop(_order);
+        // (Opened on another node, or after somebody's snapshot ended, there may be something to free that nobody has asked for.)
+        self.0.want_room();
+    }
+
+    /// Somebody was refused before they wrote anything, as it's known that nothing is left ([`Db::may_grow`]).
+    pub fn has_refused(&self) {
+        self.0.refused.store(true, Relaxed);
+        self.0.want_room();
+    }
+
+    /// It's full, and being made smaller by what was deleted in it. That ends when it's closed.
+    pub fn makes_room(&self) -> bool {
+        self.0.is_full.load(Relaxed) && (self.deleted() == Deleted::Comes || !self.0.uncounted().is_empty())
+    }
+
+    /// What was deleted in it and doesn't make room yet. It looks at every table's record: for an error, not for each statement.
+    pub fn deleted(&self) -> Deleted {
+        let (db, t) = (&self.0, self.0.tree());
+        if db.nothing_to_free() {
+            return Deleted::Nothing;
+        }
+        // (What is being merged isn't to be picked again.)
+        if db.frees.load(SeqCst) {
+            return Deleted::Comes;
+        }
+        let bytes = match db.pick_freeing(&t, db.oldest()) {
+            Some(Frees::Merge(job)) => job.bytes(),
+            Some(Frees::Flush(cost)) => cost,
+            // (Just opened: in a moment it's known.)
+            None if !t.has_deletions() => return Deleted::Nothing,
+            None if db.pick_freeing(&t, u64::MAX).is_some() => return Deleted::Read,
+            None if t.pick_freeing(u64::MAX, &|_| true).is_some() => return Deleted::Shared,
+            None => return Deleted::Little,
+        };
+        if db.store.freeing.may(&db.whose().owner, bytes) { Deleted::Comes } else { Deleted::Later }
+    }
+
     /// What it needs of its own making by now, with so much history, though it's open ([`Tenant::stores_now`]).
     pub fn own_now(&self, history: Duration) -> Option<u64> {
         let tenant = self.0.tenant.lock().clone()?;
@@ -436,6 +673,20 @@ impl Db {
         if let Some(t) = self.0.tenant.lock().as_ref() {
             t.keeps(history);
         }
+    }
+
+    /// Bytes of its commits that aren't in tables yet: what [`Db::close`] writes out.
+    pub fn unflushed(&self) -> usize {
+        self.0.unflushed()
+    }
+
+    /// How many tables are in each level, level 0 first: for tests that need a certain shape. None while tables are merged, which begins
+    /// before a flush that gives cause for it returns.
+    #[doc(hidden)]
+    pub fn shape(&self) -> Option<Vec<usize>> {
+        let merging = self.0.merging.lock();
+        let l = &self.0.tree().levels;
+        (!merging.running).then(|| std::iter::once(l.level0.iter().map(|r| r.len()).sum()).chain(l.deep.iter().map(|r| r.len())).collect())
     }
 
     /// Transactions open now: with none, the database may be closed.
@@ -630,12 +881,33 @@ impl DbInner {
     /// and when the database is opened: nothing else may ever be written to it. Without drops that wait
     /// this is nothing, and an idle database has none.
     fn carry_out_drops(self: &Arc<Self>) {
+        // (What is cut of its parent's may wait for as long as a branch is there, and this is asked at every transaction's end.)
+        let now = self.drops_now();
+        if now.is_none() || *self.waits.lock() == now {
+            return;
+        }
+        // (What somebody works on can't be chosen, and is as it was if they fail.)
+        let busy = !self.tree().claimed.is_empty();
         match self.drops_due() {
             _ if self.is_gone.load(Acquire) || tokio::runtime::Handle::try_current().is_err() => {}
             Due::Nothing => {}
             Due::Flush => self.flush_in_background(),
+            Due::Merge if !busy && self.next_merge().is_none() => *self.waits.lock() = now,
             Due::Merge => self.want_merge(),
         }
+    }
+
+    /// What there is to be done about drops changes with this: the tables, and the last drop that everybody sees. `None` without one.
+    fn drops_now(&self) -> Option<(u64, u64)> {
+        let (drops, change) = {
+            let t = self.tree.read();
+            if t.drops.is_empty() {
+                return None;
+            }
+            (t.drops.clone(), t.levels.change)
+        };
+        let oldest = self.oldest();
+        Some((change, drops.iter().map(|d| d.version).filter(|v| *v <= oldest).max()?))
     }
 
     fn drops_due(&self) -> Due {
@@ -696,10 +968,11 @@ impl DbInner {
 
     /// Commit `body` (a [`Commit`]'s pieces), whose rows and drops are `rows` and `drops`: it is in
     /// the log's queue and in memory when this returns, and stored after [`DbInner::stored`].
-    /// `counters`: of tables that go with it. `room`: what counts the rows until they are in tables.
-    pub fn append(self: &Arc<Self>, body: &[Bytes], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, counters: &[u64], room: Hold) -> Result<u64> {
+    /// `counters`: of tables that go with it. `room`: what counts the rows until they are in tables. `of`: whose they are.
+    pub fn append(self: &Arc<Self>, body: &[Bytes], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, counters: &[u64], room: Hold, of: &TxInner) -> Result<u64> {
         let order = self.order.lock();
         let lsn = self.append_in_order(body, rows, drops, counters, room)?;
+        of.is_in_tree();
         drop(order);
         self.want_flush();
         Ok(lsn)
@@ -769,13 +1042,14 @@ impl DbInner {
         self.tenant()?.durable(lsn).await.map_err(|e| self.fail(&e.to_string()))?;
         self.visible.fetch_max(lsn, AcqRel);
         self.carry_out_drops();
+        self.want_room();
         Ok(())
     }
 
     /// Commit a transaction whose rows are in `tables`, in object storage already. The commit only
     /// names them. So that they are there for whoever replays it, or restores to a moment after
     /// it, the manifest refers to them first, and until its tables have the commit.
-    pub async fn commit_tables(self: &Arc<Self>, tables: Vec<Arc<Table>>, drops: Vec<(Bytes, Bytes)>, counters: &[u64]) -> Result<u64> {
+    pub async fn commit_tables(self: &Arc<Self>, tables: Vec<Arc<Table>>, drops: Vec<(Bytes, Bytes)>, counters: &[u64], of: &TxInner) -> Result<u64> {
         let c = Commit { rows: Vec::new(), drops, tables: tables.iter().map(|t| t.meta.clone()).collect() };
         let (body, names) = (c.pieces()?, named(&c.tables));
         self.ahead.lock().push((NEWEST, names.clone()));
@@ -784,6 +1058,7 @@ impl DbInner {
             let _order = self.order.lock();
             let lsn = self.append_in_order(&body, c.rows, c.drops, counters, self.no_room())?;
             self.add_tables(lsn, c.tables);
+            of.is_in_tree();
             if let Some(a) = self.ahead.lock().iter_mut().find(|a| a.0 == NEWEST && a.1 == names) {
                 a.0 = lsn;
             }
@@ -930,6 +1205,20 @@ impl DbInner {
         });
     }
 
+    /// They are nobody's alone any more, and nothing was made of them.
+    fn unclaim(&self, ids: &HashSet<u64>) {
+        if self.tree().claimed.keys().any(|id| ids.contains(id)) {
+            self.change_tree(|t| {
+                Arc::make_mut(&mut t.claimed).retain(|id, _| !ids.contains(id));
+                // A state may name those that a drop took meanwhile, for this job alone.
+                let there = t.levels.tables().filter(|x| ids.contains(&x.id)).count();
+                if there < ids.len() {
+                    Arc::make_mut(&mut t.levels).change += 1;
+                }
+            });
+        }
+    }
+
     /// Forget tables that became nobody's since a drop was written down.
     fn sweep(&self) {
         let oldest = self.oldest();
@@ -945,7 +1234,7 @@ impl DbInner {
     /// `more`: bytes to write beside the `input`.
     fn out<'a>(&'a self, tenant: &'a Tenant, more: usize, input: impl Iterator<Item = &'a Arc<Table>> + Clone, sparse: HashSet<String>) -> Out<'a> {
         let bytes = more + input.clone().map(|t| t.meta.size as usize).sum::<usize>();
-        Out { cache: &self.store.cache, tenant, options: &self.store.options, sparse, bytes, sizes: large_sizes(input), own: None }
+        Out { cache: &self.store.cache, tenant, options: &self.store.options, sparse, bytes, sizes: large_sizes(input), own: None, around: Vec::new(), counters_apart: false }
     }
 
     /// A transaction's own changes as tables, without a version yet. `bytes`: of its files but for large values, of which
@@ -1047,8 +1336,9 @@ impl DbInner {
     /// Flush in the background if it's time to.
     fn want_flush(self: &Arc<Self>) {
         let o = &self.store.options;
-        let full = |db: &Self| db.tree.read().mem.bytes() >= o.memtable_bytes;
-        let long_log = |db: &Self| db.tenant().is_ok_and(|t| t.backlog().1 >= BACKLOG_PIECES);
+        let own = |most: usize| apart(&self.id, most as u64) as usize;
+        let full = |db: &Self| db.tree.read().mem.bytes() >= own(o.memtable_bytes);
+        let long_log = |db: &Self| db.tenant().is_ok_and(|t| t.backlog().1 >= own(BACKLOG_PIECES));
         if full(self) || long_log(self) {
             self.flush_in_background();
         } else {
@@ -1101,10 +1391,17 @@ impl DbInner {
         m.task = Some(tokio::spawn(async move {
             loop {
                 db.merging.lock().again = false;
-                while db.next_merge().is_some() {
+                while let Some(next) = db.next_merge() {
                     // First its turn, then what to merge: meanwhile a flush may take tables along.
                     let Ok(_place) = db.store.all_merges.acquire().await else { return };
-                    let Ok(turn) = db.store.merging.acquire().await else { return };
+                    // (One that makes room has the node's turn for those, and takes nobody else's.)
+                    let turn = match next.frees {
+                        true => None,
+                        false => match db.store.merging.acquire().await {
+                            Ok(turn) => Some(turn),
+                            Err(_) => return,
+                        },
+                    };
                     let merged = {
                         let mut merge = std::pin::pin!(db.merge());
                         tokio::select! {
@@ -1136,40 +1433,70 @@ impl DbInner {
 
     /// (A flush that has claimed some of it looks for merges when it's through.)
     fn next_merge(&self) -> Option<Job> {
-        self.tree().pick(self.oldest(), self.store.options.table_bytes)
+        self.choose(&self.tree(), self.oldest())
+    }
+
+    fn choose(&self, t: &Tree, oldest: u64) -> Option<Job> {
+        t.pick(oldest, self.store.options.table_bytes, &|object| tenant_log::is_own(object, &self.id)).or_else(|| {
+            let frees = self.frees.load(SeqCst).then(|| self.pick_freeing(t, oldest))?;
+            if let Some(Frees::Merge(job)) = frees { Some(job) } else { None }
+        })
     }
 
     async fn merge(&self) -> Result<()> {
-        let (oldest, table_bytes) = (self.oldest(), self.store.options.table_bytes);
+        let oldest = self.oldest();
         // Before it claims anything. (What is chosen then may be another job, of about the same size.)
         let turn = match self.next_merge() {
             Some(job) if !job.is_move(&self.tree().levels.drops) => Some(self.store.work.merge(job.runs(), job.tables().any(|t| !t.meta.large.is_empty())).await),
             _ => None,
         };
         let next = |t: &Tree| {
-            let job = t.pick(oldest, table_bytes)?;
+            let job = self.choose(t, oldest)?;
             let tables = job.tables().cloned().collect();
             Some((job, tables))
         };
-        let Some((job, tree, claim)) = self.claim(next) else { return Ok(()) };
+        let Some((mut job, tree, mut claim)) = self.claim(next) else { return Ok(()) };
         let made = if job.is_move(&tree.levels.drops) {
             job.above[0].to_vec()
         } else {
+            let left = job.leave(self.store.options.table_bytes).await?;
+            claim.let_go(left.iter().map(|t| t.id).collect());
             // Flushes only add on top, and there is one merge at a time: this stays true.
-            let below = tree.levels.deep.iter().skip(job.level + 1).flat_map(|r| r.iter()).any(|t| t.overlaps(&job.from, &job.to));
-            let keep = Keep { snapshots: self.moments(), drops: tree.levels.drops.clone(), bottom: !below };
+            let keep = Keep { snapshots: self.moments(), drops: tree.levels.drops.clone(), bottom: !job.has_below(&tree.levels) };
             let window = self.store.work.window(job.runs());
             let heads = job.above.iter().cloned().chain((!job.under.is_empty()).then(|| Arc::new(job.under.clone()))).map(|r| Head::whole_run(r, window)).collect();
             let tenant = self.tenant()?;
-            let out = self.out(&tenant, 0, job.tables(), tree.levels.sparse());
+            let sparse = tree.levels.sparse().into_iter().chain(job.leaves.objects.iter().cloned()).collect();
+            let out = Out { around: left, counters_apart: !job.stays, ..self.out(&tenant, 0, job.tables(), sparse) };
             let writes = write(heads, Some(&keep), &out);
-            match turn {
-                Some(turn) => turn.run(writes).await?,
-                None => writes.await?,
+            // (A branch's own runs are merged for the same reason, if it's full.)
+            let freed = (job.frees || (job.stays && self.is_full.load(Relaxed))).then(|| (self.whose().owner, job.bytes()));
+            if let Some((account, bytes)) = &freed {
+                self.store.freeing.writes(account, *bytes);
             }
+            let made = match turn {
+                Some(turn) => turn.run(writes).await,
+                None => writes.await,
+            };
+            if let (Err(_), Some((account, bytes))) = (&made, &freed) {
+                self.store.freeing.give_back(account, *bytes);
+            }
+            made?
         };
         // What was dropped meanwhile is still in it; the drop is still known, as these were claimed.
-        self.done(claim, |_, l| l.insert(job.level, made));
+        self.done(claim, |_, l| match job.stays {
+            true if made.is_empty() => {}
+            // (Flushes since then are newer, and before it.)
+            true => {
+                let older: HashSet<u64> = tree.levels.level0[job.above.len()..].iter().flat_map(|r| r.iter()).map(|t| t.id).collect();
+                let at = l.level0.iter().position(|r| r.iter().any(|t| older.contains(&t.id))).unwrap_or(l.level0.len());
+                l.level0.insert(at, Arc::new(made));
+            }
+            false => l.insert(job.level, made),
+        });
+        if job.frees {
+            self.frees.store(false, SeqCst);
+        }
         self.publish(false).await
     }
 }
@@ -1189,18 +1516,17 @@ struct Claim<'a> {
     ids: HashSet<u64>,
 }
 
+impl Claim<'_> {
+    /// The job leaves these as they are.
+    fn let_go(&mut self, ids: HashSet<u64>) {
+        self.ids.retain(|id| !ids.contains(id));
+        self.db.unclaim(&ids);
+    }
+}
+
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        if self.db.tree().claimed.keys().any(|id| self.ids.contains(id)) {
-            self.db.change_tree(|t| {
-                Arc::make_mut(&mut t.claimed).retain(|id, _| !self.ids.contains(id));
-                // A state may name those that a drop took meanwhile, for this job alone.
-                let there = t.levels.tables().filter(|x| self.ids.contains(&x.id)).count();
-                if there < self.ids.len() {
-                    Arc::make_mut(&mut t.levels).change += 1;
-                }
-            });
-        }
+        self.db.unclaim(&self.ids);
     }
 }
 

@@ -348,13 +348,20 @@ fn directive(src: &str, name: &str) -> Option<String> {
 }
 
 pub fn parse(src: &str) -> Result<Block> {
+    parse_sized(src).map(|(block, _)| block)
+}
+
+/// `parse`, and about how many bytes the block takes.
+pub fn parse_sized(src: &str) -> Result<(Block, usize)> {
     LATEST_LINE.with(|l| l.set(1));
     let toks = lex(src).inspect_err(|_| LATEST_LINE.with(|l| l.set(line_of(src, src.len()))))?;
     let mut p = Parser {
         src,
+        lines: Lines::of(src),
         toks,
         pos: 0,
         next_id: 0,
+        stmts: 0,
         cursors: Vec::new(),
     };
     (|| {
@@ -366,7 +373,10 @@ pub fn parse(src: &str) -> Result<Block> {
         if let Some(t) = p.toks.get(p.pos) {
             return Err(p.syntax_error_at(t));
         }
-        Ok(block)
+        let texts = 2 * src.len();
+        // (Most are inside their statement: their texts' own room.)
+        let exprs = p.next_id * 24;
+        Ok((block, 512 + texts + exprs + p.stmts * std::mem::size_of::<Stmt>()))
     })()
 }
 
@@ -383,6 +393,20 @@ pub fn latest_line() -> u32 {
 /// The 1-based line of byte `at` in `src`.
 fn line_of(src: &str, at: usize) -> u32 {
     src[..at.min(src.len())].matches('\n').count() as u32 + 1
+}
+
+/// Where a body's lines end, for the line of each of its statements.
+pub(super) struct Lines(Vec<usize>);
+
+impl Lines {
+    pub(super) fn of(src: &str) -> Lines {
+        Lines(src.bytes().enumerate().filter(|b| b.1 == b'\n').map(|b| b.0).collect())
+    }
+
+    /// The line (from 1) that byte `at` is in.
+    pub(super) fn at(&self, at: usize) -> u32 {
+        self.0.partition_point(|&end| end < at) as u32 + 1
+    }
 }
 
 fn syntax(msg: impl Into<String>) -> Error {
@@ -682,9 +706,12 @@ pub fn string_value(raw: &str) -> String {
 
 struct Parser<'s> {
     src: &'s str,
+    lines: Lines,
     toks: Vec<Token>,
     pos: usize,
     next_id: usize,
+    /// Statements read so far.
+    stmts: usize,
     /// Bound cursors declared so far (`FOR r IN cur LOOP` loops over one).
     /// Bound cursors declared so far, with their parameter names.
     cursors: Vec<(String, Vec<String>)>,
@@ -693,19 +720,8 @@ struct Parser<'s> {
 const BLOCK_ENDS: &[&str] = &["end", "exception"];
 
 impl<'s> Parser<'s> {
-    fn line_at(&self, byte: usize) -> u32 {
-        self.src[..byte.min(self.src.len())]
-            .bytes()
-            .filter(|&c| c == b'\n')
-            .count() as u32
-            + 1
-    }
-
     fn line(&self) -> u32 {
-        self.toks
-            .get(self.pos)
-            .map(|t| self.line_at(t.start))
-            .unwrap_or_else(|| self.line_at(self.src.len()))
+        self.lines.at(self.toks.get(self.pos).map_or(self.src.len(), |t| t.start))
     }
 
     fn peek(&self) -> Option<&Tok> {
@@ -1082,7 +1098,12 @@ impl<'s> Parser<'s> {
         loop {
             match self.peek() {
                 None => return Err(self.unexpected()),
-                Some(Tok::Word(w)) if ends.contains(&w.as_str()) => return Ok(out),
+                Some(Tok::Word(w)) if ends.contains(&w.as_str()) => {
+                    // (Kept as long as the function is: without the room to grow.)
+                    out.shrink_to_fit();
+                    self.stmts += out.len();
+                    return Ok(out);
+                }
                 _ => out.push(self.stmt()?),
             }
         }
@@ -1172,6 +1193,7 @@ impl<'s> Parser<'s> {
                 self.expect_kw("end")?;
                 self.expect_kw("if")?;
                 self.expect_punct(';')?;
+                branches.shrink_to_fit();
                 StmtKind::If { branches, else_ }
             }
             "case" => {
@@ -1401,7 +1423,7 @@ impl<'s> Parser<'s> {
             }
             "open" => {
                 self.pos += 1;
-                let cursor = self.ident()?;
+                let cursor = self.variable_name()?;
                 let bound = self.cursors.iter().any(|c| c.0 == cursor);
                 let scroll = if bound {
                     None
@@ -1489,7 +1511,7 @@ impl<'s> Parser<'s> {
                 };
                 self.pos += 1;
                 let _ = self.eat_kw("from") || self.eat_kw("in");
-                let cursor = self.ident()?;
+                let cursor = self.variable_name()?;
                 let into = if is_move {
                     None
                 } else {
@@ -1511,7 +1533,7 @@ impl<'s> Parser<'s> {
             }
             "close" => {
                 self.pos += 1;
-                let cursor = self.ident()?;
+                let cursor = self.variable_name()?;
                 self.expect_punct(';')?;
                 StmtKind::Close(cursor)
             }
@@ -1678,21 +1700,20 @@ impl<'s> Parser<'s> {
         matches!(t(i), Some(Tok::Assign)) || matches!(t(i), Some(Tok::Op(o)) if o == "=")
     }
 
-    fn target(&mut self) -> Result<Target> {
-        // (`$n` names a parameter too.)
-        let first = match self.toks.get(self.pos) {
-            Some(Token {
-                tok: Tok::Param,
-                start,
-                end,
-            }) => {
+    /// A variable's name; `$n` is a parameter's too.
+    fn variable_name(&mut self) -> Result<String> {
+        match self.toks.get(self.pos) {
+            Some(Token { tok: Tok::Param, start, end }) => {
                 let s = self.src[*start..*end].to_string();
                 self.pos += 1;
-                s
+                Ok(s)
             }
-            _ => self.ident()?,
-        };
-        let mut parts = vec![first];
+            _ => self.ident(),
+        }
+    }
+
+    fn target(&mut self) -> Result<Target> {
+        let mut parts = vec![self.variable_name()?];
         while self.is_punct('.')
             && matches!(self.peek_at(1), Some(Tok::Word(_)) | Some(Tok::QIdent(_)))
         {

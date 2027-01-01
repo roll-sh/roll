@@ -295,6 +295,7 @@ impl Store {
         // Create-only: a tenure says it once, and nothing rewrites what a follower read.
         let key = keys::adopted_key(cluster, epoch);
         let data = Bytes::from(serde_json::to_vec(&record)?);
+        let _tells = self.tells(cluster, None);
         if self.objects().put_new(&key, data.clone()).await?.is_none() {
             // There is one already: this tenure's own, or one of another history that outlived
             // a delete and restore under the name (epochs start over). The key has no token, so
@@ -415,7 +416,8 @@ impl Store {
                 break;
             }
             let start = progress.next(i, src);
-            let listed = w.node_listing(&src.node, listings).await?;
+            // From there on, with the marker of the run after the range's: it's past every file of it.
+            let listed = w.node_listing(&src.node, start, listings).await?;
             let present = |f: u64| listed.files.binary_search(&f).is_ok();
             // What to read of this range, and how far the cursor may move over what isn't there.
             let mut take: Vec<u64> = Vec::new();

@@ -25,6 +25,14 @@ use tenant_log::Newer;
 const LEVEL_TABLES: u64 = 8;
 /// Level 0 is merged down once it has this many runs.
 const LEVEL0_RUNS: usize = 4;
+/// Of a branch's own runs in level 0 one is merged with those newer than it when it has at most so many times what they have together. So each
+/// that is left is many times as large as all before it, and there are few; and little is written anew for little.
+const NEAR: u64 = 8;
+/// So many dropped ranges are remembered of which something lies in tables of the parent's.
+const DROPS_KEPT: usize = 32;
+/// A table of this part of the full size stays as it is when nothing that comes down a level falls into it. Smaller ones are written anew
+/// with what lies beside them: so there's at most one of them between two that stay, and not one more with every merge.
+const STAYS: u64 = 2;
 /// Indexes kept in the manifest, all together.
 const INLINE_INDEXES: usize = 128 << 10;
 
@@ -182,6 +190,7 @@ impl Levels {
         }
         let mut run: Vec<_> = self.deep[level].iter().cloned().chain(tables).collect();
         run.sort_by(|a, b| a.meta.first.cmp(&b.meta.first));
+        debug_assert!(run.windows(2).all(|t| t[0].meta.last < t[1].meta.first), "tables of level {level} overlap");
         self.deep[level] = run.into();
     }
 
@@ -201,6 +210,8 @@ impl Levels {
         self.level0.retain(|r| !r.is_empty());
         let mut drops = std::mem::take(&mut self.drops);
         drops.retain(|d| d.version > oldest || self.tables().chain(claimed.values()).any(|t| t.is_cut_by(&d.from, &d.to, d.version)));
+        // (A later one of the same range hides all that this one does.)
+        drops.retain(|d| !due.iter().any(|l| l.version > d.version && l.from <= d.from && l.to >= d.to));
         self.drops = drops;
     }
 
@@ -209,45 +220,90 @@ impl Levels {
         self.drops.iter().any(|d| d.version <= oldest && self.tables().any(|t| d.has_all_of(t)))
     }
 
-    fn pick(&self, oldest: u64, table_bytes: usize) -> Option<Job> {
-        let size = |r: &Run| r.iter().map(|t| t.meta.size).sum::<u64>();
-        let under = |level: usize, from: &Bytes, to: &Bytes| -> Vec<Arc<Table>> {
-            self.deep.get(level).map_or_else(Vec::new, |r| r.iter().filter(|t| t.overlaps(from, to)).cloned().collect())
-        };
-        // Level 0 only goes down whole.
-        let level0 = || {
-            let all = || self.level0.iter().flat_map(|r| r.iter());
-            let from = all().map(|t| &t.meta.first).min()?.clone();
-            let to = crate::after(all().map(|t| &t.meta.last).max()?);
-            Some(Job { above: self.level0.clone(), under: under(0, &from, &to), level: 0, from, to })
-        };
-        if self.level0.len() >= LEVEL0_RUNS {
-            return level0();
+    /// How many of the newest runs of level 0 have nothing of another database's.
+    fn own_runs(&self, ours: &dyn Fn(&str) -> bool) -> usize {
+        self.level0.iter().take_while(|r| r.iter().all(|t| t.is_of(ours))).count()
+    }
+
+    /// Level 0 only goes down whole.
+    fn level0_down(&self) -> Option<Job> {
+        let all = || self.level0.iter().flat_map(|r| r.iter());
+        let from = all().map(|t| &t.meta.first).min()?.clone();
+        let to = crate::after(all().map(|t| &t.meta.last).max()?);
+        let under = self.deep.first().map_or_else(Vec::new, |r| r.iter().filter(|t| t.overlaps(&from, &to)).cloned().collect());
+        Some(Job { above: self.level0.clone(), under, level: 0, from, to, frees: false, leaves: Default::default(), stays: false })
+    }
+
+    /// What level 0 needs once it has many runs. A whole database has it go down. Of a branch only its own count, and **what it shares with its
+    /// parent stays where it is until the branch has written about as much as it would take over of that**: what is written anew is its own.
+    /// Until then its runs are merged among themselves.
+    fn level0_next(&self, ours: &dyn Fn(&str) -> bool) -> Option<Job> {
+        let own = self.own_runs(ours);
+        if own < LEVEL0_RUNS {
+            return None;
+        }
+        let job = self.level0_down()?;
+        let sizes: Vec<u64> = self.level0[..own].iter().map(|r| bytes_of(r.iter())).collect();
+        if job.shared(ours) <= sizes.iter().sum() {
+            return Some(job);
+        }
+        let last = (1..own).rev().find(|i| sizes[*i] <= NEAR * sizes[..*i].iter().sum::<u64>())?;
+        Some(self.among_themselves(last + 1, job))
+    }
+
+    /// `job` is to take level 0 down: the newest `runs` of it only become one, and stay there.
+    fn among_themselves(&self, runs: usize, job: Job) -> Job {
+        Job { above: self.level0[..runs].to_vec(), under: Vec::new(), stays: true, ..job }
+    }
+
+    /// `ours`: which objects are this database's own, and not another's of which it is a branch.
+    fn pick(&self, oldest: u64, table_bytes: usize, ours: &dyn Fn(&str) -> bool) -> Option<Job> {
+        if let Some(job) = self.level0_next(ours) {
+            return Some(job);
         }
         let down = |level: usize, t: &Arc<Table>| {
             let (from, to) = (t.meta.first.clone(), crate::after(&t.meta.last));
-            Job { above: vec![Arc::new(vec![t.clone()])], under: under(level + 1, &from, &to), level: level + 1, from, to }
+            let under = self.deep.get(level + 1).map_or_else(Vec::new, |r| r.iter().filter(|t| t.overlaps(&from, &to)).cloned().collect());
+            Job { above: vec![Arc::new(vec![t.clone()])], under, level: level + 1, from, to, frees: false, leaves: Default::default(), stays: false }
         };
         let mut most = LEVEL_TABLES * table_bytes as u64;
         for (level, run) in self.deep.iter().enumerate() {
-            if size(run) > most {
+            let own = || run.iter().filter(|t| t.is_of(ours));
+            let size = bytes_of(own());
+            if size > most {
                 // The table that costs least to move.
-                return run.iter().map(|t| down(level, t)).min_by_key(|j| j.under.iter().map(|t| t.meta.size).sum::<u64>() * 16 / j.above[0][0].meta.size.max(1));
+                let jobs = own().map(|t| down(level, t)).filter(|j| j.shared(ours) <= size);
+                if let Some(job) = jobs.min_by_key(|j| bytes_of(j.under.iter()) * 16 / j.above[0][0].meta.size.max(1)) {
+                    return Some(job);
+                }
             }
             most = most.saturating_mul(10);
         }
-        // Tables a drop has cut through keep it from being forgotten.
-        let d = self.drops.iter().find(|d| d.version <= oldest)?;
-        let cut = |t: &&Arc<Table>| t.is_cut_by(&d.from, &d.to, d.version);
-        if self.level0.iter().flat_map(|r| r.iter()).any(|t| cut(&t)) {
-            return level0();
-        }
-        self.deep.iter().enumerate().find_map(|(level, run)| {
-            let t = run.iter().find(cut)?;
-            let (from, to) = (t.meta.first.clone(), crate::after(&t.meta.last));
-            Some(Job { above: Vec::new(), under: vec![t.clone()], level, from, to })
+        // Tables a drop has cut through keep it from being forgotten. (For its parent's a branch remembers it, unless those get many.)
+        let many = self.drops.len() > DROPS_KEPT;
+        self.drops.iter().filter(|d| d.version <= oldest).find_map(|d| {
+            let cut = |t: &Arc<Table>| t.is_cut_by(&d.from, &d.to, d.version);
+            if self.level0.iter().any(|r| r.iter().any(cut)) {
+                let job = self.level0_down()?;
+                let own = &self.level0[..self.own_runs(ours)];
+                if many || job.shared(ours) <= bytes_of(own.iter().flat_map(|r| r.iter())) {
+                    return Some(job);
+                }
+                if let Some(last) = own.iter().rposition(|r| r.iter().any(cut)) {
+                    return Some(self.among_themselves(last + 1, job));
+                }
+            }
+            self.deep.iter().enumerate().find_map(|(level, run)| {
+                let t = run.iter().find(|t| (many || t.is_of(ours)) && cut(t))?;
+                let (from, to) = (t.meta.first.clone(), crate::after(&t.meta.last));
+                Some(Job { above: Vec::new(), under: vec![t.clone()], level, from, to, frees: false, leaves: Default::default(), stays: false })
+            })
         })
     }
+}
+
+fn bytes_of<'a>(tables: impl Iterator<Item = &'a Arc<Table>>) -> u64 {
+    tables.map(|t| t.meta.size).sum()
 }
 
 /// Merge `above` and `under` into level `level` (of the deep ones).
@@ -257,16 +313,94 @@ pub struct Job {
     pub level: usize,
     pub from: Bytes,
     pub to: Bytes,
+    /// It's done ahead of time, for what it frees ([`Tree::pick_freeing`]).
+    pub frees: bool,
+    pub leaves: Leaves,
+    /// What it makes goes to level 0, where the last of its runs was: there is more below that it overlaps, or in older runs.
+    pub stays: bool,
+}
+
+/// Objects of large values that what is still used of them is to leave.
+#[derive(Default)]
+pub struct Leaves {
+    pub objects: HashSet<String>,
+    used: u64,
+    /// Of that what is used of others' objects.
+    shared: u64,
+}
+
+/// What makes a full database smaller.
+pub enum Frees {
+    /// Its memory is to be written out first: what it deletes lies in tables. The merge that comes after that writes so many bytes.
+    Flush(u64),
+    Merge(Job),
+}
+
+/// About what merging so many `deletions` with tables of `bytes` and `rows` frees, if that is worth writing `cost` anew.
+fn worth(deletions: u64, bytes: u64, rows: u64, cost: u64, shared: u64) -> Option<u64> {
+    let frees = (u128::from(deletions) * u128::from(bytes) / u128::from(rows.max(1))).min(bytes.into()) as u64;
+    is_worth(frees, cost, shared)
+}
+
+/// What is left of what it `frees` once that is its own which was `shared` before.
+fn is_worth(frees: u64, cost: u64, shared: u64) -> Option<u64> {
+    let frees = frees.saturating_sub(shared);
+    (frees > 0 && frees.saturating_mul(crate::freeing::WORTH) >= cost).then_some(frees)
 }
 
 impl Job {
+    /// About what it writes.
+    pub fn bytes(&self) -> u64 {
+        bytes_of(self.tables()) + self.leaves.used
+    }
+
+    /// And what of that is another database's until then, which doesn't count for this one.
+    fn shared(&self, ours: &dyn Fn(&str) -> bool) -> u64 {
+        bytes_of(self.tables().filter(|t| !t.is_of(ours))) + self.leaves.shared
+    }
+
     pub fn tables(&self) -> impl Iterator<Item = &Arc<Table>> + Clone {
         self.above.iter().flat_map(|r| r.iter()).chain(&self.under)
+    }
+
+    /// Without those tables of its level that nothing from above falls into, which are returned, the first first: they stay what they are,
+    /// and no new one may reach across one of them ([`Out::around`]). A key that is written with every commit and lies far from the
+    /// others would have all between them written anew each time.
+    pub async fn leave(&mut self, table_bytes: usize) -> Result<Vec<Arc<Table>>> {
+        // (What is to go to level 0 was chosen for what is deleted in it.)
+        if self.stays || self.above.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stays: Vec<Arc<Table>> = self.under.iter().filter(|t| t.meta.size * STAYS >= table_bytes as u64).cloned().collect();
+        let above: Vec<Arc<Table>> = self.above.iter().flat_map(|r| r.iter()).cloned().collect();
+        let mut met = HashSet::new();
+        for some in above.chunks(8) {
+            met.extend(futures::future::try_join_all(some.iter().map(|t| t.falls_into(&stays))).await?.into_iter().flatten());
+        }
+        let left: Vec<Arc<Table>> = stays.into_iter().filter(|t| !met.contains(&t.id)).collect();
+        self.under.retain(|t| !left.iter().any(|l| l.id == t.id));
+        Ok(left)
     }
 
     /// How many are read side by side.
     pub fn runs(&self) -> usize {
         self.above.len() + usize::from(!self.under.is_empty())
+    }
+
+    /// From the first to the last key of all it merges. Those of its level reach beyond `from..to`, which is where something comes down.
+    fn reach(&self) -> Option<(&Bytes, Bytes)> {
+        Some((self.tables().map(|t| &t.meta.first).min()?, crate::after(self.tables().map(|t| &t.meta.last).max()?)))
+    }
+
+    /// Whether anything in `levels` lies below it that may be deleted by what it merges: then its deletions stay. For a key that it doesn't
+    /// come across there they'd be gone, and what they delete would be back.
+    pub fn has_below(&self, levels: &Levels) -> bool {
+        let Some((from, to)) = self.reach() else { return false };
+        match self.stays {
+            // (What it leaves out of level 0 and of its level is older too.)
+            true => levels.tables().any(|t| t.overlaps(from, &to) && !self.tables().any(|mine| mine.id == t.id)),
+            false => levels.deep.iter().skip(self.level + 1).flat_map(|r| r.iter()).any(|t| t.overlaps(from, &to)),
+        }
     }
 
     /// Nothing to merge with: the table only moves.
@@ -277,8 +411,141 @@ impl Job {
 
 impl Tree {
     /// What to merge next, if anything, and if nobody else works on it.
-    pub fn pick(&self, oldest: u64, table_bytes: usize) -> Option<Job> {
-        self.levels.pick(oldest, table_bytes).filter(|j| !j.tables().any(|t| self.claimed.contains_key(&t.id)))
+    pub fn pick(&self, oldest: u64, table_bytes: usize, ours: &dyn Fn(&str) -> bool) -> Option<Job> {
+        self.levels.pick(oldest, table_bytes, ours).filter(|j| !j.tables().any(|t| self.claimed.contains_key(&t.id)))
+    }
+
+    /// Tables whose deletions aren't known: of every level that has anything below it, the upper ones first.
+    pub fn uncounted(&self) -> Vec<Arc<Table>> {
+        let l = &self.levels;
+        let lowest = l.deep.iter().rposition(|r| !r.is_empty()).unwrap_or(0);
+        l.level0.iter().chain(&l.deep[..lowest.min(l.deep.len())]).flat_map(|r| r.iter()).filter(|t| t.deletions().is_none()).cloned().collect()
+    }
+
+    /// What frees most for what it writes, if anything is worth it: bringing deletions to the rows they delete. Only those that
+    /// everybody sees who reads at `oldest`: another's rows have to stay. An object that isn't `ours` is another database's, of which this
+    /// is a branch: what is written anew of it counts for this one from then on.
+    pub fn pick_freeing(&self, oldest: u64, ours: &dyn Fn(&str) -> bool) -> Option<Frees> {
+        let l = &self.levels;
+        let deletions = |t: &Arc<Table>| t.deletions().filter(|_| t.meta.versions.1 <= oldest).unwrap_or(0);
+        let all = |tables: &mut dyn Iterator<Item = &Arc<Table>>| tables.fold((0, 0), |(b, r), t| (b + t.bytes(), r + t.meta.rows));
+        let below = |level: usize, from: &Bytes, to: &Bytes| all(&mut l.deep.iter().skip(level).flat_map(|r| r.iter()).filter(|t| t.overlaps(from, to)));
+        let under = |level: usize, from: &Bytes, to: &Bytes| -> Vec<Arc<Table>> {
+            l.deep.get(level).map_or_else(Vec::new, |r| r.iter().filter(|t| t.overlaps(from, to)).cloned().collect())
+        };
+        let mut best: Option<(u64, u64, Frees)> = None;
+        let mut take = |frees: u64, cost: u64, what: Frees| {
+            let better = best.as_ref().is_none_or(|(f, c, _)| u128::from(frees) * u128::from(*c) > u128::from(*f) * u128::from(cost));
+            if better {
+                best = Some((frees, cost.max(1), what));
+            }
+        };
+        // All that lies above the deep levels goes down together.
+        let in_memory: u64 = self.mems().map(|m| m.deletions(oldest)).sum();
+        let above = in_memory + l.level0.iter().flat_map(|r| r.iter()).map(deletions).sum::<u64>();
+        if above > 0 {
+            let first = l.level0.iter().flat_map(|r| r.first()).map(|t| t.meta.first.clone()).chain(self.mems().filter_map(|m| m.first_key())).min();
+            let last = l.level0.iter().flat_map(|r| r.last()).map(|t| t.meta.last.clone()).chain(self.mems().filter_map(|m| m.last_key())).max();
+            if let (Some(from), Some(last)) = (first, last) {
+                let to = crate::after(&last);
+                let job = Job { above: l.level0.clone(), under: under(0, &from, &to), level: 0, from, to, frees: true, leaves: Default::default(), stays: false };
+                let (b0, r0) = all(&mut l.level0.iter().flat_map(|r| r.iter()));
+                let (b, r) = below(0, &job.from, &job.to);
+                // (What is deleted may never have been written out.)
+                let (bm, rm) = self.mems().fold((0, 0), |(b, r), m| (b + m.row_bytes() as u64, r + m.rows()));
+                let cost = job.bytes() + bm;
+                if let Some(frees) = worth(above, bm + b0 + b, rm + r0 + r, cost, job.shared(ours)) {
+                    take(frees, cost, if in_memory > 0 { Frees::Flush(cost) } else { Frees::Merge(job) });
+                } else if job.shared(ours) > 0 {
+                    // Too much of it is the parent's. What this branch wrote is merged among itself then, and stays above that.
+                    let above: Vec<Run> = l.level0[..l.own_runs(ours)].to_vec();
+                    // (What lies in a deep level may only come up if nothing newer stays between.)
+                    let under = if above.len() == l.level0.len() { job.under.iter().filter(|t| t.is_of(ours)).cloned().collect() } else { Vec::new() };
+                    // Only those count that lie above something here: the oldest run's are for the parent's rows, and stay.
+                    let over = if under.is_empty() { above.len().saturating_sub(1) } else { above.len() };
+                    let deleted = in_memory + above[..over].iter().flat_map(|r| r.iter()).map(deletions).sum::<u64>();
+                    let job = Job { above, under, stays: true, ..job };
+                    let (b, r) = all(&mut job.tables());
+                    let cost = job.bytes() + bm;
+                    // (Once it's one run it's done: the deletions stay, for the parent's rows.)
+                    if (in_memory > 0 || job.runs() > 1)
+                        && let Some(frees) = worth(deleted, bm + b, rm + r, cost, 0)
+                    {
+                        take(frees, cost, if in_memory > 0 { Frees::Flush(cost) } else { Frees::Merge(job) });
+                    }
+                }
+            }
+        }
+        for (level, run) in l.deep.iter().enumerate() {
+            for t in run.iter().filter(|t| deletions(t) > 0) {
+                let (from, to) = (t.meta.first.clone(), crate::after(&t.meta.last));
+                let (b, r) = below(level + 1, &from, &to);
+                // (With nothing below, they and what they delete are in this table: an open snapshot kept both.)
+                let (job, b, r) = match b {
+                    0 => (Job { above: Vec::new(), under: vec![t.clone()], level, from, to, frees: true, leaves: Default::default(), stays: false }, t.bytes(), t.meta.rows),
+                    _ => (Job { above: vec![Arc::new(vec![t.clone()])], under: under(level + 1, &from, &to), level: level + 1, from, to, frees: true, leaves: Default::default(), stays: false }, b, r),
+                };
+                let cost = job.bytes();
+                if let Some(frees) = worth(deletions(t), b, r, cost, job.shared(ours)) {
+                    take(frees, cost, Frees::Merge(job));
+                }
+            }
+        }
+        // What is deleted of large values lies in their objects until nothing of those is used any more. So what is used leaves them.
+        let mut objects: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+        for (o, u) in l.tables().flat_map(|t| &t.meta.large) {
+            let all = objects.entry(o).or_default();
+            *all = (all.0 + u.used, u.size);
+        }
+        // (Of an object that others use too it's a part that goes: once all have left it.)
+        let left = |tables: &mut dyn Iterator<Item = &Arc<Table>>| {
+            let (mut frees, mut leaves) = (0, Leaves::default());
+            for (o, u) in tables.flat_map(|t| &t.meta.large) {
+                let (all, size) = objects[o.as_str()];
+                let unused = size.saturating_sub(all);
+                if unused > 0 && unused.saturating_mul(crate::freeing::WORTH) >= all {
+                    frees += (u128::from(unused) * u128::from(u.used) / u128::from(all.max(1))) as u64;
+                    leaves.used += u.used;
+                    leaves.shared += if ours(o) { 0 } else { u.used };
+                    leaves.objects.insert(o.clone());
+                }
+            }
+            (frees, leaves)
+        };
+        let (frees, leaves) = left(&mut l.level0.iter().flat_map(|r| r.iter()));
+        if frees > 0
+            && let Some(job) = l.level0_down()
+        {
+            let job = Job { frees: true, leaves, ..job };
+            let cost = job.bytes();
+            if let Some(frees) = is_worth(frees, cost, job.shared(ours)) {
+                take(frees, cost, Frees::Merge(job));
+            }
+        }
+        for (level, run) in l.deep.iter().enumerate() {
+            for t in run.iter().filter(|t| !t.meta.large.is_empty()) {
+                let (frees, leaves) = left(&mut std::iter::once(t));
+                let (from, to) = (t.meta.first.clone(), crate::after(&t.meta.last));
+                let job = Job { above: Vec::new(), under: vec![t.clone()], level, from, to, frees: true, leaves, stays: false };
+                let cost = job.bytes();
+                if let Some(frees) = is_worth(frees, cost, job.shared(ours)) {
+                    take(frees, cost, Frees::Merge(job));
+                }
+            }
+        }
+        best.map(|b| b.2).filter(|f| !matches!(f, Frees::Merge(j) if j.tables().any(|t| self.claimed.contains_key(&t.id))))
+    }
+
+    /// Whether anything is deleted in it that would make room, worth it or not.
+    pub fn has_deletions(&self) -> bool {
+        self.mems().any(|m| m.deletions(u64::MAX) > 0) || self.levels.tables().any(|t| t.deletions().is_some_and(|n| n > 0)) || {
+            let mut unused: BTreeMap<&str, u64> = BTreeMap::new();
+            for (o, u) in self.levels.tables().flat_map(|t| &t.meta.large) {
+                let left = unused.entry(o).or_insert(u.size);
+                *left = left.saturating_sub(u.used);
+            }
+            unused.into_values().any(|n| n > 0)
+        }
     }
 
     /// Everything it holds from `from` to `to`, a head each.
@@ -440,6 +707,11 @@ pub struct Out<'a> {
     /// A transaction's own changes: only the newest of each key, which doesn't say its version, and
     /// without what these drops took.
     pub own: Option<&'a [OwnDrop]>,
+    /// Tables that stay where the new ones go, the first first: none has a key of what is written between its first and its last, and no
+    /// new one is to reach across it.
+    pub around: Vec<Arc<Table>>,
+    /// Counters end a table, for a deep level: they come with every commit, and the rows beside them in it would be written anew each time.
+    pub counters_apart: bool,
 }
 
 /// The sizes of the objects of large values `tables` use.
@@ -457,6 +729,8 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
     // Every drop that is so old that nobody sees behind it has been carried out in what is written.
     let carried_out = keep.map_or(0, |k| k.drops.iter().map(|d| d.version).filter(|v| *v <= k.oldest()).max().unwrap_or(0));
     let mut blocks = 0;
+    let mut around = out.around.iter().peekable();
+    let mut counters = false;
     while merge.next_all(&mut key, &mut versions).await? {
         match keep {
             Some(k) => k.filter(&key, &mut versions),
@@ -468,7 +742,13 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
         if versions.is_empty() {
             continue;
         }
-        if table.size() >= out.options.table_bytes {
+        let is_counter = key.starts_with(crate::db::COUNTER);
+        let mut across = out.counters_apart && counters && !is_counter;
+        counters = is_counter;
+        while around.next_if(|t| t.meta.first < key).is_some() {
+            across = true;
+        }
+        if table.size() >= out.options.table_bytes || (across && !table.is_empty()) {
             large.flush().await?;
             tables.push(store(std::mem::replace(&mut table, TableWriter::new(out.options.block_bytes, out.bytes.min(out.options.table_bytes))), carried_out, out).await?);
         }
@@ -496,6 +776,7 @@ pub async fn write(heads: Vec<Head>, keep: Option<&Keep>, out: &Out<'_>) -> Resu
 }
 
 async fn store(table: TableWriter, dropped: u64, out: &Out<'_>) -> Result<Arc<Table>> {
+    let deletions = table.deletions;
     let (bytes, mut meta) = table.finish()?;
     meta.dropped = dropped;
     for (o, l) in &mut meta.large {
@@ -516,7 +797,9 @@ async fn store(table: TableWriter, dropped: u64, out: &Out<'_>) -> Result<Arc<Ta
         meta.object = out.tenant.new_key("table");
         out.cache.objects().put(&meta.object, bytes).await?;
     }
-    Ok(Table::new(out.cache, meta, None))
+    let table = Table::new(out.cache, meta, None);
+    table.has_deletions(deletions);
+    Ok(table)
 }
 
 /// Large values, together in objects of about a table's size.

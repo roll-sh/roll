@@ -49,6 +49,12 @@ pub struct Session {
     pub(crate) executes: &'static str,
     /// What the parameters of the statement just described are, as far as somebody says so.
     pub(crate) described: BTreeMap<u32, Type>,
+    /// And the user variables it names.
+    pub(crate) described_vars: BTreeMap<String, Option<Type>>,
+    /// LOAD DATA writes what is in a file.
+    pub(crate) loading: bool,
+    /// Those of the prepared statement that runs.
+    pub(crate) prepared_vars: Option<Arc<BTreeMap<String, Option<Type>>>>,
     /// What is old in the running text was warned of when it was prepared.
     pub(crate) said: bool,
     /// Of the file that is being loaded.
@@ -135,11 +141,13 @@ pub(crate) struct Statement {
     pub name: Option<String>,
     pub text: Arc<str>,
     pub params: u32,
+    /// The user variables it names, and what they were when it was prepared: it takes them as that whatever they are when it runs.
+    pub vars: Arc<BTreeMap<String, Option<Type>>>,
 }
 
 impl Statement {
     fn size(&self) -> usize {
-        self.text.len() + self.name.as_ref().map_or(0, String::len) + ENTRY
+        self.text.len() + self.name.as_ref().map_or(0, String::len) + ENTRY + self.vars.keys().map(|n| n.len() + size_of::<Type>() + ENTRY).sum::<usize>()
     }
 }
 
@@ -183,7 +191,7 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, killer.room(&engine));
         let kept = || Kept::new(killer.room(&engine));
         Session {
-            texts: kept(), rest: kept(), grown: Grown::new(killer.room(&engine), killer.clone(), engine.held.clone()), user_vars: UserVars::new(killer.room(&engine)), executes: "EXECUTE", described: BTreeMap::new(), said: false, rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            texts: kept(), rest: kept(), grown: Grown::new(killer.room(&engine), killer.clone(), engine.held.clone()), user_vars: UserVars::new(killer.room(&engine)), executes: "EXECUTE", described: BTreeMap::new(), described_vars: BTreeMap::new(), loading: false, prepared_vars: None, said: false, rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), storing: false, anew: Anew::default(), new_password: None,
         }
     }
@@ -208,7 +216,7 @@ impl Session {
             tally: self.tally.clone(),
             counts: self.counts.clone(),
             vars: self.vars.clone(),
-            user_vars: UserVars::default(), executes: "EXECUTE", described: BTreeMap::new(), said: false,
+            user_vars: UserVars::default(), executes: "EXECUTE", described: BTreeMap::new(), described_vars: BTreeMap::new(), loading: false, prepared_vars: None, said: false,
             rows_before: 0,
             among: None,
             // Begun: none of its statements ends the transaction.
@@ -246,10 +254,13 @@ impl Session {
         s.vars = Vars::from_stored(asleep.variables)?;
         s.database = asleep.database;
         s.user_vars = UserVars::wake(asleep.user_variables.into_iter().map(|(n, v)| (n, v.wake())).collect(), s.killer.room(&s.engine));
+        // (They are now what they were when the statements were prepared, or it had stayed awake.)
+        let vars: BTreeMap<_, _> = s.user_vars.iter().map(|(n, (_, ty))| (n.clone(), Some(ty.clone()))).collect();
+        let vars = Arc::new(vars);
         for (id, name, text) in asleep.prepared {
             // It was parsed once: how many parameters it has is in the text.
             let params = mysql_parser::parse(text.as_bytes(), &s.parser()).map(|p| (p.params, tall(p.height, || drop(p.statement))).0).map_err(from_parser)?;
-            s.prepared.insert(id, Statement { name, text: text.into(), params });
+            s.prepared.insert(id, Statement { name, text: text.into(), params, vars: vars.clone() });
         }
         s.texts.is(s.prepared.values().map(Statement::size).sum());
         s.next_statement = asleep.next_statement;
@@ -389,7 +400,7 @@ impl Session {
                 return Err(e);
             }
             // (First: whoever was refused with room there would try without a pause.)
-            self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)))).await?;
+            self.killer.wait(crate::MEMORY, std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)))).await?;
             place.has_waited_midway(began.elapsed());
             if waits.is_its_turn(std::ptr::from_ref(place).addr(), lacks, |n| room.fits(n)) {
                 return Ok(());
@@ -465,7 +476,7 @@ impl Session {
         if self.prepared.len() >= MAX_PREPARED {
             return Err(Error::new(1461, format!("Can't create more than max_prepared_stmt_count statements (current value: {MAX_PREPARED})")));
         }
-        let statement = Statement { name, text: text.into(), params };
+        let statement = Statement { name, text: text.into(), params, vars: Arc::new(std::mem::take(&mut self.described_vars)) };
         self.texts.set(self.texts.bytes() + statement.size())?;
         let id = self.next_statement;
         self.next_statement = self.next_statement.wrapping_add(1).max(1);
@@ -515,6 +526,7 @@ impl Session {
             return Err(Error::new(1210, format!("Incorrect arguments to {by}")));
         }
         let text = s.text.clone();
+        let vars = Some(s.vars.clone());
         let mut copy = Kept::of(&self.engine, &self.killer);
         self.count_text(&mut copy, text.len()).await?;
         let text = Bytes::copy_from_slice(text.as_bytes());
@@ -535,8 +547,10 @@ impl Session {
             // Its own part, as of any other text: positions are counted from where it begins.
             let its = text.slice_ref(parsed.statement.span.of(&text));
             self.anew.has_text = true;
+            let vars = std::mem::replace(&mut self.prepared_vars, vars.clone());
             let ran = owning(parsed.height, async { let parsed = parsed; self.run(&parsed.statement, its, &params, false, sink).await }).await;
             (self.executes, self.said) = around;
+            self.prepared_vars = vars;
             drop(planned);
             match self.goes_back(&mut tree).await {
                 Ok(true) => {}
@@ -687,6 +701,14 @@ impl Session {
         })
     }
 
+    /// Whether a user variable is what it was: `None` if it had no value.
+    fn is_still(&self, name: &str, was: Option<&Type>) -> bool {
+        match (self.user_vars.get(name), was) {
+            (Some((_, now)), Some(was)) => (now.kind, now.unsigned, now.collation) == (was.kind, was.unsigned, was.collation),
+            _ => false,
+        }
+    }
+
     /// Why it can't sleep now.
     pub fn awake(&self) -> Option<Awake> {
         match () {
@@ -695,6 +717,7 @@ impl Session {
             _ if !self.locked.is_empty() => Some(Awake::LockTables),
             _ if !self.temporary.is_empty() => Some(Awake::TemporaryTable),
             _ if !self.user_locks.is_empty() => Some(Awake::UserLock),
+            _ if self.prepared.values().any(|s| s.vars.iter().any(|(name, was)| !self.is_still(name, was.as_ref()))) => Some(Awake::VariableType),
             _ => None,
         }
     }
@@ -1003,7 +1026,12 @@ impl Session {
         let Some(tx) = t.tx.take() else { return Ok(()) };
         let tx = Arc::into_inner(tx).ok_or_else(|| Error::new(1105, "Unknown error: a statement of the transaction is still at work"))?;
         // The names stay locked until the commit is stored: DDL waits for it. (Also if nobody waits for this any more.)
-        let out = tx.commit_holding(t).await.map(|_| ()).map_err(crate::error::of_commit);
+        let stored = std::pin::pin!(tx.commit_holding(t));
+        let out = match self.killer.runs() {
+            Some(runs) => runs.waits_for(budget::cores::For::Commit, stored).await,
+            None => stored.await,
+        };
+        let out = out.map(|_| ()).map_err(crate::error::of_commit);
         self.engine.watched.ended(self.login.connection_id);
         out
     }
@@ -1078,7 +1106,13 @@ impl Drop for Session {
 impl StoredVariable {
     fn of(v: &Value, ty: &Type) -> StoredVariable {
         match v {
-            Value::Null => StoredVariable::Null,
+            Value::Null if ty.kind == Kind::Null => StoredVariable::Null,
+            Value::Null => StoredVariable::NullOf(Box::new(match ty.kind {
+                _ if ty.is_integer() => if ty.unsigned { StoredVariable::Unsigned(0) } else { StoredVariable::Int(0) },
+                _ if ty.is_real() => StoredVariable::Double(0.0),
+                Kind::Decimal => StoredVariable::Decimal(format!("{:.*}", ty.scale as usize, 0.0)),
+                _ => StoredVariable::Text { bytes: Vec::new(), collation: if ty.is_string() { ty.collation.id() } else { Collation::DEFAULT.id() } },
+            })),
             Value::Int(n) => StoredVariable::Int(*n),
             Value::UInt(n) => StoredVariable::Unsigned(*n),
             Value::Real(r) => StoredVariable::Double(*r),
@@ -1094,6 +1128,7 @@ impl StoredVariable {
     fn wake(self) -> (Value, Type) {
         match self {
             StoredVariable::Null => (Value::Null, Type::new(Kind::Null)),
+            StoredVariable::NullOf(like) => (Value::Null, like.wake().1),
             StoredVariable::Int(n) => (Value::Int(n), Type::int(Kind::BigInt, false)),
             StoredVariable::Unsigned(n) => (Value::UInt(n), Type::int(Kind::BigInt, true)),
             StoredVariable::Double(r) => (Value::Real(r), Type::double()),

@@ -2,8 +2,8 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { onDeskKey } from "@/lib/desk-keys";
 import { deskHere, dropOn, removeDesk } from "@/lib/desk-switch";
-import { changeDesk, changeSwitcher, DAY_MS, desksState, endDesks, enter, makeDesk, NEW, openDesks, placeOn, putOn, resetDesks } from "@/lib/desks";
-import { loadOrgs, orgsState, resetOrgs } from "@/lib/org-scope";
+import { changeDesk, changeSwitcher, DAY_MS, desksState, endDesks, enter, makeDesk, NEW, openDesks, placeOn, projectOn, putOn, resetDesks } from "@/lib/desks";
+import { loadOrgs, orgsState, resetOrgs, whoseProject } from "@/lib/org-scope";
 import type { Org } from "@/lib/orgs-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { useProjectList } from "@/lib/project-list";
@@ -61,6 +61,14 @@ describe("desks", () => {
     unmount();
     render(<Sidebar />);
     expect(projects()).toEqual(["/dashboard/projects/site", "/dashboard/projects/platform"]);
+  });
+
+  it("has a project that's shared with an organisation on its desk, and the sharer's own where it was", () => {
+    const shared_with = [{ id: "org_1", name: "acme", display_name: "acme", role: "viewer" as const, by: "bob" }];
+    const on = (p: { owner: string; role: "owner" | "viewer" }) => desksState().desks.filter((d) => projectOn(d, { id: "shop", shared_with, ...p }, orgsState())).map((d) => d.id);
+    expect(on({ owner: "usr_ada", role: "owner" })).toEqual(["personal", "org_1"]);
+    expect(on({ owner: "usr_bob", role: "viewer" })).toEqual(["org_1"]);
+    expect(whoseProject({ owner: "usr_bob", shared_with }, { orgs: [], scope: "org_1" }, { id: "usr_ada", handle: "ada" })).toEqual({ kind: "person", name: "bob", label: "Shared by bob" });
   });
 
   it("holds single projects of several owners, and a project opened from elsewhere moves to a desk it's on", () => {

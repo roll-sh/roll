@@ -474,7 +474,7 @@ impl Code {
             if r.import.as_ref().and_then(|i| i["state"].as_str()) == Some("done") && tokio::runtime::Handle::try_current().is_ok() {
                 let (code, repo) = (self.clone(), r.id.clone());
                 tokio::spawn(async move {
-                    if let Some(Err(e)) = code.while_owner(&repo, super::sync::reconcile(&code, &repo)).await {
+                    if let Some(Err(e)) = code.while_owner_briefly(&repo, super::sync::reconcile(&code, &repo)).await {
                         tracing::warn!(repo = %repo, error = %e, "reconciling with the host after its token was replaced");
                     }
                 });

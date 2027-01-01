@@ -47,7 +47,7 @@
 //!   deadline where the last success put it, and a lease write whose outcome is unknown is read
 //!   again at the next renewal.
 
-use super::{Backend, Confirmed, Given, Holder, Member, Registration, Timing, next_epoch, wall_ms};
+use super::{Backend, Confirmed, Given, Holder, LeaseState, Member, Registration, Timing, next_epoch, wall_ms};
 use crate::{Error, Node, Result, clock};
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::{ProvideErrorMetadata, SdkError};
@@ -535,6 +535,37 @@ impl DynamoDb {
             Some(s) if s.since + self.me().timing.lease_ttl <= now => Some(s.hb.clone()),
             Some(_) => None,
         }
+    }
+
+    /// Whom lease `l` counts for.
+    fn holder_of(&self, l: &Item) -> Result<Holder> {
+        let t = self.me().timing;
+        if get_b(l, "free") {
+            return Ok(Holder::Free);
+        }
+        let (holder, inc) = (get_s(l, "holder"), get_s(l, "inc"));
+        if holder == self.id() {
+            let st = self.state.lock();
+            if inc != st.inc {
+                return Ok(Holder::Free);
+            }
+            let left = st.confirmed.map_or(Duration::ZERO, |c| (c + t.lease_ttl).saturating_sub(clock::now()));
+            return Ok(Holder::Me { left: left.max(Duration::from_millis(1)) });
+        }
+        if !self.state.lock().seen.contains_key(&holder)
+            && let Some(i) = self.get("node", &holder)?
+        {
+            Self::observe(&mut self.state.lock(), &holder, &i, clock::now());
+        }
+        let now = clock::now();
+        let st = self.state.lock();
+        let Some(seen) = st.seen.get(&holder).filter(|_| self.holder_gone(&st, &holder, &inc, now).is_none()) else { return Ok(Holder::Free) };
+        Ok(Holder::Other {
+            id: holder.clone(),
+            url: Some(seen.url.clone()),
+            live: !seen.left && seen.since + t.node_ttl > now,
+            left: (seen.since + t.lease_ttl).saturating_sub(now).max(Duration::from_millis(1)),
+        })
     }
 
     fn put_node(&self, reg: &Registration, inc: &str, condition: &str, vals: Item) -> Result<Outcome> {
@@ -1127,38 +1158,20 @@ impl Backend for DynamoDb {
     }
 
     fn lookup(&self, key: &str) -> Result<Holder> {
-        let t = self.me().timing;
-        let Some(l) = self.get("lease", key)? else { return Ok(Holder::Free) };
-        if get_b(&l, "free") {
-            return Ok(Holder::Free);
-        }
-        let (holder, inc) = (get_s(&l, "holder"), get_s(&l, "inc"));
-        if holder == self.id() {
-            let mut st = self.state.lock();
-            if inc != st.inc {
-                return Ok(Holder::Free);
+        match self.get("lease", key)? {
+            Some(l) => {
+                let holder = self.holder_of(&l)?;
+                if matches!(holder, Holder::Me { .. }) {
+                    // (A write may be stored long after this node gave up on it: the next renewal reads the lease, and has it.)
+                    let mut st = self.state.lock();
+                    if !st.mine.contains_key(key) {
+                        st.doubt.insert(key.to_string());
+                    }
+                }
+                Ok(holder)
             }
-            // (A write may be stored long after this node gave up on it: the next renewal reads the lease, and has it.)
-            if !st.mine.contains_key(key) {
-                st.doubt.insert(key.to_string());
-            }
-            let left = st.confirmed.map_or(Duration::ZERO, |c| (c + t.lease_ttl).saturating_sub(clock::now()));
-            return Ok(Holder::Me { left: left.max(Duration::from_millis(1)) });
+            None => Ok(Holder::Free),
         }
-        if !self.state.lock().seen.contains_key(&holder)
-            && let Some(i) = self.get("node", &holder)?
-        {
-            Self::observe(&mut self.state.lock(), &holder, &i, clock::now());
-        }
-        let now = clock::now();
-        let st = self.state.lock();
-        let Some(seen) = st.seen.get(&holder).filter(|_| self.holder_gone(&st, &holder, &inc, now).is_none()) else { return Ok(Holder::Free) };
-        Ok(Holder::Other {
-            id: holder.clone(),
-            url: Some(seen.url.clone()),
-            live: !seen.left && seen.since + t.node_ttl > now,
-            left: (seen.since + t.lease_ttl).saturating_sub(now).max(Duration::from_millis(1)),
-        })
     }
 
     fn leave(&self, released_all: bool) -> Result<()> {
@@ -1191,6 +1204,12 @@ impl Backend for DynamoDb {
 
     fn holder(&self, key: &str) -> Result<Option<(String, i64)>> {
         Ok(self.get("lease", key)?.map(|l| (get_s(&l, "holder"), get_n(&l, "epoch"))))
+    }
+
+    fn state(&self, key: &str) -> Result<Option<LeaseState>> {
+        let Some(l) = self.get("lease", key)? else { return Ok(None) };
+        let runs = !matches!(self.holder_of(&l)?, Holder::Free);
+        Ok(Some(LeaseState { node: get_s(&l, "holder"), epoch: get_n(&l, "epoch"), runs }))
     }
 }
 

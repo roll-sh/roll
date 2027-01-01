@@ -20,6 +20,10 @@
 //! **No answer isn't a no**: it's asked again sooner. But nothing stays open on an old yes: after
 //! three times [`EVERY`] without a new one it ends, whatever is slow or away.
 //!
+//! **What people work in** ([`StillIn::lasts`]: roll apps' shells, commands, tunnels and followed
+//! logs) is cut only for what was taken away. A token that ran out ends it [`GOES_ON`] after it was
+//! opened, as it does a call, and an old yes holds for ten times [`EVERY`].
+//!
 //! **One question, however often it's open.** The same person or token with the same thing open in
 //! three tabs is asked about once. [`HERE`] questions run at once on a node, and [`THERE`] to each
 //! other node that has to be asked: one that hangs holds up what's asked of itself only. Waiting for
@@ -49,7 +53,7 @@ use futures::StreamExt;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::{Semaphore, broadcast, watch as latest};
 use tokio::task::JoinHandle;
@@ -80,9 +84,9 @@ const TRY_AGAIN: Duration = Duration::from_secs(2);
 const NEEDS_MORE: [&str; 1] = ["x-roll-override"];
 
 /// Why something ended, for whoever is looking.
-const NOT_ANY_MORE: &str = "You can't do this here any more.";
+pub const NOT_ANY_MORE: &str = "You can't do this here any more.";
 const RAN_OUT: &str = "Closed: the token this was opened with has run out. Start it again with one that lasts longer.";
-const UNSURE: &str = "Closed: roll couldn't check whether you may still be here. Try again in a moment.";
+pub const UNSURE: &str = "Closed: roll couldn't check whether you may still be here. Try again in a moment.";
 
 /// Who opened something.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -192,6 +196,20 @@ pub trait StillIn: Send + Sync + 'static {
         let _ = (req, q);
         true
     }
+    /// Whether what `q` is about is something people work in, not only look at.
+    fn lasts(&self, q: &Question) -> bool {
+        let _ = q;
+        false
+    }
+    /// What an event stream about `q` says last when it's ended, and `why`: whole events.
+    fn last_words(&self, q: &Question, why: &str) -> Option<String> {
+        let _ = (q, why);
+        None
+    }
+    /// Whoever opened `q` isn't let in any more, and it ends now.
+    fn cut(&self, q: &Question) {
+        let _ = q;
+    }
     /// Whether whoever made `r` would be let in with it now, what's limited in time counted as at
     /// `at` (unix ms). An error is no answer, never a no.
     fn still_lets_in<'a>(&'a self, r: &'a LongRequest, at: i64) -> BoxFuture<'a, Result<Still, String>> {
@@ -218,7 +236,8 @@ pub struct Stays {
 #[derive(Clone, Copy, PartialEq)]
 enum Stands {
     LetIn,
-    /// The token a call came with got old: it may go on for [`GOES_ON`].
+    /// The token it was opened with got old: a call, and what [`StillIn::lasts`], may go on for
+    /// [`GOES_ON`].
     RanOut,
     Over(&'static str),
 }
@@ -279,6 +298,8 @@ impl Stays {
 
     /// Asks `q` as long as the answer is yes: then, why not any more.
     async fn until_no(&self, q: &Question, mut now: broadcast::Receiver<Arc<str>>, stands: &latest::Sender<Stands>) -> &'static str {
+        let lasts = self.who_knows.lasts(q);
+        let no_answer = if lasts { NO_PLACE } else { NO_ANSWER };
         // Opening it was the first yes.
         let mut sure = Instant::now();
         let mut waited = Duration::ZERO;
@@ -307,9 +328,10 @@ impl Stays {
             match answer {
                 Some(LetIn::No) => {
                     tracing::info!(route = %q.route, "what's open ended: whoever opened it isn't let in any more");
+                    self.who_knows.cut(q);
                     return NOT_ANY_MORE;
                 }
-                Some(LetIn::RanOut) if q.path.is_some() => {
+                Some(LetIn::RanOut) if q.path.is_some() && !lasts => {
                     tracing::info!(route = %q.route, "what's open ended: the token it was opened with has run out");
                     return RAN_OUT;
                 }
@@ -318,7 +340,7 @@ impl Stays {
                     (sure, waited, next) = (asked, Duration::ZERO, asked + self.every);
                 }
                 None => {
-                    let late = sure + (self.every * NO_ANSWER + waited).min(self.every * NO_PLACE);
+                    let late = sure + (self.every * no_answer + waited).min(self.every * NO_PLACE);
                     if Instant::now() >= late {
                         tracing::warn!(route = %q.route, "what's open ended: nothing said lately that whoever opened it may stay");
                         return UNSURE;
@@ -547,7 +569,16 @@ pub async fn watch(State(stays): State<Arc<Stays>>, mut req: Request, next: Next
         return res;
     }
     let stay = stays.open(q);
-    res.map(|body| Body::from_stream(body.into_data_stream().take_until(Box::pin(async move { stay.ended().await }))))
+    // Said at its end where the product has words for it; one that ended by itself has its own.
+    let why = Arc::new(OnceLock::new());
+    let over = why.clone();
+    let ended = Box::pin(async move {
+        let q = stay.asking.q.clone();
+        let _ = over.set((q, stay.ended().await));
+    });
+    let last = futures::stream::once(async move { why.get().and_then(|(q, why)| stays.who_knows.last_words(q, why)) });
+    let last = last.filter_map(|words| std::future::ready(words.map(|w| Ok(w.into()))));
+    res.map(|body| Body::from_stream(body.into_data_stream().take_until(ended).chain(last)))
 }
 
 /// What's asked while `req`'s answer goes on. None: nobody whose rights the gate could take away.
@@ -810,5 +841,161 @@ mod tests {
         assert!(says.1.lock().unwrap().iter().any(|q| q.path.is_none()), "a call's route isn't asked about");
         *says.0.lock().unwrap() = Ok(LetIn::No);
         assert!(lasts(open(Method::POST).await).await < Duration::from_secs(66));
+    }
+
+    /// What people work in goes on for an hour after it was opened when the token only ran out, and
+    /// for ten minutes while nobody can say; what was taken away ends it as anything else, said
+    /// once. An event stream says why at its end, after whatever was cut in the middle; one that
+    /// ends by itself says nothing more.
+    #[tokio::test(start_paused = true)]
+    async fn what_people_work_in_is_cut_only_for_what_was_taken_away() {
+        struct Works(Mutex<Result<LetIn, String>>, AtomicU32);
+        impl StillIn for Works {
+            fn still_in<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Result<Said<'a>, String>> {
+                let answer = self.0.lock().unwrap().clone();
+                Box::pin(async move { answer.map(Said::Answer) })
+            }
+            fn lasts(&self, q: &Question) -> bool {
+                q.route.ends_with("log")
+            }
+            fn last_words(&self, q: &Question, why: &str) -> Option<String> {
+                self.lasts(q).then(|| format!("\n\ndata: {why}\n\n"))
+            }
+            fn cut(&self, _: &Question) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let works = Arc::new(Works(Mutex::new(Ok(LetIn::Yes)), AtomicU32::new(0)));
+        let follow = || async {
+            let lines = futures::stream::unfold((), |()| async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Some((Ok::<_, Infallible>("data: a li"), ()))
+            });
+            ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(lines))
+        };
+        let short = || async { ([(header::CONTENT_TYPE, "text/event-stream")], "data: all of it\n\n") };
+        let api = Router::new().route("/v1/{id}/log", any(follow)).route("/v1/{id}/page", any(follow)).route("/v1/short/log", any(short));
+        let api = api.layer(axum::middleware::from_fn_with_state(Stays::new(works.clone(), EVERY), watch));
+        // How many minutes it lasts, and the last it says.
+        let lasts = async |path: &str| {
+            let began = Instant::now();
+            let body = api.clone().oneshot(ask(Method::GET, path, ada())).await.unwrap().into_body();
+            let text = timeout(Duration::from_secs(3 * 3600), axum::body::to_bytes(body, 1 << 20)).await.map_or(String::new(), |b| String::from_utf8(b.unwrap().to_vec()).unwrap());
+            (began.elapsed().as_secs() / 60, text.rsplit("data: a li").next().unwrap().to_string())
+        };
+        let say = |answer: Result<LetIn, String>| *works.0.lock().unwrap() = answer;
+
+        assert_eq!(lasts("/v1/short/log").await.1, "data: all of it\n\n");
+        say(Ok(LetIn::RanOut));
+        assert_eq!(lasts("/v1/x/log").await, (60, format!("\n\ndata: {RAN_OUT}\n\n")));
+        assert!(lasts("/v1/x/page").await.0 <= 1, "a page's news isn't work");
+        say(Err("the database is away".into()));
+        assert_eq!(lasts("/v1/x/log").await, (10, format!("\n\ndata: {UNSURE}\n\n")));
+        assert_eq!(works.1.load(Ordering::Relaxed), 0, "nothing was taken away so far");
+        say(Ok(LetIn::No));
+        let (first, second) = tokio::join!(lasts("/v1/x/log"), lasts("/v1/x/log"));
+        for (minutes, said) in [first, second] {
+            assert!(minutes <= 1 && said == format!("\n\ndata: {NOT_ANY_MORE}\n\n"), "{minutes} {said}");
+        }
+        assert_eq!(works.1.load(Ordering::Relaxed), 1, "the same in two tabs is one thing");
+        assert!(lasts("/v1/x/page").await.1.is_empty());
+    }
+
+    /// What a request that took a while hears once all of it is there, and what it's asked about.
+    /// Its product's own questions afterwards are about the rules as they are now. A stream's
+    /// question is another: that nobody asks about those here changes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_took_a_while_is_asked_about_once_its_all_there() {
+        use crate::scope::{Action, Resource};
+        struct Knows(Mutex<Result<Still, String>>, Mutex<Vec<(LongRequest, i64)>>);
+        impl StillIn for Knows {
+            fn still_in<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Result<Said<'a>, String>> {
+                Box::pin(async { Ok(Said::Answer(LetIn::Yes)) })
+            }
+            fn asks_about(&self, _: &Request, q: &mut Question) -> bool {
+                q.on_a_yes = true;
+                false
+            }
+            fn still_lets_in<'a>(&'a self, r: &'a LongRequest, at: i64) -> BoxFuture<'a, Result<Still, String>> {
+                self.1.lock().unwrap().push((r.clone(), at));
+                let answer = self.0.lock().unwrap().clone();
+                Box::pin(async move { answer })
+            }
+        }
+        let rules = |action: &str| Arc::new(serde_json::from_value::<Scope>(serde_json::json!([{ "product": "apps", "resources": "*", "actions": { action: "allow" } }])).unwrap());
+        let grant = Grant { id: "tok_1".into(), name: "ci".into(), kind: GrantKind::Token, scope: rules("reveal"), user: None, ask_otherwise: false, consented: false };
+        let knows = Arc::new(Knows(Mutex::new(Ok(Still::Yes(None))), Mutex::default()));
+        let stays = Stays::new(knows.clone(), EVERY);
+        // Says what it may, after being asked about.
+        let deploy = |mut ext: Extensions| async move {
+            if let Err(why) = still(&mut ext).await {
+                return format!("{why:?}");
+            }
+            let on = Resource { product: "apps".into(), id: Some("svc_1".into()), ..Default::default() };
+            let may = |g: Option<&Grant>, a| g.is_none_or(|g| g.allows(&on, a) == crate::scope::Outcome::Allow);
+            let all = |a| may(Grant::on(&ext), a) && may(SessionGrant::on(&ext), a);
+            format!("deploy {} reveal {}", all(Action::Deploy), all(Action::Reveal))
+        };
+        let api = Router::new().route("/v1/{id}/deploys", any(deploy));
+        let gated = api.clone().layer(axum::middleware::from_fn_with_state(stays.clone(), watch));
+        let sent = |fill: &dyn Fn(&mut Request)| {
+            let mut req = ask(Method::POST, "/v1/x/deploys?a=1", None);
+            fill(&mut req);
+            req
+        };
+        let by_token = |req: &mut Request| drop(req.extensions_mut().insert(grant.clone()));
+        let hears = async |api: &Router, req: Request| String::from_utf8(axum::body::to_bytes(api.clone().oneshot(req).await.unwrap().into_body(), 1 << 10).await.unwrap().to_vec()).unwrap();
+        let says = |answer: Result<Still, String>| *knows.0.lock().unwrap() = answer;
+
+        assert_eq!(hears(&gated, sent(&by_token)).await, "deploy false reveal true", "as the gate said");
+        says(Ok(Still::Yes(Some(Rules { scope: rules("deploy"), within: None }))));
+        assert_eq!(hears(&gated, sent(&by_token)).await, "deploy true reveal false", "as its rules are now");
+        let within = |req: &mut Request| {
+            by_token(req);
+            req.extensions_mut().insert(SessionGrant(grant.clone()));
+            req.extensions_mut().insert(AgentCall);
+            req.headers_mut().insert("x-roll-override", "1".parse().unwrap());
+            req.headers_mut().insert(header::AUTHORIZATION, "Bearer rlt_mine".parse().unwrap());
+        };
+        says(Ok(Still::Yes(Some(Rules { scope: rules("deploy"), within: Some(rules("read")) }))));
+        assert_eq!(hears(&gated, sent(&within)).await, "deploy false reveal false", "nor more than its person now");
+
+        // What was asked: the request as it came, and no credential to print.
+        let (r, at) = knows.1.lock().unwrap().pop().unwrap();
+        assert_eq!((r.method.as_str(), r.path.as_str(), r.q.route.as_str(), r.q.on_a_yes, r.agent), ("POST", "/v1/x/deploys?a=1", "/v1/{id}/deploys", true, true));
+        assert!(r.headers.len() == 1 && r.headers["x-roll-override"] == "1" && !format!("{r:?}").contains("rlt_mine"));
+        // Time counts as when it began, for an hour. Then as it is.
+        let now = now_ms();
+        assert!((0..60_000).contains(&(now - at)), "{at}");
+        for (ago, as_it_began) in [(59, true), (61, false)] {
+            let began = now - ago * 60_000;
+            stays.afterwards(&r, began).await.unwrap();
+            let (_, at) = knows.1.lock().unwrap().pop().unwrap();
+            assert_eq!(at == began, as_it_began, "{ago} minutes");
+        }
+
+        for (answer, heard) in [(Still::NotThis, "NotThis"), (Still::Gone, "Gone"), (Still::CantSay, "Unsure")] {
+            says(Ok(answer));
+            assert_eq!(hears(&gated, sent(&by_token)).await, heard);
+            assert_eq!(hears(&gated, sent(&|req| drop(req.extensions_mut().insert(ada().unwrap())))).await, heard, "a person's");
+        }
+        // No answer: it's tried for half a minute, and one that comes by then counts.
+        says(Err("the database is away".into()));
+        let began = Instant::now();
+        assert_eq!(hears(&gated, sent(&by_token)).await, "Unsure");
+        assert_eq!(began.elapsed().as_secs(), 30);
+        let back = async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            says(Ok(Still::Yes(None)));
+        };
+        assert_eq!(tokio::join!(hears(&gated, sent(&by_token)), back).0, "deploy false reveal true");
+
+        // Nobody is asked about the operator. Somebody the gate knows, whom nothing can be asked
+        // about, never gets a yes; nor does a token only its product knows.
+        says(Ok(Still::CantSay));
+        assert_eq!(hears(&gated, sent(&|req| { req.extensions_mut().insert(Operator); })).await, "deploy true reveal true");
+        assert_eq!(hears(&gated, sent(&|_| {})).await, "deploy true reveal true");
+        assert_eq!(hears(&api, sent(&by_token)).await, "Unsure", "a way in without the gate's word");
+        assert_eq!(hears(&gated, sent(&|req| drop(req.headers_mut().insert(header::AUTHORIZATION, "Bearer rlc_mine".parse().unwrap())))).await, "Unsure");
     }
 }

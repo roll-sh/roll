@@ -1,0 +1,873 @@
+>>> 4800e68b s1 CREATE TABLE f (id INT PRIMARY KEY, nn INT NOT NULL, dd INT NOT NULL DEFAULT 7, n INT, nd INT DEFAUL
+  ok 0
+>>> 56426ff0 s1 INSERT INTO f (id, nn, s, d, tx) VALUES (1, 1, 'a', '2024-01-01', 'x'), (2, 1, 'b', '2024-01-02', 'y
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 62b7408a s1 CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, v INT NOT NULL, t TIMESTAMP NULL DEFAULT CURRENT_
+  ok 0
+>>> 1af25fa9 s1 INSERT INTO a (v) VALUES (1)
+  ok 1 id 1
+>>> 7aed82ae s1 CREATE TABLE o (p INT, q INT NOT NULL DEFAULT 4)
+  ok 0
+>>> 63fa8487 s1 ALTER TABLE o ALTER COLUMN p DROP DEFAULT
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> cedbd9ef s1 INSERT INTO o VALUES (1, 1)
+  ok 1
+>>> 3eaee2d5 s1 CREATE VIEW v AS SELECT * FROM f
+  ok 0
+>>> 50aeed71 s1 CREATE VIEW vd AS SELECT DISTINCT * FROM f
+  ok 0
+>>> d622d7fc s1 CREATE VIEW va AS SELECT id + 0 i, nn, MAX(dd) m FROM f GROUP BY id
+  ok 0
+>>> 2b24e380 s1 CREATE TABLE z1 AS SELECT id, nn, dd, n, nd, s, sd, d, d2, m, e, tx, tn, x FROM f
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e43f5614 s1 SHOW CREATE TABLE z1
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z1 | CREATE TABLE `z1` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `n` int DEFAULT NULL,\n  `nd` int DEFAULT '3',\n  `s` varchar(20) NOT NULL,\n  `sd` varchar(20) NOT NULL DEFAULT 'q',\n  `d` date NOT NULL,\n  `d2` date NOT NULL DEFAULT '2024-01-01',\n  `m` decimal(10,2) NOT NULL DEFAULT '1.50',\n  `e` enum('a','b') NOT NULL DEFAULT 'b',\n  `tx` text NOT NULL,\n  `tn` text,\n  `x` int DEFAULT ((1 + 1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 49591314 s1 INSERT INTO z1 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 276b5e6a s1 DROP TABLE z1
+  ok 0
+>>> 8b4f8c56 s1 CREATE TABLE z2 AS SELECT id, nn, dd, n, nd, s, sd, d, d2, m, e, tx, tn, x FROM (SELECT id, nn, dd, 
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2054d5b5 s1 SHOW CREATE TABLE z2
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z2 | CREATE TABLE `z2` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '0',\n  `n` int DEFAULT NULL,\n  `nd` int DEFAULT NULL,\n  `s` varchar(20) NOT NULL,\n  `sd` varchar(20) NOT NULL DEFAULT '',\n  `d` date NOT NULL,\n  `d2` date NOT NULL,\n  `m` decimal(10,2) NOT NULL DEFAULT '0.00',\n  `e` enum('a','b') NOT NULL DEFAULT 'a',\n  `tx` text NOT NULL,\n  `tn` text,\n  `x` int DEFAULT ((1 + 1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 5cc260fb s1 INSERT INTO z2 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 27e5ac1f s1 DROP TABLE z2
+  ok 0
+>>> a0c456c7 s1 CREATE TABLE z3 AS SELECT id, nn, dd, n, nd, s, sd, d, d2, m, e, tx, tn, x FROM (SELECT DISTINCT id,
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c16df00a s1 SHOW CREATE TABLE z3
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z3 | CREATE TABLE `z3` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `n` int DEFAULT NULL,\n  `nd` int DEFAULT '3',\n  `s` varchar(20) NOT NULL,\n  `sd` varchar(20) NOT NULL DEFAULT 'q',\n  `d` date NOT NULL,\n  `d2` date NOT NULL DEFAULT '2024-01-01',\n  `m` decimal(10,2) NOT NULL DEFAULT '1.50',\n  `e` enum('a','b') NOT NULL DEFAULT 'b',\n  `tx` text NOT NULL,\n  `tn` text,\n  `x` int DEFAULT ((1 + 1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> c2792de2 s1 INSERT INTO z3 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 48ff8ff4 s1 DROP TABLE z3
+  ok 0
+>>> 08ef42f8 s1 CREATE TABLE z4 AS SELECT id, nn, dd, n, nd, s, sd, d, d2, m, e, tx, tn, x FROM (SELECT id, nn, dd, 
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 078b09d3 s1 SHOW CREATE TABLE z4
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z4 | CREATE TABLE `z4` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `n` int DEFAULT NULL,\n  `nd` int DEFAULT '3',\n  `s` varchar(20) NOT NULL,\n  `sd` varchar(20) NOT NULL DEFAULT 'q',\n  `d` date NOT NULL,\n  `d2` date NOT NULL DEFAULT '2024-01-01',\n  `m` decimal(10,2) NOT NULL DEFAULT '1.50',\n  `e` enum('a','b') NOT NULL DEFAULT 'b',\n  `tx` text NOT NULL,\n  `tn` text,\n  `x` int DEFAULT ((1 + 1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b3174451 s1 INSERT INTO z4 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 4ab71229 s1 DROP TABLE z4
+  ok 0
+>>> 8c1b4b82 s1 CREATE TABLE z5 AS SELECT DISTINCT id, nn, dd, n, nd, s, sd, d, d2, m, e, tx, tn, x FROM f
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a8065368 s1 SHOW CREATE TABLE z5
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z5 | CREATE TABLE `z5` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `n` int DEFAULT NULL,\n  `nd` int DEFAULT '3',\n  `s` varchar(20) NOT NULL,\n  `sd` varchar(20) NOT NULL DEFAULT 'q',\n  `d` date NOT NULL,\n  `d2` date NOT NULL DEFAULT '2024-01-01',\n  `m` decimal(10,2) NOT NULL DEFAULT '1.50',\n  `e` enum('a','b') NOT NULL DEFAULT 'b',\n  `tx` text NOT NULL,\n  `tn` text,\n  `x` int DEFAULT ((1 + 1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 89a8cb58 s1 INSERT INTO z5 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 6b31923e s1 DROP TABLE z5
+  ok 0
+>>> e0be16c6 s1 CREATE TABLE z6 AS SELECT id, nn, dd, n, nd, s, sd, d, d2, m, e, tx, tn, x FROM f ORDER BY RAND()
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 64ba6d49 s1 SHOW CREATE TABLE z6
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z6 | CREATE TABLE `z6` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `n` int DEFAULT NULL,\n  `nd` int DEFAULT '3',\n  `s` varchar(20) NOT NULL,\n  `sd` varchar(20) NOT NULL DEFAULT 'q',\n  `d` date NOT NULL,\n  `d2` date NOT NULL DEFAULT '2024-01-01',\n  `m` decimal(10,2) NOT NULL DEFAULT '1.50',\n  `e` enum('a','b') NOT NULL DEFAULT 'b',\n  `tx` text NOT NULL,\n  `tn` text,\n  `x` int DEFAULT ((1 + 1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 7b2ea3bf s1 INSERT INTO z6 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 6c4b43b3 s1 DROP TABLE z6
+  ok 0
+>>> 43fb7ae5 s1 CREATE TABLE z7 AS SELECT * FROM v
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 867221de s1 SHOW CREATE TABLE z7
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z7 | CREATE TABLE `z7` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '0',\n  `n` int DEFAULT NULL,\n  `nd` int DEFAULT NULL,\n  `s` varchar(20) NOT NULL,\n  `sd` varchar(20) NOT NULL DEFAULT '',\n  `d` date NOT NULL,\n  `d2` date NOT NULL,\n  `m` decimal(10,2) NOT NULL DEFAULT '0.00',\n  `e` enum('a','b') NOT NULL DEFAULT 'a',\n  `tx` text NOT NULL,\n  `tn` text,\n  `x` int DEFAULT ((1 + 1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> de55c686 s1 INSERT INTO z7 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 8e02f848 s1 DROP TABLE z7
+  ok 0
+>>> 2d04f416 s1 CREATE TABLE z8 AS SELECT * FROM vd
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> eb523987 s1 SHOW CREATE TABLE z8
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z8 | CREATE TABLE `z8` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `n` int DEFAULT NULL,\n  `nd` int DEFAULT '3',\n  `s` varchar(20) NOT NULL,\n  `sd` varchar(20) NOT NULL DEFAULT 'q',\n  `d` date NOT NULL,\n  `d2` date NOT NULL DEFAULT '2024-01-01',\n  `m` decimal(10,2) NOT NULL DEFAULT '1.50',\n  `e` enum('a','b') NOT NULL DEFAULT 'b',\n  `tx` text NOT NULL,\n  `tn` text,\n  `x` int DEFAULT ((1 + 1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 6dd51385 s1 INSERT INTO z8 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 2f1c129d s1 DROP TABLE z8
+  ok 0
+>>> 250acfc6 s1 CREATE TABLE z9 AS SELECT * FROM va
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6c6b217c s1 SHOW CREATE TABLE z9
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z9 | CREATE TABLE `z9` (\n  `i` bigint NOT NULL DEFAULT '0',\n  `nn` int NOT NULL,\n  `m` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 3af23bac s1 INSERT INTO z9 () VALUES ()
+  error 1364 HY000 Field 'nn' doesn't have a default value
+>>> af9729d2 s1 DROP TABLE z9
+  ok 0
+>>> efd3add4 s1 CREATE TABLE z10 AS SELECT * FROM (SELECT * FROM v LIMIT 2) q
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 42965e4c s1 SHOW CREATE TABLE z10
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z10 | CREATE TABLE `z10` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `n` int DEFAULT NULL,\n  `nd` int DEFAULT '3',\n  `s` varchar(20) NOT NULL,\n  `sd` varchar(20) NOT NULL DEFAULT 'q',\n  `d` date NOT NULL,\n  `d2` date NOT NULL DEFAULT '2024-01-01',\n  `m` decimal(10,2) NOT NULL DEFAULT '1.50',\n  `e` enum('a','b') NOT NULL DEFAULT 'b',\n  `tx` text NOT NULL,\n  `tn` text,\n  `x` int DEFAULT ((1 + 1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 057c4568 s1 INSERT INTO z10 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> b69862ee s1 DROP TABLE z10
+  ok 0
+>>> cfb4abe6 s1 CREATE TABLE z11 AS SELECT * FROM (SELECT * FROM vd) q
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 40dedc17 s1 SHOW CREATE TABLE z11
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z11 | CREATE TABLE `z11` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '0',\n  `n` int DEFAULT NULL,\n  `nd` int DEFAULT NULL,\n  `s` varchar(20) NOT NULL,\n  `sd` varchar(20) NOT NULL DEFAULT '',\n  `d` date NOT NULL,\n  `d2` date NOT NULL,\n  `m` decimal(10,2) NOT NULL DEFAULT '0.00',\n  `e` enum('a','b') NOT NULL DEFAULT 'a',\n  `tx` text NOT NULL,\n  `tn` text,\n  `x` int DEFAULT ((1 + 1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 7ae97221 s1 INSERT INTO z11 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 94e0ae59 s1 DROP TABLE z11
+  ok 0
+>>> 58536e01 s1 CREATE TABLE z12 AS SELECT MAX(id) a, MIN(nn) b, MAX(dd) c, MAX(n) d, MAX(nd) g, MAX(s) h, MIN(sd) i
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 20645c02 s1 SHOW CREATE TABLE z12
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z12 | CREATE TABLE `z12` (\n  `a` int,\n  `b` int,\n  `c` int DEFAULT NULL,\n  `d` int DEFAULT NULL,\n  `g` int DEFAULT NULL,\n  `h` varchar(20),\n  `i` varchar(20) DEFAULT NULL,\n  `j` date,\n  `k` date DEFAULT NULL,\n  `l` decimal(10,2) DEFAULT NULL,\n  `o` enum('a','b') DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 55177196 s1 INSERT INTO z12 () VALUES ()
+  error 1364 HY000 Field 'a' doesn't have a default value
+>>> d82c9478 s1 DROP TABLE z12
+  ok 0
+>>> 7802aa82 s1 CREATE TABLE z13 AS SELECT a, b, c, d, g, h, i, j, k, l, o FROM (SELECT MAX(id) a, MIN(nn) b, MAX(dd
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1f4aaa8d s1 SHOW CREATE TABLE z13
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z13 | CREATE TABLE `z13` (\n  `a` int,\n  `b` int,\n  `c` int DEFAULT NULL,\n  `d` int DEFAULT NULL,\n  `g` int DEFAULT NULL,\n  `h` varchar(20),\n  `i` varchar(20) DEFAULT NULL,\n  `j` date,\n  `k` date DEFAULT NULL,\n  `l` decimal(10,2) DEFAULT NULL,\n  `o` enum('a','b') DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 108e52cf s1 INSERT INTO z13 () VALUES ()
+  error 1364 HY000 Field 'a' doesn't have a default value
+>>> 37137a23 s1 DROP TABLE z13
+  ok 0
+>>> 3db0cb54 s1 CREATE TABLE z14 AS SELECT MAX(id + 0) a, MAX(a.nn) b FROM (SELECT DISTINCT id, nn FROM f) a
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 86fbf5e0 s1 SHOW CREATE TABLE z14
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z14 | CREATE TABLE `z14` (\n  `a` bigint DEFAULT NULL,\n  `b` int\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> bb4fe664 s1 INSERT INTO z14 () VALUES ()
+  error 1364 HY000 Field 'b' doesn't have a default value
+>>> f23394da s1 DROP TABLE z14
+  ok 0
+>>> 4af2a112 s1 CREATE TABLE z15 AS SELECT MAX(id) a, MAX(nn) b, MAX(dd) c FROM (SELECT * FROM f LIMIT 3) q
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0543aa2b s1 SHOW CREATE TABLE z15
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z15 | CREATE TABLE `z15` (\n  `a` int,\n  `b` int,\n  `c` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> bf98405d s1 INSERT INTO z15 () VALUES ()
+  error 1364 HY000 Field 'a' doesn't have a default value
+>>> 507b16c5 s1 DROP TABLE z15
+  ok 0
+>>> b4d052fe s1 CREATE TABLE z16 AS SELECT id, v, t, g, h FROM a
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 642a8fd6 s1 SHOW CREATE TABLE z16
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z16 | CREATE TABLE `z16` (\n  `id` int NOT NULL DEFAULT '0',\n  `v` int NOT NULL,\n  `t` timestamp NULL DEFAULT CURRENT_TIMESTAMP,\n  `g` int DEFAULT NULL,\n  `h` int NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 2e0a3af2 s1 INSERT INTO z16 () VALUES ()
+  error 1364 HY000 Field 'v' doesn't have a default value
+>>> 93c6fce4 s1 DROP TABLE z16
+  ok 0
+>>> dddb9d8b s1 CREATE TABLE z17 AS SELECT id, v, t, g, h FROM (SELECT id, v, t, g, h FROM a) q
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 63b04221 s1 SHOW CREATE TABLE z17
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z17 | CREATE TABLE `z17` (\n  `id` int NOT NULL DEFAULT '0',\n  `v` int NOT NULL,\n  `t` timestamp NULL DEFAULT NULL,\n  `g` int DEFAULT NULL,\n  `h` int NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 171cc9cb s1 INSERT INTO z17 () VALUES ()
+  error 1364 HY000 Field 'v' doesn't have a default value
+>>> 734c7ccf s1 DROP TABLE z17
+  ok 0
+>>> 3833143a s1 CREATE TABLE z18 AS SELECT id, v, g, h FROM (SELECT DISTINCT id, v, g, h FROM a) q
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b92d5e64 s1 SHOW CREATE TABLE z18
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z18 | CREATE TABLE `z18` (\n  `id` int NOT NULL DEFAULT '0',\n  `v` int NOT NULL,\n  `g` int DEFAULT NULL,\n  `h` int NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 18412880 s1 INSERT INTO z18 () VALUES ()
+  error 1364 HY000 Field 'v' doesn't have a default value
+>>> 3ec42e56 s1 DROP TABLE z18
+  ok 0
+>>> 45ba7843 s1 CREATE TABLE z19 AS SELECT MAX(id) a, MAX(v) b, MAX(t) c, MAX(g) d, MAX(h) e FROM a
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 98b2de4f s1 SHOW CREATE TABLE z19
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z19 | CREATE TABLE `z19` (\n  `a` int DEFAULT NULL,\n  `b` int,\n  `c` timestamp NULL DEFAULT NULL,\n  `d` int DEFAULT NULL,\n  `e` int\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> cd0f12f9 s1 INSERT INTO z19 () VALUES ()
+  error 1364 HY000 Field 'b' doesn't have a default value
+>>> 3e49e0a1 s1 DROP TABLE z19
+  ok 0
+>>> 260a2f9f s1 CREATE TABLE z20 AS SELECT * FROM o
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1bf9451f s1 SHOW CREATE TABLE z20
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z20 | CREATE TABLE `z20` (\n  `p` int,\n  `q` int NOT NULL DEFAULT '4'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 5759d4ed s1 INSERT INTO z20 () VALUES ()
+  error 1364 HY000 Field 'p' doesn't have a default value
+>>> afe8b55d s1 DROP TABLE z20
+  ok 0
+>>> bfda5f40 s1 CREATE TABLE z21 AS SELECT * FROM (SELECT DISTINCT * FROM o) q
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3d1328f4 s1 SHOW CREATE TABLE z21
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z21 | CREATE TABLE `z21` (\n  `p` int,\n  `q` int NOT NULL DEFAULT '4'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> f40a1434 s1 INSERT INTO z21 () VALUES ()
+  error 1364 HY000 Field 'p' doesn't have a default value
+>>> 3063cc92 s1 DROP TABLE z21
+  ok 0
+>>> fc10b6c1 s1 CREATE TABLE z22 AS SELECT * FROM (SELECT * FROM o) q
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7a65dd15 s1 SHOW CREATE TABLE z22
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z22 | CREATE TABLE `z22` (\n  `p` int,\n  `q` int NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 15b3f29b s1 INSERT INTO z22 () VALUES ()
+  error 1364 HY000 Field 'p' doesn't have a default value
+>>> 521b8127 s1 DROP TABLE z22
+  ok 0
+>>> c51836be s1 CREATE TABLE z23 AS SELECT o.* FROM f LEFT JOIN o ON o.p = f.id
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1b7ef76a s1 SHOW CREATE TABLE z23
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z23 | CREATE TABLE `z23` (\n  `p` int,\n  `q` int DEFAULT '4'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> e16d7b82 s1 INSERT INTO z23 () VALUES ()
+  error 1364 HY000 Field 'p' doesn't have a default value
+>>> 5335329c s1 DROP TABLE z23
+  ok 0
+>>> 9134976d s1 CREATE TABLE z24 AS SELECT q.* FROM f LEFT JOIN (SELECT DISTINCT * FROM o) q ON q.p = f.id
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 605edcb3 s1 SHOW CREATE TABLE z24
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z24 | CREATE TABLE `z24` (\n  `p` int,\n  `q` int DEFAULT '4'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 7ea62bf1 s1 INSERT INTO z24 () VALUES ()
+  error 1364 HY000 Field 'p' doesn't have a default value
+>>> 73afb2b1 s1 DROP TABLE z24
+  ok 0
+>>> a1e3acc3 s1 CREATE TABLE z25 AS SELECT q.* FROM f LEFT JOIN (SELECT DISTINCT id, dd, nd FROM f) q ON q.id = f.id
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 82169148 s1 SHOW CREATE TABLE z25
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z25 | CREATE TABLE `z25` (\n  `id` int,\n  `dd` int DEFAULT '7',\n  `nd` int DEFAULT '3'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 37a4cd78 s1 INSERT INTO z25 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> f4c89aa6 s1 DROP TABLE z25
+  ok 0
+>>> 18a2e1ee s1 CREATE TABLE z26 AS SELECT q.* FROM f LEFT JOIN (SELECT id, dd, nd FROM f) q ON q.id = f.id
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3ecaab29 s1 SHOW CREATE TABLE z26
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z26 | CREATE TABLE `z26` (\n  `id` int,\n  `dd` int DEFAULT NULL,\n  `nd` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> c37952df s1 INSERT INTO z26 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 968118bb s1 DROP TABLE z26
+  ok 0
+>>> 7ee4f8bc s1 CREATE TABLE z27 AS SELECT id, dd, nn FROM f UNION SELECT id, dd, nn FROM f
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5f452b3e s1 SHOW CREATE TABLE z27
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z27 | CREATE TABLE `z27` (\n  `id` int NOT NULL DEFAULT '0',\n  `dd` int NOT NULL DEFAULT '0',\n  `nn` int NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b78a65a6 s1 INSERT INTO z27 () VALUES ()
+  ok 1
+>>> 179a00b0 s1 DROP TABLE z27
+  ok 0
+>>> b2b5945f s1 CREATE TABLE z28 AS SELECT * FROM (SELECT id, dd, nn FROM f UNION SELECT id, dd, nn FROM f) q
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c5627767 s1 SHOW CREATE TABLE z28
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z28 | CREATE TABLE `z28` (\n  `id` int NOT NULL DEFAULT '0',\n  `dd` int NOT NULL DEFAULT '0',\n  `nn` int NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 6a330325 s1 INSERT INTO z28 () VALUES ()
+  ok 1
+>>> 071ee6d5 s1 DROP TABLE z28
+  ok 0
+>>> 2f295ea7 s1 CREATE TABLE z29 AS SELECT * FROM (SELECT id i2, dd d3, nn AS z9 FROM f LIMIT 1) q
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c67c28dc s1 SHOW CREATE TABLE z29
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z29 | CREATE TABLE `z29` (\n  `i2` int NOT NULL,\n  `d3` int NOT NULL DEFAULT '7',\n  `z9` int NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 2e8d04cc s1 INSERT INTO z29 () VALUES ()
+  error 1364 HY000 Field 'i2' doesn't have a default value
+>>> a838012a s1 DROP TABLE z29
+  ok 0
+>>> 7a6bdb1c s1 CREATE TABLE z30 AS SELECT i2 + 0 a, (d3) b, `z9` c FROM (SELECT id i2, dd d3, nn AS z9 FROM f LIMIT
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 08a4068e s1 SHOW CREATE TABLE z30
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z30 | CREATE TABLE `z30` (\n  `a` bigint NOT NULL DEFAULT '0',\n  `b` int NOT NULL DEFAULT '7',\n  `c` int NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> c77ac6d2 s1 INSERT INTO z30 () VALUES ()
+  error 1364 HY000 Field 'c' doesn't have a default value
+>>> fbf4aa2c s1 DROP TABLE z30
+  ok 0
+>>> 937825a6 s1 CREATE TABLE z31 AS SELECT id, dd FROM f GROUP BY id, dd
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6828bcf9 s1 SHOW CREATE TABLE z31
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z31 | CREATE TABLE `z31` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 7b0e6eab s1 INSERT INTO z31 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 7b7992f7 s1 DROP TABLE z31
+  ok 0
+>>> e37ff20d s1 CREATE TABLE z32 AS SELECT id, dd FROM f GROUP BY id, dd WITH ROLLUP
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> ab74a318 s1 SHOW CREATE TABLE z32
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z32 | CREATE TABLE `z32` (\n  `id` int DEFAULT NULL,\n  `dd` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> f6037c44 s1 INSERT INTO z32 () VALUES ()
+  ok 1
+>>> 59c1de62 s1 DROP TABLE z32
+  ok 0
+>>> bbff43bf s1 CREATE TABLE z33 AS SELECT id, dd, COUNT(*) c FROM f GROUP BY id
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0a5b88c3 s1 SHOW CREATE TABLE z33
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z33 | CREATE TABLE `z33` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `c` bigint NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 32ed553d s1 INSERT INTO z33 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> d8a8f66d s1 DROP TABLE z33
+  ok 0
+>>> 91bfa1c6 s1 CREATE TABLE z34 AS SELECT * FROM (SELECT id, dd FROM (SELECT id, dd FROM f) a LIMIT 1) b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c43e6efa s1 SHOW CREATE TABLE z34
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z34 | CREATE TABLE `z34` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 4ec00d76 s1 INSERT INTO z34 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> c0597840 s1 DROP TABLE z34
+  ok 0
+>>> 5abd8c13 s1 CREATE TABLE z35 AS SELECT * FROM (SELECT id, dd FROM (SELECT id, dd FROM f LIMIT 1) a) b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a3c3eee5 s1 SHOW CREATE TABLE z35
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z35 | CREATE TABLE `z35` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> cf4aadaf s1 INSERT INTO z35 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> bfdf2a8b s1 DROP TABLE z35
+  ok 0
+>>> 8b038089 s1 CREATE TABLE z36 AS WITH q AS (SELECT id, dd FROM f LIMIT 1) SELECT x.id, y.dd FROM q x JOIN q y
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e70fd504 s1 SHOW CREATE TABLE z36
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z36 | CREATE TABLE `z36` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> ff54e248 s1 INSERT INTO z36 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 1ec61036 s1 DROP TABLE z36
+  ok 0
+>>> f01e9a82 s1 CREATE TABLE z37 AS WITH RECURSIVE q AS (SELECT id, dd FROM f UNION ALL SELECT id + 1, 1 FROM q WHER
+  ok 9 Records: 9  Duplicates: 0  Warnings: 0
+>>> c558206f s1 SHOW CREATE TABLE z37
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z37 | CREATE TABLE `z37` (\n  `id` int DEFAULT NULL,\n  `dd` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b54e3f01 s1 INSERT INTO z37 () VALUES ()
+  ok 1
+>>> 9d0dc481 s1 DROP TABLE z37
+  ok 0
+>>> c297d509 s1 CREATE TABLE z38 AS SELECT /*+ NO_MERGE(q) */ * FROM (SELECT id, dd FROM f) q
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 920d0676 s1 SHOW CREATE TABLE z38
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z38 | CREATE TABLE `z38` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 135139aa s1 INSERT INTO z38 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 73c8dec4 s1 DROP TABLE z38
+  ok 0
+>>> 2f897520 s1 CREATE TABLE z40 AS SELECT * FROM (SELECT (SELECT 1) c, id, dd FROM f) q
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 11736b99 s1 SHOW CREATE TABLE z40
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z40 | CREATE TABLE `z40` (\n  `c` int NOT NULL DEFAULT '0',\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 84e378af s1 INSERT INTO z40 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 689ea21b s1 DROP TABLE z40
+  ok 0
+>>> f5499d06 s1 CREATE TABLE z41 AS SELECT * FROM (SELECT f.id, f.dd, b.nn FROM f JOIN f b ON b.id = f.id) q
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 332b202e s1 SHOW CREATE TABLE z41
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z41 | CREATE TABLE `z41` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '0',\n  `nn` int NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 0458d876 s1 INSERT INTO z41 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 69b85390 s1 DROP TABLE z41
+  ok 0
+>>> 9c976658 s1 CREATE TABLE z42 AS SELECT * FROM (SELECT f.id, f.dd, b.nn, b.sd FROM f LEFT JOIN f b ON b.id = f.id
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> b3a63763 s1 SHOW CREATE TABLE z42
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z42 | CREATE TABLE `z42` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `nn` int,\n  `sd` varchar(20) DEFAULT 'q'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 6ae70a01 s1 INSERT INTO z42 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 470a7091 s1 DROP TABLE z42
+  ok 0
+>>> 3d0f3f98 s1 CREATE TABLE z43 AS SELECT * FROM (SELECT id, dd, s FROM f INTERSECT SELECT id, dd, s FROM f) q
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 54bf51b8 s1 SHOW CREATE TABLE z43
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z43 | CREATE TABLE `z43` (\n  `id` int NOT NULL DEFAULT '0',\n  `dd` int NOT NULL DEFAULT '0',\n  `s` varchar(20) NOT NULL DEFAULT ''\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b4edad48 s1 INSERT INTO z43 () VALUES ()
+  ok 1
+>>> 48242206 s1 DROP TABLE z43
+  ok 0
+>>> 172a5b45 s1 CREATE TABLE z44 AS SELECT l.* FROM f x JOIN LATERAL (SELECT y.id, y.dd FROM f y WHERE y.id = x.id) 
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> cd0dd405 s1 SHOW CREATE TABLE z44
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z44 | CREATE TABLE `z44` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 30a739ab s1 INSERT INTO z44 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> a439d407 s1 DROP TABLE z44
+  ok 0
+>>> 98aaad68 s1 CREATE TABLE z45 AS SELECT l.* FROM f x JOIN LATERAL (SELECT x.id, x.dd) l
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6ec6521a s1 SHOW CREATE TABLE z45
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z45 | CREATE TABLE `z45` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 7d1391d2 s1 INSERT INTO z45 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 2552bbfc s1 DROP TABLE z45
+  ok 0
+>>> 9c273c7a s1 CREATE TABLE z46 AS SELECT id, dd FROM (SELECT id, dd FROM f HAVING id > 0) q
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> efdf3a0f s1 SHOW CREATE TABLE z46
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z46 | CREATE TABLE `z46` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> e886203d s1 INSERT INTO z46 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 0207083d s1 DROP TABLE z46
+  ok 0
+>>> fe54bf15 s1 CREATE TABLE z47 AS SELECT id, dd FROM (SELECT id, dd, SUM(nn) OVER () s FROM f) q
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1059ba24 s1 SHOW CREATE TABLE z47
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  z47 | CREATE TABLE `z47` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> ab9c4744 s1 INSERT INTO z47 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 03be8a72 s1 DROP TABLE z47
+  ok 0
+>>> 4ef38cd3 s1 DROP VIEW v, vd, va
+  ok 0
+>>> 559883a3 s1 DROP TABLE a, o, f
+  ok 0
+>>> 410c5e24 s1 CREATE TABLE o (p INT, q INT NOT NULL, j JSON, tx TEXT, b BLOB, ts TIMESTAMP NULL, g INT AS (1), v V
+  ok 0
+>>> fa031738 s1 ALTER TABLE o ALTER COLUMN p DROP DEFAULT, ALTER COLUMN v DROP DEFAULT, ALTER COLUMN q DROP DEFAULT
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 66dbc24e s1 SHOW CREATE TABLE o
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  o | CREATE TABLE `o` (\n  `p` int,\n  `q` int NOT NULL,\n  `j` json DEFAULT NULL,\n  `tx` text,\n  `b` blob,\n  `ts` timestamp NULL DEFAULT NULL,\n  `g` int GENERATED ALWAYS AS (1) VIRTUAL,\n  `v` varchar(9),\n  `id` int NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> add8ba56 s1 INSERT INTO o () VALUES ()
+  error 1364 HY000 Field 'p' doesn't have a default value
+>>> 181e1bd2 s1 INSERT INTO o (q) VALUES (1)
+  error 1364 HY000 Field 'p' doesn't have a default value
+>>> 38544fd1 s1 INSERT INTO o (p, q) VALUES (1, 1)
+  error 1364 HY000 Field 'v' doesn't have a default value
+>>> 762ffa0e s1 INSERT INTO o (p, q, v) VALUES (1, 1, 'a')
+  ok 1 id 1
+>>> 20e3efb4 s1 INSERT INTO o (p, q, v) VALUES (DEFAULT, 1, 'a')
+  error 1364 HY000 Field 'p' doesn't have a default value
+>>> 4c6d522e s1 UPDATE o SET p = DEFAULT
+  error 1364 HY000 Field 'p' doesn't have a default value
+>>> af4f4855 s1 SELECT DEFAULT(p) FROM o
+  error 1364 HY000 Field 'p' doesn't have a default value
+>>> 1afda791 s1 INSERT IGNORE INTO o (q) VALUES (2)
+  ok 1 id 2
+  warning 1364 Field 'p' doesn't have a default value
+  warning 1364 Field 'v' doesn't have a default value
+>>> 210bd15d s1 SET SESSION sql_mode = ''
+  ok 0
+>>> 208e3ca4 s1 INSERT INTO o (q) VALUES (3)
+  ok 1 id 3
+  warning 1364 Field 'p' doesn't have a default value
+  warning 1364 Field 'v' doesn't have a default value
+>>> aed8bbe9 s1 INSERT INTO o () VALUES ()
+  ok 1 id 4
+  warning 1364 Field 'p' doesn't have a default value
+  warning 1364 Field 'q' doesn't have a default value
+  warning 1364 Field 'v' doesn't have a default value
+>>> 86e23a32 s1 UPDATE o SET p = DEFAULT WHERE q = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1364 Field 'p' doesn't have a default value
+>>> 2032a60b s1 SELECT * FROM o
+# p long(11) charset 63 no_default_value from test.o
+# q long(11) charset 63 not_null no_default_value from test.o
+# j json(4294967295) charset 63 blob binary from test.o
+# tx blob(262140) charset 255 blob from test.o
+# b blob(65535) charset 63 blob binary from test.o
+# ts timestamp(19) charset 63 binary from test.o
+# g long(11) charset 63 from test.o
+# v var_string(36) charset 255 no_default_value from test.o
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.o
+  = p | q | j | tx | b | ts | g | v | id
+  0 | 1 | \N | \N | \N | \N | 1 | a | 1
+  \N | 0 | \N | \N | \N | \N | 1 | \N | 4
+  \N | 2 | \N | \N | \N | \N | 1 | \N | 2
+  \N | 3 | \N | \N | \N | \N | 1 | \N | 3
+  rows 4
+>>> 0da6a820 s1 SET SESSION sql_mode = DEFAULT
+  ok 0
+>>> 8860a860 s1 DROP TABLE o
+  ok 0
+>>> f59f4633 s1 CREATE TABLE tt (p INT, v INT, k INT)
+  ok 0
+>>> 57034692 s1 ALTER TABLE tt ALTER COLUMN p DROP DEFAULT
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 2ea70f2a s1 CREATE TRIGGER t1 BEFORE INSERT ON tt FOR EACH ROW SET NEW.v = IFNULL(NEW.p, -1)
+  ok 0
+>>> 3ab82ae9 s1 INSERT INTO tt (k) VALUES (1)
+  error 1364 HY000 Field 'p' doesn't have a default value
+>>> 91e70108 s1 DROP TRIGGER t1
+  ok 0
+>>> cdd3465c s1 CREATE TRIGGER t1 BEFORE INSERT ON tt FOR EACH ROW SET NEW.p = 5
+  ok 0
+>>> 8bf445b7 s1 INSERT INTO tt (k) VALUES (3)
+  ok 1
+>>> 11939f9b s1 INSERT INTO tt (k, p) VALUES (4, NULL)
+  ok 1
+>>> 9360846a s1 REPLACE INTO tt (k) VALUES (5)
+  ok 1
+>>> c23f308f s1 INSERT INTO tt (k) SELECT 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> dbaec33e s1 SELECT * FROM tt
+# p long(11) charset 63 no_default_value from test.tt
+# v long(11) charset 63 from test.tt
+# k long(11) charset 63 from test.tt
+  = p | v | k
+  5 | \N | 3
+  5 | \N | 4
+  5 | \N | 5
+  5 | \N | 6
+  rows 4
+>>> dca2f9a7 s1 DROP TABLE tt
+  ok 0
+>>> 5a2caa6d s1 CREATE TABLE f (id INT PRIMARY KEY, nn INT NOT NULL, dd INT NOT NULL DEFAULT 7, e ENUM('x','y') CHAR
+  ok 0
+>>> 6a57f3e5 s1 INSERT INTO f (id, nn, j) VALUES (1, 1, '1')
+  ok 1
+>>> 3daee142 s1 CREATE VIEW v AS SELECT * FROM f
+  ok 0
+>>> ece23443 s1 CREATE VIEW vt AS SELECT id, dd d2 FROM (SELECT DISTINCT id, dd FROM f) q
+  ok 0
+>>> 09abb16c s1 CREATE VIEW v2 AS SELECT id, dd + 1 x, CONCAT('a', id) y, dd FROM v
+  ok 0
+>>> 2c3224f9 s1 CREATE ALGORITHM=TEMPTABLE VIEW v3 AS SELECT id, dd, dd + 1 x FROM f
+  ok 0
+>>> 0e4f2dca s1 CREATE TABLE y1 AS SELECT * FROM f
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 74b163b7 s1 SHOW CREATE TABLE y1
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y1 | CREATE TABLE `y1` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `e` enum('x','y') CHARACTER SET latin1 COLLATE latin1_swedish_ci NOT NULL DEFAULT 'y',\n  `st` set('x','y') NOT NULL DEFAULT 'x,y',\n  `bt` bit(3) NOT NULL DEFAULT b'101',\n  `f` double NOT NULL DEFAULT '1.5',\n  `tm` time(2) NOT NULL DEFAULT '10:00:00.50',\n  `y` year NOT NULL DEFAULT '2020',\n  `j` json NOT NULL,\n  `c` char(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'q'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 6f117211 s1 DROP TABLE y1
+  ok 0
+>>> dee2b8a3 s1 CREATE TABLE y2 AS SELECT * FROM (SELECT * FROM f) q
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 52f9af22 s1 SHOW CREATE TABLE y2
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y2 | CREATE TABLE `y2` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '0',\n  `e` enum('x','y') CHARACTER SET latin1 NOT NULL DEFAULT 'x',\n  `st` set('x','y') NOT NULL DEFAULT '',\n  `bt` bit(3) NOT NULL DEFAULT b'0',\n  `f` double NOT NULL DEFAULT '0',\n  `tm` time(2) NOT NULL DEFAULT '00:00:00.00',\n  `y` year NOT NULL DEFAULT '0000',\n  `j` json NOT NULL,\n  `c` char(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT ''\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 91bf5510 s1 DROP TABLE y2
+  ok 0
+>>> e658a172 s1 CREATE TABLE y3 AS SELECT * FROM (SELECT DISTINCT * FROM f) q
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d1e0c72d s1 SHOW CREATE TABLE y3
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y3 | CREATE TABLE `y3` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `e` enum('x','y') CHARACTER SET latin1 NOT NULL DEFAULT 'y',\n  `st` set('x','y') NOT NULL DEFAULT 'x,y',\n  `bt` bit(3) NOT NULL DEFAULT b'101',\n  `f` double NOT NULL DEFAULT '1.5',\n  `tm` time(2) NOT NULL DEFAULT '10:00:00.50',\n  `y` year NOT NULL DEFAULT '2020',\n  `j` json NOT NULL,\n  `c` char(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'q'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 90a5a39b s1 DROP TABLE y3
+  ok 0
+>>> 6ae81a2b s1 CREATE TABLE y4 AS SELECT * FROM v
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b9914900 s1 SHOW CREATE TABLE y4
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y4 | CREATE TABLE `y4` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '0',\n  `e` enum('x','y') CHARACTER SET latin1 NOT NULL DEFAULT 'x',\n  `st` set('x','y') NOT NULL DEFAULT '',\n  `bt` bit(3) NOT NULL DEFAULT b'0',\n  `f` double NOT NULL DEFAULT '0',\n  `tm` time(2) NOT NULL DEFAULT '00:00:00.00',\n  `y` year NOT NULL DEFAULT '0000',\n  `j` json NOT NULL,\n  `c` char(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT ''\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 2bc58bf2 s1 DROP TABLE y4
+  ok 0
+>>> d4c6c466 s1 CREATE TABLE y5 AS SELECT * FROM vt
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b916fb4b s1 SHOW CREATE TABLE y5
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y5 | CREATE TABLE `y5` (\n  `id` int NOT NULL,\n  `d2` int NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 97435fa2 s1 INSERT INTO y5 (d2) VALUES (1)
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 2a0e09bd s1 DROP TABLE y5
+  ok 0
+>>> 3d0bda01 s1 CREATE TABLE y6 AS SELECT * FROM v2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 17fde0f6 s1 SHOW CREATE TABLE y6
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y6 | CREATE TABLE `y6` (\n  `id` int NOT NULL,\n  `x` bigint NOT NULL DEFAULT '0',\n  `y` varchar(12) DEFAULT NULL,\n  `dd` int NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 1eaafeb9 s1 INSERT INTO y6 (dd) VALUES (1)
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> 99c6ace1 s1 SELECT * FROM y6
+# id long(11) charset 63 not_null no_default_value from test.y6
+# x longlong(12) charset 63 not_null from test.y6
+# y var_string(48) charset 255 from test.y6
+# dd long(11) charset 63 not_null from test.y6
+  = id | x | y | dd
+  1 | 8 | a1 | 7
+  rows 1
+>>> 4d59bd7c s1 DROP TABLE y6
+  ok 0
+>>> 7561ca7d s1 CREATE TABLE y7 AS SELECT * FROM v3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 96459541 s1 SHOW CREATE TABLE y7
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y7 | CREATE TABLE `y7` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `x` bigint NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> cc40d587 s1 DROP TABLE y7
+  ok 0
+>>> 7a55eabf s1 CREATE TABLE y8 (extra INT) AS SELECT id, dd FROM (SELECT id, dd FROM f LIMIT 1) q
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6d00af84 s1 SHOW CREATE TABLE y8
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y8 | CREATE TABLE `y8` (\n  `extra` int DEFAULT NULL,\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 6760bdde s1 DROP TABLE y8
+  ok 0
+>>> e65c04dd s1 CREATE TABLE y9 (id BIGINT, KEY (dd)) SELECT id, dd FROM (SELECT id, dd FROM f LIMIT 1) q
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4b48faef s1 SHOW CREATE TABLE y9
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y9 | CREATE TABLE `y9` (\n  `id` bigint DEFAULT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  KEY `dd` (`dd`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 45a90949 s1 DROP TABLE y9
+  ok 0
+>>> 41910cc1 s1 CREATE TEMPORARY TABLE y10 AS SELECT id, dd FROM (SELECT DISTINCT id, dd FROM f) q
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 88d288c5 s1 SHOW CREATE TABLE y10
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y10 | CREATE TEMPORARY TABLE `y10` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> c0f43a9f s1 INSERT INTO y10 () VALUES ()
+  error 1364 HY000 Field 'id' doesn't have a default value
+>>> abd15153 s1 DROP TABLE y10
+  ok 0
+>>> d0b1ca5a s1 CREATE TABLE y11 AS SELECT x.*, y.dd w FROM (SELECT id, dd FROM f LIMIT 1) x RIGHT JOIN (SELECT id, 
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2a8b06da s1 SHOW CREATE TABLE y11
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y11 | CREATE TABLE `y11` (\n  `id` int,\n  `dd` int DEFAULT '7',\n  `w` int NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 4c4c9ae8 s1 DROP TABLE y11
+  ok 0
+>>> b5f5b5f9 s1 CREATE TABLE y12 AS SELECT id, dd FROM (SELECT id, dd FROM f LIMIT 1) x UNION SELECT 1, 2
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> aba3eecf s1 SHOW CREATE TABLE y12
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y12 | CREATE TABLE `y12` (\n  `id` bigint NOT NULL DEFAULT '0',\n  `dd` bigint NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 0900b4c9 s1 DROP TABLE y12
+  ok 0
+>>> 43ed8ffb s1 CREATE TABLE y13 AS SELECT ANY_VALUE(dd) a, dd AS b, (dd) c, +dd d, `dd` g FROM (SELECT id, dd FROM 
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> cc1e6ee4 s1 SHOW CREATE TABLE y13
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y13 | CREATE TABLE `y13` (\n  `a` int NOT NULL DEFAULT '0',\n  `b` int NOT NULL DEFAULT '7',\n  `c` int NOT NULL DEFAULT '7',\n  `d` int NOT NULL DEFAULT '7',\n  `g` int NOT NULL DEFAULT '7'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 2ab8695e s1 DROP TABLE y13
+  ok 0
+>>> 3b19bc6d s1 CREATE TABLE y14 AS SELECT id, MIN(dd) a, MAX(nn) b FROM (SELECT id, dd, nn FROM f LIMIT 1) x GROUP 
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> cd382059 s1 SHOW CREATE TABLE y14
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y14 | CREATE TABLE `y14` (\n  `id` int NOT NULL,\n  `a` int DEFAULT NULL,\n  `b` int\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> e76c833f s1 DROP TABLE y14
+  ok 0
+>>> c75a912d s1 CREATE TABLE y20 AS SELECT q.*, @n := id FROM (SELECT id, dd FROM f) q
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> fff12676 s1 SHOW CREATE TABLE y20
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y20 | CREATE TABLE `y20` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `@n := id` int NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 5dd79080 s1 DROP TABLE y20
+  ok 0
+>>> 5e0266c2 s1 CREATE TABLE y22 AS SELECT q.* FROM (SELECT id, dd FROM f) q, (SELECT @n := 0) i
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> a1848e80 s1 SHOW CREATE TABLE y22
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y22 | CREATE TABLE `y22` (\n  `id` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> bc442876 s1 DROP TABLE y22
+  ok 0
+>>> ae7970ae s1 CREATE TABLE y24 AS SELECT v.* FROM v, (SELECT @n := 0) i
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 3aecf4a2 s1 SHOW CREATE TABLE y24
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  y24 | CREATE TABLE `y24` (\n  `id` int NOT NULL,\n  `nn` int NOT NULL,\n  `dd` int NOT NULL DEFAULT '7',\n  `e` enum('x','y') CHARACTER SET latin1 NOT NULL DEFAULT 'y',\n  `st` set('x','y') NOT NULL DEFAULT 'x,y',\n  `bt` bit(3) NOT NULL DEFAULT b'101',\n  `f` double NOT NULL DEFAULT '1.5',\n  `tm` time(2) NOT NULL DEFAULT '10:00:00.50',\n  `y` year NOT NULL DEFAULT '2020',\n  `j` json NOT NULL,\n  `c` char(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'q'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 9972c26c s1 DROP TABLE y24
+  ok 0
+>>> 22f9d6b5 s1 DROP VIEW v, vt, v2, v3
+  ok 0
+>>> 5dde8e23 s1 DROP TABLE f
+  ok 0

@@ -113,16 +113,31 @@ export interface OwnerProfile {
   stars?: number;
   /** An organisation's people: how many, and the ones this caller may see (who show their membership). */
   people?: { count: number; items: Owner[] };
+  /** An organisation's: the one it's affiliated with, and those affiliated with it, that this caller may know of. */
+  affiliated?: { parent: AffiliatedOrg | null; orgs: AffiliatedOrg[] };
   day?: ProfileDay | null;
 }
 
-export type NameReason = "taken" | "reserved" | "invalid";
+/** An organisation affiliated with another (docs/orgs.md). */
+export interface AffiliatedOrg {
+  name: string;
+  display_name: string;
+  bio?: string | null;
+  repos_count: number;
+  members_count: number;
+  /** Everyone sees that they're affiliated; else only their people do. */
+  public: boolean;
+}
+
+export type NameReason = "taken" | "reserved" | "invalid" | "kept_for";
 
 export interface NameCheck {
   name: string;
   available: boolean;
   reason: NameReason | null;
   message: string | null;
+  /** `kept_for`: a well-known name is for whoever proves that this domain is theirs (an owner's name only). */
+  domain?: string | null;
 }
 
 // ── repos ──
@@ -509,6 +524,8 @@ export interface ChangesetSummary {
   parents: string[];
   author: Signature;
   message: string;
+  /** In a list: the message is longer than what's here (64 KiB); the changeset has all of it. */
+  message_cut?: boolean;
   files_changed: number;
 }
 
@@ -640,9 +657,11 @@ export interface SavedReply {
   updated_at: number;
 }
 
-/** A person given read or write on one repo (docs/code/collaborators.md), or invited to be. */
+/** A person given read or write on one repo (docs/code/collaborators.md), or invited to be; or an org whose people all have it. */
 export interface Collaborator {
   name: string;
+  /** Absent from an older server, which only knows people. */
+  kind?: "user" | "org";
   display_name: string | null;
   permission: "read" | "write";
   /** `paused`: only a project let them in, and their role there gives them nothing now. */
@@ -2706,7 +2725,13 @@ export function createCodeApi(
     compareDiffUrl: (repo: string, from: string, to: string) => `${base}${rp(repo)}/compare/${enc(from)}...${enc(to)}?format=diff`,
     /** Raw file and the changeset it was read at (`X-Roll-Changeset`); null when missing. */
     blob: async (repo: string, rev: string, path: string) => {
-      const res = await request("GET", `${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`);
+      let res = await request("GET", `${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`);
+      // The server is sending as many long files as it can (it says when to come again): twice more before a page says so.
+      for (let n = 0; n < 2 && res.status === 503; n++) {
+        const s = Math.min(Number(res.headers.get("retry-after")) || 1, 5);
+        await new Promise((r) => setTimeout(r, s * 1000));
+        res = await request("GET", `${rp(repo)}/blob/${enc(rev)}/${filePath(path)}`);
+      }
       if (res.status === 404) return null;
       if (!res.ok) throw new ApiError(`${res.status} ${res.statusText}`, res.status, null);
       return { bytes: new Uint8Array(await res.arrayBuffer()), changeset: res.headers.get("x-roll-changeset") };

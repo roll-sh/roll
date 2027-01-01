@@ -19,7 +19,7 @@ pub use checkout::TreeDelta;
 mod db;
 mod far;
 mod fetch;
-pub use fetch::ClonePlan;
+pub use fetch::{Ahead, BY_PAGES, ClonePlan, Files, Part, Watch};
 pub mod git;
 pub mod ids;
 mod import;
@@ -43,7 +43,7 @@ pub use meet::Meeting;
 pub use lander::{Asker, CommitFault, Conflict, ConflictKind, ConflictPath, Expect, LAND_LOG_RETENTION_MS, LandError, Landed, RefMoved};
 pub use model::{Changeset, FileChange, Mode, Signature};
 pub use path::RepoPath;
-pub use read::{Added, LOG_SCAN, ChangesetInfo, DirEntry, EntryKind, FileContent, FileDiff, FileStatus, LogPage, LogQuery, RefInfo, RepoStats};
+pub use read::{Added, LOG_SCAN, ChangesetInfo, DirEntry, EntryKind, FileContent, FileDiff, FileStatus, LogPage, LogQuery, RefInfo, RepoStats, Within};
 
 use bytes::Bytes;
 use code_sql::{Db, OptionalExtension, Target, Value, params};
@@ -381,25 +381,43 @@ impl Store {
 
     /// Read `from` and those before it, by first parents, into the caches of [`Self::meta`] and
     /// [`Self::git_of`]: `most` of them in one question, where a walk asks two for each. Fewer when
-    /// their records are long; whoever walks asks again where it finds none. How many it read, and how
-    /// many of them weren't there before.
-    pub(crate) fn read_line(&self, repo: &str, from: &ChangesetId, most: usize) -> anyhow::Result<(usize, usize)> {
+    /// their records are long; whoever walks asks again where it finds none. The first parents of
+    /// those it read.
+    pub(crate) fn read_line(&self, repo: &str, from: &ChangesetId, most: usize) -> anyhow::Result<Vec<ChangesetId>> {
         type Row = (Vec<u8>, i64, i64, Option<Vec<u8>>, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
-        let rows: Vec<Row> = self.db.query(&fetch::line_of_changesets(), params![repo, &from.0[..], repo, most as i64, &[0u8][..], repo, repo, repo, repo, repo], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
+        let rows: Vec<Row> = self.db.query(&fetch::line_of_changesets(), params![repo, &from.0[..], repo, most as i64, LINE_BYTES as i64, &[0u8][..], repo, repo, repo, repo, repo], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
         let repo: Arc<str> = repo.into();
-        let (read, mut new) = (rows.len(), 0);
+        let mut parents = Vec::with_capacity(rows.len());
         for (id, generation, depth, skip, data, commit, tree) in rows {
             let Some(id) = ChangesetId::from_bytes(&id) else { continue };
-            new += !self.has_meta(&repo, &id) as usize;
             // One that can't be read is `meta`'s to say, if the walk gets to it.
-            if self.keep_meta((repo.clone(), id), generation, depth, skip, &data).is_err() {
-                continue;
-            }
+            let Ok(m) = self.keep_meta((repo.clone(), id), generation, depth, skip, &data) else { continue };
+            parents.extend(m.cs.parents.first());
             if let (Some(c), Some(t)) = (commit.as_deref().and_then(Oid::from_bytes), tree.as_deref().and_then(Oid::from_bytes)) {
                 self.git_cache.insert((repo.clone(), id), (c, t), 128);
             }
         }
-        Ok((read, new))
+        Ok(parents)
+    }
+
+    /// Before a walk asks [`Self::meta`] for `id`: with it those before it on its line, more at a time the longer that goes on.
+    pub(crate) fn read_ahead(&self, repo: &str, id: &ChangesetId, ahead: &mut Ahead) -> anyhow::Result<()> {
+        if !self.has_meta(repo, id) {
+            let most = ahead.from(id);
+            let parents = self.read_line(repo, id, most)?;
+            ahead.after(most, parents, |id| self.has_meta(repo, id));
+        }
+        Ok(())
+    }
+
+    /// `id`'s parents, for a walk down a history ([`Self::meta`] for each of them asks nothing more, but for a merge's others):
+    /// it keeps `ahead` from one to the next.
+    pub fn parents_ahead(&self, repo: &str, id: &ChangesetId, ahead: &mut Ahead) -> anyhow::Result<Vec<ChangesetId>> {
+        let parents = self.meta_or_404(repo, id)?.cs.parents.to_vec();
+        for p in &parents {
+            self.read_ahead(repo, p, ahead)?;
+        }
+        Ok(parents)
     }
 
     /// How long the stored record of `id` is (0: there's none), without reading it.

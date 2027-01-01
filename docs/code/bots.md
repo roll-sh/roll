@@ -502,6 +502,23 @@ everywhere in agents (AGENTS.md, "The daemon owns the truth"). The control plane
 - the intent (turns, requests),
 - what it promised (tracking comments, events).
 
+### 2.4 A copy in another owner
+
+Whoever manages two owners (their personal space and an org, or two orgs) copies a bot from one to
+the other: **Copy to** in its menu, one yes. It's a new bot there, and the original stays as it is.
+
+- **Along go** its name, face, colour and role, whether it's a manager, its instructions, its model,
+  what it remembers that isn't about one repo (as private and as trusted as it was), and its
+  repeating routines, turned off so nothing runs twice, as the routines of whoever copied it. A
+  routine about a repo, one that waits for a condition and one that waits to be confirmed stay.
+- **It starts fresh in** what belongs to an owner: its computer (the other owner's default), its
+  credential, its repositories (Full access there), its manager, and its chats.
+- A model or provider the other owner's computer doesn't have becomes that computer's own.
+- It's a person's, in their session: what the bot remembers goes to other people.
+
+A move is a copy and then deleting the original: its chats are about the old owner's work, with the
+people there, so they never go along.
+
 ---
 
 ## 3. Settings: who decides which credential
@@ -773,8 +790,12 @@ direction.
 There's a new rule in `Code::blockers` (`crates/code-control/src/queue.rs:225`), next to
 `untrusted`:
 
-- **`bot_authored`**: the change's author is a bot, or any commit since the merge base was
-  pushed by a bot caller. It is lifted by an approving review from a person with write access.
+- **`bot_authored`**: a bot opened the change or gave it the head it has, or any of its own
+  commits (those the branch it's into doesn't have, by whichever parent) was brought by a bot
+  caller. All the commits a push brings are noted before they're stored. A commit somebody else
+  brought first stays theirs, whoever names it or pushes it again; "Update branch" carries the
+  note over to the commits it makes. A bot's suggestion that a person applies is the person's. Past 5,000 commits of its own, in a repo bots write in, a
+  change waits too. It is lifted by an approving review from a person with write access.
   With `owner_bot_settings.second_person`, that person can't be the session's asker.
 - Message: "Written by @rev: a person with write access must approve it." With
   `second_person`: "…must approve it, and not @ana, who asked for it."
@@ -1488,6 +1509,12 @@ staging" has to finish without anyone there. Six things make that work.
   session: `PATCH {confirm: true}`, or their yes on the card a bot's turn opens for them
   (`routine.confirm`). Otherwise the words it read would run every night once the mark's hour
   was over. Run now on it is 409 `schedule_off`.
+  A bot's turn keeps what it read for as long as its conversation goes on (`bot_turns.read_outside`:
+  what), by a tool or by route: a record by someone who can't push, an event stream, a public repo of
+  people the bot doesn't work for, and what git serves of a repo that has work from outside which
+  hasn't landed. What it makes, and what it asks another bot for, has it too, and a routine keeps it
+  for its runs. So a chat that read such a text asks its person about every routine, and says why,
+  until they start fresh.
 - **A yes to a routine's card is for what the card showed.** `routine.standing` and
   `routine.confirm` say the routine's words, when it runs, its repo, its check and what it may do
   without asking, and keep a digest of the first four (`data.body.shown`). A change of any of them
@@ -1982,7 +2009,8 @@ didn't name it:
 Endpoints are as they are today: sealed to the daemon, opened only there, and given to the
 provider processes that use them (docs/code/agents.md, "Endpoints"; AGENTS.md).
 
-**On the model gateway** (`code-control/src/bots/gateway.rs`). The owner's gateway is the bot's
+**On the model gateway** (`code-control/src/bots/gateway.rs`; the owner's own, or the one a person
+who runs the org uses in it, gateway.md "In an organization"). The owner's gateway is the bot's
 owner's: a person's bot runs on that person's, an org's on the org's. Once the home is known,
 `bot.prepare` reads the gateway now (`gateway::dispatch`):
 - **An account for the bot's provider.** The host's last `hello` must show an account of it
@@ -2065,7 +2093,8 @@ turn N (a different asker, or a fallback):
 The owner has decided that an org can gather its members' subscriptions and run its bots on
 them. The design makes that easy. It adds no gates, and it keeps three things absolute:
 - the control plane never holds a provider credential,
-- nothing is shared across owners,
+- nothing is shared across owners (but a person's own model gateway with the orgs they run: keys,
+  never a sign-in; gateway.md, "In an organization"),
 - a key is sealed end to end.
 
 **What it is.** One CLIProxyAPI instance per org (MIT; Appendix B), running on the org's own
@@ -2657,10 +2686,15 @@ rollback or a restart that loses the setting leaves no running full-access turn 
 node that starts with it off sends `bot.lower` to every such turn once (`Code::start_bot_guards`;
 one whose daemon doesn't answer stays guarded, its outside text waiting for its lowering). A node
 that starts with it off keeps when it first did (`code_migrations`: `bots_full_access_seen_off`);
-on again, every turn that started since holds outside text for good (what it read while off
-wasn't all kept), and a chat going on from one says once that a fresh one runs in full access
-(`bots::lower::switch_seen`). With it off and no such turn, every path is as it was before
-any of this: nothing below (the barrier and its lookups, cut answers and `details`, turn-owned
+on again, every turn that ran since holds outside text for good, whenever it started (what it read
+while off wasn't all kept), what it remembered since is untrusted unless an admin confirmed it, and
+a chat going on from one says once that a fresh one runs in full access
+(`bots::lower::switch_seen`). **Switching it on a fleet** takes two rules: give every node the new
+setting before you call it switched, and let the last node that opens be one that has it on. While
+some node is known to have it off, no turn starts in full access anywhere (a warning in the log
+says so), and that ends only when a node opens with it on: a node that opened last with it off and
+then went away for good keeps full access off until any other is restarted with it on. With it off
+and no such turn, every path is as it was before any of this: nothing below (the barrier and its lookups, cut answers and `details`, turn-owned
 threads and forks, the home's move, the registry's refusal, roll's words for a turn's failures)
 runs (`bots::lower::active`, roll-access's `GrantEvents::lowering`). The daemon doesn't know the switch: what it does new (a lower mode reaching a
 running session and its agents, a steering restart on a mode change, a fork's cap, an answer's
@@ -3325,6 +3359,7 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `PATCH …/bots/{handle}/memory/{id}` | admin, in their session | `{text}` → `MemoryEntry` | 403 `needs_session`, 404 | ADMIN, `session_only` |
 | `POST …/bots/{handle}/memory/{id}/confirm` | admin, in their session | `{owner_wide?}` → `MemoryEntry` | 400, 403 `needs_session`, 404 | ADMIN, `session_only` |
 | `DELETE …/bots/{handle}/memory/{id}` | admin, person | → 204 | 404 | ADMIN |
+| `POST …/bots/{handle}/copy` | admin of both owners, in their session | `{to, handle?}` → 201 `Bot` (§2.4) | 400, 403 `needs_session`, 404, 409 `handle_taken` | ADMIN, `session_only` |
 | `GET …/bots/{handle}/access` | member | → `BotAccess[]`, or `BotAccessSettings` with `?view=settings` | 404 | R |
 | `PUT …/bots/{handle}/access` | admin, person | `BotAccessInput` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access, nor a personal bot past its person's), `personal_bots_off` | ADMIN |
 | `GET …/bots/{handle}/usage?month=2026-12` | member | → `BotUsage` | 404 | R |

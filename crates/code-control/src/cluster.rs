@@ -38,6 +38,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::future::Future;
+use std::panic::Location;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
@@ -106,7 +107,7 @@ pub(crate) fn join(code: &Arc<Code>, db: code_sql::Db, cfg: ClusterConfig) -> an
         Ok(Cluster::join(backend, cfg)?)
     };
     let cluster = match rt.runtime_flavor() {
-        tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(join)?,
+        tokio::runtime::RuntimeFlavor::MultiThread => steps::aside(join)?,
         _ => join()?,
     };
     let ownership = cluster.subscribe_ownership();
@@ -400,10 +401,25 @@ impl Code {
     /// the cluster's `handoff_timeout`). `None` if the repo isn't ours, or stopped being ours
     /// (the work is dropped at its next await: its writes must be safe to leave half done, as
     /// for a crash). On a single node, just `fut`.
-    pub(crate) async fn while_owner<T>(&self, repo_id: &str, fut: impl Future<Output = T>) -> Option<T> {
-        match self.cluster() {
-            None => Some(fut.await),
-            Some(c) => c.while_owner(repo_id, fut).await,
+    #[track_caller]
+    pub(crate) fn while_owner<T>(&self, repo_id: &str, fut: impl Future<Output = T>) -> impl Future<Output = Option<T>> {
+        let at = Location::caller();
+        async move {
+            let Some(c) = self.cluster() else { return Some(fut.await) };
+            let g = c.guard_at(repo_id, at)?;
+            c.while_guarded(&g, fut).await
+        }
+    }
+
+    /// [`Code::while_owner`] for work that may take longer than a handoff can wait, and that the next owner does again
+    /// ([`Cluster::while_guarded_briefly`]).
+    #[track_caller]
+    pub(crate) fn while_owner_briefly<T>(&self, repo_id: &str, fut: impl Future<Output = T>) -> impl Future<Output = Option<T>> {
+        let at = Location::caller();
+        async move {
+            let Some(c) = self.cluster() else { return Some(fut.await) };
+            let g = c.guard_at(repo_id, at)?;
+            c.while_guarded_briefly(&g, fut).await
         }
     }
 
@@ -415,13 +431,6 @@ impl Code {
             None => Some(fut.await),
             Some(c) => c.while_owner_yielding(repo_id, fut).await,
         }
-    }
-
-    /// [`Code::while_owner`] under a guard already held.
-    pub(crate) async fn while_owner_guarded<T>(&self, repo_id: &str, g: &Guard, fut: impl Future<Output = T>) -> Option<T> {
-        let Some(c) = self.cluster() else { return Some(fut.await) };
-        debug_assert_eq!(g.key(), repo_id);
-        c.while_guarded(g, fut).await
     }
 
     /// Reviewer jobs that may run now, of the repos this node owns.
@@ -743,19 +752,20 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
     }
     // Past the grace it goes to the next holder instead: a daemon runs a command's id once, and
     // what's asked of a sandbox's runs either changes nothing or wasn't asked yet ([`Answered`]).
-    // A command whose body isn't kept can't be sent again, and stays; a folder on its way to a
-    // sandbox could take minutes, and fails.
+    // A command whose body isn't kept can't be sent again, and stays, in the end without the key; a
+    // folder on its way to a sandbox could take minutes, and fails.
     let path = parts.uri.path();
-    let grace = (waits_for_machine(path) && (again || path.ends_with("/files"))).then(|| grace(&cluster));
+    let grace = waits_for_machine(path).then(|| grace(&cluster));
+    let stays = !again && !path.ends_with("/files");
     let local = move |code: Arc<Code>, next: Next| {
         move |mut req: Request, guard: Guard| async move {
             code.duties.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(grace) = grace else {
-                let fetches = req.uri().path().ends_with("/git-upload-pack");
+                let sends = req.uri().path().ends_with("/git-upload-pack") || sends_files(req.method(), req.uri().path());
                 let guard = keep(guard);
-                if fetches {
-                    // A planned pack may take minutes to send, and needs its repo no more: that may move meanwhile, and a node
-                    // that stops stays for the packs it's still sending.
+                if sends {
+                    // A planned pack, or a file that's read, may take minutes to send, and needs its repo no more: that may move
+                    // meanwhile, and a node that stops stays for what it's still sending.
                     let kept = guard.clone();
                     let planned = move || {
                         let mut kept = kept.lock();
@@ -768,6 +778,9 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
                 return held(next.run(req).await, guard, None);
             };
             let answered = Answered::default();
+            if stays {
+                answered.set();
+            }
             req.extensions_mut().insert(answered.clone());
             hold_briefly(next.run(req), guard, grace, answered).await.unwrap_or_else(|| roll_cluster::unavailable(Duration::from_millis(50)))
         }
@@ -819,30 +832,49 @@ fn waits_for_machine(path: &str) -> bool {
 }
 
 /// How long a handoff waits for a request whose answer is a machine's ([`hold_briefly`]).
-pub(crate) fn grace(cluster: &Cluster) -> Duration {
-    cluster.config().handoff_timeout / 15
+pub(crate) fn grace(cluster: &Cluster) -> Grace {
+    Grace { grace: cluster.config().handoff_timeout / 15, patience: cluster.patience() }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Grace {
+    grace: Duration,
+    /// [`Cluster::patience`].
+    patience: Duration,
 }
 
 /// [`held`] for a request that waits for a machine: a command, a model's answer, a page on a
 /// sandbox. It may take minutes, and holding a handoff that long turns away everything else the
 /// owner asks and counts a failure, which undoes a deploy: calls to a model held two for 30 s
 /// (2026-12-27). So it has `grace` from when the handoff starts: `None` when nothing was answered by
-/// then, and an answer still coming breaks off (never ends as if it were whole).
-pub(crate) async fn hold_briefly(work: impl Future<Output = Response>, guard: Guard, grace: Duration, answered: Answered) -> Option<Response> {
+/// then, and an answer still coming breaks off (never ends as if it were whole). One the machine was asked already ([`Answered`])
+/// is never broken off: from [`Cluster::patience`] on it goes on without the key.
+pub(crate) async fn hold_briefly(work: impl Future<Output = Response>, guard: Guard, Grace { grace, patience }: Grace, answered: Answered) -> Option<Response> {
     let over = |ending| async move {
         ending.await;
         tokio::time::sleep(grace).await;
     };
     let cut = async {
         over(guard.ending()).await;
-        if answered.0.load(std::sync::atomic::Ordering::Relaxed) {
-            std::future::pending::<()>().await;
-        }
+        answered.0.load(std::sync::atomic::Ordering::Relaxed)
     };
+    let mut work = std::pin::pin!(work);
     let resp = tokio::select! {
         biased;
-        resp = work => resp,
-        () = cut => return None,
+        resp = &mut work => resp,
+        asked = cut => {
+            if !asked {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                resp = &mut work => resp,
+                () = tokio::time::sleep(patience.saturating_sub(grace)) => {
+                    let stay = guard.let_go();
+                    return Some(stay.until_sent(work.await));
+                }
+            }
+        }
     };
     let over = Box::pin(over(guard.ending()));
     Some(held(resp, keep(guard), Some(over)))
@@ -862,6 +894,11 @@ fn unavailable_for(resp: &Response) -> Option<Duration> {
 
 /// A request's guard, and what is left of it once its key may move while its answer is sent ([`Guard::let_go`]).
 type Kept = Arc<Mutex<(Option<Guard>, Option<Stay>)>>;
+
+/// A file, or a folder's list: its handler says when it needs the repo no more.
+fn sends_files(method: &axum::http::Method, path: &str) -> bool {
+    method == axum::http::Method::GET && path.strip_prefix("/v1/code/repos/").is_some_and(|p| p.split('/').nth(2).is_some_and(|what| matches!(what, "blob" | "tree")))
+}
 
 fn keep(guard: Guard) -> Kept {
     Arc::new(Mutex::new((Some(guard), None)))
@@ -923,6 +960,11 @@ pub(crate) fn internal_routes(code: Arc<Code>, cluster: Arc<Cluster>) -> Router 
     // A bot's turn lowered from another node (whatever this node's switch: a turn may still run in
     // full access, `bots::lower::active`).
     let r = r.route("/internal/code/repos/{id}/lower", post(internal_lower));
+    // A model gateway shared with an org: its keys, where its machine's link is, and the org's
+    // machines, where theirs are (`agents::gateway_share`).
+    let r = r
+        .route("/internal/code/repos/{id}/gateway", post(internal_gateway))
+        .route("/internal/code/repos/{id}/gateway_share", post(internal_gateway_share));
     r.layer(axum::extract::DefaultBodyLimit::max(32 << 20))
         .route_layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::require_signed))
         .with_state(code)
@@ -952,6 +994,14 @@ async fn internal_search(State(code): State<Arc<Code>>, Path(id): Path<String>, 
 
 async fn internal_lower(State(code): State<Arc<Code>>, Path(id): Path<String>, req: Request) -> Response {
     internal(code, id, "lower", req).await
+}
+
+async fn internal_gateway(State(code): State<Arc<Code>>, Path(id): Path<String>, req: Request) -> Response {
+    internal(code, id, "gateway", req).await
+}
+
+async fn internal_gateway_share(State(code): State<Arc<Code>>, Path(id): Path<String>, req: Request) -> Response {
+    internal(code, id, "gateway_share", req).await
 }
 
 /// An internal request, on the repo's owner.
@@ -985,6 +1035,16 @@ async fn internal_local(code: Arc<Code>, repo_id: String, what: &'static str, re
                 return Error::Invalid("machine and turn".into()).into_response();
             };
             if crate::bots::lower::lower_here(&code, machine, turn).await { StatusCode::NO_CONTENT.into_response() } else { StatusCode::BAD_GATEWAY.into_response() }
+        }
+        "gateway" => match crate::agents::gateway_share::asked(code.clone(), repo_id.clone(), body.to_vec()).await {
+            Ok(reply) => axum::Json(reply).into_response(),
+            Err(e) => e.into_response(),
+        },
+        "gateway_share" => {
+            if let Some(org) = repo_id.strip_prefix(AGENTS_KEY) {
+                tokio::spawn(crate::agents::gateway_share::settle(code.clone(), org.to_string()));
+            }
+            StatusCode::NO_CONTENT.into_response()
         }
         "github" => {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -1056,6 +1116,44 @@ async fn forward_events(code: Weak<Code>, mut rx: mpsc::UnboundedReceiver<Event>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a machine was asked already isn't asked again, so its request stays with this node: until a handoff has waited long
+    /// enough, and then without the key. One the machine wasn't asked yet is given back much sooner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_whose_machine_was_asked_goes_on_without_its_key() {
+        let cluster = tokio::task::spawn_blocking(|| {
+            let mut cfg = ClusterConfig::for_tests("a", "http://127.0.0.1:1", "a secret of more than sixteen bytes");
+            cfg.handoff_timeout = Duration::from_secs(9);
+            Cluster::join(Box::new(roll_cluster::Memory::solo()), cfg).unwrap()
+        })
+        .await
+        .unwrap();
+        for asked in [false, true] {
+            let key = format!("agents:{asked}");
+            let guard = cluster.lease(&key).await.unwrap().expect("nobody else has it");
+            let answered = Answered::default();
+            if asked {
+                answered.set();
+            }
+            let (machine, answer) = tokio::sync::oneshot::channel::<()>();
+            let work = async move {
+                let _ = answer.await;
+                StatusCode::CREATED.into_response()
+            };
+            let held = tokio::spawn(hold_briefly(work, guard, grace(&cluster), answered));
+            let before = cluster.stats();
+            assert!(cluster.handoff(&key));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            while cluster.stats().handoffs == before.handoffs {
+                assert!(tokio::time::Instant::now() < deadline, "the key never moved");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(cluster.stats().handoff_failures, 0);
+            assert!(!asked || !held.is_finished(), "it goes on");
+            let _ = machine.send(());
+            assert_eq!(held.await.unwrap().map(|r| r.status()), asked.then_some(StatusCode::CREATED));
+        }
+    }
 
     #[test]
     fn repo_scoped_paths_are_classified() {

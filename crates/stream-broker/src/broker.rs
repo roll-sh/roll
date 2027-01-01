@@ -92,6 +92,8 @@ pub struct Partition {
     flush_queued: AtomicBool,
     uploading: AtomicBool,
     pub(crate) compacting: AtomicBool,
+    /// Compacted objects of which nobody knows whether they were recorded, until a later pass does.
+    pub(crate) unrecorded: Mutex<Vec<String>>,
     /// While closed, the partition is left alone until this time (ms): nothing can expire or
     /// become compactable before it.
     next_clean_ms: AtomicI64,
@@ -204,6 +206,7 @@ impl Partition {
             flush_queued: AtomicBool::new(false),
             uploading: AtomicBool::new(false),
             compacting: AtomicBool::new(false),
+            unrecorded: Mutex::default(),
             next_clean_ms: AtomicI64::new(0),
             wal_dirty: AtomicBool::new(false),
             remote_data: AtomicBool::new(false),
@@ -368,7 +371,8 @@ impl Broker {
     }
 
     fn build(config: Config, store: Store, fleet: Option<Fleet>) -> anyhow::Result<Arc<Self>> {
-        let objects = Objects::new(&config.storage)?;
+        // (A partition drops its local segments once they are uploaded.)
+        let objects = Objects::new_durable(&config.storage)?;
         let (flush_tx, flush_rx) = mpsc::unbounded_channel();
         let broker = Arc::new(Self {
             remote: RemoteCache { max: config.remote_cache_bytes, inner: Mutex::default() },
@@ -897,9 +901,23 @@ impl Broker {
         let log = Log::open(dir, self.log_config(&topic.effective()), recovered, now_ms()).map_err(KafkaError::storage)?;
         log.set_cleaned_to(cleaned_to);
         log.set_tenure(tenure);
+        // (One that's being taken over isn't all there until it's replayed: `fleet.rs`.)
+        if self.fleet.is_none() || served().is_some_and(|s| s.tenure.generation().is_some()) {
+            self.settle_aborted(topic, p, &log).map_err(KafkaError::storage)?;
+        }
         let log = Arc::new(log);
         *slot = Some(log.clone());
         Ok(log)
+    }
+
+    /// A log is read to its end: the catalog gets the aborted transactions as it has them.
+    pub(crate) fn settle_aborted(&self, topic: &Topic, p: &Partition, log: &Log) -> anyhow::Result<()> {
+        let (gone, new) = log.settle_aborted();
+        if gone.is_empty() && new.is_empty() {
+            return Ok(());
+        }
+        info!(topic = %topic.name, partition = p.index, gone = gone.len(), new = new.len(), end = log.log_end(), "recording aborted transactions as the log has them");
+        self.store.change_aborted(&topic.stream_id, log.tenure(), &topic.id, p.index, &gone, &new)
     }
 
     /// Make what was just appended (`bytes` of it) durable: queue a group-commit fsync, or on the
@@ -961,6 +979,14 @@ impl Broker {
         true
     }
 
+    /// The catalog has other chunks of a partition than `log`: they count.
+    pub(crate) fn reread_chunks(&self, topic: &Topic, p: &Partition, log: &Log) -> anyhow::Result<()> {
+        let was = log.chunks();
+        let (now, start) = (self.store.chunks(&topic.id, p.index)?, self.store.log_start(&topic.id, p.index)?);
+        log.reread(&was, now, start);
+        Ok(())
+    }
+
     /// Allocate a producer id (in blocks, so the catalog is touched rarely).
     pub fn next_producer_id(&self) -> anyhow::Result<i64> {
         let mut g = code_sql::lock(&self.producer_ids);
@@ -993,16 +1019,15 @@ impl Broker {
             self.store.set_log_start(&stream.id, log.tenure(), &topic.id, p.index, cleaned.log_start).map_err(KafkaError::storage)?;
         }
         if !cleaned.removed_chunks.is_empty() {
-            let firsts: Vec<i64> = cleaned.removed_chunks.iter().map(|c| c.first).collect();
             // A branch may still read some of them: only the ones nobody references go.
-            let free = self.store.delete_chunks(&stream.id, log.tenure(), &topic.id, p.index, &firsts).map_err(KafkaError::storage)?;
+            let free = self.store.delete_chunks(&stream.id, log.tenure(), &topic.id, p.index, &cleaned.removed_chunks).map_err(KafkaError::storage)?;
             for key in &free {
                 self.remote.remove(key);
                 if let Err(e) = self.objects.delete(key).await {
                     warn!(%key, error = %e, "deleting expired chunk");
                 }
             }
-            debug!(stream = %stream.id, topic = %topic.name, partition = p.index, chunks = firsts.len(), "retention removed chunks");
+            debug!(stream = %stream.id, topic = %topic.name, partition = p.index, chunks = cleaned.removed_chunks.len(), "retention removed chunks");
         }
         Ok(cleaned.log_start)
     }

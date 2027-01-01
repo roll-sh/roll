@@ -95,7 +95,7 @@ def main():
     print("the kernel:", os.uname().release, os.uname().machine, "| Docker:", docker("version", "-f", "{{.Server.Version}}"),
           "|", docker("info", "-f", "{{.SecurityOptions}}"), flush=True)
     env = {"ROLL_PRODUCTS": "sqlite", "ROLL_ADMIN_TOKEN": TOKEN, "ROLL_API": "0.0.0.0:7070", "ROLL_SQLITE": "0.0.0.0:7071",
-           "ROLL_SQLITE_CACHE_MB": "256", "ROLL_DATABASES_ON_SMALL_NODES": "true", "ROLL_CLUSTER_BACKEND": "memory"}
+           "ROLL_SQLITE_CACHE_MB": "256", "ROLL_CLUSTER_BACKEND": "memory"}
     # Under a shell that stays: rolld alone under tini would take the container with it, and its workers.
     docker("run", "-d", "--name", NAME, "-p", "127.0.0.1::7070", "-p", "127.0.0.1::7071", *[x for k, v in env.items() for x in ("-e", f"{k}={v}")],
            IMAGE, "bash", "-c", "rolld & wait; sleep infinity")

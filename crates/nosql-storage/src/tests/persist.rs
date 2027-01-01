@@ -9,11 +9,11 @@ use crate::manifest;
 use crate::store::{Store, StoreConfig};
 use std::time::Duration;
 
-const T1: TableId = TableId(0x1111);
-const T2: TableId = TableId(0x2222);
+pub(super) const T1: TableId = TableId(0x1111);
+pub(super) const T2: TableId = TableId(0x2222);
 const NOW: i64 = 2_000_000;
 
-async fn store(objects: &crate::Objects, node: &str, clock: &Arc<TestClock>) -> Arc<Store> {
+pub(super) async fn store(objects: &crate::Objects, node: &str, clock: &Arc<TestClock>) -> Arc<Store> {
     Store::start(
         objects.clone(),
         StoreConfig {
@@ -32,11 +32,11 @@ async fn store(objects: &crate::Objects, node: &str, clock: &Arc<TestClock>) -> 
     .unwrap()
 }
 
-async fn put(db: &Database, t: TableId, k: u32, c: u32, v: &str, ts: i64) {
+pub(super) async fn put(db: &Database, t: TableId, k: u32, c: u32, v: &str, ts: i64) {
     db.get_table(t).unwrap().apply(PartitionUpdate::new(key(k)).with_row(row(c, ts, v))).await.unwrap();
 }
 
-async fn get(db: &Database, t: TableId, k: u32) -> Vec<(u32, String)> {
+pub(super) async fn get(db: &Database, t: TableId, k: u32) -> Vec<(u32, String)> {
     let table = db.get_table(t).unwrap();
     match read(&table, key(k), NOW).await {
         Some(p) => p.rows.iter().map(|r| (u32::from_be_bytes(r.clustering.get(0).unwrap()[..].try_into().unwrap()), value(r, 1).unwrap_or_default())).collect(),
@@ -44,7 +44,7 @@ async fn get(db: &Database, t: TableId, k: u32) -> Vec<(u32, String)> {
     }
 }
 
-async fn attach(db: &Database) {
+pub(super) async fn attach(db: &Database) {
     db.table(T1, TableOptions::default()).await.unwrap();
     db.table(T2, TableOptions::default()).await.unwrap();
 }
@@ -222,6 +222,40 @@ async fn sync_durability_waits_for_the_segment() {
     let db = s.open("d1", DbConfig::default()).await.unwrap();
     attach(&db).await;
     assert_eq!(get(&db, T1, 1).await, vec![(1, "durable".into())]);
+}
+
+/// However much a node has logged, its next start and the open of a database it still had then ask
+/// for a few pages of the log's listing.
+#[tokio::test]
+async fn a_long_log_is_not_listed_whole() {
+    let (objects, asked) = pg_storage::pages::counted();
+    for seq in 1..=100_000 {
+        objects.put(&manifest::segment_key("n1", seq), Bytes::new()).await.unwrap();
+    }
+    let pages = || asked.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let clock = TestClock::new(1_000_000);
+    pages();
+    let s = store(&objects, "n1", &clock).await;
+    let n = pages();
+    assert!(n <= 20, "{n} pages for a start");
+    assert_eq!(s.shipper.last_seq(), 100_000);
+    let db = s.open("d1", DbConfig { durability: Durability::Sync, ..Default::default() }).await.unwrap();
+    attach(&db).await;
+    put(&db, T1, 1, 1, "kept", 1).await;
+    drop(db);
+    drop(s);
+    let s = store(&objects, "n1", &clock).await;
+    assert!(s.shipper.last_seq() > 100_000);
+    pages();
+    let db = s.open("d1", DbConfig::default()).await.unwrap();
+    let n = pages();
+    assert!(n <= 5, "{n} pages for an open");
+    attach(&db).await;
+    assert_eq!(get(&db, T1, 1).await, vec![(1, "kept".into())]);
+    pages();
+    s.branch("d1", "d2", None).await.unwrap();
+    let n = pages();
+    assert!(n <= 5, "{n} pages for a branch");
 }
 
 #[tokio::test]
@@ -659,6 +693,14 @@ async fn random_crashes_lose_only_unshipped_writes() {
                 0 => {
                     db.flush().await.unwrap();
                     durable = [models[0].updates.len(), models[1].updates.len()];
+                }
+                6 => {
+                    // One table alone: the log has the other's writes by then.
+                    let t = if rng.gen_bool(0.5) { T1 } else { T2 };
+                    if !db.get_table(t).unwrap().memtables_empty() {
+                        db.get_table(t).unwrap().flush().await.unwrap();
+                        durable = [models[0].updates.len(), models[1].updates.len()];
+                    }
                 }
                 1 | 2 => {
                     s.shipper.flush().await.unwrap();
@@ -1209,7 +1251,7 @@ async fn a_history_copy_that_fails_keeps_the_database() {
 }
 
 /// Waits until `held` has as many writes as it should.
-async fn came(held: &crate::failpoint::Held, n: usize) {
+pub(super) async fn came(held: &crate::failpoint::Held, n: usize) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while held.count() < n {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1300,6 +1342,95 @@ async fn a_compaction_recorded_after_a_flush_keeps_its_rows() {
     let db = s.open("both", DbConfig::default()).await.unwrap();
     attach(&db).await;
     assert_eq!(get(&db, T1, 1).await, vec![(1, "old".into()), (2, "old".into()), (3, "new".into())]);
+}
+
+/// A node dies while a table is flushed and the log isn't stored yet: what's left is as of one moment. A
+/// batch is in both of its tables or in neither, and so is a write with the one before it.
+#[tokio::test]
+async fn a_crash_during_a_flush_leaves_one_moment() {
+    for (batch, compacted) in [(true, false), (false, false), (true, true)] {
+        let at = format!("batch {batch}, compacted {compacted}");
+        let objects = crate::test_objects("persist-moment");
+        let clock = TestClock::new(1_000_000);
+        let s = store(&objects, "n1", &clock).await;
+        let db = s.open("moment", DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        let table = db.get_table(T1).unwrap();
+        for c in 1..=2 {
+            put(&db, T1, 1, c, "before", 1).await;
+            table.flush().await.unwrap();
+        }
+        // The log isn't stored from here on.
+        s.shipper.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        if batch {
+            let of = |t| (t, PartitionUpdate::new(key(1)).with_row(row(3, 1, "both")));
+            db.apply_batch(vec![of(T1), of(T2)]).await.unwrap();
+        } else {
+            put(&db, T2, 1, 3, "both", 1).await;
+            put(&db, T1, 1, 3, "both", 1).await;
+        }
+        let stored = objects.list("nosql/").await.unwrap().len();
+        let flush = tokio::spawn({
+            let t = table.clone();
+            async move { t.flush().await }
+        });
+        // Its SSTable is stored, data and index.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while objects.list("nosql/").await.unwrap().len() < stored + 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the SSTable is stored meanwhile");
+        if compacted {
+            // Records the table as it is.
+            let old: Vec<_> = table.state().sstables.iter().take(2).cloned().collect();
+            table.compact_these(old, 0, u64::MAX).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!flush.is_finished(), "{at}: the log isn't stored yet");
+        flush.abort();
+        let _ = flush.await;
+        drop((table, db, s));
+        let s = store(&objects, "n2", &clock).await;
+        let db = s.open("moment", DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        let before = vec![(1, "before".to_string()), (2, "before".into())];
+        assert_eq!((get(&db, T1, 1).await, get(&db, T2, 1).await), (before, vec![]), "{at}");
+    }
+}
+
+/// Once the log is stored the flush ends by itself, and a crash right after loses nothing of either.
+#[tokio::test]
+async fn a_flush_ends_when_the_log_is_stored() {
+    let objects = crate::test_objects("persist-flush-log");
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("ends", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    s.shipper.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    put(&db, T2, 1, 1, "older", 1).await;
+    put(&db, T1, 1, 1, "newer", 1).await;
+    let table = db.get_table(T1).unwrap();
+    let flush = tokio::spawn(async move { table.flush().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Writes go on meanwhile, and are read.
+    put(&db, T1, 1, 2, "meanwhile", 1).await;
+    assert_eq!(get(&db, T1, 1).await.len(), 2);
+    assert!(!flush.is_finished());
+    s.shipper.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), flush).await.expect("it ends").unwrap().unwrap();
+    // With nothing to log it waits for nothing (the log ships once an hour here).
+    s.shipper.flush().await.unwrap();
+    let segments = s.shipper.segments_put.load(std::sync::atomic::Ordering::Relaxed);
+    db.flush().await.unwrap();
+    assert_eq!(s.shipper.segments_put.load(std::sync::atomic::Ordering::Relaxed), segments);
+    drop((db, s));
+    let s = store(&objects, "n2", &clock).await;
+    let db = s.open("ends", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    assert_eq!(get(&db, T1, 1).await, vec![(1, "newer".into()), (2, "meanwhile".into())]);
+    assert_eq!(get(&db, T2, 1).await, vec![(1, "older".into())]);
 }
 
 /// A branch made on another node than the one that has the parent: with what that one stored since

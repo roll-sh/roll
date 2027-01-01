@@ -84,16 +84,28 @@ pub(crate) const UNREAD_REPO: &str = "a repo roll couldn't look up";
 impl Code {
     // ── names and owners ──
 
-    /// Whether `name` is free for a new owner: roll's own names are only the admin's.
+    /// Whether `name` is free for a new owner of the caller's: roll's own names are only the
+    /// admin's, one an org gave up lately only whose it was, and a well-known one only whoever
+    /// proved its domain (`domain`).
     pub fn check_name(&self, caller: &Caller, name: &str) -> Result<Value> {
-        let (available, reason, message) = match names::owner_as(name, matches!(caller, Caller::Admin)) {
-            Err((e, msg)) => (false, Some(e.reason()), Some(msg)),
-            Ok(n) => match self.db.owner(&n)? {
-                Some(_) => (false, Some("taken"), Some(format!("{n} is taken"))),
-                None => (true, None, None),
-            },
+        let mut domain = None;
+        let refused = match names::owner_as(name, matches!(caller, Caller::Admin)) {
+            Err((e, msg)) => Some((e.reason(), msg)),
+            Ok(n) if self.db.owner(&n)?.is_some() => Some(("taken", format!("{n} is taken"))),
+            Ok(n) => {
+                let kept = match caller {
+                    Caller::Admin => None,
+                    Caller::Owner { id, .. } => self.name_kept(&n, Some(id))?,
+                    _ => self.name_kept(&n, None)?,
+                };
+                kept.map(|k| {
+                    domain = k.domain;
+                    (if domain.is_some() { "kept_for" } else { "taken" }, k.message)
+                })
+            }
         };
-        Ok(json!({ "name": name.trim().to_ascii_lowercase(), "available": available, "reason": reason, "message": message }))
+        let (reason, message) = refused.unzip();
+        Ok(json!({ "name": name.trim().to_ascii_lowercase(), "available": reason.is_none(), "reason": reason, "message": message, "domain": domain }))
     }
 
     /// Is `name` free for a new repo of `owner`? A name renamed away from counts as free. Only
@@ -815,7 +827,7 @@ impl Code {
             )
             .await?;
         if let Some(b) = caller.bot() {
-            self.note_bot_write(&r.id, &cs_id(&id), &b.bot.id)?;
+            self.note_bot_writes(&r.id, &[cs_id(&id)], &b.bot.id)?;
             self.audit_bot_write(&r.id, &cs_id(&id), &b.bot.id);
         }
         Ok(id)
@@ -1169,7 +1181,7 @@ impl Code {
     /// [`create_change_as`](Self::create_change_as) with how it's made besides what its input
     /// says ([`Made`]).
     pub(crate) async fn create_change_with(&self, r: &RepoRow, caller: &Caller, input: &Value, branch: Option<&str>, made: Made<'_>) -> Result<Change> {
-        let Made { trusted, start_work, into } = made;
+        let Made { trusted, start_work, into, bot } = made;
         Code::refuse_lead_code(caller)?;
         let w: WriteFiles = serde_json::from_value(input.clone()).map_err(|e| Error::Invalid(e.to_string()))?;
         let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim);
@@ -1201,6 +1213,9 @@ impl Code {
         // An untrusted change's head is its author's (MCP's lockdown).
         if !trusted {
             self.db.mark_outside(&r.id, &[cs_id(&cs)])?;
+        }
+        if let Some(b) = bot.or(caller.bot().map(|b| b.bot.id.as_str())) {
+            self.note_bot_move(&id, None, b)?;
         }
         let mut promised = self.db.insert_change(
             &id,
@@ -1261,6 +1276,10 @@ impl Code {
         let cs = self.write(r, caller, &w).await?;
         if !c.trusted {
             self.db.mark_outside(&r.id, &[cs_id(&cs)])?;
+        }
+        // (Replayed, it's what it was: whose, `note_replayed` carried over.)
+        if let Some(b) = caller.bot().filter(|_| !from_head) {
+            self.note_bot_move(&c.id, Some(&cs_id(&cs)), &b.bot.id)?;
         }
         let by = credit.cloned().or_else(|| self.credit(caller)).map(|c| c.stored());
         if !self.db.revise_change_from(&c.id, from_head.then_some(c.head.as_str()), &self.base_of(r, &cs, c.base_branch.as_deref())?, &cs_id(&cs), by.as_deref())? {
@@ -1504,6 +1523,7 @@ impl Code {
             Ok(Err(code_store::RebaseStop::TooLong)) => return Err(Error::Unprocessable(format!("more than {} changesets to replay: update it on a machine", code_store::REBASE_MAX))),
             Err(e) => return Err(Error::Internal(e)),
         };
+        self.note_replayed(r, c, rebased, main)?;
         // The revision first: a crash before the branch moves leaves the change rebased and its
         // branch where it was, which its next push revises again (never a branch ahead of it).
         let c2 = self.revise_change_from(r, caller, c, &json!({ "changeset": cs_id(&rebased) }), None, true).await?;
@@ -2079,10 +2099,12 @@ pub(crate) struct Made<'a> {
     /// ([`Change::base_branch`]): only a host's merge request is, never a change made in roll
     /// (no API body says it).
     pub into: Option<&'a str>,
+    /// The bot whose push opens it (the server makes it, so the caller doesn't say).
+    pub bot: Option<&'a str>,
 }
 
 impl Default for Made<'_> {
     fn default() -> Self {
-        Made { trusted: true, start_work: true, into: None }
+        Made { trusted: true, start_work: true, into: None, bot: None }
     }
 }

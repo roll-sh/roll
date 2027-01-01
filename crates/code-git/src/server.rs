@@ -18,13 +18,15 @@
 //! `503` with `Retry-After` if its response hasn't started, and a side-band error otherwise.
 
 use crate::backend::{
-    Access, Credentials, FetchRequest, Filter, GitBackend, GitError, ReceiveOutcome, ReceiveRequest, RefList, RefStatus,
+    Access, Counted, Credentials, FetchRequest, Filter, GitBackend, GitError, ReceiveOutcome, ReceiveRequest, RefList, RefStatus,
     RefUpdate,
 };
 use crate::budget::{BudgetError, CancelOnDrop, Charge, Lease, LeaseMeter, MemoryBudget};
 use crate::object::{Object, ObjectId};
 use crate::pack::{self, Limits, Meter};
 use crate::places::{AHEAD, LOOKUPS, Asked, Place, Places, Planned, Who, plans_of, sends_of};
+use crate::cost::{Cost, Most};
+use crate::planning::{Made, Planning, Unplanned, asked};
 use crate::pktline::{self, BAND_DATA, BAND_ERROR, BAND_PROGRESS, Pkt, PktError, Reader};
 use axum::Router;
 use axum::body::Body;
@@ -33,9 +35,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::{Buf, Bytes, BytesMut};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -67,6 +70,8 @@ pub struct ServerConfig {
     /// While others wait in line, a client that takes fewer bytes a second than this, for so long, or nothing for as long, gives its place
     /// to them. With room for everybody nobody is cut off for being slow. Default 8 KiB for two minutes.
     pub slowest: (u64, Duration),
+    /// What planning one fetch may take.
+    pub plans: Most,
     /// A budget to use instead of one built from the three fields above: to share one between
     /// routers, or to watch it.
     pub memory_budget: Option<MemoryBudget>,
@@ -85,6 +90,7 @@ impl Default for ServerConfig {
             reader_wait: Duration::from_secs(30 * 60),
             takes_within: TAKES_WITHIN,
             slowest: (8 << 10, Duration::from_secs(120)),
+            plans: Most::default(),
             memory_budget: None,
         }
     }
@@ -120,6 +126,7 @@ const PREFIXES: usize = 64 << 10;
 struct Server {
     backend: Arc<dyn GitBackend>,
     packs: crate::pack_cache::Cache,
+    planning: Planning,
     config: ServerConfig,
     budget: MemoryBudget,
 }
@@ -127,7 +134,7 @@ struct Server {
 /// The smart HTTP routes, under `/git/`.
 pub fn router(backend: Arc<dyn GitBackend>, config: ServerConfig) -> Router {
     let budget = config.budget();
-    Router::new().route("/git/{*path}", get(get_handler).post(post_handler)).with_state(Arc::new(Server { backend, config, budget, packs: crate::pack_cache::Cache::new() }))
+    Router::new().route("/git/{*path}", get(get_handler).post(post_handler)).with_state(Arc::new(Server { backend, config, budget, packs: crate::pack_cache::Cache::new(), planning: Planning::default() }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -530,8 +537,8 @@ pub fn offload<T: Send + 'static>(
 }
 
 /// [`offload`] for a pack, on a thread of its own that gives way to everything else the process does: however much there is to read, unpack
-/// and compute for clones, landings and pages go first.
-fn aside<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> tokio::sync::oneshot::Receiver<T> {
+/// and compute for clones and pushes, landings and pages go first. (It looks whether anybody still waits for it where the work gives way.)
+pub fn aside<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> tokio::sync::oneshot::Receiver<T> {
     let (mut send, receive) = tokio::sync::oneshot::channel();
     let runtime = tokio::runtime::Handle::current();
     let run = move || {
@@ -590,6 +597,20 @@ impl From<GitError> for UploadError {
         match e {
             GitError::Invalid(m) => UploadError::Protocol(m),
             e => UploadError::Git(e),
+        }
+    }
+}
+
+impl From<Unplanned> for UploadError {
+    fn from(e: Unplanned) -> Self {
+        match e {
+            Unplanned::Busy => UploadError::Busy,
+            Unplanned::Git(e) => match &*e {
+                GitError::Invalid(m) => UploadError::Protocol(m.clone()),
+                GitError::NotFound(m) => UploadError::Git(GitError::NotFound(m.clone())),
+                GitError::Unavailable(m) => UploadError::Git(GitError::Unavailable(m.clone())),
+                e => UploadError::Git(GitError::Internal(anyhow::anyhow!("{e:#}"))),
+            },
         }
     }
 }
@@ -816,6 +837,23 @@ fn ls_refs(refs: &RefList, asked: &AskedRefs<'_>) -> Bytes {
 /// Memory charged per planned object: its id in the plan, and in the `include-tag` set.
 const PLANNED_OBJECT_BYTES: u64 = 64;
 
+/// What is kept of a plan that is over, done or not: whether the same takes long when it's asked for again.
+struct Kept {
+    s: Arc<Server>,
+    asked: u64,
+    large: Arc<AtomicBool>,
+    /// It was there already, as good as.
+    quick: bool,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if self.large.load(Ordering::Relaxed) {
+            self.s.planning.took(self.asked, !self.quick);
+        }
+    }
+}
+
 /// Plans the pack, adds tags for `include-tag` and writes the shallow section. The plan is
 /// charged to `lease`.
 async fn plan(
@@ -825,10 +863,38 @@ async fn plan(
     out: &mut BytesMut,
     v2: bool,
     lease: &Arc<Lease>,
+    who: &Who,
 ) -> Result<(Vec<ObjectId>, Charge), UploadError> {
-    let plan = s.backend.plan_fetch(repo, &f.req).await?;
+    let until = tokio::time::Instant::now() + s.config.memory_wait;
+    let asked = asked(repo, &f.req);
+    let long = s.planning.takes_long(asked);
+    let enter = || s.budget.gate().plans.enter_for(who, plans_of(who), until, long);
+    let make = |place: Place| {
+        let (s, repo, req) = (s.clone(), repo.to_string(), f.req.clone());
+        async move {
+            let cost = Cost::new(s.config.plans, s.budget.lease(), place, req.haves.is_empty() && req.client_shallow.is_empty());
+            let mut kept = Kept { s: s.clone(), asked, large: cost.large(), quick: false };
+            if long {
+                cost.is_long();
+            }
+            let made = async {
+                let plan = s.backend.plan_fetch(&repo, &req, &cost).await?;
+                let took = cost.took();
+                kept.quick = took.time < Duration::from_secs(1);
+                if took.time > Duration::from_secs(1) {
+                    tracing::info!(repo, objects = plan.objects.len(), rows = took.rows, bytes = took.bytes, ms = took.time.as_millis() as u64, "planned a large fetch");
+                }
+                let bytes = (plan.objects.capacity() + plan.shallow.capacity() + plan.unshallow.capacity()) * size_of::<ObjectId>();
+                Ok(Arc::new(Made { plan, _cost: cost.done(bytes as u64).await? }))
+            };
+            made.await.map_err(|e| Unplanned::Git(Arc::new(e)))
+        }
+        .boxed()
+    };
+    let made = s.planning.plan(repo, &f.req, who, enter, make).await?;
+    let plan = &made.plan;
     let charge = Charge::new(lease, plan.objects.len() as u64 * PLANNED_OBJECT_BYTES).await.map_err(UploadError::Memory)?;
-    let mut objects = plan.objects;
+    let mut objects = plan.objects.clone();
     if f.include_tag {
         let sent: HashSet<ObjectId> = objects.iter().copied().collect();
         let refs = s.backend.refs(repo).await?;
@@ -898,8 +964,10 @@ async fn upload_v0(s: &Arc<Server>, repo: String, body: &[u8], lease: &Arc<Lease
         // Without multi_ack the client keeps sending haves until it says `done`; the plan then
         // uses all of them.
         if f.deepen_requested || !f.req.client_shallow.is_empty() {
-            let _place = turn.moves_to(&s.budget.gate().plans, plans_of(&turn.who), tokio::time::Instant::now() + s.config.memory_wait).await?;
-            plan(s, &repo, &f, &mut out, false, lease).await?;
+            if let Some(asked) = &turn.asked {
+                asked.started();
+            }
+            plan(s, &repo, &f, &mut out, false, lease, &turn.who).await?;
         }
         if negotiating {
             pktline::write_line(&mut out, "NAK");
@@ -1048,19 +1116,14 @@ async fn stream_pack(
             }
         }
         let started = std::time::Instant::now();
-        let planned = {
-            match s.budget.gate().plans.enter(&who, plans_of(&who), tokio::time::Instant::now() + s.config.memory_wait).await {
-                Some(_place) => plan(&s, &repo, &f, &mut prefix, v2, &lease).await,
-                None => Err(UploadError::Busy),
-            }
-        };
-        let (mut objects, _planned) = match planned {
+        let (mut objects, _planned) = match plan(&s, &repo, &f, &mut prefix, v2, &lease, &who).await {
             Ok(p) => p,
             Err(e) => {
                 let message = match e {
                     UploadError::Busy => "git server busy".into(),
                     UploadError::Protocol(m) => m,
                     UploadError::Memory(e) => e.to_string(),
+                    UploadError::Git(GitError::Unavailable(m)) => m,
                     UploadError::Git(e) => {
                         tracing::error!(error = %e, repo, "planning a fetch");
                         "error planning fetch".into()
@@ -1579,11 +1642,11 @@ async fn receive_pack(s: &Arc<Server>, repo: &str, headers: &HeaderMap, body: Bo
         Ok(r) => r,
         Err(e) => Err(anyhow::anyhow!("unpacking failed: {e}")),
     };
-    // The meter still accounts for the objects until the backend is done with them.
-    let (unpack, objects, meter) = match (refused, unpacked) {
-        (Some(e), _) => (Err(e.to_string()), Vec::new(), None),
-        (None, Ok((objects, meter))) => (Ok(()), objects, Some(meter)),
-        (None, Err(e)) => (Err(e.to_string()), Vec::new(), None),
+    // The objects are accounted for until the backend is done with them.
+    let (unpack, objects, counted) = match (refused, unpacked) {
+        (Some(e), _) => (Err(e.to_string()), Vec::new(), Counted::default()),
+        (None, Ok((objects, meter))) => (Ok(()), objects, Counted::by(meter)),
+        (None, Err(e)) => (Err(e.to_string()), Vec::new(), Counted::default()),
     };
 
     let mut outcome = ReceiveOutcome::default();
@@ -1605,7 +1668,7 @@ async fn receive_pack(s: &Arc<Server>, repo: &str, headers: &HeaderMap, body: Bo
         Vec::new()
     } else {
         let names: Vec<String> = updates.iter().map(|u| u.name.clone()).collect();
-        match s.backend.receive(repo, ReceiveRequest { updates, objects, atomic, options, pusher, credentials }).await {
+        match s.backend.receive(repo, ReceiveRequest { updates, objects, counted, atomic, options, pusher, credentials }).await {
             Ok(o) => {
                 outcome.messages = o.messages;
                 let mut by_name: HashMap<String, Result<(), String>> = o.refs.into_iter().map(|r| (r.name, r.result)).collect();
@@ -1624,8 +1687,6 @@ async fn receive_pack(s: &Arc<Server>, repo: &str, headers: &HeaderMap, body: Bo
             Err(e) => names.into_iter().map(|n| RefStatus { name: n, result: Err(e.to_string()) }).collect(),
         }
     };
-    // The objects are the backend's now (and dropped); stop accounting for them.
-    drop(meter);
     outcome.refs = invalid.into_iter().chain(statuses).collect();
 
     let mut report = BytesMut::new();

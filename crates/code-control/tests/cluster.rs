@@ -398,8 +398,11 @@ async fn every_request_for_a_repo_runs_on_its_owner() {
         assert_eq!(net.ok(i, "GET", base, None).await["name"], "api");
         let tree = net.ok(i, "GET", &format!("{base}/tree/main/"), None).await;
         assert!(tree["entries"].as_array().unwrap().len() >= 2, "{tree}");
-        let (s, _) = net.req(i, "GET", &format!("{base}/blob/main/n0.txt"), None).await;
+        let (s, text) = net.req(i, "GET", &format!("{base}/blob/main/n0.txt"), None).await;
         assert_eq!(s, StatusCode::OK);
+        // Its size is known through every node, before any of it is read.
+        let head = net.http.head(format!("{}{base}/blob/main/n0.txt", net.nodes[i].url)).send().await.unwrap();
+        assert!(head.status().is_success() && head.headers()["content-length"].to_str().unwrap() != "0", "{head:?} {text}");
     }
     // Changes, threads and work items by id, each step through another node.
     let c = net.ok(p, "POST", &format!("{base}/changes"), Some(json!({ "title": "c", "message": "c", "files": { "c.txt": { "content": "c\n" } } }))).await;
@@ -684,6 +687,46 @@ async fn a_small_request_waits_out_a_handoff_that_waits_for_a_long_one() {
     drain.await.unwrap();
 }
 
+/// A repo moves while long files of it are being sent, however slowly they're taken: they're all there by then. Whoever reads on gets
+/// the whole file, and hears that it broke off where the node is gone before that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_repo_moves_while_its_files_are_being_sent() {
+    const LONG: usize = 30 << 20;
+    let net = net_with("sends", 2, Arc::new(|c| c.cluster.as_mut().unwrap().handoff_timeout = Duration::from_secs(15))).await;
+    let repo_id = net.repo(0, "api").await;
+    let base = "/v1/code/repos/acme/api";
+    net.ok(0, "POST", &format!("{base}/land"), Some(json!({ "message": "long", "files": { "long.txt": { "content": "x".repeat(LONG) } } }))).await;
+    let o = net.owner(&repo_id).unwrap();
+    // One asks the owner, two the other node.
+    let mut reads = Vec::new();
+    for node in [o, 1 - o, 1 - o] {
+        let mut r = reqwest::Client::new().get(format!("{}{base}/blob/main/long.txt", net.nodes[node].url)).send().await.unwrap();
+        assert_eq!((r.status().as_u16(), r.content_length()), (200, Some(LONG as u64)));
+        let first = r.chunk().await.unwrap().unwrap().len();
+        reads.push((r, first));
+    }
+    let drain = tokio::spawn({
+        let cluster = net.nodes[o].cluster().clone();
+        async move { cluster.drain(Duration::from_secs(20)).await }
+    });
+    until("the repo is the other node's", Duration::from_secs(10), || net.owner(&repo_id) == Some(1 - o)).await;
+    assert!(!drain.is_finished(), "the node stays for what it's sending");
+    let rest = async |(mut r, mut n): (reqwest::Response, usize)| -> Result<usize, reqwest::Error> {
+        while let Some(c) = r.chunk().await? {
+            n += c.len();
+        }
+        Ok(n)
+    };
+    let last = reads.pop().unwrap();
+    for read in reads {
+        assert_eq!(rest(read).await.unwrap(), LONG);
+    }
+    net.nodes[o].kill();
+    assert!(rest(last).await.is_err(), "never a short file that looks whole");
+    drain.await.unwrap();
+    assert_eq!(net.nodes[o].cluster().stats().handoff_failures, 0);
+}
+
 /// Kill the owner while landings keep coming through the other nodes: after its lease expires
 /// another node takes the repo and serves it, and every acknowledged landing is on main once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -770,7 +813,17 @@ impl Runner for GateRunner {
 /// the batch up from the database, tests it again and lands every change once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn the_merge_queue_continues_a_dead_owners_batch() {
-    let net = net("queue", 3).await;
+    a_batch_goes_on("queue", true).await;
+}
+
+/// The same when the owner hands the repo over while it tests: the handoff doesn't wait for the checks until it has failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_batch_under_test_doesnt_hold_a_handoff() {
+    a_batch_goes_on("queue-handoff", false).await;
+}
+
+async fn a_batch_goes_on(name: &str, dies: bool) {
+    let net = net(name, 3).await;
     let repo_id = net.repo(0, "api").await;
     let base = "/v1/code/repos/acme/api";
     let toml = "[checks.ci]\nimage = \"busybox\"\nrun = \"true\"\n";
@@ -795,7 +848,12 @@ async fn the_merge_queue_continues_a_dead_owners_batch() {
     until("the owner tests a batch", Duration::from_secs(20), || runners[o].started.load(Ordering::SeqCst) > 0).await;
     let q = net.ok(p, "GET", &format!("{base}/queue"), None).await;
     assert!(!q["batch"].is_null(), "a batch is in flight: {q}");
-    net.nodes[o].kill();
+    if dies {
+        net.nodes[o].kill();
+    } else {
+        net.nodes[o].cluster().drain(Duration::from_secs(20)).await;
+        assert_eq!(net.nodes[o].cluster().stats().handoff_failures, 0, "the handoff didn't time out");
+    }
     let deadline = Instant::now() + net.env.takeover() + Duration::from_secs(20);
     for id in &ids {
         loop {
@@ -1819,6 +1877,134 @@ async fn a_command_without_room_stays_where_it_is() {
     assert_eq!(sent.await.unwrap(), (StatusCode::OK, json!({ "type": "ok" })));
 }
 
+/// Ana runs acme, for every node.
+struct RunsAcme(String, String);
+
+impl code_control::OrgReach for RunsAcme {
+    fn orgs(&self, _: &str) -> Result<code_control::Orgs, String> {
+        Ok(code_control::Orgs::default())
+    }
+    fn orgs_of_owner(&self, owner: &str) -> Result<code_control::Orgs, String> {
+        let access = code_control::OrgAccess { repos: Some(code_control::RepoPermission::Admin), manages: true };
+        Ok(code_control::Orgs(Arc::new((owner == self.0).then(|| (self.1.clone(), access)).into_iter().collect())))
+    }
+}
+
+/// A person's gateway used in an org they run, with the two linked to different nodes: the org's
+/// node has the person's machine make the key through the node that machine is linked to, and turning
+/// it on or off reaches the org's machines the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_shared_gateways_key_is_made_across_nodes() {
+    use agent_proto::{Command, DaemonFrame, GatewayClient, IssuedClient, RelayFrame, Reply, SealedSecret};
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let net = net_with("gateway-share", 2, Arc::new(|c: &mut Config| c.gateway_public_url = Some("http://gateway.localhost".into()))).await;
+    let lease = |id: &str| format!("agents:{id}");
+    let on = |id: &str| net.nodes[0].cluster().preferred(&lease(id)).expect("a node for it").id;
+    net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": "ana", "kind": "user" }))).await;
+    let ana = net.nodes[0].code.owner_or_404("ana").unwrap().id;
+    // An id decides its node: an org whose machines link to the other one.
+    let mut found = None;
+    for i in 0..40 {
+        let name = format!("acme-{i}");
+        net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": name, "kind": "org" }))).await;
+        let id = net.nodes[0].code.owner_or_404(&name).unwrap().id;
+        if on(&id) != on(&ana) {
+            found = Some((name, id));
+            break;
+        }
+    }
+    let (acme, acme_id) = found.expect("an org on the other node");
+    for n in &net.nodes {
+        n.code.set_org_reach(Arc::new(RunsAcme(ana.clone(), acme_id.clone())));
+    }
+    // Ana's machines on one node, acme's on the other.
+    let mut made = BTreeMap::new();
+    for (at, name) in [(0, "ana"), (1, acme.as_str())] {
+        let m = net.ok(at, "POST", &format!("/v1/code/agents/{name}/machines"), Some(json!({ "name": format!("{name}-box") }))).await;
+        made.insert(name, (m["machine"]["id"].as_str().unwrap().to_string(), m["token"].as_str().unwrap().to_string()));
+    }
+    until("each is on its own node", Duration::from_secs(20), || {
+        let (a, b) = (net.owner(&lease(&ana)), net.owner(&lease(&acme_id)));
+        a.is_some() && b.is_some() && a != b
+    })
+    .await;
+    let sandbox = made[acme.as_str()].0.clone();
+    let db = net.nodes[0].code.db.sql();
+    db.execute("UPDATE agent_machines SET sandbox = ? WHERE id = ?", code_sql::params![json!({ "size": "small", "status": "running" }).to_string(), sandbox]).unwrap();
+    let said = |seal: &str| {
+        let claude = agent_proto::ProviderInfo { installed: true, ..agent_proto::ProviderInfo::new(agent_proto::ProviderId::claude(), "Claude Code".into(), Default::default()) };
+        agent_proto::MachineInfo { hostname: "box".into(), os: "linux".into(), arch: "x86_64".into(), version: "0".into(), home: "/".into(), file_attachments: false, providers: vec![claude], settings: None, seal_key: Some(seal.repeat(43)), pool: None, features: agent_proto::feature::all() }
+    };
+    let hello = |seal: &str| Message::text(serde_json::to_string(&DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: said(seal) }).unwrap());
+    let (mut host, _) = agent_link(&net.nodes[0].url, &made["ana"].1).await.expect("linked");
+    let (mut member, _) = agent_link(&net.nodes[0].url, &made[acme.as_str()].1).await.expect("linked");
+    host.send(hello("H")).await.unwrap();
+    member.send(hello("M")).await.unwrap();
+    until("the sandbox said its seal key", Duration::from_secs(10), || {
+        code_control::agents::store::machine(net.nodes[0].code.db.sql(), &sandbox).unwrap().unwrap().info.is_some_and(|i| i.seal_key.is_some())
+    })
+    .await;
+
+    async fn next(ws: &mut Ws) -> (String, Command) {
+        loop {
+            match agent_recv(ws).await {
+                Ok(RelayFrame::Command { id, command, .. }) => return (id, *command),
+                Ok(_) => {}
+                Err(e) => panic!("the link closed: {e:?}"),
+            }
+        }
+    }
+    let answer = |id: String, result: Reply| Message::text(serde_json::to_string(&DaemonFrame::Reply { id, result }).unwrap());
+    net.ok(0, "PUT", "/v1/code/agents/ana/gateway", Some(json!({ "host": made["ana"].0, "acknowledged_at": 1 }))).await;
+    net.ok(0, "PUT", &format!("/v1/code/agents/ana/gateway/shares/{acme}"), Some(json!({}))).await;
+    let (id, c) = next(&mut host).await;
+    assert!(matches!(&c, Command::GatewayClientIssue { seal_key, .. } if *seal_key == "M".repeat(43)), "{c:?}");
+    let sealed = SealedSecret { v: 1, epk: "E".repeat(43), nonce: "N".repeat(16), ct: "C".repeat(48) };
+    let client = GatewayClient { id: "gwc_1".into(), name: "acme-box".into(), ..Default::default() };
+    host.send(answer(id, Reply::GatewayClient(IssuedClient { client, sealed, key_hash: Some("a".repeat(64)) }))).await.unwrap();
+    let (id, c) = next(&mut member).await;
+    assert!(matches!(&c, Command::EndpointSet { endpoint, .. } if endpoint.base_url.starts_with("http://ana-")), "{c:?}");
+    member.send(answer(id, Reply::Ok)).await.unwrap();
+
+    let pending = || net.nodes[0].code.db.sql().query_row("SELECT count(*) FROM agent_gateway_keys WHERE revoke_pending = 1", code_sql::params![], |r| r.get::<_, i64>(0)).unwrap();
+    let gone = net.req(1, "DELETE", &format!("/v1/code/agents/ana/gateway/shares/{acme}"), None).await;
+    assert_eq!(gone.0, StatusCode::NO_CONTENT, "{gone:?}");
+    let (id, c) = next(&mut host).await;
+    assert!(matches!(&c, Command::GatewayClientRevoke { client } if client == "gwc_1"), "{c:?}");
+    host.send(answer(id, Reply::Ok)).await.unwrap();
+    let (id, c) = next(&mut member).await;
+    assert!(matches!(&c, Command::EndpointRemove { .. }), "{c:?}");
+    member.send(answer(id, Reply::Ok)).await.unwrap();
+
+    until("the host revoked its key", Duration::from_secs(10), || pending() == 0).await;
+
+    // Handed to acme: its machine takes it in from the other node.
+    let base = json!({ "worktree_dir": "/w", "branch_prefix": "roll", "pull_every": 60, "max_depth": 3, "max_children": 6 });
+    let settings: agent_proto::MachineConfig = serde_json::from_value(json!({ "set": {}, "base": base, "providers": [], "config_path": "/c.toml", "gateway": { "settings": { "enabled": true }, "run": { "state": "stopped" } } })).unwrap();
+    let info = agent_proto::MachineInfo { settings: Some(Box::new(settings)), ..said("H") };
+    host.send(Message::text(serde_json::to_string(&DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info }).unwrap())).await.unwrap();
+    until("the host said it runs the gateway", Duration::from_secs(10), || {
+        code_control::agents::store::machine(net.nodes[0].code.db.sql(), &made["ana"].0).unwrap().unwrap().info.is_some_and(|i| i.settings.is_some())
+    })
+    .await;
+    let moved = net.req(0, "POST", "/v1/code/agents/ana/gateway/move", Some(json!({ "to": sandbox, "org": acme })));
+    let machines = async {
+        let (id, c) = next(&mut host).await;
+        assert!(matches!(&c, Command::GatewayExport { seal_key, .. } if *seal_key == "M".repeat(43)), "{c:?}");
+        let sealed = SealedSecret { v: 1, epk: "E".repeat(43), nonce: "N".repeat(16), ct: "C".repeat(48) };
+        host.send(answer(id, Reply::GatewayExported { sealed })).await.unwrap();
+        let (id, c) = next(&mut member).await;
+        assert!(matches!(&c, Command::GatewayImport { .. }), "{c:?}");
+        member.send(answer(id, Reply::GatewayImported(agent_proto::GatewayImported { accounts: 1, keys: 0, left: vec![] }))).await.unwrap();
+        let (id, c) = next(&mut host).await;
+        assert!(matches!(&c, Command::GatewayRemove {}), "{c:?}");
+        host.send(answer(id, Reply::Ok)).await.unwrap();
+    };
+    let ((s, v), ()) = tokio::join!(moved, machines);
+    assert_eq!((s, v["plan"]["host"].as_str()), (StatusCode::OK, Some(sandbox.as_str())), "{v}");
+}
+
 /// A call to a model through the gateway's public address may wait minutes for its answer. It
 /// doesn't hold a handoff: it's told to try again, and the owner's other requests go on. Two such
 /// calls held one for 30 s each and undid a deploy (2026-12-27).
@@ -1868,6 +2054,89 @@ async fn a_call_waiting_for_its_model_doesnt_hold_a_handoff() {
     assert_eq!(asked.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(net.nodes[o].cluster().stats().handoff_failures, failed, "it didn't wait for the model");
     assert_eq!(net.req(1 - o, "GET", "/v1/code/agents/acme/machines", None).await.0, StatusCode::OK);
+}
+
+/// A sandbox whose backend is slow to make it, or to say how it is, holds no handoff. And it's made once: the next holder leaves it to
+/// the call that is under way, which goes on without the lease, and finds it then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_slow_sandbox_holds_no_handoff_and_is_made_once() {
+    use axum::Json;
+    use axum::extract::{Path, Query};
+    use axum::routing::get;
+    use code_control::agents::sandbox::machines::MachinesConfig;
+    use code_control::agents::sandbox::{BackendConfig, SandboxConfig};
+    // Longer than a handoff waits (1.5 s, 3 s on Postgres).
+    const SLOW: Duration = Duration::from_secs(6);
+    let machines: Arc<Mutex<BTreeMap<String, Value>>> = Arc::default();
+    let (asked, looks, slow): (Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicBool>) = Default::default();
+    let (listed, made, one) = (machines.clone(), machines.clone(), machines.clone());
+    let (asks, looked, slowly) = (asked.clone(), looks.clone(), slow.clone());
+    let service = axum::Router::new()
+        .route(
+            "/v1/machines",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                let of = |m: &&Value| q.get("metadata.roll_sandbox").is_none_or(|s| m["metadata"]["roll_sandbox"] == s.as_str());
+                Json(json!({ "machines": listed.lock().values().filter(of).cloned().collect::<Vec<_>>() }))
+            })
+            .post(move |Json(b): Json<Value>| async move {
+                let id = format!("m_{}", asks.fetch_add(1, Ordering::SeqCst));
+                tokio::time::sleep(SLOW).await;
+                let m = json!({
+                    "id": id, "state": "running", "desired": "running", "tier": b["tier"], "image": b["image"], "size": b["size"],
+                    "metadata": b["metadata"], "account": b["account"], "disk_max_gb": 64, "error": null,
+                });
+                made.lock().insert(id, m.clone());
+                (StatusCode::CREATED, Json(m))
+            }),
+        )
+        .route(
+            "/v1/machines/{id}",
+            get(move |Path(id): Path<String>| async move {
+                if slowly.load(Ordering::SeqCst) {
+                    looked.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(SLOW).await;
+                }
+                Json(one.lock()[&id].clone())
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    let image = format!("ghcr.io/roll-sh/agent@sha256:{}", "a".repeat(64));
+    let config = move |c: &mut Config| {
+        let mut m = MachinesConfig::new("mk_test".into(), image.clone()).unwrap();
+        m.url = url.clone();
+        c.review.secret_key = Some("0123456789abcdef0123456789abcdef".into());
+        c.sandboxes = SandboxConfig { backend: Some(BackendConfig::Machines(m)), reconcile_every: Duration::from_millis(50), ..Default::default() };
+    };
+    let net = net_with("sandbox-slow", 2, Arc::new(config)).await;
+    net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    net.ok(0, "POST", "/v1/code/agents/acme/sandboxes", Some(json!({ "name": "box" }))).await;
+    let key = format!("agents:{}", net.nodes[0].code.owner_or_404("acme").unwrap().id);
+    let moves = async |why: &str| {
+        let o = net.owner(&key).expect("someone holds it");
+        let (holder, before) = (net.nodes[o].cluster(), net.nodes[o].cluster().stats());
+        assert!(holder.handoff(&key));
+        until("the lease was handed off", Duration::from_secs(10), || holder.stats().handoffs > before.handoffs).await;
+        assert_eq!(holder.stats().handoff_failures, before.handoff_failures, "{why}");
+    };
+    until("it's being made", Duration::from_secs(10), || asked.load(Ordering::SeqCst) > 0).await;
+    moves("it didn't wait until it was made").await;
+    assert!(machines.lock().is_empty(), "it isn't made yet");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = net.ok(0, "GET", "/v1/code/agents/acme/sandboxes", None).await;
+        if v["sandboxes"][0]["status"] == "running" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never there: {v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!((asked.load(Ordering::SeqCst), machines.lock().len()), (1, 1), "made once");
+
+    slow.store(true, Ordering::SeqCst);
+    until("a slow look began", Duration::from_secs(10), || looks.load(Ordering::SeqCst) > 0).await;
+    moves("it didn't wait for the look").await;
 }
 
 /// A round of looks at an owner's sandboxes doesn't hold a handoff: it ends after the look it's

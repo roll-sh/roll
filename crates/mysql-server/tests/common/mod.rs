@@ -13,7 +13,7 @@ use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -44,12 +44,21 @@ pub struct Counts {
     pub lost: CancellationToken,
     /// Statements that run, by connection, and what stops them.
     pub running: Mutex<BTreeMap<u32, (String, Stop)>>,
+    /// So many milliseconds it takes to say whether a database that is open is still the current one.
+    pub current_takes: AtomicU64,
     /// So long takes falling asleep, and waking.
     pub slow: Mutex<Duration>,
     /// Those that are at it now.
     pub between: AtomicUsize,
     /// Closing the next database panics.
     pub breaks: AtomicBool,
+    /// The databases are at work, also when nobody uses them.
+    pub at_work: AtomicBool,
+    /// So many milliseconds of the one processor there is a close needs.
+    pub close_computes: AtomicU64,
+    pub processor: tokio::sync::Mutex<()>,
+    /// And how often one had it for a moment: that says how much was done, however fast the machine is.
+    pub slices: AtomicUsize,
 }
 
 impl Counts {
@@ -96,6 +105,10 @@ impl Engine for Fake {
     }
 
     async fn is_current(&self, _: &str, _: &FakeDb) -> bool {
+        match self.0.current_takes.load(Ordering::SeqCst) {
+            0 => {}
+            ms => tokio::time::sleep(Duration::from_millis(ms)).await,
+        }
         true
     }
 
@@ -150,9 +163,19 @@ impl Database for FakeDb {
     }
 
     async fn close(&self) -> anyhow::Result<()> {
+        // A little at a time, in turn with the others that close.
+        for _ in 0..self.counts.close_computes.load(Ordering::SeqCst).div_ceil(5) {
+            let _one = self.counts.processor.lock().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.counts.slices.fetch_add(1, Ordering::SeqCst);
+        }
         self.counts.closed.fetch_add(1, Ordering::SeqCst);
         assert!(!self.counts.breaks.swap(false, Ordering::SeqCst), "as asked");
         Ok(())
+    }
+
+    fn is_at_work(&self) -> bool {
+        self.counts.at_work.load(Ordering::SeqCst)
     }
 
     async fn lost(&self) {
@@ -414,9 +437,16 @@ pub struct Users {
     pub lookups: AtomicUsize,
     /// How often it was asked who pays.
     pub payers: AtomicUsize,
+    /// A look takes so many milliseconds.
+    pub takes: AtomicU64,
+    /// It doesn't say who pays for as long as this is so.
+    pub says_nothing: AtomicBool,
     pub gone: Mutex<Vec<String>>,
     /// Everybody's password; [`PASSWORD`] if there is none.
     pub password: Mutex<Option<String>>,
+    /// And the one before that, with how often it was told that somebody tried it.
+    pub before: Mutex<Option<String>>,
+    pub tried_old: AtomicUsize,
     pub max_connections: Mutex<Option<u32>>,
     /// Who pays for whatever database is asked for.
     pub owner: Mutex<Option<String>>,
@@ -427,7 +457,7 @@ pub struct Users {
 impl Default for Users {
     fn default() -> Users {
         let local = LocalUsers::new([("app", PASSWORD, false), ("reader", PASSWORD, true)]);
-        Users { local, lookups: AtomicUsize::new(0), payers: AtomicUsize::new(0), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
+        Users { local, lookups: AtomicUsize::new(0), payers: AtomicUsize::new(0), takes: AtomicU64::new(0), says_nothing: AtomicBool::new(false), gone: Mutex::default(), password: Mutex::default(), before: Mutex::default(), tried_old: AtomicUsize::new(0), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
     }
 }
 
@@ -441,8 +471,16 @@ impl Catalog for Users {
         if let Some(p) = self.password.lock().as_deref() {
             known.logins.iter_mut().for_each(|l| l.verifier = Verifier::Is(auth::verifier(p)));
         }
+        if let Some(p) = self.before.lock().as_deref() {
+            known.logins.iter_mut().for_each(|l| l.before = Some(mysql_engine::Before { verifier: auth::verifier(p), tried_ms: 0 }));
+        }
         known.max_connections = self.max_connections.lock().unwrap_or(20_000);
         Box::pin(async move {
+            // (No sleep of nothing: that takes a turn of the runtime, and a catalog that answers at once wouldn't.)
+            match self.takes.load(Ordering::SeqCst) {
+                0 => {}
+                ms => tokio::time::sleep(Duration::from_millis(ms)).await,
+            }
             while self.silent.lock().as_deref() == Some(db) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -450,10 +488,20 @@ impl Catalog for Users {
         })
     }
 
+    fn tried_old<'a>(&'a self, _: &'a str, _: u64, _: &'a mysql_engine::Before) -> BoxFuture<'a, ()> {
+        self.tried_old.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+
     fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
         self.payers.fetch_add(1, Ordering::SeqCst);
         let who = self.owner.lock().as_ref().map(|o| budget::Who::new(o, db));
-        Box::pin(async move { who })
+        Box::pin(async move {
+            while self.says_nothing.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            who
+        })
     }
 }
 
@@ -640,7 +688,7 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Client<S> {
         Client::with_password(io, caps, user, schema, PASSWORD).await
     }
 
-    async fn with_password(io: S, caps: u32, user: &str, schema: Option<&str>, password: &str) -> Result<Client<S>, Vec<u8>> {
+    pub async fn with_password(io: S, caps: u32, user: &str, schema: Option<&str>, password: &str) -> Result<Client<S>, Vec<u8>> {
         let mut c = Client { io, seq: 0, id: 0, caps };
         let g = c.recv().await.unwrap();
         let (id, nonce) = greeting(&g);

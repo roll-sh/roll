@@ -110,7 +110,8 @@ fn answered(o: &Output, id: u32, no_zero_date: bool) -> Column {
         let c = s.table.columns[s.column].clone();
         // A view's column has its collation from the view, not written.
         let ty = StoredType { inherited_collation: c.ty.inherited_collation || s.view.is_some(), ..c.ty };
-        return Column { id, name: o.name.clone(), ty, nullable: o.nullable, auto_increment: false, generated: None, absent: None, invisible: false, ..c };
+        let default = default_of(o, &ty.to_type().unwrap_or_else(|_| o.ty.clone()), no_zero_date);
+        return Column { id, name: o.name.clone(), ty, nullable: o.nullable, default, auto_increment: false, generated: None, absent: None, invisible: false, ..c };
     }
     let mut ty = o.ty.clone();
     (ty.literal_bits, ty.dated, ty.unsigned) = (false, false, ty.unsigned && ty.is_numeric());
@@ -138,8 +139,26 @@ fn answered(o: &Output, id: u32, no_zero_date: bool) -> Column {
         Kind::VarChar if ty.length > 512 && o.origin != Origin::Found => ty = cast::text_type(ty.length.saturating_mul(ty.charset().max_len()), ty.collation),
         _ => {}
     }
+    let default = default_of(o, &ty, no_zero_date);
+    Column { nullable: o.nullable, default, ty: StoredType::of(&ty, true), ..Column::plain(id, &o.name, &ty) }
+}
+
+/// That of the column behind it, or none if that has none. Anything else has NULL or the zero of its type.
+fn default_of(o: &Output, ty: &Type, no_zero_date: bool) -> Option<DefaultValue> {
+    let is_lost = |h: &crate::plan::Handed| match h.default {
+        Some(DefaultValue::Text { .. }) => h.merged,
+        Some(DefaultValue::Null) => true,
+        _ => false,
+    };
+    if let Some(h) = o.handed().filter(|h| !is_lost(h)) {
+        return h.default;
+    }
     let zero = match ty.kind {
         Kind::Json | Kind::Geometry => None,
+        Kind::Bit => return Some(if o.nullable { DefaultValue::Null } else { DefaultValue::Text { text: "b'0'".into(), literal: true } }),
+        Kind::Year => Some("0000".into()),
+        // (Its first member.)
+        Kind::Enum => ty.members.as_ref().and_then(|m| m.first()).map(|m| ty.charset().decode_lossy(m).into_owned()),
         Kind::Time => Some(fraction("00:00:00", ty.scale)),
         Kind::Date if !no_zero_date => Some("0000-00-00".into()),
         Kind::DateTime | Kind::Timestamp if !no_zero_date => Some(fraction("0000-00-00 00:00:00", ty.scale)),
@@ -147,8 +166,7 @@ fn answered(o: &Output, id: u32, no_zero_date: bool) -> Column {
         _ if ty.is_blob() || ty.is_temporal() => None,
         _ => Some(if ty.is_numeric() { "0".into() } else { String::new() }),
     };
-    let default = if o.nullable { Some(DefaultValue::Null) } else { zero.map(|text| DefaultValue::Text { text, literal: false }) };
-    Column { nullable: o.nullable, default, ty: StoredType::of(&ty, true), ..Column::plain(id, &o.name, &ty) }
+    if o.nullable { Some(DefaultValue::Null) } else { zero.map(|text| DefaultValue::Text { text, literal: false }) }
 }
 
 fn fraction(whole: &str, digits: u8) -> String {

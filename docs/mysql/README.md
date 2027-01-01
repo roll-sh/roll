@@ -59,30 +59,48 @@ What `mysql-control` decides:
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
   database's owner, the holder of the lease `mysql:db:<id>`. When a database moves, its connections
   follow at their next command, and the client sees one connection.
+  - The old node asks nothing for them then: whether the user is still there, and who pays, is the new owner's to look up. One that
+    waits for such an answer when the database leaves goes after it at once.
   - A move takes milliseconds when nobody is in the middle of something. Otherwise it waits up to 10 seconds for
     statements and transactions, then ends them.
     - **The database's other clients don't wait for all of that.** New commands wait for the first second. If something is
       still going on then, everybody works on where the database is, new logins too, until 8 seconds are over. From then on new
       commands wait again, for the 2 seconds that are left. So nobody waits much longer than 3 seconds for somebody else's
       transaction. (`mysql_server::Config`, `grace`, of which all of these are parts.)
+    - **When a node hands everything over, its databases leave in turns:** eight at a time, and beside them, one after the other, those with
+      more than 1 MB that isn't in tables yet and those nobody is connected to. The others go on where they are until it's their turn,
+      for 4 of the 10 seconds at most; then they leave too. One that a transaction holds up gives its turn to the next.
     - Once what was in the way in the first second is over, the move is tried again, for a quarter of a second. It succeeds if
       nobody else has a transaction open.
     - What was in the way from the beginning is ended first, and whoever waited for its locks has another second.
     - A client that is silent inside a transaction for 3 seconds of a move loses its connection and the transaction
       (`idle_grace`).
+    - **Error 1053 then means: look before you send it again.** "The database moved to another server. A change that wasn't
+      acknowledged may be stored or not": the statement was ended while its change was on its way to storage, so it may be there.
+      It happens when a move doesn't get through at first, because somebody is in the middle of something, and a statement still
+      runs when the 10 seconds are over. New commands begin until 8 of them have passed, so one that begins late and takes more
+      than 2 seconds can be hit; small ones take milliseconds. The connection ends with this error, and a new one gets to the
+      database at its new place.
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
   - A node that stops lets connections that only pass through it end like its own: a statement has the same
     10 seconds, and a client that still reads its answer has them too. They end with that node also when the database is on another one
     by then: their way goes through the old one.
+  - That meets clients that came by a node that stays, too. After a move a connection follows its database only at its next command,
+    and by way of the old node. So when the old node stops, such a connection ends with it: an idle one between two commands, within
+    2 seconds of the last database's leaving, and one that is in use like those that pass through. Nothing that was stored is left
+    without its answer by that. The client connects again and is served by the next owner. (Drivers' pools do that by themselves,
+    if they look at a connection before they use it, or try once more.)
   - Who waits for a database of a node that stops is answered by its next owner, through the old node. Its connection ends once its
-    client has been silent for 3 seconds, or after half of the 10 seconds at the next pause between two commands (of 50 ms at first,
-    of a millisecond in the end). A transaction that is still open then is undone, and its client's next command gets an error.
+    client has been silent for 3 seconds, or after three tenths of the 10 seconds at the next pause between two commands (of 50 ms
+    at first, then of 10). After half of them nothing new is passed on: a client that never pauses loses its connection with a
+    command that wasn't run, and one that was passed on before has the other 5 seconds for its answer. A transaction that is still
+    open then is undone, and its client's next command gets an error.
     Behind the edge too: rolld lets MySQL's clients go like that, beside the queues' clients, and only then the edge closes what is
     left (`Databases::close_clients`). There it is 5 seconds instead of 10 if giving the node's databases away took long.
-    So three kinds of commands may lose their answer when a node stops, and their clients have to look whether something was stored:
-    one that takes longer than the half that is left then, one of a client that never pauses, such as an import, and one with a long
-    answer that pauses for more than 50 ms on its way, such as a large `SELECT`.
+    So two kinds of commands may lose their answer when a node stops, and their clients have to look whether something was stored:
+    one that takes longer than the half that is left then, and one with a long answer that pauses for more than 50 ms on its way,
+    such as a large `SELECT`.
   - **A deploy waits up to some 11 seconds for MySQL's clients.** Measured on 2026-12-27 with two nodes on one machine and MySQL's
     own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
     after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
@@ -109,7 +127,7 @@ What `mysql-control` decides:
   task listens beside it; in a long function call it can't, so then the statement asks the kernel every 20 ms whether the
   other end has closed (`Link::has_closed`), for a client of another node on the connection between the two. It ends at the
   next piece of work, usually within a second. A client that is silent or slow, or has sent its next commands already, isn't
-  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer. The end of one
+  taken for one that left. One that closes only its sending half is: MySQL would still send it the answer. So a statement right before that may find itself not run at all, if it had to wait for its database. The end of one
   that has sent more ahead than the sockets take waits behind that, and isn't noticed before the statement is over (a reset
   is). With Linux's own settings 96 KB ahead hid nobody's end and 128 KB did (x86-64 and arm64, both ends on one machine).
   (A driver whose own timeout keeps the connection, as mysql2's pool does, hasn't left either: its statement goes on, here
@@ -248,6 +266,9 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
   value could be another one: an expression of a TIMESTAMP, with `/` or with `WEEK(d)`, and tables on the side of an
   outer join that may be missing. It can be made all the same; a DATETIME column, or a generated column that the query
   names, is the way to have those served.
+- A generated column, virtual or stored, is worked out when its row is written, with the settings of the session that writes it (`sql_mode`,
+  `div_precision_increment`, `lc_time_names`, the time zone), and kept with the row. So its index always has what the table has. MySQL works a virtual one out
+  again for each reader, and its index can keep entries that are no row's any more. (An `UPDATE` of any column works all of them out anew here.)
 - `REORGANIZE PARTITION` of a LIST table that leaves out a value some row has is an error. MySQL drops those rows and
   says nothing.
 - `UPDATE … ORDER BY` and `DELETE … ORDER BY` go through all their rows, also when a trigger deletes some of them
@@ -345,6 +366,8 @@ it stay until the connection ends (`wait_timeout`, 8 hours). Here the store ends
   and where rows, tables or names are locked (`FOR UPDATE`, `FOR SHARE`, `LOCK TABLES`, `GET_LOCK`): whoever asks
   for those counts on what they saw, and gets the error.
 - `BEGIN` alone holds nothing: the session sleeps and is still in it when it wakes.
+- A prepared statement that names a user variable keeps the database loaded while the variable isn't of the type it had at `PREPARE`, until
+  it is deallocated or the connection ends: an idle one does after `wait_timeout`, 8 hours unless it is set, and a day at most.
 
 ## What a transaction sees
 
@@ -364,6 +387,48 @@ in `tests/compat/pending.txt`.
   or a function can change in the select list for each row just before that is written, as MySQL does. **Not the same**: a
   user variable in the select list of a derived table or a common table expression, which MySQL takes into the query
   around it, is evaluated while the rows are read here.
+- **A user variable that gets a value in each row** (`SELECT @n := @n + 1 …`), as running sums, row numbers and ranks were written
+  before window functions, is worked out in MySQL's order: after `ORDER BY`, `LIMIT` and `HAVING`, from the left to the right, and
+  what a condition gives it is for the row that it lets through. It's read as what it was when the statement began: 2.50 in a variable
+  that was an integer is 3. `SET @n = NULL` leaves the type it had, and one that never had a value is taken for what a `?` would be
+  there (`query/variables_row_by_row`). MySQL calls this deprecated and its order undefined: write window functions in new statements.
+  - **Where the answer is stored, only what numbers or adds up the rows of one table is taken.** `INSERT … SELECT`, `REPLACE … SELECT`,
+    `CREATE TABLE … SELECT`, `UPDATE` and `DELETE` that give a variable a value and read it may do that in
+    - the select list of a query over one table, or over one query in `FROM` (and `(SELECT @n := 0) i` beside it, behind a comma or `JOIN`), without groups, aggregates, windows, `DISTINCT` or
+      `HAVING`, and with an `ORDER BY`: `INSERT INTO w SELECT id, @n := @n + 1 FROM t, (SELECT @n := 0) i ORDER BY x`. The query may itself be a
+      derived table or a common table of the statement.
+    - the `SET` of an `UPDATE` of one table with an `ORDER BY`, or without a `WHERE`
+    - the rows of `VALUES`.
+
+    The `ORDER BY` may be missing where the table has no index but its primary key and no partitions. Of rows that are equal in it, which one gets which number
+    is open, in MySQL as here, and with `ROW_NUMBER()` too: `ORDER BY score, id` settles it. **Everything else is refused with 1235**, as what MySQL stores
+    then hangs on its plan: the variable in a `WHERE`, `ON`, `HAVING`, `GROUP BY`, `ORDER BY` or `LIMIT`, over a join, beside groups, in a subquery, or beside a subquery in the `WHERE` or `ORDER BY`,
+    and where a `:=` stands behind a value that may be NULL, as in `n * (@a := x)` or `a AND (@b := y)`: MySQL doesn't always get there. (In `IF`, `CASE`, `IFNULL`,
+    `CONCAT`, a comparison, and first in a calculation, `LPAD` or `ROUND` it's taken. In `LEAST` and `GREATEST` it isn't.) What a function that is
+    called, a trigger of the table, or a trigger behind that one gives a variable counts as the statement's. So a function that counts, `rownum()`, is taken in the statement's own
+    select list, in `SET` and in `VALUES`, but not in a view, a derived table or a common table, and a table whose trigger counts isn't filled from itself. Nor may a statement compare a variable, `IF(@p = g, …)`, that only a function or a
+    trigger gives a value: if it's NULL before the first row, it is for all rows in MySQL. To write it instead, number the rows first, in a derived
+    table with an `ORDER BY` of its own, and join that: `… FROM t JOIN (SELECT id, @n := @n + 1 n FROM u, (SELECT @n := 0) i ORDER BY x) v USING (id)`,
+    in `UPDATE … JOIN` too. Put groups in a query of their own and count around it: `SELECT g, s, @n := @n + 1 FROM (SELECT g, SUM(x) s FROM t
+    GROUP BY g) v ORDER BY s`. Or write a window function. A variable that is only read (`WHERE id = @id`) or only given a value is taken
+    anywhere, `SELECT … INTO @v` and `SET` are as ever, and a `:=` in an `UPDATE` or `DELETE` through a view is MySQL's error 1288.
+  - **A plain `SELECT` shows an answer for all of these**, which may be another one than MySQL's: where a join, a group, a condition or a
+    `HAVING` with an alias reads or gives the variable, where there is no `ORDER BY` (the rows come in the order of the plan, and are counted in
+    it), and where a function that gives a variable a value stands beside groups: MySQL calls it for each row. Names of variables that differ in an accent, `@é` and `@e`, are two
+    here and one in MySQL. What a variable has after a statement that failed, or after `DISTINCT`, isn't the same
+    either.
+  - **Stored otherwise than in MySQL, on purpose:** functions, procedures and triggers that count in a variable. There, a program keeps the type that a
+    variable had when the connection first ran it, so a sum that began as an integer stays one and loses its decimals, until the next
+    connection. Here it has the type it has when the program is called, and the sum is the true one.
+    And a trigger that counts goes through the rows in the order in which they're written: without an `ORDER BY` that is the plan's, as for an
+    `AUTO_INCREMENT` column.
+  - The number of a variable that was a DECIMAL has its own digits in a text column, 30 at most, where MySQL writes 30 after a sort or a
+    group. A text that is added to a variable that was an integer, in a derived table, is whole here and cut to the integer's width there. A
+    date that is given to a variable which was a DECIMAL or an integer, and calculated with, is an error (1292) in a strict change, and the number that it
+    begins with there. A prepared statement takes the types that its variables had at `PREPARE` until it is prepared again; MySQL takes them anew
+    once its table was altered or truncated. `LOAD DATA … (a, b) SET b = …` for a column that is in the list too is 1110 here.
+  - A session with a variable whose `NULL` came from a column or an expression, or with a prepared statement whose variable has another type since,
+    keeps its database loaded while it's idle, until `wait_timeout` (8 hours unless it's set, a day at most).
 - At `READ COMMITTED` a locking read, an `UPDATE` or a `DELETE` lets go of rows that don't fit its condition, also of
   those it found through an index: a job queue's workers lock only the jobs they take. What the transaction had locked
   or changed before stays locked, and what a subquery of the condition locked. **Two deliberate differences**, both
@@ -393,7 +458,7 @@ then do as little as they can alone with it. Any of them is there whole or not a
 | --- | --- |
 | Add a column with a constant default or none, drop one without an index, rename, reorder, change a default; lengthen a `VARCHAR`; add members at the end of an `ENUM` or `SET`; another collation of the same character set for a column without an index; drop or rename an index; table options | **Instant**: only the definition changes, whatever the table's size |
 | Add an index or a `UNIQUE` one | Others read and write |
-| Add an index of an expression (its values are kept with the rows); change a column's type, character set or `NOT NULL`; add, or drop and add, a primary key; add a generated column or an enforced `CHECK`; drop an indexed column | The table is copied; others read and write |
+| Add an index of an expression (its values are kept with the rows); change a column's type, character set or `NOT NULL`; add, or drop and add, a primary key; add a generated column or an enforced `CHECK`, or a `DATE` or `DATETIME` that is `NOT NULL` without a default (its zero date may be refused); drop an indexed column | The table is copied; others read and write |
 | Drop the primary key; add an `AUTO_INCREMENT` column, one with `DEFAULT (expression)`, or a foreign key while `foreign_key_checks` is on; anything with `ALGORITHM=COPY` or `LOCK=SHARED` | Others read; writers wait |
 | Anything with `LOCK=EXCLUSIVE`; a change of the second to fourth rows that also renames the table; `ADD PARTITION PARTITIONS n`, `COALESCE`, `REORGANIZE` and `REBUILD PARTITION`, which move rows | Everybody waits |
 
@@ -461,7 +526,7 @@ one budget holds everything that clients make the node keep in memory:
 | A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, a client that is slow keeps no place for the rest, and one that sends nothing for 2 s keeps none |
 | A query over HTTP (`mysql-control/src/held.rs`) | its body as it arrives, and three times its length while it's read, five with escapes in it: refused at once (503 `busy`) where there's no room. Then its statements and the values of one of them, as each statement's are made when its turn comes; its rows as they come, by what they take here and not in JSON (1041, and a statement that did something answers without the rest); its answer until the client has it |
 | The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there. Two thirds of that are for the plan; if binding holds more, that is counted when it is there (`bounds.rs`) |
-| What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
+| What it sorts, groups, joins and keeps | in steps of 256 KB; with a sixth of the database's part, 32 MB at most, or when a quarter of the database's part is left, it goes to disk |
 | A large value (from 256 KB) that is read | before it is read, until its row is counted |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
 | Variables, prepared statements, names of locks, savepoints | before they are kept |
@@ -473,7 +538,7 @@ one budget holds everything that clients make the node keep in memory:
 | Compiling one | as a part of the statement that needs it. One statement compiles it, and the others that need it wait as long as that computes |
 | The words of a row in a `FULLTEXT` index | while they are written: 32 MB at a time, a longer row in several rounds |
 | What `MATCH` looks for and finds | until the statement is over; it can't go to disk |
-| `information_schema`'s rows | as other rows: with 32 MB they go to disk |
+| `information_schema`'s rows | as other rows |
 
 Not counted, but bounded: the rows of one step of a scan, 256 at most. Read through a secondary index each may lie in a
 block of its own, which is 8 MB. A value's bytes know what they are a part of (`mysql_types::Text`), and whoever keeps a
@@ -487,13 +552,23 @@ compares what is kept with what is counted, for every way to keep a row.
 | --- | ---: | ---: | ---: | --- |
 | Memory | 2 GiB | 256 MiB | 192 MiB | `mysql_server::Config::memory` |
 | Sleeping sessions, about 1 KB each | 512 MiB | 64 MiB | 32 MiB | `asleep` |
-| Connections, awake or asleep | 50,000 | 5,000 | 5,000 | `connections` |
+| Connections, awake or asleep, and those that only pass through to the node that has their database | 50,000 | 5,000 | 5,000 | `connections`; on a smaller node fewer (`budget::counts::connections`): about 10,000 with 4 GB and 2,500 of them for an owner, 20,800 with 8 |
 | Disk for cursors | 8 GiB | 1 GiB | 1 GiB | `cursors` |
 | Disk for statements | 64 GiB | 24 GiB | 24 GiB | `mysql_engine::WorkOptions::disk` |
 
-rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 8 GB, the least it starts on, the memory is 500 MB
-for the node, 125 MB for an account and 96 MB for one of its databases. A plan's part (`free` a quarter, `pro` half)
-counts for both, down to 32 MB, which any database has.
+rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 4 GB the memory is 237 MB for the node and 96 MB for an account, which one of its
+databases may have alone; with 8 GB 500, 125 and 96 MB. A plan's part (`free` a quarter, `pro` half)
+counts for both, down to 32 MB, which any database has. And there's never more than others leave free of the node
+([docs/databases](../databases/README.md#what-a-node-gives-away)).
+
+- **A connection counts at two nodes** when it comes in by one and its database is on another. So three nodes of 4 GB have room for about
+  18,000 clients together, and for 13,500 while one of the three is gone. Past that a client hears 1040.
+- **A small statement has room beside large ones of the same owner.** Whoever holds much can fill half of the node; what takes at most half a
+  megabyte goes on up to seven eighths of it, 7.8 MB for all such of an owner together. The last eighth is for owners who hold next to nothing.
+- **`SHOW PROCESSLIST` and `KILL` get in always**, whoever's memory is full, on a connection that is there. Of lists that is so for 16 at a time of a
+  database; one more is asked whether there is room. While memory is short, `FULL` shows 4,096
+  characters of each statement. A list is read as it's sent. `information_schema.processlist` waits for room like any query, and so
+  may the login of a user made in SQL: the owner's own users, and the dashboard, have a little kept for them.
 
 **Before a password is checked** a client is a stranger, and has this (`mysql_server::Config`, `logins.rs`):
 
@@ -504,8 +579,36 @@ counts for both, down to 32 MB, which any database has.
 | What it says | up to 80 KB, as clients may send 64 KB of attributes. What is over 4 KB counts for all logins together: 16 MB, and who finds no room is refused (1040) |
 | What is kept of that | names up to 300 bytes (longer ones are cut, and are nobody's), 512 bytes of attributes and 128 of them |
 | Once it's refused | a second to read why. It has its place until it's gone; who found none is told if it takes that at once |
-| A look at the users | one at a time for all strangers together, and in that line each network has one place. Sessions that wake, and logged in clients that change their user, have a line of their own, with one place for each database, so they never stand behind strangers. Who waits there for 10 s is told to try again (1105) |
+| A look at the users | one at a time for all strangers together, and whoever waits is in the next one with the others: up to 256 of them, 16 of one network and 16 of one database. So a pool behind one address that connects again all at once is in after a few looks. Sessions that wake, and logged in clients that change their user, have looks of their own, so they never stand behind strangers. Who waits there for 10 s is told to try again (1105) |
 | A TLS handshake | up to 70 KB while it goes on, which nothing counts: 70 MB for all places |
+
+**Wrong passwords** are braked (`brake.rs`), on each node by itself. A login takes one from each of these for the moment in which its password is
+compared, and only a wrong one costs it:
+
+| Store of | Full | Comes back |
+| --- | ---: | --- |
+| a network (an IPv4 address, an IPv6 /48) and a user of a database | 20 | 1 a second |
+| the same for the day, but for those who logged in rightly within the last one | 1,000 | 1 in 10 s |
+| a network and a database, all its users | 200 | 2 a second |
+
+- **Whoever finds one empty waits in line, with a right password too.** If that were let in at once, whoever guesses would take "no answer yet"
+  for "wrong". 8 wait for a user and 16 for a database. One more hears 1040, "too many wrong passwords for this user from this address", with the
+  advice to look for an application there that still uses a wrong or an old one. Not 1045: an application would take its right password for a wrong one. Who still waits when the time of a login is over is cut off.
+- **A worker with a wrong password hurts the good ones behind its address once it tries more than once a second.** One with ten connections, each trying
+  again after 0.1 s, beside a pool of 50 that connects again every second: 4 in 100 of the good logins got in, after 3 s, and the rest heard 1040
+  (`brake.rs`, `a_good_pool_beside_a_worker_with_a_wrong_password`). That's two connections a second, so a pool of 50 that lost all of its own would have them
+  back after about half a minute (reckoned, not measured). Connections that are open notice nothing.
+- **Who guesses elsewhere is in nobody's way**, and a user or a database that doesn't exist counts like any other. Who waits or is refused costs the
+  catalog nothing, and no wrong password wakes a database.
+- **An old worker that goes on with the password from before a change** hears 1045 like everybody, and it costs the good ones beside it nothing. The
+  catalog keeps for that what checks the last password before this one, until nobody has tried it for a week (docs/databases/mysql-users.md, "Passwords"). A user that is
+  locked has none: who tries to log in as one counts as somebody who guesses.
+- **65,536 users and databases are counted at most, 1,024 of one network**, by a hash and without their names, and apart from them as many right
+  logins. When there are too many, those counts go that have used least, and the oldest right logins. Right ones never push out wrong ones, nor the other
+  way round. What was used within a day is kept, also of a database that sleeps: some 200 bytes, without a timer.
+- **What it doesn't stop:** somebody with many addresses, who has as many stores, about 9,500 tries a day for a user with each of them on each node.
+  That's why a password set in SQL has to be a good one. And who shares an outgoing address with a customer, and knows the database's id and the
+  user, can make that user wait from there. Apps of several customers on roll apps may leave by one address too; they aren't told apart yet.
 
 **What this doesn't hold:** strangers from about a thousand networks at once, all logging in. A login then waits for a round of all of them and may be the oldest before it's looked
 up, so it ends without a word, whoever it is. And a customer in the same network as many strangers stands in line with them. Sessions that are logged in notice neither.
@@ -559,6 +662,18 @@ up, so it ends without a word, whoever it is. And a customer in the same network
     answered whose trigger has a list of 60,000 numbers, and 23 of 40.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
+- **What a query keeps in memory and can't put on disk**, a difference from MySQL. Where there is no room for it the answer is 1041:
+  - the rows of a frame whose start moves, for MIN, MAX, a sum of DOUBLEs and the like: with `ROWS 6 PRECEDING` seven, from the current row to the partition's
+    end all of them. They are gone through anew for each row, so a long frame takes long; `max_execution_time` and KILL end it. COUNT, SUM and AVG of exact numbers take
+    off what leaves the frame, and keep no rows.
+  - for each group or frame, the rows of a `GROUP_CONCAT(… ORDER BY …)` that its text may need, up to `group_concat_max_len`, that text, and the elements of a JSON array
+    or object
+  - the groups of a GROUP BY … WITH ROLLUP, and what `MATCH` finds
+
+  All else of a window goes to disk when memory is short, and so do other groups and the values of a DISTINCT in an aggregate. A window's partition is
+  there three times then, sorted, while it is gone through and with its answers: one that takes more than a third of the disk that a statement may have is
+  refused with 1114. Ranks, `ROW_NUMBER`, `LAG` by a constant up to 1,000, `FIRST_VALUE` and aggregates from the partition's start to the current row don't need the second,
+  but for rows that are equal in the order and so share an aggregate's value.
 - **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
   numbers (8.4.13 took 7,000,000 with its defaults), a list of pairs `(a, b) IN (…)` about 59,000, and a SELECT about
   102,000 operators such as `+` in all. A number takes 158 bytes as it was parsed and 338 in the plan, for which parsing
@@ -576,6 +691,11 @@ up, so it ends without a word, whoever it is. And a customer in the same network
   | 96 MB, with the database's own user, who may have 8 MB more | 160,000 | 65,000 | 80,000 | 65,000 | not measured |
 
   With 32 MB, 60,000 prepared numbers, 50,000 strings as text, 40,000 prepared ones and 5,000 rows were refused with 1041.
+- **What a free account can do with its 32 MB** (31 December 2026, one client, 500 MB in one table with rows of about 160 bytes, 4 processors): it was filled
+  with INSERTs of 1 MB, and an index on 80 characters and one on a number were built on it, without a refusal. One INSERT may have 15 MB; **one
+  of 30 MB was refused and ended its connection**, and with the whole of an account's share one of 60 MB. A sort of all its rows by columns
+  without an index, and a join of the table with itself on such a column, were refused with 1114: they need more than the 1 GB of disk
+  that one statement has (a quarter of `ROLL_MYSQL_SCRATCH_MB`), whatever the plan. An UPDATE of all rows in one statement wasn't done after 150 s.
 - What plans hold is counted in the database's part for as long as their statements run, however many there are. Beyond it
   goes only what is made between two counts while a statement is being bound, a list that is there twice for a moment:
   37 MB was the most in our measurements, for one statement of the lengths above. Work that has taken 20 ms goes on in
@@ -632,17 +752,36 @@ serve connections. One call of a function isn't divided. `max_execution_time` an
 
 **Many at once** (`budget::cores`). A statement that has run for 5 ms needs a place to go on, and a node has as many as
 processors. It has it until it gives its thread back; then the next goes in: of the owner whose databases had the least
-(for their plan) since anybody waits, of that owner's database that had the least, and there who has waited longest. So
-a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
+(for their plan) since anybody waits, of that owner's database that had the least, and there who began first, though a command stands behind
+those that began while it computed, and four times as long: so many small ones are over one after the other, and a long one doesn't keep them waiting. So
+a thousand statements of one customer have the time of one customer, and one customer alone has all of it. An account's own statements
+share its turns: twelve that wait don't have twelve shares, or whoever opens the most connections would have the most of a node.
 
 The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
 else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
 in use for 2 ms stays empty until its thread has done whatever else was ready, so a point read waits for the statements
-that compute, not for those that want to. If that thread is in a long call meanwhile, another one that sleeps is asked after
+that compute, not for those that want to. Where the node is full, all that was ready takes long, and then the places have as long
+in a row, up to 50 ms, one slice of 5 ms after the other: what needs a place has up to about half of a full node's
+time, and less the longer everything else takes (about a quarter where that is 40 ms), but not only what is left of it. If that thread is in a long call meanwhile, another one that sleeps is asked after
 20 ms, and after 200 ms the next has the place whatever the threads do. (A thread of its own sees to that. It begins with the
 first place that somebody waits for, stays, and sleeps without a timer while none is on its way.) (That is for a place on its way. Whoever has one keeps it for as
 long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not
 only statements.
+
+All of this goes by what a command's thread computed, not by what passed meanwhile (`budget::computed`): where the processors are short others are
+on them in between, or a container's limit stops everybody, and a command of one millisecond would count as thirty.
+
+These first 5 ms count for that quarter, and not for where the owner stands in the line: everybody has them, and with them counted
+somebody whose other connections do small commands all the time would wait for a place without end. A command that waits though it computed less
+is let go within 50 ms once its owner had less than that quarter again, or those that come then would pass it.
+
+**Nobody waits without end** (`budget::cores::PATIENCE`). However much an owner had, they have a turn once six rounds have passed them
+by, a round being as many turns as owners wait, and so has each of an owner's databases among these. With 100 owners who all want to
+compute that's 590 turns at most: reckoned with 7 ms for each, 2.1 s on two processors and 3.4 s on 1.2. That's for one turn, and for who
+comes first in their owner's line: who has nine others of their own account before them waits for those too, and a statement that
+computes for 50 ms needs several turns. For one database of an owner the two multiply where both had far more than the others: with ten
+databases that want to compute it may then be minutes (reckoned, not seen). Whose single pieces are longer than six turns have more than their share by it: beside nine
+others 15 % and not 10 with pieces of 50 ms, and 35 % with 150 ms.
 
 Those who wait are kept in order, so that who is next is found in the same time however many they are: 0.7 µs with 50,000
 waiting on arm64 and 0.8 on x86-64, where a look at each of them took 13 and 8 ms under the node's one lock (optimised, GitHub's
@@ -833,8 +972,10 @@ in both.
   `COALESCE(? / ?, 0)`, `IF(…, ? / ?, 0)` and GREATEST. `tests/compat/sql/query/sent_quotients.sql` has it as a difference that is meant.)
 - **A number that is sent to a text column**, `SET v = ?, d = ? / ?`, makes MySQL prepare the statement anew by what was sent, and `d` is then
   calculated exactly, 0.333333333. Here it is the double that it is without `v`.
-- **Zeros at the end of a number that goes into a text column**: of two equal numbers `GREATEST(1.5, c)` hands on another one in MySQL, `1.500000000`
-  and not `1.5`; `IF(g > 1, ? / ?, w)` beside a text `w` stores a sent quotient's thirty places there and those it has here; and `n + ?` through a
+- **A number of a `FLOAT(M,D)` or `DOUBLE(M,D)` column that goes straight into a text column**, calculated with or not, has the D digits it shows here, 0.3333. MySQL
+  stores all of its digits, 0.3333333333333333, but for a `DOUBLE(M,D)` column that goes into a `TEXT` as it is. In CONCAT and the like it has the D digits in both. (MySQL calls
+  these types deprecated: a DECIMAL has none of this.)
+- **Zeros at the end of a number that goes into a text column**: `IF(g > 1, ? / ?, w)` beside a text `w` stores a sent quotient's thirty places there and those it has here; and `n + ?` through a
   UNION stores thirty places here and those of `n` there. The number is the same.
 - **IF or CASE beside a DECIMAL column, with a text sent**, `IF(price IS NULL, ?, price)` with 'n/a': as in MySQL a text that is no number is shown as it is where the IF itself is
   a column of the answer, and is a DECIMAL wherever something is made of it (0 for 'n/a'), also to sort by. With DISTINCT, GROUP BY or a UNION, in a derived
@@ -849,14 +990,18 @@ in both.
   join or a second subquery, in HAVING with a LIMIT; and where a text is handed on beside the quotient. So it can over tables of one to four rows,
   and beside a list of constants for the row, `t.id IN (4, 5) AND IF(t.g > 3, 1 / 3, t.q4) NOT IN (SELECT ROUND(c / d, 4) …)`. The answers differ only if the quotient has more digits
   than it shows, as 1 / 3 has. To avoid it, round both sides, `ROUND(IF(…), 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns.
-- **A quotient in a pair that isn't the same for every row**, `(g, i / 3) IN (SELECT g, i / 3 FROM r)`, also `(g, IF(id > 0, 1 / 3, 5.5))`: here the digits that both sides show are
-  compared, and MySQL's plan may count all of them. **A DELETE with NOT IN may take other rows:** over tables of 23 and 30 rows it took 12 where MySQL took 3. To avoid it,
-  `(g, ROUND(i / 3, 4)) IN (SELECT g, ROUND(i / 3, 4) …)`. With a constant, `(g, 1 / 3) IN (…)`, all digits count in both, but for these: inside an IF of the select list MySQL finds
+- **A quotient in a pair that isn't the same for every row**, `(g, i / 3) IN (SELECT g, i / 3 FROM r)`, also `(g, IF(id > 0, 1 / 3, 5.5))`: with IN and `= ANY` in a condition,
+  also beside OR, in HAVING, ON and before IS TRUE, MySQL's plan decides whether all digits count or the ones that show, and so do its statistics: after a DELETE that was
+  rolled back it finds 666 rows where it found 222 before. Here the shown ones count. A DELETE takes no more rows for it than MySQL's, except before IS NOT TRUE and
+  with a LEFT JOIN whose rows without a partner are deleted: there fewer that are found are more that are taken. To avoid it, `(g, ROUND(i / 3, 4)) IN (SELECT g, ROUND(i / 3, 4) …)`. With NOT IN, `NOT (… IN …)`, `<> ALL`, in CASE and in the select list all digits
+  count, in both and under every plan. (`NOT (… NOT IN …)` is IN again.) So they do with a constant, `(g, 1 / 3) IN (…)`, but for these: inside an IF of the select list MySQL finds
   none; in the ON of a LEFT JOIN it finds 0.3333; a text, `(g, '0.3333')`, is found here and not there; and over a derived table with DISTINCT 1 / 3 is found there and not here.
 - **A text looked for by its bytes in a UNION, EXCEPT or INTERSECT of a column without case**, `b IN (SELECT s FROM r EXCEPT SELECT 'b')`: MySQL looks for `b` in each branch, here the
   set is made first, by the collation of its column, and of 'a' and 'A' one is left. With EXCEPT and INTERSECT one such column in both branches is enough; a UNION differs only if its branches
-  have two collations. **A DELETE with NOT IN takes other rows:** 20 for MySQL's 16 with EXCEPT, 11 for 4 with INTERSECT. To avoid it, give the column the other's collation,
-  `SELECT s COLLATE utf8mb4_bin …`, in each branch. DISTINCT in the subquery itself makes no such difference.
+  have two collations. A SELECT can show other rows for it. **INSERT, UPDATE, DELETE and CREATE TABLE … SELECT refuse it** (1235), as they would change or store other rows than MySQL's.
+  Give the column the other's collation, `SELECT s COLLATE utf8mb4_bin …`, in each branch. DISTINCT in the subquery itself makes no such difference. (With one collation, and with
+  numbers, MySQL can still answer otherwise: with EXCEPT ALL it doesn't count how often a value comes, and with NULLs it takes other rows under NOT IN over EXCEPT and INTERSECT.
+  There the answers here are the right ones.)
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
   that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
 - **An UPDATE that looks for a text among cut quotients**, `UPDATE t SET z = 1 WHERE v IN (SELECT a / b FROM r UNION SELECT 'none')` with 100000067 / 7 in `r`: if `t`
@@ -882,6 +1027,8 @@ digits its column shows, and everything else has all of them; so has it here (`d
   `ALGORITHM = TEMPTABLE` and `NO_MERGE`; and in a subquery of an INSERT, UPDATE or DELETE. A condition on such a table alone still compares all digits.
 - INSERT … SELECT stores all digits, but the shown ones with DISTINCT, UNION, a window function, or out of the table itself. (One row that is
   found by a whole key, `WHERE id = 3`, has all of them there too.)
+- What a generated column or a `DEFAULT (…)` calculates is stored with all digits (`ddl/digits_of_generated`). An index of an expression, `KEY ((a / b))`, has the shown ones in
+  both; but MySQL finds rows by them where it uses that index, `a / b = 0.3333`, and here a query finds the same rows with the index and without.
 - GROUP BY adds up and compares the shown digits where no index has the order of the groups. (Without an aggregate, a whole key of the only
   table and whatever else, `GROUP BY id, name`, is no grouping: all digits.)
 - ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
@@ -932,6 +1079,12 @@ in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always
   `ROUND(a / b, 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns, `NOT EXISTS (SELECT 1 FROM r WHERE a * d = b * c)`. (NOT EXISTS also takes
   the rows in which `a` or `b` is NULL.)
 - A window function in the subquery of an UPDATE or DELETE with an ORDER BY or a LIMIT is refused there (1235). Here it is done.
+- A frame that ends before it begins, `ROWS BETWEEN 5 FOLLOWING AND 1 PRECEDING`, is refused there (3586). Here it's empty.
+- BIT_AND, BIT_OR and BIT_XOR of a DECIMAL beyond BIGINT take the nearest end of BIGINT there, 9223372036854775807 for 1e61, and that of BIGINT UNSIGNED here.
+- The ORDER BY within GROUP_CONCAT takes a NULL for 0 there. Here NULLs come first, as in any other ORDER BY.
+- AVG over a window of a DECIMAL with 30 digits after the point has its last digit rounded there, and cut here.
+- `RANGE INTERVAL … PRECEDING` over a TIMESTAMP goes by local times. In the hour that comes twice when clocks go back other rows can be in the frame than there, where
+  a row's own can be missing in it.
 - `optimizer_switch` and hints such as `NO_MERGE` in a DELETE with a join change it there, and nothing here.
 - MySQL contradicts itself, and that isn't copied: `1 / 3 = ALL (SELECT a / b FROM r GROUP BY a / b HAVING COUNT(*) > 0)` and the same with `<> ANY` are
   both false there, and so over `SELECT DISTINCT MAX(a / b) OVER ()`. Of `DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT a / b FROM r)` and the
@@ -976,17 +1129,24 @@ digits, and here the digits that show are compared, as MySQL does it once the ta
 
 **A DOUBLE or FLOAT that becomes a text** is written plainly while there is room and with an exponent else, as in MySQL: 24 characters for a DOUBLE column, 22 for
 a calculated or sent one, 12 for a FLOAT (`tests/compat/sql/types/small_numbers_as_texts.sql`). `CAST(d AS CHAR(22))` of a DOUBLE column has all 24
-characters it needs, where MySQL cuts the exponent's last digit off and warns. What is stored into a CHAR or VARCHAR, or is in a UNION with such, has as much room as the
+characters it needs, where MySQL cuts the exponent's last digit off and warns, or says nothing (`CONCAT(MAX(d) OVER ())`). What is stored into a CHAR or VARCHAR, or is in a UNION with such, has as much room as the
 column has characters: 0.12345678901234567 is 0.12345679 in a VARCHAR(10). (In columns of up to five characters some are refused with 1406 that MySQL stores as 0.)
 
-How many digits it has once a function or a query has handed it on isn't always the same (`f` a DOUBLE column, `g` a FLOAT one):
+One that lies in the middle of its two shortest texts has the one with the even last digit, as there: 4208670871.23828125 is
+4208670871.2382812 (`types/doubles_between_two_texts.sql`). **A number in a JSON text** is the nearest DOUBLE here. MySQL can take the one beside it where a number has
+17 digits or more: `CAST('[4208670871.23828125]' AS JSON)` is [4208670871.2382817] there.
+
+What a function hands on has the digits that it has there (`types/floats_handed_on.sql`; `f` a DOUBLE column, `g` a FLOAT one): IFNULL, COALESCE, GREATEST, LEAST,
+ANY_VALUE, MAX and MIN give a calculated number, 19.989999771118164 for a FLOAT of 19.99, in 22 characters; IF, CASE and NULLIF give what they were given, 19.99, and a DOUBLE has
+the 24 characters of its column. Two differ:
 
 | What becomes a text | In MySQL | Here |
 |---|---|---|
-| `IFNULL(g, 1)`, `COALESCE(g, 1)`, `COALESCE(g, g)`, `ANY_VALUE(g)` | a DOUBLE's digits, 19.989999771118164 for 19.99 | a FLOAT's six |
-| `CASE WHEN 1 THEN g ELSE f END` | a FLOAT's six | a DOUBLE's |
-| `IF(1, f, 0)`, `NULLIF(f, 9)`, `f` out of a derived table with DISTINCT | 24 characters | 22 |
-| `MAX(f)`, `(SELECT f …)` | 22 characters | 24 |
+| `IF(id > 0, g, f)` and CASE with a FLOAT and a DOUBLE or DECIMAL | the digits of whichever was taken | a DOUBLE's |
+| `IF(1, f, 0)` out of a derived table with DISTINCT | 24 characters | 22 |
+
+Of the older forms, FLOAT(8,2) and ZEROFILL, a function keeps less than there: IF, CASE and NULLIF of a number with ZEROFILL are written without the zeros, and a FLOAT(8,2) or
+DOUBLE(12,3) that goes through a function into a VARCHAR is stored as 19.99, where MySQL stores 19.989999771118164.
 
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
 whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a
@@ -1022,12 +1182,34 @@ Some more are refused here than there: `id IN (1, LOG(0))`, where a row is found
 reached, and in rows in an IF that isn't asked, `HAVING MAX(i) = MAX(s)`. Where a time or a year is written beside something odd, MySQL finds rows that the condition doesn't
 mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it. That isn't copied.
 
+**`ALTER TABLE … AUTO_INCREMENT = n`** goes back as in MySQL, to right behind the largest number that a row has (`ddl/numbers_go_back`). Two cases differ. With a key that has
+the column as `DESC` MySQL looks at the wrong end, and gives a number a second time; here it's the next free one. And `auto_increment_increment` counts for new
+rows only: the rows that a table has are numbered 1, 2, 3 when the column is added.
+
+**`DEFAULT (expression)`** is worked out from the row wherever a column gets its default (`basic/calculated_defaults`). MySQL forgets it in two places: `UPDATE t JOIN o … SET t.c = DEFAULT`
+stores 0 or NULL there, and an INSERT through a view that leaves the column out stores NULL. Here both store what the expression gives. And `ALTER TABLE … ADD c … DEFAULT (UUID())`,
+which MySQL refuses for its binary log (1674), gives each row a value of its own here.
+
+**An `AUTO_INCREMENT` column whose numbers run out** gives the last one again, or 1467 where a statement needs two, as in MySQL (`basic/last_numbers`). With
+`auto_increment_increment` MySQL gives the last one again also where the next step goes past the end; here that is 1467. `REPLACE` without a number replaces the row that has the
+last one here, and is 1062 there.
+
+**`INSERT … SELECT FROM (… ORDER BY x DESC) q LIMIT 3`** takes the first three in that order, as the SELECT alone does in both. In an INSERT MySQL forgets the order inside the
+brackets. Write the ORDER BY beside the LIMIT: then both take the same rows.
+
+**A `BEFORE` trigger that sets an `ENUM NOT NULL` to NULL**, `SET NEW.e = NULL`, where it has no default: the row gets the first member here, and is refused there (1048).
+
+**`LOAD DATA` gives a column its default** where a line has no field for it, or `\N` for one that takes no NULL. MySQL gives the zero of the type: 0 for an
+`INT NOT NULL DEFAULT 5`. The warnings are the same (1261, 1263). A column that isn't in the list gets its default in both.
+
+**A literal in parentheses** is a plain default in `ALTER TABLE … ALTER COLUMN c SET DEFAULT ('ab')`, as in MySQL, but for a `BINARY(n)`, where it stays an expression here. It stores the same.
+
 **A zero date is refused** in strict mode (1292, NO_ZERO_DATE) also when it's copied from another table or comes from a function, as in MySQL. A
 table that has some keeps them, and what mysqldump writes of it loads, as a dump sets a mode of its own (`types/zero_dates_loaded`).
 
 **A new table's columns from a query**, `CREATE TABLE … SELECT`, are those that MySQL makes, of sent values too, which make a column of the
 parameter's type (`tests/compat/sql/ddl/columns_of_a_query.sql`). These differ, and hold the same values: a subquery's or a window's INT is
-an INT (`(SELECT MAX(n) FROM t)`, BIGINT there), `COALESCE(NULL, ?)` with a text is a TEXT (BLOB there), a user variable that has no value yet is a BLOB (TEXT there), `@x + 1` is a DOUBLE until `@x` has a value,
+an INT (`(SELECT MAX(n) FROM t)`, BIGINT there), `COALESCE(NULL, ?)` with a text is a TEXT (BLOB there), 
 `CAST(d AS CHAR)` of a DOUBLE column has 24 characters (22 there, where a number whose text is longer is refused), with several
 sent values the number types may be wider or narrower (MySQL prepares anew with all of them when one doesn't fit), and what a function
 makes of constants takes NULL where it could be NULL for others (`REPEAT('a', 5)`, `UUID()`, `CHAR(65)`; NOT NULL there).

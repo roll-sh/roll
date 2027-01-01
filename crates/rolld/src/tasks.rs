@@ -65,7 +65,7 @@ impl Tasks {
 fn log_objects(storage: &StorageConfig) -> anyhow::Result<(Arc<dyn ObjectStore>, String)> {
     Ok(match storage {
         StorageConfig::Local(dir) => {
-            std::fs::create_dir_all(dir)?;
+            pg_storage::objects::create_dir(dir, true)?;
             // Commits are on disk when a write is acknowledged.
             (Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir)?.with_fsync(true)), "tasks".into())
         }
@@ -93,7 +93,7 @@ pub fn servers(args: &crate::Args, home: &Path) -> anyhow::Result<Servers> {
     };
     let pg = code_sql::PgOptions { max_connections: args.db_budget()?.tasks, ca: args.code.code_db_ca.clone(), ..Default::default() };
     // Opening blocks on the database.
-    tokio::task::block_in_place(|| Servers::open(code_sql::Db::connect(url, "tasks", pg)?))
+    steps::aside(|| Servers::open(code_sql::Db::connect(url, "tasks", pg)?))
 }
 
 /// Take part in serving roll tasks on `cluster`: on a node alone the cell is open when this

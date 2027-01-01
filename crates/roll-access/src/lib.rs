@@ -446,6 +446,8 @@ pub trait Resolver: Send + Sync + 'static {
 pub struct Resolved {
     /// The id the resource goes by in rules (a repo's `owner/name`, a Postgres project's id).
     pub id: String,
+    /// Another one that a rule may have for it ([`Resolvers::named_fn`]).
+    pub also_id: Option<String>,
     pub environment: Option<String>,
     /// The workspace projects it's in, when its resolver knows them, in place of the canvas's
     /// (the first is its project): what a product keeps beside its resources, as an apps
@@ -622,6 +624,12 @@ impl Resolvers {
     /// knows which resource it is, nor its project, and what a guardrail might refuse waits.
     pub fn look_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> std::result::Result<Option<String>, String> + Send + Sync + 'static) {
         self.by_kind.insert(kind, Arc::new(Fns(Box::new(f))));
+    }
+
+    /// Register a `kind` that rules name by its name or by its id: `f(either)` answers the one it goes by (the audit log, approvals and
+    /// new rules have that), and the other one if a rule with it is meant for this one.
+    pub fn named_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> Option<(String, Option<String>)> + Send + Sync + 'static) {
+        self.by_kind.insert(kind, Arc::new(Named(Box::new(f))));
     }
 
     /// Register a `kind` whose answer may need another node ([`Resolvers::checks`]): `f(id)`,
@@ -961,6 +969,17 @@ impl MailGate {
 /// A resolver from a closure ([`Resolvers::by_fn`]).
 struct Fns(IdFn);
 
+/// [`Resolvers::named_fn`]'s.
+struct Named(NamedFn);
+
+type NamedFn = Box<dyn Fn(&str) -> Option<(String, Option<String>)> + Send + Sync>;
+
+impl Resolver for Named {
+    fn resolve(&self, _kind: &str, id: &str) -> Option<Resolved> {
+        (self.0)(id).map(|(id, also_id)| Resolved { id, also_id, ..Default::default() })
+    }
+}
+
 /// [`Resolvers::in_projects_fn`]'s.
 struct InProjects(InProjectsFn);
 
@@ -973,7 +992,7 @@ impl Resolver for InProjects {
     }
 
     fn look(&self, _kind: &str, id: &str) -> std::result::Result<Option<Resolved>, String> {
-        Ok((self.0)(id)?.map(|(id, projects)| Resolved { id, environment: None, projects: Some(projects) }))
+        Ok((self.0)(id)?.map(|(id, projects)| Resolved { id, projects: Some(projects), ..Default::default() }))
     }
 }
 
@@ -1050,6 +1069,8 @@ pub struct Access {
     /// What else a person's cut-off ends, by name ([`Access::on_person_revoked`]).
     person_hooks: std::sync::RwLock<Vec<(&'static str, PersonHook)>>,
     pub(crate) elevation_hooks: std::sync::RwLock<Vec<ElevationHook>>,
+    /// What runs by itself ([`Access::in_background`]).
+    background: code_sql::Turns,
     /// Grants' request limits on this node.
     pub limiter: rate::Limiter,
     /// What the gate reads of bodies now.
@@ -1147,7 +1168,7 @@ impl Access {
         // Every node says which key it seals with, rotating or not.
         let reseal_heartbeat = reseal::start_heartbeat(&store.db, config.sealer.as_ref());
         let bodies = config.room.as_ref().map(body::Bodies::of).unwrap_or_default();
-        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), limiter: Default::default(), bodies, sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), names: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default(), default_account: Default::default() }))
+        Ok(Arc::new(Access { store, config, resolvers, chat: Default::default(), nodes: Default::default(), revokers: Default::default(), decoy_hooks: Default::default(), person_hooks: Default::default(), elevation_hooks: Default::default(), background: Default::default(), limiter: Default::default(), bodies, sinks: Default::default(), event_hooks: Default::default(), people: Default::default(), workspace: Default::default(), mail_gate: Default::default(), github_keys: Default::default(), registrations: Default::default(), oidc_fetch: Default::default(), oidc_keys: Default::default(), sign_ins: Default::default(), device_starts: Default::default(), device_guesses: Default::default(), dpop_seen: Default::default(), policy_cache: Default::default(), names: Default::default(), patterns: Default::default(), lifetime_cap: Default::default(), _reseal_heartbeat: reseal_heartbeat, step_up_reach: Default::default(), grant_events: Default::default(), default_account: Default::default() }))
     }
 
     /// Learn storage's default account before one of its requests is decided, so that naming it is
@@ -1290,6 +1311,7 @@ impl Access {
         let own = if product == "code" { known(self.repo_id(&id), &mut unread, "which repo it is", product, &id) } else { None };
         // Its account may be named in a rule too.
         let also_id = self.default_account.get().filter(|_| product == "storage" && !id.contains('/')).map(|account| format!("{account}/{id}"));
+        let also_id = also_id.or_else(|| resolved.as_ref().and_then(|r| r.also_id.clone()));
         let mut r = Resource { product: product.into(), id: Some(id), also_id, own, project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, unread, unplaced, unnamed, ..Default::default() };
         if self.guards_projects(product) {
             self.put_home(&mut r);
@@ -1935,6 +1957,13 @@ impl Access {
         self.store.keep_checkup(now, &checked, &gone)
     }
 
+    /// Work that nobody waits for, on a thread of its own. All of it together has one database connection at a time: requests find another
+    /// beside it, however long it takes.
+    pub async fn in_background<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Arc<Access>) -> Result<T> + Send + 'static) -> Result<T> {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || me.background.with(|| f(&me))).await.map_err(|e| Error::Internal(e.to_string()))?
+    }
+
     /// The checkup's new findings since its last look (a token gone broad, unused, roaming…), kept
     /// for the operator's feed as `checkup_finding`: one node an hour (claimed in the store) scans
     /// ([`Access::checkup_scan`]: that node alone writes the stored findings), runs the operator's
@@ -1980,8 +2009,7 @@ impl Access {
     /// node sends each (claimed in the store), at most once every six hours per tool. How many.
     pub async fn activity_alerts(self: &Arc<Self>) -> Result<usize> {
         // The store's reads and writes off the async workers; the mail and the chat post after.
-        let me = self.clone();
-        let due = tokio::task::spawn_blocking(move || -> Result<Vec<(String, String, String)>> {
+        let due = self.in_background(|me| -> Result<Vec<(String, String, String)>> {
             let now = code_sql::now_ms();
             let every = 6 * 3_600_000;
             let recent = |tool: &str| me.store.alerted_within(&format!("activity_alert:{tool}"), now, every).unwrap_or(false);
@@ -2000,8 +2028,7 @@ impl Access {
             }
             Ok(due)
         })
-        .await
-        .map_err(|e| Error::Internal(e.to_string()))??;
+        .await?;
         let link = format!("Agent activity: {}/dashboard/access/audit", self.web_url());
         for (tool, subject, line) in &due {
             self.tell_admins(&format!("activity_alert:{tool}"), subject.clone(), format!("{line}\n\n{link}"));
@@ -3293,7 +3320,8 @@ impl Access {
     /// [`Access::policy`], read at most every few seconds and by one request at a time (for the
     /// evaluator, on every request).
     pub fn policy_now(&self) -> Result<Policy> {
-        self.policy_cache.now(|| self.policy_stored())
+        // (Requests go by it: whoever of the background work is the one to read it doesn't wait for a turn first.)
+        self.policy_cache.now(|| code_sql::Turns::aside(|| self.policy_stored()))
     }
 
     /// Whether a grant with `rules` expiring at `expires_at`, limited to `rate` requests a minute,

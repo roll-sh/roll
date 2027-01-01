@@ -233,6 +233,7 @@ fn postgres() -> Router {
         .route("/v1/endpoints/{id}/query", post(|ext: axum::http::Extensions, body: String| async move { axum::Json(json!({ "ran": body, "may": ext.get::<roll_auth::Capable>().map(|c| c.0.clone()).unwrap_or_default() })) }))
         .route("/v1/queues/overview", get(|| async { "{}" }))
         // A vhost's password, as roll queues answers it: only when the gate says it may be seen.
+        .route("/v1/queues/vhosts", get(|| async { axum::Json(json!([{ "name": "shop", "id": "vh_shop" }, { "name": "theirs", "id": "vh_theirs" }])) }))
         .route("/v1/queues/vhosts/{vhost}/credentials", post(|ext: axum::http::Extensions| async move { axum::Json(json!({ "may": ext.get::<roll_auth::Capable>().map(|c| c.0.clone()).unwrap_or_default() })) }))
         .route("/v1/unclassified", get(|| async { "{}" }))
         .route("/v1/mcp/upstreams", get(|| async { "[]" }))
@@ -3510,6 +3511,53 @@ async fn the_cdn_workers_keys_ask_the_guardrails_about_every_bucket() {
     }
 }
 
+/// A vhost is one thing under its id and its name. A rule with a name isn't good for one that somebody else may have made since
+/// (`theirs`); a project's is for what's on its canvas by either.
+#[tokio::test]
+async fn a_rule_with_a_vhosts_name_is_not_for_a_strangers() {
+    let d = Daemon::with_resolvers(0, |_| {}, |r| {
+        r.named_fn("vhost", |given| match given {
+            "shop" | "vh_shop" => Some(("shop".into(), Some("vh_shop".into()))),
+            "theirs" | "vh_theirs" => Some(("vh_theirs".into(), None)),
+            _ => None,
+        })
+    });
+    let ok = |token: String, vhost: &'static str| {
+        let d = &d;
+        async move { d.call(&token, Method::POST, &format!("/v1/queues/vhosts/{vhost}/credentials"), Some(json!({}))).await.0 == StatusCode::OK }
+    };
+    let listed = |token: String| {
+        let d = &d;
+        async move {
+            let (_, all) = d.call(&token, Method::GET, "/v1/queues/vhosts", None).await;
+            all.as_array().into_iter().flatten().map(|v| v["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        }
+    };
+    for (rule, shop, theirs) in [("shop", true, false), ("vh_shop", true, false), ("theirs", false, false), ("vh_theirs", false, true)] {
+        let (token, _) = d.token(json!([{ "product": "queues", "resources": [{ "id": rule }], "actions": { "read": "allow", "reveal": "allow" } }]), json!({})).await;
+        let seen = listed(token.clone()).await;
+        assert_eq!((seen.contains(&"shop".into()), seen.contains(&"theirs".into())), (shop, theirs), "a rule for {rule}: {seen:?}");
+        for (vhost, may) in [("shop", shop), ("vh_shop", shop), ("theirs", theirs), ("vh_theirs", theirs), ("nowhere", false)] {
+            assert_eq!(ok(token.clone(), vhost).await, may, "a rule for {rule}, asked for {vhost}");
+        }
+    }
+    // What people read has the name, also if the request had the id.
+    let (asks, _) = d.token(json!([{ "product": "queues", "resources": "*", "actions": { "reveal": "ask" } }]), json!({})).await;
+    assert!(!ok(asks, "vh_shop").await);
+    let (_, waiting) = d.call(OPERATOR, Method::GET, "/v1/access/approvals?state=pending", None).await;
+    assert_eq!(waiting[0]["resource"], "shop", "{waiting}");
+    // A guardrail with the name holds the id as well, and the other way round.
+    let (all, _) = d.token(json!([{ "product": "queues", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } }]), json!({})).await;
+    assert_eq!(listed(all.clone()).await, ["shop", "theirs"]);
+    for id in ["shop", "vh_shop"] {
+        let never = json!({ "never": [{ "product": "queues", "actions": ["read", "reveal"], "resources": [{ "id": id }] }] });
+        let (s, out) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(never)).await;
+        assert_eq!(s, StatusCode::OK, "{out}");
+        assert!(!ok(all.clone(), "vh_shop").await && !ok(all.clone(), "shop").await && ok(all.clone(), "vh_theirs").await);
+        assert_eq!(listed(all.clone()).await, ["theirs"], "never {id}");
+    }
+}
+
 /// What the policy says about seeing a password holds however it's asked for (docs/permissions.md,
 /// "Guardrails"): a new one for a user the body names is `admin`, and shown still.
 #[tokio::test]
@@ -6028,6 +6076,140 @@ async fn a_members_role_decides_what_they_do() {
     }
 }
 
+/// docs/workspace.md, "Sharing one thing": a cluster of ada's project shared with dee's is what it's
+/// shared for to the people there, by their role there, and never more; the project it belongs to
+/// stays a stranger's, and it's over the moment it's stopped.
+#[tokio::test]
+async fn a_shared_cluster_is_its_people_s_as_far_as_it_s_shared_and_nothing_else_of_its_project() {
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_ada", "ada"), ("usr_bob", "bob"), ("usr_cy", "cy"), ("usr_dee", "dee"), ("usr_eve", "eve")] {
+        d.people.add(u, h);
+    }
+    let made = async |who: &str, name: &str| d.as_user(who, Method::POST, "/v1/workspace/projects", Some(json!({ "name": name }))).await.1["id"].as_str().unwrap().to_string();
+    let invite = async |by: &str, to: &str, who: &str, role: &str| {
+        let (s, inv) = d.as_user(by, Method::POST, &format!("/v1/workspace/projects/{to}/invites"), Some(json!({ "email": format!("{who}@acme.test"), "role": role }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{inv}");
+        let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+        assert_eq!(d.as_user(&format!("usr_{who}"), Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await.0, StatusCode::OK);
+    };
+    let (from, to) = (made("usr_ada", "web").await, made("usr_dee", "team").await);
+    for (who, role) in [("ada", "admin"), ("bob", "viewer"), ("cy", "developer")] {
+        invite("usr_dee", &to, who, role).await;
+    }
+    let search = roll_workspace::Kind::Search;
+    for r in ["cl_home", "cl_other"] {
+        d.workspace.place(roll_workspace::Scope::All, &from, search, r, 0.0, 0.0).unwrap();
+        d.workspace.set_home(&roll_workspace::Actor::operator(), &from, search, r, false).unwrap();
+    }
+    let share = format!("/v1/workspace/projects/{from}/resources/search/cl_home/shares/{to}");
+    let (ok, no, gone) = (StatusCode::OK, StatusCode::FORBIDDEN, StatusCode::NOT_FOUND);
+    // (reads, branches, a read key, a data key, a new admin password, deletes)
+    let matrix = async |who: &str, cluster: &str| {
+        let c = format!("/v1/search/clusters/{cluster}");
+        let of = async |m: Method, rest: &str, body: Option<Value>| d.as_user(who, m, &format!("{c}{rest}"), body).await.0;
+        [
+            of(Method::GET, "", None).await,
+            of(Method::POST, "/branches", Some(json!({ "name": "b" }))).await,
+            of(Method::POST, "/keys", Some(json!({ "name": "k", "access": "read" }))).await,
+            of(Method::POST, "/keys", Some(json!({ "name": "k", "access": "data" }))).await,
+            of(Method::POST, "/password", None).await,
+            of(Method::DELETE, "", None).await,
+        ]
+    };
+    assert_eq!(d.as_user("usr_dee", Method::PUT, &share, Some(json!({ "access": "use" }))).await.0, gone, "not dee's to share");
+    assert_eq!(matrix("usr_dee", "cl_home").await, [gone; 6]);
+
+    // To view: everyone there reads it, its owner's people as before.
+    let (s, to_it) = d.as_user("usr_ada", Method::PUT, &share, Some(json!({ "access": "view" }))).await;
+    assert_eq!((s, to_it["name"].as_str()), (ok, Some("team")), "{to_it}");
+    for who in ["usr_bob", "usr_cy", "usr_dee"] {
+        assert_eq!(matrix(who, "cl_home").await, [ok, no, no, no, no, no], "{who}");
+    }
+    assert_eq!(matrix("usr_ada", "cl_home").await, [ok; 6]);
+    // To use: by their role there, and never what changes or deletes it.
+    assert_eq!(d.as_user("usr_ada", Method::PUT, &share, Some(json!({ "access": "use" }))).await.0, ok);
+    for (who, want) in [("usr_bob", [ok, no, no, no, no, no]), ("usr_cy", [ok, ok, ok, no, no, no]), ("usr_dee", [ok, ok, ok, no, no, no]), ("usr_eve", [gone; 6])] {
+        assert_eq!(matrix(who, "cl_home").await, want, "{who}");
+    }
+    // Nothing else of the project it belongs to, which is a stranger's still.
+    assert_eq!(matrix("usr_dee", "cl_other").await, [gone; 6]);
+    assert_eq!(d.as_user("usr_dee", Method::GET, &format!("/v1/workspace/projects/{from}"), None).await.0, gone);
+    let (_, list) = d.as_user("usr_cy", Method::GET, "/v1/search/clusters", None).await;
+    assert_eq!(ids(&list), ["cl_home"]);
+
+    // What the page reads goes by the same rules, for whoever shared it too.
+    let can = async |who: &str, project: &str| d.as_user(who, Method::GET, &format!("/v1/workspace/projects/{project}/can"), None).await.1["resources"]["search:cl_home"]["can"].clone();
+    assert_eq!(can("usr_bob", &to).await, json!(["read"]));
+    assert_eq!(can("usr_dee", &to).await, json!(["read", "write", "reveal"]));
+
+    // A token of theirs reaches it as they do; one confined to the project it's shared with doesn't.
+    let c = "/v1/search/clusters/cl_home";
+    assert_eq!(d.call(&d.everything("usr_cy").await, Method::GET, c, None).await.0, ok);
+    let (s, t) = d.as_user("usr_dee", Method::POST, "/v1/access/tokens", Some(json!({ "name": "team", "rules": [{ "product": "search", "resources": [{ "project": to }], "actions": { "read": "allow" } }] }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    assert_eq!(d.call(t["token"].as_str().unwrap(), Method::GET, c, None).await.0, no);
+
+    // Stopped: over on the next request, by a token of theirs too.
+    let cys = d.everything("usr_cy").await;
+    assert_eq!(d.as_user("usr_ada", Method::DELETE, &share, None).await.0, StatusCode::NO_CONTENT);
+    for who in ["usr_bob", "usr_cy", "usr_dee"] {
+        assert_eq!(matrix(who, "cl_home").await, [gone; 6], "{who}");
+    }
+    assert_eq!(d.call(&cys, Method::GET, c, None).await.0, gone);
+}
+
+/// What's at home in a project moves to another one, whoever owns that, by whoever runs both: its old
+/// people are out and its new ones in, its old canvas has no card of it, and nobody else moves it.
+#[tokio::test]
+async fn an_admin_of_both_moves_one_thing_to_another_owners_project() {
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_ada", "ada"), ("usr_bob", "bob"), ("usr_cy", "cy"), ("usr_dee", "dee"), ("usr_eve", "eve")] {
+        d.people.add(u, h);
+    }
+    let made = async |who: &str, name: &str| d.as_user(who, Method::POST, "/v1/workspace/projects", Some(json!({ "name": name }))).await.1["id"].as_str().unwrap().to_string();
+    let invite = async |by: &str, to: &str, who: &str, role: &str| {
+        let (s, inv) = d.as_user(by, Method::POST, &format!("/v1/workspace/projects/{to}/invites"), Some(json!({ "email": format!("{who}@acme.test"), "role": role }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{inv}");
+        let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+        assert_eq!(d.as_user(&format!("usr_{who}"), Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await.0, StatusCode::OK);
+    };
+    let (from, to, eves) = (made("usr_ada", "web").await, made("usr_dee", "team").await, made("usr_eve", "eves").await);
+    invite("usr_dee", &to, "ada", "admin").await;
+    invite("usr_dee", &to, "cy", "admin").await;
+    invite("usr_ada", &from, "cy", "developer").await;
+    invite("usr_ada", &from, "bob", "viewer").await;
+    let search = roll_workspace::Kind::Search;
+    for r in ["cl_home", "cl_other"] {
+        d.workspace.place(roll_workspace::Scope::All, &from, search, r, 0.0, 0.0).unwrap();
+        d.workspace.set_home(&roll_workspace::Actor::operator(), &from, search, r, false).unwrap();
+    }
+    let home = |p: &str| format!("/v1/workspace/projects/{p}/homes/search/cl_home");
+    let sees = async |who: &str| d.as_user(who, Method::GET, "/v1/search/clusters/cl_home", None).await.0;
+    let (ok, no, gone) = (StatusCode::OK, StatusCode::FORBIDDEN, StatusCode::NOT_FOUND);
+
+    // A stranger, by their session or a token that names everything; who only works in its project;
+    // and who only runs the one it would go to.
+    assert_eq!(d.as_user("usr_eve", Method::PUT, &home(&eves), None).await.0, no);
+    assert_eq!(d.call(&d.everything("usr_eve").await, Method::PUT, &home(&eves), None).await.0, no);
+    assert_eq!(d.as_user("usr_cy", Method::PUT, &home(&to), None).await.0, no);
+    assert_eq!(d.as_user("usr_dee", Method::PUT, &home(&to), None).await.0, no);
+    // Nor to a project its admin isn't in, nor by a token of theirs that reaches only the other one.
+    assert_ne!(d.as_user("usr_ada", Method::PUT, &home(&eves), None).await.0, ok);
+    let (s, t) = d.as_user("usr_ada", Method::POST, "/v1/access/tokens", Some(json!({ "name": "team", "rules": [{ "product": "workspace", "resources": [{ "project": to }], "actions": { "admin": "allow" } }] }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    assert_eq!(d.call(t["token"].as_str().unwrap(), Method::PUT, &home(&to), None).await.0, no);
+    assert_eq!((sees("usr_bob").await, sees("usr_dee").await), (ok, gone));
+
+    assert_eq!(d.as_user("usr_ada", Method::PUT, &home(&to), None).await.0, ok);
+    assert_eq!((sees("usr_bob").await, sees("usr_dee").await, sees("usr_ada").await), (gone, ok, ok));
+    let cards = |p: &str| d.workspace.get(roll_workspace::Scope::All, p).unwrap().resources.iter().map(|r| r.r#ref.clone()).collect::<Vec<_>>();
+    assert_eq!(cards(&from), ["cl_other"]);
+    assert_eq!(cards(&to), ["cl_home"]);
+    // It's the other project's now: who only ran the one it left doesn't take it back.
+    invite("usr_dee", &to, "bob", "developer").await;
+    assert_eq!(d.as_user("usr_bob", Method::PUT, &home(&from), None).await.0, no);
+}
+
 /// What the gate tells a product a caller may do beside the route's own action (`Capable`: SQL runs
 /// as more than a writer, and drops things) is its person's role's too, whatever their token's
 /// rules say.
@@ -6279,6 +6461,14 @@ async fn a_persons_changes_are_audit_rows_and_a_products_event_is_the_requesters
         ]),
         "{log}"
     );
+
+    // An unusual method is `other`, a person's and a token's.
+    let unusual = || Method::from_bytes(b"UNUSUAL").unwrap();
+    d.as_user("usr_bob", unusual(), "/v1/projects/pa", None).await;
+    d.call(&token, unusual(), "/v1/search/clusters/cl_other", None).await;
+    let others = |l: &Value| l.as_array().into_iter().flatten().filter(|e| e["method"] == "other").count();
+    let log = d.audit_until("/v1/access/audit", |l| others(l) >= 2).await;
+    assert!(others(&log) == 2 && !log.to_string().contains("UNUSUAL"), "{log}");
 }
 
 /// The security review's finding 1: a person's token can claim `admin` on every resource of a
@@ -7951,6 +8141,92 @@ async fn whats_open_stays_while_it_would_be_let_in() {
     for gone in [plain.as_str(), "grt_nope", "usr_nobody"] {
         assert_eq!(d.access.would_let_in(gone, None, true, None, path).await.unwrap(), LetIn::No, "{gone}");
     }
+}
+
+/// What roll apps asks once an upload is all there (`Access::still_lets_in`): about the very request
+/// it was, with its method and headers, and as at the moment it began where time decides (a token's
+/// end, a rule's hours, a temporary rule). What was taken away since counts whenever that was. The
+/// rules it answers with are the ones that hold now.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_is_decided_as_it_began_by_the_rights_there_are_now() {
+    use roll_access::Still;
+    use roll_auth::scope::{Outcome, Resource, Target};
+    let d = Daemon::new(50);
+    let began = code_sql::now_ms() - 600_000;
+    let plain = axum::http::HeaderMap::new();
+    let past_a_freeze = axum::http::HeaderMap::from_iter([(axum::http::HeaderName::from_static("x-roll-override"), "1".parse().unwrap())]);
+    let ask = async |who: &str, method: &str, path: &str, headers: &axum::http::HeaderMap, on_a_yes: bool, at: i64| {
+        let req = roll_access::decide::GateRequest { method, path, headers, body: None, raw: None, agent: false };
+        d.access.still_lets_in(who, None, on_a_yes, None, req, at).await.unwrap()
+    };
+    let said = |s: &Still| match s {
+        Still::Yes(_) => "yes",
+        Still::No => "no",
+        Still::Gone => "gone",
+    };
+    let deploys = |env: &str| format!("/v1/apps/services/svc_web/environments/{env}/deploys");
+    let (production, staging) = (deploys("production"), deploys("staging"));
+    let rules = |id: &str, envs: &[&str], actions: Value| json!([{ "product": "apps", "resources": [{ "id": id }], "environments": envs, "actions": actions }]);
+    let all = json!({ "read": "allow", "write": "allow", "deploy": "allow", "reveal": "allow" });
+    let set = |id: &str, change: Value| drop(d.access.store.update(id, &serde_json::from_value(change).unwrap()).unwrap());
+
+    let (_, id) = d.token(rules("svc_web", &["production"], all.clone()), json!({})).await;
+    let now = async |path: &str| said(&ask(&id, "POST", path, &plain, false, began).await);
+    assert_eq!(now(&production).await, "yes");
+    assert_eq!(now(&staging).await, "no", "another environment");
+    assert_eq!(said(&ask(&id, "POST", &production, &past_a_freeze, false, began).await), "no", "past a freeze is an admin's");
+    // Narrowed since: to another service, another environment, to writing without deploying.
+    for narrower in [rules("svc_other", &["production"], all.clone()), rules("svc_web", &["staging"], all.clone()), rules("svc_web", &["production"], json!({ "read": "allow", "write": "allow" }))] {
+        set(&id, json!({ "rules": narrower }));
+        assert_eq!(now(&production).await, "no", "{narrower}");
+    }
+    // Or by what the product asks for itself.
+    set(&id, json!({ "rules": rules("svc_web", &["production"], json!({ "read": "allow", "deploy": "allow" })) }));
+    let Still::Yes(Some(rights)) = ask(&id, "POST", &production, &plain, false, began).await else { panic!("it may still deploy") };
+    let on = Target::One(Resource { product: "apps".into(), id: Some("svc_web".into()), environment: Some("production".into()), ..Default::default() });
+    let holds = |a| rights.scope.outcome(&on, a) == Outcome::Allow;
+    assert!(holds(roll_auth::scope::Action::Deploy) && !holds(roll_auth::scope::Action::Reveal) && rights.within.is_none());
+    // A rule that asks: only where a person said yes to this one.
+    set(&id, json!({ "rules": rules("svc_web", &["production"], json!({ "deploy": "ask" })) }));
+    assert_eq!((said(&ask(&id, "POST", &production, &plain, true, began).await), now(&production).await), ("yes", "no"));
+
+    // Its end came meanwhile: as it began it had none. An hour later (`roll_auth::stay`) it's over.
+    set(&id, json!({ "rules": rules("svc_web", &["production"], all.clone()), "expires_at": code_sql::now_ms() - 1000 }));
+    assert_eq!((now(&production).await, said(&ask(&id, "POST", &production, &plain, false, code_sql::now_ms()).await)), ("yes", "gone"));
+    // Narrowed after it ended, or revoked: no matter when it ended.
+    set(&id, json!({ "rules": rules("svc_other", &["production"], all.clone()) }));
+    assert_eq!(now(&production).await, "no");
+    d.access.store.revoke(&id).unwrap();
+    assert_eq!(now(&production).await, "gone");
+    assert_eq!(said(&ask("grt_nope", "POST", &production, &plain, false, began).await), "gone");
+    // A rule for a while, over since.
+    let (_, id) = d.token(rules("svc_other", &["production"], all.clone()), json!({})).await;
+    let rule: Vec<roll_auth::scope::Rule> = serde_json::from_value(rules("svc_web", &["production"], all.clone())).unwrap();
+    let until = code_sql::now_ms() + 60_000;
+    d.access.store.remember(&id, &rule, Some(until), "apr_1").unwrap();
+    assert_eq!((said(&ask(&id, "POST", &production, &plain, false, until - 1).await), said(&ask(&id, "POST", &production, &plain, false, until).await)), ("yes", "no"));
+
+    // A person who had more rights for a while: over by itself since it began, they count; ended
+    // by somebody, they don't.
+    for (u, h) in [("usr_ada", "ada"), ("usr_bob", "bob")] {
+        d.people.add(u, h);
+    }
+    let (_, p) = d.as_user("usr_ada", Method::POST, "/v1/workspace/projects", Some(json!({ "name": "pay" }))).await;
+    let project = p["id"].as_str().unwrap().to_string();
+    join(&d, "usr_ada", &project, "usr_bob", "bob", "developer").await;
+    let key = format!("/v1/secrets/projects/{project}/environments/production/secrets/STRIPE/totp/verify");
+    let bob = async |at: i64| said(&ask("usr_bob", "POST", &key, &plain, false, at).await);
+    assert_eq!(bob(began).await, "no", "a developer: not production");
+    let policy = format!("/v1/workspace/projects/{project}/elevation-policy");
+    assert_eq!(d.as_user("usr_ada", Method::PUT, &policy, Some(json!({ "enabled": true, "protected_approvals": 1 }))).await.0, StatusCode::OK);
+    let (_, e) = d.as_user("usr_bob", Method::POST, "/v1/access/elevations", Some(json!({ "project": project, "role": "admin", "environment": "production", "for": "1h", "reason": "rotate a key" }))).await;
+    let elevation = e["id"].as_str().unwrap_or_else(|| panic!("{e}")).to_string();
+    assert_eq!(d.as_user("usr_ada", Method::POST, &format!("/v1/access/approvals/{elevation}/approve"), None).await.0, StatusCode::OK);
+    let (_, e) = d.as_user("usr_bob", Method::GET, &format!("/v1/access/elevations/{elevation}"), None).await;
+    let until = e["until"].as_i64().unwrap();
+    assert_eq!((bob(until - 1).await, bob(until).await), ("yes", "no"));
+    assert_eq!(d.as_user("usr_bob", Method::DELETE, &format!("/v1/access/elevations/{elevation}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(bob(until - 1).await, "no", "given back");
 }
 
 /// A rotated token keeps its id, so what's open is asked about with the secret it was opened with:
@@ -10221,4 +10497,68 @@ async fn an_oauth_request_with_a_nul_is_malformed() {
     assert_eq!(register("https://a.example/\0").await.0, StatusCode::BAD_REQUEST);
     let (s, v) = register("https://a.example/cb").await;
     assert!(s == StatusCode::CREATED && v.get("client_uri").is_none(), "{v}");
+}
+
+/// `POST /v1/access/check` says what the gate does, for every route that names something in its path: with a rule for the environment
+/// it's about, for another one, and where the policy refuses that environment to everybody.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_answers_as_the_gate_for_every_route() {
+    let d = Arc::new(Daemon::new(0));
+    let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), Vec::new());
+    gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(d.access.clone())));
+    // (Not a call of an upstream's tool: the gate says of one nobody pinned that it isn't there.)
+    let own = |r: &&roll_access::catalog::Row| !r.route.ends_with('/') && !matches!(r.act, roll_access::catalog::Act::Pinned(_));
+    let rows = roll_access::catalog::rows().iter().filter(own).map(|r| (r.method, r.route));
+    let routes: std::collections::BTreeSet<(&'static str, &'static str)> = rows.chain(roll_access::catalog::prefix_reviewed_routes()).filter(|(_, r)| r.contains('{') && !r.contains("{*")).collect();
+    let all = json!({ "read": "allow", "write": "allow", "delete": "allow", "deploy": "allow", "admin": "allow", "reveal": "allow" });
+    let of = |env: &str| json!([{ "product": "*", "resources": "*", "environments": [env], "actions": all }]);
+    let (here, _) = d.token(of("staging"), json!({})).await;
+    let (elsewhere, _) = d.token(of("other"), json!({})).await;
+    let (everywhere, _) = d.token(json!([{ "product": "*", "resources": "*", "actions": all }]), json!({})).await;
+    let routes: Vec<_> = routes.into_iter().collect();
+    let tokens = [("its environment's", here), ("another's", elsewhere), ("any", everywhere)];
+    let (mut wrong, mut allowed, mut refused) = (Vec::new(), 0, 0);
+    for never in [json!([]), json!([
+        { "product": "apps", "environments": ["staging"], "actions": ["read", "write", "delete", "deploy", "admin", "reveal"] },
+        { "product": "secrets", "environments": ["staging"], "actions": ["read", "write", "delete", "admin", "reveal"] },
+        { "product": "previews", "environments": ["preview"], "actions": ["read", "write", "delete", "admin", "reveal"] },
+    ])] {
+        let (s, v) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": never }))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        // (Side by side: there are thousands.)
+        let guardrails = never.as_array().unwrap().len();
+        let parts = routes.chunks(routes.len().div_ceil(8)).map(|part| {
+            let (d, gate, tokens, part) = (d.clone(), gate.clone(), tokens.clone(), part.to_vec());
+            tokio::spawn(async move {
+                let (mut wrong, mut allowed, mut refused) = (Vec::new(), 0, 0);
+                for (method, route) in part {
+                    let method = if method == "*" { "GET" } else { method };
+                    let path = route.split('/').map(|p| if p == "{env}" || p == "{environment}" { "staging" } else if p.starts_with('{') { "x1" } else { p }).collect::<Vec<_>>().join("/");
+                    let router = axum::Router::new().route(route, axum::routing::any(|| async { "" })).layer(axum::middleware::from_fn_with_state(gate.clone(), roll_auth::check));
+                    for (whose, token) in &tokens {
+                        let req = Request::builder().method(method).uri(&path).header("authorization", format!("Bearer {token}")).header("content-type", "application/json");
+                        let r = router.clone().oneshot(req.body(Body::from("{}")).unwrap()).await.unwrap();
+                        let status = r.status();
+                        let why = String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).chars().take(110).collect::<String>();
+                        // (A list that is kept to what a token reaches was let in: this one answers with nothing to keep.)
+                        let let_in = status == StatusCode::OK || why.contains("unfilterable");
+                        let (s, c) = d.call(token, Method::POST, "/v1/access/check", Some(json!({ "method": method, "path": path, "body": {} }))).await;
+                        assert_eq!(s, StatusCode::OK, "{method} {path}: {c}");
+                        *if let_in { &mut allowed } else { &mut refused } += 1;
+                        if let_in != (c["decision"] == "allow") {
+                            wrong.push(format!("{method} {route} ({whose} rule, {guardrails} guardrails): check says {}, the gate {}", c["decision"], if let_in { "lets it in" } else { &why }));
+                        }
+                    }
+                }
+                (wrong, allowed, refused)
+            })
+        });
+        for part in parts.collect::<Vec<_>>() {
+            let (w, a, r) = part.await.unwrap();
+            wrong.extend(w);
+            (allowed, refused) = (allowed + a, refused + r);
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), allowed + refused, wrong.join("\n"));
+    assert!(allowed > 100 && refused > 1000, "{allowed} {refused}");
 }

@@ -141,6 +141,7 @@ pub const RULES: &[Rule] = &[
     // person's org role decides each route (roll-access's rows). Their invites are their session's.
     Rule { route: "/v1/orgs", access: Access::User("orgs: a person's own, each route as their org role allows") },
     Rule { route: "/v1/org-invites", access: Access::User("org invites: a signed-in person's own, answered with their session") },
+    Rule { route: "/v1/org-names", access: Access::User("org names: a signed-in person proves a well-known name's domain is theirs, with their session") },
     // Billing (docs/billing.md): an org's is under `/v1/orgs/{org}/billing`, decided by the
     // person's org role; a person's own account is theirs; every account is the operator's
     // (`/v1/billing/accounts`, no rule). Plans and list prices are public, and Stripe's webhook
@@ -509,7 +510,7 @@ mod tests {
             .filter_map(|r| r.route.strip_prefix("/v1/").and_then(|p| p.split('/').next()))
             // Orgs and their invites are the workspace product's routes (docs/orgs.md), and a
             // person's own billing account and notifications are theirs, no product's.
-            .filter(|p| !matches!(*p, "access" | "orgs" | "org-invites" | "billing" | "notifications"))
+            .filter(|p| !matches!(*p, "access" | "orgs" | "org-invites" | "org-names" | "billing" | "notifications"))
             // Postgres' routes are `/v1/projects` and `/v1/endpoints`: the product they're served for.
             .map(|p| match p {
                 "projects" | "endpoints" => "postgres",

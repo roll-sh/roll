@@ -584,7 +584,7 @@ impl Engine {
                     ],
                     config: init.config.clone(),
                     // (initdb's shutdown: "database system was shut down at" its time.)
-                    time: crate::types::datetime::Clock::system().now,
+                    time: crate::types::datetime::Clock::system().now(),
                     ..Registry::default()
                 };
                 write_registry(&opts.data_dir, &r, opts.sync)?;
@@ -606,7 +606,7 @@ impl Engine {
         // start again), the file removed (pgstat_restore_stats / pgstat_discard_stats).
         let (mut saved_stats, stats_log) = crate::exec::pgstat::file::take(&opts.data_dir, registry.wal_lsn, crashed);
         registry.running = true;
-        registry.time = crate::types::datetime::Clock::system().now;
+        registry.time = crate::types::datetime::Clock::system().now();
         // (Durable before anything is written: a crash from here on must be seen as one.)
         write_registry(&opts.data_dir, &registry, opts.sync)?;
         let unlogged_reset = if crashed { registry.databases.iter().map(|d| d.oid).collect() } else { Default::default() };
@@ -697,7 +697,7 @@ impl Engine {
         let origins_dir = opts.data_dir.clone();
         let statements = match opts.shared_preload_libraries.iter().any(|l| l == "pg_stat_statements") {
             true => Some(crate::ext::pg_stat_statements::Store::new(
-                crate::types::datetime::Clock::system().now,
+                crate::types::datetime::Clock::system().now(),
                 count("pg_stat_statements.max", 5000)?,
             )),
             false => None,
@@ -749,7 +749,7 @@ impl Engine {
                 },
             ));
             let stats = crate::exec::pgstat::Fixed::starting_at(registry.wal_lsn);
-            crate::exec::pgstat::restore(&mut stats.lock(), saved_stats.as_ref(), crate::types::datetime::Clock::system().now);
+            crate::exec::pgstat::restore(&mut stats.lock(), saved_stats.as_ref(), crate::types::datetime::Clock::system().now());
             let weak = me.clone();
             let wal = crate::repl::lsn::WalPos::new(next_lsn.max(registry.wal_lsn), move |n| {
                 if let Some(e) = weak.upgrade() {
@@ -787,7 +787,7 @@ impl Engine {
                 procs,
                 proc_sizes,
                 next_pid: AtomicI32::new(1000 + (std::process::id() as i32 % 1000) * 10),
-                started: crate::types::datetime::Clock::system().now,
+                started: crate::types::datetime::Clock::system().now(),
                 stopped: AtomicBool::new(false),
                 refusing: AtomicBool::new(false),
                 startup: Mutex::new(None),
@@ -1724,7 +1724,7 @@ impl Engine {
             pid,
             client_addr: client.map(|p| p.ip().to_string()),
             client_port: client.map(|p| p.port()),
-            backend_start: crate::types::datetime::Clock::system().now,
+            backend_start: crate::types::datetime::Clock::system().now(),
             state: "starting".into(),
             ..Activity::default()
         };
@@ -1850,7 +1850,7 @@ impl Engine {
             a.user = user.to_string();
             a.application_name = application_name.to_string();
             a.state = "idle".into();
-            a.state_change = Some(crate::types::datetime::Clock::system().now);
+            a.state_change = Some(crate::types::datetime::Clock::system().now());
         }
         Ok(session)
     }
@@ -3781,6 +3781,18 @@ impl Engine {
         self.open.lock().dbs.values().any(|db| db.name == name && !db.store.fenced())
     }
 
+    /// What its open databases' stores have in memory written to files; `merge`: and the merges
+    /// that are due done (tests).
+    #[doc(hidden)]
+    pub fn databases_flushed_for_test(&self, merge: bool) {
+        for db in self.opened_databases() {
+            db.store.flush_memtables().unwrap();
+            if merge {
+                db.store.maybe_compact().unwrap();
+            }
+        }
+    }
+
     /// The rewrites its open databases' stores put in place and gave up (`Store::rewrite_counts`):
     /// this engine's, not the process's (`storage::rewrite::INSTALLED`, `DROPPED`).
     #[doc(hidden)]
@@ -3894,7 +3906,7 @@ impl Engine {
         let mut r = self.registry.lock();
         r.wal_lsn = lsn;
         r.running = false;
-        r.time = crate::types::datetime::Clock::system().now;
+        r.time = crate::types::datetime::Clock::system().now();
         if let Err(e) = self.save(&r) {
             warn!(error = %e, "saving the registry failed");
         }
@@ -4201,7 +4213,7 @@ impl Cluster for Engine {
         };
         let database = l.database;
         let running = backends.values().filter(|b| b.activity.lock().leader_pid.is_some()).count();
-        let now = crate::types::datetime::Clock::system().now;
+        let now = crate::types::datetime::Clock::system().now();
         let mut pids = Vec::new();
         for _ in 0..n.min(max_workers.saturating_sub(running)) {
             let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);

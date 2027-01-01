@@ -855,6 +855,7 @@ impl Database {
             commit_delay: Default::default(),
             new_storage: HashMap::new(),
             rekeyed: Vec::new(),
+            layouts: Vec::new(),
             est_undo: Vec::new(),
             si_locks: Vec::new(),
             sxact: false,
@@ -1289,6 +1290,42 @@ pub struct DeferredFk {
 /// a transaction's and most unique keys' locks), so taking one allocates nothing.
 pub type LockKey = smallvec::SmallVec<[u8; 24]>;
 
+/// Rows held back in the order they came (`TxnState::hold_rows`), their keys and values back to back in `data`.
+#[derive(Default)]
+struct HeldRows {
+    data: Vec<u8>,
+    /// Each row's offset, and its key's and value's lengths.
+    rows: Vec<(usize, usize, usize)>,
+    /// Those before this one have gone in.
+    from: usize,
+}
+
+impl HeldRows {
+    /// A row whose value is `head` then `rest`.
+    fn push(&mut self, key: &[u8], head: &[u8], rest: &[u8]) {
+        self.rows.push((self.data.len(), key.len(), head.len() + rest.len()));
+        self.data.extend_from_slice(key);
+        self.data.extend_from_slice(head);
+        self.data.extend_from_slice(rest);
+    }
+
+    fn first(&self) -> Option<(&[u8], &[u8])> {
+        let &(at, k, v) = self.rows.get(self.from)?;
+        Some(self.data[at..at + k + v].split_at(k))
+    }
+
+    /// The first row has gone in. (After the last one the room is there for the next rows, unless one was very wide.)
+    fn pop(&mut self) {
+        self.from += 1;
+        if self.from >= self.rows.len() {
+            self.from = 0;
+            self.rows.clear();
+            self.data.clear();
+            self.data.shrink_to(1 << 20);
+        }
+    }
+}
+
 /// A heavyweight lock a transaction holds: its key and mode.
 pub type HeldLock = (LockKey, LockMode);
 
@@ -1532,6 +1569,9 @@ pub struct TxnState {
     /// PostgreSQL rewrites), and the nesting depth it ran at. Their models follow the new keys at
     /// once: an abort lays them out again from the rows, back under their old keys.
     rekeyed: Vec<(u32, usize)>,
+    /// The models of a table whose rewrite is under way, row by row, and the nesting depth: an abort before its end puts them back
+    /// (`sizing::detach`), as a rewrite that holds its rows has moved nothing until the last of them is made.
+    layouts: Vec<(u32, usize, crate::exec::sizing::Detached)>,
     pub(crate) est_undo: Vec<crate::exec::sizing::estkeep::Replaced>,
     /// Heavyweight relation locks pg_locks shows this transaction holding (relation oid,
     /// mode name), for the operations that record theirs (statistics import).
@@ -1603,7 +1643,7 @@ pub struct TxnState {
     loading: Option<Box<Loading>>,
     /// A COPY's rows held until its multi-insert batch is placed in the heap's model
     /// (`hold_rows`): its table and the rows' keys and stored bytes, without their TIDs.
-    held: Option<(u32, Vec<(Vec<u8>, Vec<u8>)>)>,
+    held: Option<(u32, HeldRows)>,
     /// What DDL that read the newest committed rows left for the rest of the transaction,
     /// and the snapshot a DDL statement doing that set aside (`DdlReads`). (One box: a
     /// transaction's drop tests one pointer.)
@@ -3157,6 +3197,7 @@ impl TxnState {
         }
         let renewed = std::mem::take(&mut self.new_storage);
         let rekeyed = std::mem::take(&mut self.rekeyed);
+        let layouts = std::mem::take(&mut self.layouts);
         let dropped = std::mem::take(&mut self.seq_drops);
         if committed {
             if let Some(new) = new_seqs.filter(|n| !n.files.is_empty()) {
@@ -3181,6 +3222,7 @@ impl TxnState {
             for rel in renewed.into_keys().chain(rekeyed.into_iter().map(|(rel, _)| rel)) {
                 crate::exec::sizing::storage_rolled_back(rel, &self.db);
             }
+            layouts.into_iter().rev().for_each(|(rel, _, old)| crate::exec::sizing::put_back(rel, old, &self.db));
         }
         // (A transaction without ids, as a read's is, leaves the id table alone.)
         if self.xid == 0 && self.sub_committed.is_empty() && self.savepoints.iter().all(|sp| sp.xid == 0 && sp.committed.is_empty()) {
@@ -3291,7 +3333,7 @@ impl TxnState {
             && key_table(&key) == *t
             && crate::storage::toast::is_row_key(&key)
         {
-            rows.push((key, value));
+            rows.push(&key, &[], &value);
             return Ok(());
         }
         if let Some(l) = &mut self.loading
@@ -3336,6 +3378,15 @@ impl TxnState {
     pub(crate) fn put_fresh_parts_measured(
         &mut self, key: &[u8], head: &[u8], rest: &[u8], measured: Option<(usize, u64)>,
     ) -> Result<()> {
+        if !self.read_only
+            && self.savepoints.is_empty()
+            && let Some((t, rows)) = &mut self.held
+            && key_table(key) == *t
+            && crate::storage::toast::is_row_key(key)
+        {
+            rows.push(key, head, rest);
+            return Ok(());
+        }
         if !self.read_only
             && self.savepoints.is_empty()
             && self.held.is_none()
@@ -3471,38 +3522,49 @@ impl TxnState {
     /// stored and then stamped (`sizing::stamp_tids`). Nothing reads them meanwhile (COPY's
     /// multi-insert rule, no unique or exclusion check: the caller sees to it).
     pub fn hold_rows(&mut self, table: u32) {
-        self.held = Some((table, Vec::new()));
+        self.held = Some((table, HeldRows::default()));
     }
 
     /// The held rows stored under `keys` (in the order they were held) go in with `tids`.
     /// Rows held under other keys (none, when the batch is the one held) stay held.
     pub fn store_held_rows(&mut self, keys: &[Vec<u8>], tids: &[(u32, u16)]) -> Result<()> {
-        let Some((t, rows)) = self.held.take() else {
+        let Some((t, mut rows)) = self.held.take() else {
             return Ok(());
         };
-        let mut rows = rows.into_iter().peekable();
         let mut r = Ok(());
+        let mut head = Vec::with_capacity(31);
         for (k, tid) in keys.iter().zip(tids) {
-            if rows.peek().is_some_and(|(hk, _)| hk == k) {
-                let (hk, bytes) = rows.next().expect("peeked");
-                r = crate::exec::scan::with_tid(&bytes, *tid).and_then(|b| self.put_fresh(hk, b));
+            if let Some((hk, bytes)) = rows.first()
+                && hk == k.as_slice()
+            {
+                r = self.put_held(hk, bytes, *tid, &mut head);
+                rows.pop();
                 if r.is_err() {
                     break;
                 }
             }
         }
-        let rest: Vec<_> = rows.collect();
-        self.held = Some((t, rest));
+        self.held = Some((t, rows));
         r
+    }
+
+    /// A row held as `bytes` goes in under `key` with its TID (`exec::scan::with_tid`'s bytes, in two parts).
+    fn put_held(&mut self, key: &[u8], bytes: &[u8], tid: (u32, u16), head: &mut Vec<u8>) -> Result<()> {
+        let (xmin, rest) = crate::exec::scan::tid_header(bytes, tid, head)?;
+        let measured = self.loading.as_ref().filter(|l| key_table(key) == l.table).and_then(|l| {
+            crate::storage::row::stored_tuple_len(rest, &l.types, &l.virt).map(|len| (len, xmin))
+        });
+        self.put_fresh_parts_measured(key, head, rest, measured)
     }
 
     /// Rows are held no longer: those still held go in as they are (without TIDs).
     pub fn end_hold(&mut self) -> Result<()> {
-        let Some((_, rows)) = self.held.take() else {
+        let Some((_, mut rows)) = self.held.take() else {
             return Ok(());
         };
-        for (k, v) in rows {
-            self.put_fresh(k, v)?;
+        while let Some((k, v)) = rows.first() {
+            self.put_fresh(k.to_vec(), v.to_vec())?;
+            rows.pop();
         }
         Ok(())
     }
@@ -3642,56 +3704,9 @@ impl TxnState {
         self.maybe_spill()
     }
 
-    /// `put_new_index_entry` of many entries of one new index at once, all in [start,
-    /// end): when this transaction has written nothing there (and no savepoint is open),
-    /// they go to disk sorted, as a run of the transaction's spilled writes (`txn::spill`),
-    /// without passing through the write buffer (an index build's sorted runs). `direct`:
-    /// how an earlier batch of the same build went in (its runs are the range's only
-    /// writes); returns how this one did (true: as a run).
-    pub fn put_new_index_entries(
-        &mut self,
-        mut entries: Vec<(Vec<u8>, Vec<u8>)>,
-        start: &[u8],
-        end: &[u8],
-        direct: Option<bool>,
-    ) -> Result<bool> {
-        let direct = match direct {
-            Some(d) => d,
-            None => {
-                let written = self
-                    .writes
-                    .range::<WK, _>(wk_range(start, end))
-                    .next()
-                    .is_some()
-                    || match &self.runs {
-                        Some(r) => r.scan(start, end, LATEST).next().transpose()?.is_some(),
-                        None => false,
-                    };
-                !(self.read_only || !self.savepoints.is_empty() || written)
-            }
-        };
-        if !direct {
-            for (k, v) in entries {
-                self.put_new_index_entry(k, v)?;
-            }
-            return Ok(false);
-        }
-        sort_by_key_after(&mut entries, start.len(), |e| e.0.as_slice());
-        let (cid, ts) = (Some(self.write_cid), self.position() as u64);
-        let dir = self.db.store.spill_dir().join(self.id.to_string());
-        let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
-        // (Keys of a new index, none written before: linked at commit as they are.)
-        runs.write(&mut entries.into_iter().map(|(k, v)| {
-            let v = Some(Bytes::from(v));
-            (k, Ent { v, cid, ts })
-        }), true)?;
-        self.wrote = true;
-        self.cur_xid();
-        Ok(true)
-    }
-
-    /// Whether a new index's entries in [start, end) can go in as sorted runs
-    /// (`put_new_index_entries`' rule): nothing written there, no savepoint open.
+    /// Whether a new index's entries in [start, end) can go to disk sorted, as a run of the
+    /// transaction's spilled writes (`txn::spill`), without passing through the write buffer:
+    /// nothing written there, no savepoint open.
     pub fn index_runs_direct(&self, start: &[u8], end: &[u8]) -> Result<bool> {
         if self.read_only || !self.savepoints.is_empty() {
             return Ok(false);
@@ -4142,6 +4157,18 @@ impl TxnState {
         Ok(out)
     }
 
+    /// Whether `writes_in` has any, found without gathering them: a table this transaction has
+    /// rewritten or loaded is all in it.
+    pub fn wrote_in(&self, start: &[u8], end: &[u8]) -> Result<bool> {
+        if self.writes.range::<WK, _>(wk_range(start, end)).next().is_some() {
+            return Ok(true);
+        }
+        match &self.runs {
+            Some(r) => Ok(r.scan(start, end, LATEST).next().transpose()?.is_some()),
+            None => Ok(false),
+        }
+    }
+
     /// The buffer's writes in [start, end) (none of the spilled ones).
     fn mem_in<'a>(
         &'a self,
@@ -4232,7 +4259,8 @@ impl TxnState {
     /// `mark`, over the store at `ts` (rows as stored: `TxnScan` puts their out-of-line
     /// values back).
     fn lower(&self, start: &[u8], end: &[u8], ts: u64, mark: u64) -> Lower {
-        let store = self.db.store.scan_raw(start, end, ts).excluding(&self.own_excluded(start, end, mark));
+        let gone = self.own_excluded(start, end, mark);
+        let store = self.db.store.scan_raw(start, left_end(start, end, &gone), ts).excluding(&gone);
         match &self.runs {
             Some(r) => Lower::Runs(Box::new(Overlay::new(r.scan(start, end, mark), store, false))),
             None => Lower::Store(Box::new(store)),
@@ -4241,7 +4269,8 @@ impl TxnState {
 
     /// `lower` in descending key order.
     fn lower_rev(&self, start: &[u8], end: &[u8], ts: u64, mark: u64) -> RevLower {
-        let store = self.db.store.scan_rev_raw(start, end, ts).excluding(&self.own_excluded(start, end, mark));
+        let gone = self.own_excluded(start, end, mark);
+        let store = self.db.store.scan_rev_raw(start, left_end(start, end, &gone), ts).excluding(&gone);
         match &self.runs {
             Some(r) => RevLower::Runs(Box::new(Overlay::new(r.scan_rev(start, end, mark), store, true))),
             None => RevLower::Store(store),
@@ -5606,6 +5635,7 @@ impl TxnState {
             }
         }
         self.rekeyed.iter_mut().for_each(|r| r.1 = r.1.min(i));
+        self.layouts.iter_mut().for_each(|r| r.1 = r.1.min(i));
         if let Some(d) = &mut self.ddl_reads {
             d.adopted.iter_mut().for_each(|a| a.3 = a.3.min(i));
             d.stale.iter_mut().for_each(|a| a.2 = a.2.min(i));
@@ -5646,6 +5676,16 @@ impl TxnState {
     pub fn mark_rekeyed(&mut self, rel: u32) {
         self.ssi_rewritten(rel);
         self.rekeyed.push((rel, self.savepoints.len()));
+    }
+
+    /// Table `rel`'s models are `old` again if this transaction or its current subtransaction aborts before `rewritten`.
+    pub fn rewriting(&mut self, rel: u32, old: crate::exec::sizing::Detached) {
+        self.layouts.push((rel, self.savepoints.len(), old));
+    }
+
+    /// The ALTER's rows and indexes are all there.
+    pub fn rewritten(&mut self) {
+        self.layouts.clear();
     }
 
     /// Whether `rel` was created, or given new storage, in the current subtransaction
@@ -5788,6 +5828,9 @@ impl TxnState {
                 let keys = self.writes.len() + runs.entries();
                 spilled = Some((keys, spilled_writes(std::mem::take(&mut self.writes), runs)));
             }
+        }
+        if let Some(c) = self.catalog.as_deref().filter(|_| new_catalog) {
+            crate::exec::sizing::kept::catalog_changes(&self.db, c);
         }
         let catalog = RefCell::new(self.catalog.take());
         let base = self.catalog_base;
@@ -6172,6 +6215,11 @@ impl TxnState {
             }
             d < depth
         });
+        while self.layouts.last().is_some_and(|l| l.1 >= depth) {
+            if let Some((rel, _, old)) = self.layouts.pop() {
+                crate::exec::sizing::put_back(rel, old, &self.db);
+            }
+        }
     }
 
     /// An error aborted the running (sub)transaction (AbortTransaction / AbortSubTransaction): it
@@ -6360,18 +6408,28 @@ impl TxnState {
 
     /// CHECK_FOR_INTERRUPTS: a cancel, or the transaction's timeout (which ends the session).
     pub fn check_cancel(&self) -> Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
-            // (ProcessInterrupts: a termination, or a client that is gone, before a cancel.)
-            return Err(crate::exec::client_end().map_or_else(
-                || Error::new(code::QUERY_CANCELED, "canceling statement due to user request"),
-                |end| end.error,
-            ));
-        }
-        if self.limits.deadline().is_some_and(|d| Instant::now() >= d) {
-            return Err(locks::transaction_timeout());
-        }
-        Ok(())
+        interrupted(&self.cancel, &self.limits)
     }
+
+    /// `check_cancel` for who holds the transaction meanwhile: a write that goes on for long.
+    pub(crate) fn interrupts(&self) -> impl Fn() -> Result<()> + use<> {
+        let (cancel, limits) = (self.cancel.clone(), self.limits.clone());
+        move || interrupted(&cancel, &limits)
+    }
+}
+
+fn interrupted(cancel: &AtomicBool, limits: &limits::Limits) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        // (ProcessInterrupts: a termination, or a client that is gone, before a cancel.)
+        return Err(crate::exec::client_end().map_or_else(
+            || Error::new(code::QUERY_CANCELED, "canceling statement due to user request"),
+            |end| end.error,
+        ));
+    }
+    if limits.deadline().is_some_and(|d| Instant::now() >= d) {
+        return Err(locks::transaction_timeout());
+    }
+    Ok(())
 }
 
 /// The name of a system catalog whose rows are locked (lock waits' messages).
@@ -6717,6 +6775,13 @@ impl Iterator for Lower {
             Lower::Runs(o) => o.next(),
         }
     }
+}
+
+/// Where a scan of [start, end) of the store may end when the ranges `gone` are left out: at its start when one of them is all of it
+/// (a table rewritten by this transaction, whose old rows would be read to be passed over).
+fn left_end<'a>(start: &'a [u8], end: &'a [u8], gone: &[(Vec<u8>, Vec<u8>)]) -> &'a [u8] {
+    let all = !start.is_empty() && !end.is_empty() && gone.iter().any(|(s, e)| s.as_slice() <= start && e.as_slice() >= end);
+    if all { start } else { end }
 }
 
 /// `Lower` in descending key order.

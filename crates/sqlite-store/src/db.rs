@@ -6,8 +6,10 @@ use crate::layer::{Index, Layer, children, is_inner, unpack};
 use crate::merge;
 use crate::stack::{Found, Mem, Run, Stack, State, Warm, replay};
 use crate::{Error, MAX_PAGES, PAGE, Pages, Result, Store, Version};
+use budget::{Hold, Who};
 use bytes::Bytes;
 use futures::StreamExt;
+use futures::stream::BoxStream;
 use futures::future::try_join_all;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -54,12 +56,15 @@ impl Drop for Handle {
 }
 
 pub(crate) struct Core {
-    id: String,
+    pub id: String,
     pub store: Arc<Store>,
     /// Its number in the page cache.
     uid: u64,
     /// What the manifest covered when it was opened.
     found: Version,
+    /// What its commits in memory take, and for whom that's counted.
+    pub room: Mutex<Hold>,
+    pub who: Mutex<Who>,
     /// `None` once closed.
     tenant: tokio::sync::RwLock<Option<Tenant>>,
     pub inner: Mutex<Inner>,
@@ -139,34 +144,22 @@ impl Db {
         // What the first reads need is on its way while the log still takes the database over.
         let mut early = None;
         let mut opened = store.log.open_claiming(id, claim, |state| early = Some((state.clone(), begin(&store, state)))).await?;
-        let Begun { mut stack, tasks, ready } = match early {
+        let Begun { stack, tasks, ready } = match early {
             Some((state, begun)) if state == opened.state => begun?,
             // Its last owner stored another one at that very moment.
             _ => begin(&store, &opened.state)?,
         };
 
-        let mut head = stack.covered();
-        let mut count = stack.runs.first().and_then(Run::layer).map_or(stack.base_count, |l| l.meta.ceil);
-        while let Some(f) = opened.replay.next().await {
-            let f = f?;
-            if f.lsn != head + 1 {
-                return Err(Error::Corrupt(format!("the log goes on with commit {} after {head}", f.lsn)));
-            }
-            count = replay(&mut stack, f.lsn, count, frame::decode(&f.payload)?)?;
-            head = f.lsn;
-        }
-        if stack.runs.first().is_none_or(|r| r.mem().is_none()) {
-            stack.runs.insert(0, Run::Mem(Arc::default()));
-        }
-        // Its last owner died in the middle of a large commit, or its client went away and nothing was stored since.
-        let named = {
-            let has: HashSet<&String> = stack.layers().map(|l| &l.meta.key).collect();
-            opened.state.refs.iter().any(|k| !has.contains(k))
-        };
+        let head = stack.covered();
+        let count = stack.runs.first().and_then(Run::layer).map_or(stack.base_count, |l| l.meta.ceil);
+        // (Until whoever opens it says whose it is.)
+        let who = Who::new(id, id);
         let core = Arc::new(Core {
             id: id.into(),
             uid: store.next.fetch_add(1, Relaxed),
             found: opened.state.covered,
+            room: Mutex::new(store.unflushed.nothing(&who)),
+            who: Mutex::new(who),
             tenant: tokio::sync::RwLock::new(Some(opened.tenant)),
             inner: Mutex::new(Inner {
                 stack: Arc::new(stack),
@@ -176,7 +169,7 @@ impl Db {
                 durable_count: count,
                 waiting: VecDeque::new(),
                 pending: Vec::new(),
-                named,
+                named: false,
                 published: opened.state.covered,
             }),
             turn: Arc::new(Semaphore::new(1)),
@@ -199,10 +192,21 @@ impl Db {
             stored: Mutex::default(),
             store,
         });
-        let _ = ready.send(core.clone());
+        // (If this ends before it's open, dropping it ends what runs for it.)
+        let db = Db(Arc::new(Handle { core: core.clone() }));
         let watched = core.clone();
         core.spawn(async move { watched.watch().await });
-        Ok(Db(Arc::new(Handle { core })))
+        core.replay(&mut opened.replay, &opened.state.refs).await?;
+        // Not before: who needs room writes out any of these, and a state from the middle of a replay would let go of layers that only
+        // the rest of the log names.
+        core.store.open.lock().insert(core.uid, Arc::downgrade(&core));
+        let _ = ready.send(core);
+        Ok(db)
+    }
+
+    /// For whom what it takes of the node's memory is counted from now on.
+    pub fn counts_for(&self, who: Who) {
+        self.0.core.counts_for(who);
     }
 
     pub fn id(&self) -> &str {
@@ -244,13 +248,14 @@ impl Db {
             merge::tend(core);
             timeout_at(deadline, relief).await.map_err(|_| Error::Busy)?;
         }
+        let room = core.a_little(deadline).await?;
         let i = core.inner.lock();
         if base.is_some_and(|b| b != i.head) {
             return Err(Error::Stale);
         }
         let snapshot = Snapshot::new(core, &i.stack, i.head, i.count);
         drop(i);
-        Ok(Writer { snapshot, pages: HashMap::new(), spilled: Stack::default(), spill_at: core.store.cfg.spill_bytes, _turn: turn, db: self.clone() })
+        Ok(Writer { snapshot, pages: HashMap::new(), spilled: Stack::default(), spill_at: core.store.cfg.spill_bytes, room: Some(room), wait, _turn: turn, db: self.clone() })
     }
 
     /// Returns once `version` and all before it are in object storage: the acknowledgement.
@@ -443,7 +448,7 @@ impl Block {
 }
 
 impl Core {
-    fn usable(&self) -> Result<()> {
+    pub fn usable(&self) -> Result<()> {
         if let Some(e) = &*self.lost.borrow() {
             return Err(e.clone());
         }
@@ -472,6 +477,49 @@ impl Core {
         e
     }
 
+    fn in_memory(&self) -> usize {
+        self.inner.lock().stack.in_memory()
+    }
+
+    /// Lay what the log has after the stored state over it. Of much, as when an earlier moment is opened, only so much is in memory at a
+    /// time: the rest goes to layers on the way. `refs`: what that state names.
+    async fn replay(self: &Arc<Self>, frames: &mut BoxStream<'static, tenant_log::Result<tenant_log::Frame>>, refs: &[String]) -> Result<()> {
+        let mut wrote = false;
+        while let Some(f) = frames.next().await {
+            let f = f?;
+            let frame = frame::decode(&f.payload)?;
+            {
+                let i = &mut *self.inner.lock();
+                if f.lsn != i.head + 1 {
+                    return Err(Error::Corrupt(format!("the log goes on with commit {} after {}", f.lsn, i.head)));
+                }
+                let count = replay(Arc::make_mut(&mut i.stack), f.lsn, i.count, frame)?;
+                (i.head, i.count, i.durable, i.durable_count) = (f.lsn, count, f.lsn, count);
+                self.count(i.stack.in_memory(), None);
+            }
+            // (Each time only what lies below the next large commit's layers.)
+            while self.in_memory() > merge::LEFT * self.store.cfg.flush_bytes {
+                merge::write_out(self).await?;
+                wrote = true;
+            }
+        }
+        {
+            let i = &mut *self.inner.lock();
+            let stack = Arc::make_mut(&mut i.stack);
+            if stack.runs.first().is_none_or(|r| r.mem().is_none()) {
+                stack.runs.insert(0, Run::Mem(Arc::default()));
+            }
+            // Its last owner died in the middle of a large commit, or its client went away and nothing was stored since.
+            let has: HashSet<&String> = stack.layers().map(|l| &l.meta.key).collect();
+            i.named = refs.iter().any(|k| !has.contains(k));
+        }
+        if wrote {
+            // Once, and not before: which of the names in the stored state are a commit's layers is known when all of them are replayed.
+            self.publish(&Stack::clone).await?;
+        }
+        Ok(())
+    }
+
     async fn watch(&self) {
         let mut closing = self.closing.subscribe();
         let tenant = self.tenant.read().await;
@@ -491,6 +539,7 @@ impl Core {
         }
         self.relief.notify_waiters();
         self.store.pages.truncate(self.uid, 0);
+        self.store.open.lock().remove(&self.uid);
     }
 
     pub async fn durable(&self, version: Version) -> Result<()> {
@@ -558,6 +607,7 @@ impl Core {
         let mut i = self.inner.lock();
         i.stack = Arc::new(edit(&i.stack));
         (i.published, i.named) = (covered, named);
+        self.count(i.stack.in_memory(), None);
         drop(i);
         self.relief.notify_waiters();
         Ok(())
@@ -990,6 +1040,9 @@ pub struct Writer {
     pages: HashMap<u32, Bytes>,
     spilled: Stack,
     spill_at: usize,
+    /// What it waited for, of what commits in memory may take (`room.rs`), and how long it waits for more.
+    room: Option<Hold>,
+    wait: Duration,
     _turn: OwnedSemaphorePermit,
     db: Db,
 }
@@ -1089,6 +1142,10 @@ impl Writer {
             frame::encode_layers(&Spilled { count, layers })
         };
         let decoded = frame::decode(&frame)?;
+        let mut room = self.room.take();
+        if let (frame::Frame::Pages { pages, .. }, Some(has)) = (&decoded, room.take()) {
+            room = Some(core.enough(has, Mem::takes(pages), Instant::now() + self.wait).await?);
+        }
         let tenant = core.tenant.read().await;
         let tenant = tenant.as_ref().ok_or(Error::Closed)?;
         tenant.ready().await.map_err(|e| core.fail(e.into()))?;
@@ -1133,7 +1190,9 @@ impl Writer {
         }
         (i.head, i.count) = (version, count);
         i.waiting.push_back((version, count));
+        core.count(i.stack.in_memory(), room);
         drop(i);
+        core.filled();
         merge::tend(&self.db.0.core);
         Ok(Commit { version, bytes: frame.len() })
     }

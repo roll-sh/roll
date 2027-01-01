@@ -54,21 +54,19 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
+import { PLANS } from "./plans";
 import { demoSandboxPrice } from "./sandbox-sizes";
 
 // Standard shared machine on roll's fleet (docs/billing.md, "Machine prices"). No credits or plan fees.
 export const SANDBOX_RATE = demoSandboxPrice("shared", 2, 4, 8);
 
-/** Sleeping disk each plan has for free, in GB kept all month (`asleep_free_gb`, crates/roll-billing/src/plans.rs). */
-export const ASLEEP_FREE_GB = [
-  { plan: "Free", gb: 16 },
-  { plan: "Pro", gb: 40 },
-  { plan: "Team", gb: 200 },
-  { plan: "Scale", gb: 1000 },
-];
+/** Sleeping disk each plan has for free, in GB kept all month. */
+export const ASLEEP_FREE_GB = PLANS.map((p) => ({ plan: p.name, gb: p.asleepGb }));
 
-/** An app's dollars an hour while one of it runs, at the size it's made with: half a vCPU and 512 MB (docs/apps/README.md, "Metering"). */
-export const APP_HOUR = (0.5 * 0.000012 + 0.5 * 0.000004) * 3600;
+/** What apps cost in dollars (docs/apps/README.md, "Metering"): a second of a vCPU and of a GB of memory, a GB sent out, a build's minute, a GB stored for a month. */
+export const APP_RATES = { vcpuSecond: 0.000012, gbSecond: 0.000004, sentGb: 0.05, buildMinute: 0.005, storedGb: 0.1 };
+/** An app's dollars an hour while one of it runs, at the size it's made with: half a vCPU and 512 MB. */
+export const APP_HOUR = (0.5 * APP_RATES.vcpuSecond + 0.5 * APP_RATES.gbSecond) * 3600;
 /** What an account's apps may use in a month at no charge before they're paused (`AppsAccountUsd`, deploy/aws). */
 export const APPS_FREE_USD = 10;
 
@@ -76,6 +74,9 @@ export const INSTALL = "curl -fsSL https://roll.sh/install.sh | sh";
 
 /** What someone pastes into their coding agent: the page it names tells the agent the rest, sign-up too. */
 export const AGENT_PROMPT = "Read https://roll.sh/SKILL.md and set me up on roll.";
+
+/** roll's MCP server, where an agent finds the tools it needs by searching them (docs/mcp.md, "Search mode"). */
+export const MCP_URL = "https://api.roll.sh/v1/mcp?tools=search";
 
 export type GroupId = "data" | "messaging" | "build" | "platform";
 

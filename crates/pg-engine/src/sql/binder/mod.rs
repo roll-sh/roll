@@ -40,17 +40,18 @@ pub(crate) mod unread;
 pub mod views;
 
 pub use dml::{bound_indexes, partition_routing, table_rules};
-pub(crate) use dml::{ChecksNow, checks_now, column_key_colls, domain_now, equality_keys};
+pub(crate) use dml::{ChecksNow, checks_as_planned, checks_now, column_key_colls, domain_now, equality_keys};
 pub use optimize::width as plan_width;
 pub use types::{
     parse_type_string, resolve_type_name, resolve_type_name_shell, serial_type, type_from_names,
 };
 
+pub(crate) use expr::out_col_name;
 use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
 use crate::sql::expr::{Expr, Joined};
-use crate::sql::plan::{AggCall, OutCol, Plan, SrfCall, WindowCall};
+use crate::sql::plan::{AggCall, JoinKind, OutCol, Plan, SrfCall, WindowCall};
 use crate::types::DataType;
 use crate::types::Value;
 use crate::types::cast::{CastContext, cast_context, cast_value, common_type};
@@ -817,6 +818,48 @@ pub(crate) struct Level {
     pub reads: u32,
     pub on_reads: u32,
     pub written: Written,
+    /// The conditions of its WHERE clause, as `HashKey::of` has them.
+    pub hash_keys: Option<Vec<Option<HashKey>>>,
+}
+
+/// A condition `outer = inner` of a WHERE clause: what convert_EXISTS_to_ANY makes a hash table's column of.
+#[derive(Clone)]
+pub(crate) struct HashKey {
+    /// The side that reads the query around, and nothing here.
+    outer: Expr,
+    outer_left: bool,
+    op: Arc<crate::sql::func::FuncDef>,
+}
+
+impl HashKey {
+    /// Each condition `pred` has at its top, None for one that doesn't read the query around. None at all: not each of the others
+    /// is such a key, or there is none.
+    fn of(pred: &Expr, hashable: &dyn Fn(&DataType) -> bool) -> Option<Vec<Option<HashKey>>> {
+        let all = match pred {
+            Expr::And(all) => &all[..],
+            e => std::slice::from_ref(e),
+        };
+        let reads = |e: &Expr| {
+            let (mut out, mut sub) = (false, false);
+            e.walk(&mut |x| {
+                out |= matches!(x, Expr::Outer(1, ..));
+                sub |= matches!(x, Expr::Subquery(_));
+            });
+            (out, sub || !e.columns().is_empty())
+        };
+        let keys = all.iter().map(|e| {
+            if !reads(e).0 {
+                return Some(None);
+            }
+            let Expr::Call(d, args, _) = e else { return None };
+            let [l, r] = &args[..] else { return None };
+            let outer_left = reads(l).0;
+            let (outer, inner) = if outer_left { (l, r) } else { (r, l) };
+            let key = d.name == "=" && !reads(outer).1 && !reads(inner).0 && hashable(&l.ty()) && hashable(&r.ty());
+            key.then(|| Some(HashKey { outer: outer.clone(), outer_left, op: d.clone() }))
+        }).collect::<Option<Vec<_>>>()?;
+        keys.iter().any(Option::is_some).then_some(keys)
+    }
 }
 
 /// What pull_up_sublinks and pull_up_subqueries ask of a sub-select's query that its plan no longer tells.
@@ -829,13 +872,20 @@ pub(crate) struct Written {
     join_reads: bool,
     /// It has aggregates, windows or set-returning calls in its list.
     shaped: bool,
+    /// Its WHERE clause reads the query around, and calls something volatile, a sub-select in it too: before anything is folded.
+    where_reads: bool,
+    pub(crate) where_volatile: bool,
 }
 
 impl Written {
     /// convert_EXISTS_sublink_to_join: simplify_EXISTS_query's shape, no WITH, and nothing but the WHERE clause reads the query around.
     fn exists(self, n: Option<&pb::Node>) -> Joined {
         let with = matches!(n.and_then(ast::inner), Some(NodeEnum::SelectStmt(q)) if q.with_clause.is_some());
-        if fold::exists_query(n) && !with && !self.from_reads && !self.shaped { Joined::Merged } else { Joined::No }
+        match fold::exists_query(n) && !with && !self.from_reads && !self.shaped {
+            true if self.where_reads && !self.where_volatile => Joined::Merged,
+            true => Joined::Apart,
+            false => Joined::No,
+        }
     }
 
     /// convert_ANY_sublink_to_join makes a subquery of it, always; is_simple_subquery and is_simple_union_all say whether that is pulled
@@ -904,6 +954,7 @@ impl Level {
             reads: 0,
             on_reads: 0,
             written: Written::default(),
+            hash_keys: None,
         }
     }
 
@@ -1010,6 +1061,8 @@ pub struct Binder<'b, 'a> {
     /// Binding a function's body as it is made: a parse tree's names are asked for now, and not again.
     pub creating: bool,
     bound_names: std::cell::OnceCell<Box<BoundNames>>,
+    /// `read_literals_as`.
+    read_as: Option<Box<crate::types::text::FormatCtx>>,
     pub cat: Arc<Catalog>,
     pub params: Vec<DataType>,
     unknown_params: Vec<UnknownParam>,
@@ -1203,8 +1256,8 @@ pub struct Binder<'b, 'a> {
     pub(crate) fmgr_call: bool,
     /// A custom plan: `$n` is its value.
     pub param_consts: bool,
-    /// A custom plan's value cast by a routine that isn't immutable was left to run
-    /// (`fold_cast`): `custom::estimate_casts` evaluates such casts as planning does.
+    /// A constant cast by a routine that isn't immutable was left to run (`fold_cast`): of a custom plan's values,
+    /// `custom::estimate_casts` evaluates such casts as planning does.
     pub kept_casts: bool,
     /// An analysis to be kept: where its SELECT's own level placed the WHERE is noted
     /// (`custom::WhereSite`), for custom plans made from it (`Analyzed::bind_values`).
@@ -1302,6 +1355,7 @@ pub struct Binder<'b, 'a> {
     pub(crate) last_rt_flat: u32,
     /// `Level::written` of that level.
     pub(crate) last_written: Written,
+    last_hash_keys: Option<Vec<Option<HashKey>>>,
     /// The expression bound next is a WHERE or JOIN ... ON condition by itself, or an arm of one's ANDs, as written.
     pub(crate) qual_root: bool,
     /// While a value of an IN list is bound: the level the IN is of, and whether a column of it was read.
@@ -1493,6 +1547,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             path: None,
             creating: false,
             bound_names: std::cell::OnceCell::new(),
+            read_as: None,
             params,
             unknown_params: Vec::new(),
             param_domains: Vec::new(),
@@ -1623,6 +1678,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             cur_rtindex: 0,
             last_rt_flat: 0,
             last_written: Written::default(),
+            last_hash_keys: None,
             qual_root: false,
             cols_read: None,
             late_exists: Vec::new(),
@@ -1786,8 +1842,34 @@ impl<'b, 'a> Binder<'b, 'a> {
         clause: Clause,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        self.in_condition(clause, matches!(clause, Clause::Where | Clause::JoinOn), f)
+    }
+
+    /// Bind a join's ON. (pull_up_sublinks: none of a full join's sub-selects is made a join, and of an outer join's only one that reads nothing but
+    /// its nullable side. `nleft`: the left side's columns.)
+    pub(crate) fn in_on(&mut self, kind: JoinKind, nleft: usize, f: impl FnOnce(&mut Self) -> Result<Expr>) -> Result<Expr> {
+        let e = self.in_condition(Clause::JoinOn, kind != JoinKind::Full, f)?;
+        if !matches!(kind, JoinKind::Left | JoinKind::Right) {
+            return Ok(e);
+        }
+        e.transform(&mut |x| {
+            Ok(match x {
+                Expr::Subquery(mut s) => {
+                    let other = s.left.iter().chain(&s.params).any(|e| e.columns().iter().any(|&c| (c < nleft) == (kind == JoinKind::Left)));
+                    if other {
+                        s.joined = Joined::No;
+                    }
+                    Expr::Subquery(s)
+                }
+                x => x,
+            })
+        })
+    }
+
+    /// `in_clause`; `root`: whether sub-selects it asks for by themselves are made joins (`qual_root`).
+    pub(crate) fn in_condition<T>(&mut self, clause: Clause, root: bool, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let prev = std::mem::replace(&mut self.level().clause, clause);
-        self.qual_root = matches!(clause, Clause::Where | Clause::JoinOn);
+        self.qual_root = root;
         let r = f(self);
         self.qual_root = false;
         self.level().clause = prev;
@@ -1805,9 +1887,10 @@ impl<'b, 'a> Binder<'b, 'a> {
         let defer = std::mem::take(&mut self.defer_fold);
         let r = f(self);
         self.defer_fold = defer;
-        let lvl = self.levels.pop().unwrap();
+        let mut lvl = self.levels.pop().unwrap();
         self.last_rt_flat = lvl.rt_flat.max(lvl.rt_len);
         self.last_written = lvl.written;
+        self.last_hash_keys = lvl.hash_keys.take();
         if let Some(parent) = self.levels.last_mut()
             && matches!(parent.clause, Clause::Select | Clause::Having | Clause::OrderBy | Clause::DistinctOn)
             && !parent.st.in_agg
@@ -1860,6 +1943,13 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// Bind a statement that runs as a plan: SELECT / VALUES / INSERT / UPDATE / DELETE.
     pub fn bind_statement(&mut self, n: &pb::Node) -> Result<BoundQuery> {
+        let ctx = self.ctx;
+        let _own = ctx.own_planning();
+        self.bind_statement_within(n)
+    }
+
+    /// `bind_statement` of a part of the statement being planned: an error of its planning is that one's.
+    pub(crate) fn bind_statement_within(&mut self, n: &pb::Node) -> Result<BoundQuery> {
         // (CREATE VIEW, WITH NO DATA: only analyzed by PostgreSQL. No function runs for an estimate, and none can raise.)
         let _held = self.unplanned.then(|| self.ctx.hold_estimates());
         self.analyze_statement(n)?.into_bound(self.ctx)
@@ -2179,7 +2269,17 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// The names a reg* literal in it is read with.
     fn literal_fmt(&self) -> &crate::types::text::FormatCtx {
-        if self.bound_before { &self.bound_names().fmt } else { self.ctx.fmt() }
+        match &self.read_as {
+            _ if self.bound_before => &self.bound_names().fmt,
+            Some(f) => f,
+            None => self.ctx.fmt(),
+        }
+    }
+
+    /// The statement's literals are read with the clock and the settings `then`, which it was analyzed with first (None: with these):
+    /// PostgreSQL has their values since. The names in them are looked up now.
+    pub(crate) fn read_literals_as(&mut self, then: Option<&crate::types::text::FormatCtx>) {
+        self.read_as = then.map(|f| Box::new(crate::types::text::FormatCtx { names: self.ctx.fmt().names.clone(), ..f.clone() }));
     }
 
     fn bound_names(&self) -> &BoundNames {
@@ -2895,6 +2995,8 @@ impl<'b, 'a> Binder<'b, 'a> {
         // (Whoever made it had the rights on the schemas it names, and nobody is asked again.)
         let bound_before = self.bound_before;
         self.bound_before |= stored;
+        // (Nor are its literals the statement's: a function's body is parsed by each planning.)
+        let read_as = self.read_as.take();
         let text_at = std::mem::take(&mut self.text_at);
         // (A stored definition has no part in the statement that uses it, whoever binds it.)
         let reach = stored.then(|| self.leave_statement());
@@ -2906,6 +3008,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         }
         let mut mode = std::mem::replace(&mut self.mode, outer);
         self.bound_before = bound_before;
+        self.read_as = read_as;
         self.following = following;
         self.text_at = text_at;
         drop(sealed);
@@ -4177,25 +4280,16 @@ impl<'b, 'a> Binder<'b, 'a> {
                 self.note_builtin_call(func);
             }
         }
-        // (A custom plan folds a typed value's cast only when the cast is immutable, as
-        // eval_const_expressions does: `$1::int[]` of a text value stays a call of the
-        // stable array_in, which EXPLAIN shows over the value as a cstring. A literal of
-        // unknown type takes its type as it is parsed.)
-        if self.param_consts
+        // (A typed value's cast is folded only when it is immutable, as eval_const_expressions does: `'now'::text::timestamptz` in a
+        // function, a column's default or a prepared statement is another time at each run, `date '2026-06-01'::timestamptz` goes by the
+        // time zone of the run. `$1::int[]` of a custom plan's text value stays a call of the stable array_in, which EXPLAIN shows over
+        // the value as a cstring. A literal of unknown type takes its type as it is parsed.)
+        if !self.deparse
             && matches!(e, Expr::Const(ref v, _) if !v.is_null())
             && !matches!(from, DataType::Unknown)
-            && !crate::sql::expr::cast_immutable(&from, &to)
+            && !crate::sql::expr::cast_folds(&from, &to)
         {
             self.kept_casts = true;
-            return Ok(Expr::Cast(Box::new(e), from, to, explicit));
-        }
-        // (Nor does it fold one in what has to be immutable, which is refused for it: `('2024-01-06'::date)::text` goes by DateStyle.)
-        if matches!(self.clause(), Clause::IndexExpr | Clause::IndexPredicate | Clause::Generated | Clause::PartitionKey)
-            && !self.deparse
-            && matches!(e, Expr::Const(ref v, _) if !v.is_null())
-            && !matches!(from, DataType::Unknown)
-            && !crate::sql::expr::cast_immutable(&from, &to)
-        {
             return Ok(Expr::Cast(Box::new(e), from, to, explicit));
         }
         if let Expr::Const(v, _) = &e
@@ -4816,7 +4910,10 @@ pub(crate) fn declared_collation(cat: &crate::catalog::Catalog, table: u32, attn
     match cat.tables.get(&table) {
         Some(t) => t.columns.get(n)?.collation.clone(),
         None if table < crate::catalog::FIRST_USER_OID => crate::catalog::system::sys_column_collation(table, n + 1).map(str::to_string),
-        None => None,
+        // (A view that is written to, or that a rule or a trigger is of: a SELECT from one has what its query derives.)
+        None => {
+            cat.views.get(&table)?.collation(cat, n)
+        }
     }
 }
 

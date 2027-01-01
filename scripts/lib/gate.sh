@@ -12,14 +12,14 @@ PKGS=(-p agent-proto -p agent-host -p model-gateway
       -p roll-auth -p roll-access -p roll-mcp -p roll-mcp-bridge -p roll-net -p roll-accounts -p roll-notify -p roll-oidc -p roll-secrets -p roll-secrets-chain -p roll-secrets-ref -p roll-secrets-wrap -p roll-gateway -p roll-keyshares -p roll-tls -p roll-seal -p roll-crypto -p roll-debug-scan -p roll-region
       -p oci-proto -p packages-control
       -p budget -p tenant-log -p tenant-control -p sqlite-store -p sqlite-worker -p sqlite-server -p sqlite-control
-      -p kv-store -p mysql-parser -p mysql-types -p mysql-proto -p mysql-engine -p mysql-server -p mysql-control -p thread-heap
+      -p kv-store -p mysql-parser -p mysql-types -p mysql-proto -p mysql-engine -p mysql-server -p mysql-control -p thread-heap -p steps
       -p roll-cli -p rolld)
 # rolld is linted by the other suites; linting it here would also lint every service it links.
 CLIPPY_PKGS=("${PKGS[@]:0:${#PKGS[@]}-2}")
 
 # The web part, the same in both gates and sharing one stamp: typecheck (TypeScript 7, ~3 s; Vite's
 # build doesn't type check, so this is the only check), the dashboard's vitest and the desktop's.
-WEB_PATHS=(apps/dashboard/src apps/dashboard/test apps/dashboard/package.json apps/dashboard/vite.config.ts apps/dashboard/chunks.ts apps/dashboard/card-code.ts apps/dashboard/vitest.config.mts apps/dashboard/tsconfig.json
+WEB_PATHS=(apps/dashboard/src apps/dashboard/test apps/dashboard/package.json apps/dashboard/vite.config.ts apps/dashboard/chunks.ts apps/dashboard/card-code.ts apps/dashboard/docs-front.ts apps/dashboard/vitest.config.mts apps/dashboard/tsconfig.json
            apps/desktop/src apps/desktop/test apps/desktop/package.json apps/desktop/tsconfig.json apps/desktop/vitest.config.ts
            packages/brand/src packages/brand/package.json package.json pnpm-workspace.yaml pnpm-lock.yaml scripts/typecheck.mjs scripts/lib/gate.sh)
 

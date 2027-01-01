@@ -310,7 +310,7 @@ pub fn next(database: &Turns, node: &Turns, killer: &Killer) -> Result<()> {
 pub fn hand_on() {
     if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
         // (For the other thread to begin: without it this one would take the work back.)
-        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_micros(50)));
+        steps::aside(|| std::thread::sleep(Duration::from_micros(50)));
     }
 }
 
@@ -320,7 +320,7 @@ pub fn until(database: &Turns, node: &Turns, killer: &Killer, most: Duration, mu
     if !tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
         return Ok(false);
     }
-    tokio::task::block_in_place(|| {
+    steps::aside(|| {
         let owner = killer.runs().map_or_else(|| "".into(), |r| r.who().owner.clone());
         let (Ok(_a), Ok(_b)) = (Waits::new(database, &database.waiting, &owner, WAITING), Waits::new(node, &node.waiting, &owner, WAITING_NODE)) else { return Ok(false) };
         let began = Instant::now();
@@ -659,7 +659,7 @@ mod tests {
                         killer.place().take_turn(&database, &node, &killer).await.unwrap();
                         longest = longest.max(began.elapsed());
                         // (As a long call does, it leaves the worker to others.)
-                        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(2)));
+                        steps::aside(|| std::thread::sleep(Duration::from_millis(2)));
                     }
                 });
                 budget::cores::Timed::new(&runs, None, work).await;

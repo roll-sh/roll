@@ -6381,24 +6381,17 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
             }
         }
         PgTimezoneNames => {
-            use chrono::{Offset, TimeZone};
-            let now = chrono::Utc::now().naive_utc();
-            for tz in chrono_tz::TZ_VARIANTS {
-                let off = tz.offset_from_utc_datetime(&now);
-                let secs = off.fix().local_minus_utc();
-                let abbrev = chrono_tz::OffsetName::abbreviation(&off)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| tz_offset_abbrev(secs));
-                let dst = chrono_tz::OffsetComponents::dst_offset(&off).num_seconds() != 0;
+            use crate::types::tz;
+            let now = ctx.fmt().clock.now().div_euclid(1_000_000) + crate::types::datetime::UNIX_EPOCH_OFFSET_SECS;
+            for name in tz::zone_names() {
+                let Some(at) = tz::load_zone(name).filter(tz::pg_tz_acceptable).and_then(|z| tz::pg_localtime(now, &z)) else {
+                    continue;
+                };
                 out.push(vec![
-                    nm(tz.name()),
-                    nm(abbrev),
-                    Value::Interval(crate::types::value::Interval::new(
-                        0,
-                        0,
-                        secs as i64 * 1_000_000,
-                    )),
-                    b(dst),
+                    nm(name),
+                    nm(&at.zone),
+                    Value::Interval(crate::types::value::Interval::new(0, 0, at.gmtoff as i64 * 1_000_000)),
+                    b(at.isdst),
                 ]);
             }
         }
@@ -7333,15 +7326,6 @@ fn privilege_rows(table: SysTable, ctx: &ExecCtx, cat: &Catalog) -> Vec<Row> {
     out
 }
 
-fn tz_offset_abbrev(secs: i32) -> String {
-    let sign = if secs < 0 { '-' } else { '+' };
-    let a = secs.abs();
-    if a % 3600 == 0 {
-        format!("{sign}{:02}", a / 3600)
-    } else {
-        format!("{sign}{:02}{:02}", a / 3600, a % 3600 / 60)
-    }
-}
 
 pub(crate) fn align(t: &DataType) -> char {
     use DataType as T;

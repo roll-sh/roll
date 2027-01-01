@@ -366,7 +366,8 @@ You need the AWS CLI, Node 24, pnpm, Docker with buildx, and the GitHub CLI.
 2. Make two API tokens (My Profile → API Tokens → Create Token → Custom):
    - **apply**: Zone Read, DNS Edit, Zone Settings Edit and Workers Routes Edit, on roll.sh and
      roll.site. You use it on your machine.
-   - **rolld**: DNS Edit on roll.sh and roll.site, nothing else. The nodes use it for ACME DNS-01.
+   - **rolld**: DNS Edit on roll.sh and roll.site, and SSL and Certificates Edit on roll.site.
+     The nodes use it for ACME DNS-01 and for customers' own domains.
      It goes into Secrets Manager in step 3.
 
 ### 2. GitHub
@@ -436,6 +437,10 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
   its signing secret in `roll-cloud/slack-signing-secret`. Its OAuth redirect is
   `https://api.<Domain>/v1/code/chat/slack/oauth` (the edge sets `ROLL_CODE_PUBLIC_URL` to
   `https://api.<Domain>`).
+- Paid plans ([docs/billing.md](../../docs/billing.md#turning-it-on), "Turning it on") are off until
+  `StripePricePro` is set: first put Stripe's restricted key in `roll-cloud/stripe-key` and the
+  webhook's signing secret in `roll-cloud/stripe-webhook-secret`. `scripts/stripe-setup.mjs` makes
+  the plans, the portal and the webhook at Stripe and prints the template's parameters.
 
 Read the outputs:
 
@@ -510,6 +515,19 @@ whose names contain `{region}`, and drop `workerRoutes`. Apply the copy with `--
 --stack roll-cloud --region <region>`. Each file's comment names its region, so neither file
 touches the other's records. The global names (`roll.sh`, `api.roll.sh`, `git.roll.sh`,
 `*.roll.site`) stay in the first file.
+
+#### Customers' own domains
+
+They're Cloudflare for SaaS custom hostnames on roll.site's zone (docs/apps/README.md,
+"Networking"). In this order:
+
+1. `apply.mjs` has made `up.roll.site`, the fallback origin, and the cache and configuration rules
+   for names outside roll.site. The apply token needs Cache Rules Edit, Config Rules Edit and SSL
+   and Certificates Edit for that.
+2. The rolld token has SSL and Certificates Edit on roll.site.
+3. The stack's `AppsCustomDomains` is `true` (`ROLL_APPS_TLS=cloudflare`).
+
+The first 100 custom hostnames are free, then each is $0.10 a month.
 
 ### 5. The first deploy
 
@@ -785,8 +803,8 @@ mailed (["Alerts"](#alerts)). `supervise` itself only changes when tasks are rep
 A deploy replaces the tasks instead when the new image's base differs from the tasks' (OS
 packages, node, `entrypoint.sh`, `health.sh`, the image's environment), when its swap protocol
 does (`supervise::PROTOCOL`), when a node hasn't the memory for a second process (`ROLL_SWAP_MIN_MEMORY_MB`,
-and at least what the serving one holds, of what's free under the container's limit or on the
-instance), when scaling can't be held, with `SWAP=never`, or on a stack from before swaps. Changes
+and at least what the serving one holds without its program's file, and 64 MB more, of what's free under the
+container's limit or on the instance), when scaling can't be held, with `SWAP=never`, or on a stack from before swaps. Changes
 to the task definition or the stack go through stack updates, as before. `deploy.sh status` shows
 what each node serves and stages, and `GET /v1/info` the commit. `deploy.sh rollback` with nothing
 recorded only puts back a record a deploy left half-done.
@@ -832,8 +850,9 @@ stack update's change reaches the nodes even if a deploy got in its way.
 ## Scaling
 
 - Nodes: service auto scaling keeps between `Nodes` (the floor, one per zone) and `MaxNodes`. It
-  scales out on CPU (60%), memory (75%) and NLB flows per node (`ConnectionsPerNode`). Scale-in
-  waits 10 minutes.
+  scales out on CPU (60%), memory (75%) and NLB flows per node (`ConnectionsPerNode`), and with
+  roll sqlite or roll mysql on for how long they had no memory to give away (docs/databases/README.md,
+  "More than three nodes hold"). Scale-in waits 10 minutes.
 - Instances follow the nodes: the ECS capacity provider adds and removes them. Keep
   `MaxInstances` at least `MaxNodes + 2`: a deploy needs a spare instance, and so does the canary. An
   update after which no node fits today's instances (a larger `NodeMemory`) needs `2 × MaxNodes`: empty

@@ -636,15 +636,22 @@ async fn an_account_has_what_its_plan_gives() {
     sql(a, "CREATE TABLE t (a)").await;
     let then = now_ms();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    assert_eq!(sql(a, "INSERT INTO t VALUES (randomblob(3000000))").await.0, StatusCode::OK);
+    // It knows how much is left, and what doesn't fit isn't there at all.
+    let too_much = async || {
+        let (status, full) = sql(a, "INSERT INTO t VALUES (randomblob(1500000))").await;
+        assert!(status == StatusCode::BAD_REQUEST && full.to_string().contains("may not grow"), "{status} {full}");
+    };
+    assert_eq!(sql(a, "INSERT INTO t VALUES (randomblob(1500000))").await.0, StatusCode::OK);
+    too_much().await;
+    // (To its last page: a few more are there for a delete.)
+    while sql(a, "INSERT INTO t VALUES (randomblob(3000))").await.0 == StatusCode::OK {}
     n.sqlite.control.usage.flush().await;
-    let (status, full) = sql(a, "INSERT INTO t VALUES (randomblob(3000000))").await;
-    assert!(status == StatusCode::BAD_REQUEST && full.to_string().contains("may not grow"), "{status} {full}");
+    too_much().await;
     refused(make().await);
-    assert_eq!(sql(a, "SELECT COUNT(*) FROM t").await.1["results"][0]["rows"], json!([[1]]));
+    assert_eq!(sql(a, "SELECT COUNT(*) FROM t WHERE length(a) > 3000").await.1["results"][0]["rows"], json!([[1]]));
     // (It's open still. What it grew by counts, and once.)
     let had = n.sqlite.control.catalog.held("usr_a").unwrap().stored_bytes;
-    assert!((3_000_000..4_000_000).contains(&had), "{had}");
+    assert!((2_000_000..2_100_000).contains(&had), "{had}");
     let usage = n.ok("GET", &format!("{all}/{a}/usage"), Value::Null).await;
     let is = json!({
         "plan": "free", "databases": 2, "max_databases": 2, "stored_bytes": had, "max_stored_bytes": 2_000_000,
@@ -658,6 +665,33 @@ async fn an_account_has_what_its_plan_gives() {
     // A restore is no new database. What was too much is a deleted one's then.
     n.ok("POST", &format!("{all}/{a}/restore"), json!({ "at_ms": then })).await;
     n.ok("POST", &format!("{all}/{a}/query"), json!({ "sql": "INSERT INTO t VALUES (randomblob(100000))" })).await;
+}
+
+/// What is left is said of what was there when it was counted, about once a minute. A database that closes and opens again before the next
+/// time has what it wrote since still taken off.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_left_is_left_once_however_often_it_opens() {
+    use tenant_control::{Allowance, Limits};
+    let shared = common::Shared::new("sqlite_left_once");
+    let n = shared.node_with("a", std::time::Duration::from_millis(100)).await;
+    let limits = Some(Limits::new(2, 2_000_000, 10));
+    n.sqlite.control.allowances(Box::new(move |_| Ok(Some(Allowance { account: "usr_a".into(), plan: "free".into(), limits, capped: false }))));
+    n.sqlite.control.paid_by(Box::new(|_| Ok(Some(tenant_control::Payer { account: "usr_a".into(), percent: 100 }))));
+    let id = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/sqlite/databases/{id}/query");
+    n.ok("POST", &path, json!({ "sql": "CREATE TABLE t (a)" })).await;
+    for (bytes, fits) in [(1_200_000, true), (1_200_000, false), (500_000, true), (500_000, false)] {
+        let closed = async {
+            while n.sqlite.engine.is_open(&id) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), closed).await.expect("nobody uses it");
+        let (status, said) = n.call("POST", &path, json!({ "sql": format!("INSERT INTO t VALUES (randomblob({bytes}))") })).await;
+        assert!(if fits { status == StatusCode::OK } else { said.to_string().contains("may not grow") }, "{bytes}: {status} {said}");
+    }
+    // Nothing was counted in between: the catalog says nothing of all this yet.
+    assert_eq!(n.sqlite.control.catalog.held("usr_a").unwrap().stored_bytes, 0);
 }
 
 /// What accounts used is on their bills by day: who paid when the day ended, databases that are gone since, and none for

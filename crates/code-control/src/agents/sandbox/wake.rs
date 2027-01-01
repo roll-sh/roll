@@ -76,7 +76,8 @@ impl Code {
     /// the activity seen since the last look either way.
     pub(super) async fn goes_to_sleep(&self, s: &SandboxRow) -> bool {
         let window = self.sandbox_idle(s);
-        if window.is_zero() {
+        // (roll's own look at it puts it back to sleep when it's done, and counts as nobody's use of it.)
+        if window.is_zero() || self.agents.unpushed.has(&s.machine_id) {
             return false;
         }
         let Some(since) = self.sandboxes.reconcilers.lock().get(&s.owner_id).map(|r| r.since) else { return false };

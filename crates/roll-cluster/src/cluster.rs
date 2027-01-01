@@ -1,13 +1,16 @@
 //! The lease state machine: membership, leases with self-fencing, placement, routing, guards,
 //! handoff, rebalancing, draining and the background threads that drive them.
 
-use crate::backend::{Backend, Given, Holder, Registration, Timing};
+use crate::backend::{Backend, Given, Holder, LeaseState, Registration, Timing};
 use crate::{Error, Result, clock, placement, sign};
+use axum::extract::MatchedPath;
+use axum::http::Method;
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::future::Future;
+use std::panic::Location;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -61,6 +64,8 @@ struct Tenure {
     /// No other one of this process has it.
     number: u64,
     inflight: AtomicUsize,
+    /// Who they are, by when they came.
+    under: Mutex<Under>,
     /// When a guard was last granted or dropped (ms on [`clock::now`]): how long the key has
     /// been idle.
     last_active: AtomicU64,
@@ -68,6 +73,40 @@ struct Tenure {
     ending: watch::Sender<bool>,
     /// [`Guard::unheld`].
     unheld: AtomicBool,
+}
+
+/// The guards of a key that are out: what they're for, and since when (on [`clock::now`]).
+#[derive(Default)]
+struct Under {
+    count: u64,
+    guards: BTreeMap<u64, (Duration, What)>,
+}
+
+/// What a guard is for, as a log line says it: never a path or an id.
+enum What {
+    /// Work of this node's own: where it took its guard.
+    At(&'static Location<'static>),
+    Request(Method, Option<MatchedPath>),
+}
+
+const USUAL: [Method; 9] = [Method::GET, Method::HEAD, Method::POST, Method::PUT, Method::PATCH, Method::DELETE, Method::OPTIONS, Method::CONNECT, Method::TRACE];
+
+impl std::fmt::Display for What {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            What::At(l) => write!(f, "{}:{}", l.file().trim_start_matches("crates/"), l.line()),
+            // (A method is the client's own word, as long as it likes.)
+            What::Request(m, p) => write!(f, "{} {}", if USUAL.contains(m) { m.as_str() } else { "other" }, p.as_ref().map_or("unmatched", |p| p.as_str())),
+        }
+    }
+}
+
+impl Under {
+    /// The few that have been there for longest: `POST /v1/code/repos/{owner}/{repo}/land 31.2s, …`.
+    fn longest(&self, now: Duration) -> String {
+        let few = self.guards.values().take(5).map(|(since, what)| format!("{what} {:.1}s", now.saturating_sub(*since).as_secs_f64()));
+        few.collect::<Vec<_>>().join(", ")
+    }
 }
 
 struct Held {
@@ -273,11 +312,20 @@ pub struct Guard {
     key: String,
     epoch: i64,
     tenure: Arc<Tenure>,
+    /// Its place in [`Tenure::under`].
+    place: u64,
 }
 
 impl Guard {
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// It's for this request, should a handoff wait for it in vain.
+    pub(crate) fn of_request(&self, method: Method, route: Option<MatchedPath>) {
+        if let Some((_, what)) = self.tenure.under.lock().guards.get_mut(&self.place) {
+            *what = What::Request(method, route);
+        }
     }
 
     /// The work needs its key no more, which may move now. What is left is an answer to send: keep the [`Stay`] until it's sent
@@ -354,6 +402,7 @@ impl std::fmt::Debug for Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         self.tenure.last_active.store(now_ms(), Ordering::Relaxed);
+        self.tenure.under.lock().guards.remove(&self.place);
         let before = self.tenure.inflight.fetch_sub(1, Ordering::AcqRel);
         if before == 1 && *self.tenure.ending.borrow() {
             // A handoff may be waiting for this one.
@@ -454,7 +503,7 @@ impl Inner {
     fn adopt(&self, st: &mut State, key: &str, epoch: i64, deadline: Duration, unheld: bool, why: &str) {
         let (ending, _) = watch::channel(false);
         static NUMBERS: AtomicU64 = AtomicU64::new(1);
-        let tenure = Arc::new(Tenure { number: NUMBERS.fetch_add(1, Ordering::Relaxed), inflight: AtomicUsize::new(0), last_active: AtomicU64::new(now_ms()), ending, unheld: AtomicBool::new(unheld) });
+        let tenure = Arc::new(Tenure { number: NUMBERS.fetch_add(1, Ordering::Relaxed), inflight: AtomicUsize::new(0), under: Default::default(), last_active: AtomicU64::new(now_ms()), ending, unheld: AtomicBool::new(unheld) });
         // Placement is computed on first use (no generation matches `u64::MAX`).
         st.held.insert(key.to_string(), Held { epoch, deadline, handoff: None, tenure, pref: (u64::MAX, true), retire: false });
         st.earliest = Some(st.earliest.map_or(deadline, |e| e.min(deadline)));
@@ -705,7 +754,7 @@ impl Inner {
 
     // ---- routing ----
 
-    fn local(self: &Arc<Self>, key: &str) -> Local {
+    fn local(self: &Arc<Self>, key: &str, at: &'static Location<'static>) -> Local {
         let st = self.state.lock();
         let Some(h) = st.held.get(key) else { return Local::None };
         if h.deadline <= clock::now() {
@@ -716,12 +765,20 @@ impl Inner {
         }
         h.tenure.inflight.fetch_add(1, Ordering::AcqRel);
         h.tenure.last_active.store(now_ms(), Ordering::Relaxed);
-        Local::Guard(Guard { inner: self.clone(), key: key.to_string(), epoch: h.epoch, tenure: h.tenure.clone() })
+        let place = {
+            let mut under = h.tenure.under.lock();
+            under.count += 1;
+            let place = under.count;
+            under.guards.insert(place, (clock::now(), What::At(at)));
+            place
+        };
+        Local::Guard(Guard { inner: self.clone(), key: key.to_string(), epoch: h.epoch, tenure: h.tenure.clone(), place })
     }
 
     /// The answer of [`Inner::route`] if it needs no backend call.
+    #[track_caller]
     pub(crate) fn route_fast(self: &Arc<Self>, key: &str) -> Option<Route> {
-        match self.local(key) {
+        match self.local(key, Location::caller()) {
             Local::Guard(g) => return Some(Route::Local(g)),
             Local::Busy(d) => return Some(Route::Unavailable { retry_after: d }),
             Local::None => {}
@@ -859,10 +916,10 @@ impl Inner {
             let room = st.pace.saturating_sub(st.giving.len());
             let next: Vec<(String, i64)> = st.handoffs.iter().filter_map(|k| st.held.get(k).filter(|h| ready(h)).map(|h| (k.clone(), h.epoch))).take(room).collect();
             for (k, epoch) in next {
-                let inflight = st.held.get(&k).map_or(0, |h| h.tenure.inflight.load(Ordering::Acquire));
+                let (inflight, requests) = st.held.get(&k).map_or((0, String::new()), |h| (h.tenure.inflight.load(Ordering::Acquire), h.tenure.under.lock().longest(now)));
                 bump(&self.counters.handoffs, 1);
                 if inflight > 0 {
-                    tracing::warn!(node = %self.me(), key = %k, inflight, "handoff timed out waiting for requests in flight");
+                    tracing::warn!(node = %self.me(), key = %k, inflight, requests, "handoff timed out waiting for requests in flight");
                     bump(&self.counters.handoff_failures, 1);
                 }
                 let retire = self.drop_held(&mut st, &k, "handed off").is_some_and(|h| h.retire);
@@ -1279,8 +1336,14 @@ impl Cluster {
 
     /// A guard for local work on `key` (a landing, a queue batch) if this node owns it and isn't
     /// handing it off. Never calls the backend.
+    #[track_caller]
     pub fn guard(&self, key: &str) -> Option<Guard> {
-        match self.inner.local(key) {
+        self.guard_at(key, Location::caller())
+    }
+
+    /// [`Cluster::guard`] for work that was asked for at `at`, which a handoff names that waits for it in vain.
+    pub fn guard_at(&self, key: &str, at: &'static Location<'static>) -> Option<Guard> {
+        match self.inner.local(key, at) {
             Local::Guard(g) => Some(g),
             _ => None,
         }
@@ -1343,9 +1406,33 @@ impl Cluster {
     /// `handoff_timeout`). `None` if the key isn't ours, or stops being ours (the work is
     /// dropped at its next await, checked every 100 ms: its writes must be safe to leave half
     /// done, as for a crash).
-    pub async fn while_owner<T>(&self, key: &str, fut: impl Future<Output = T>) -> Option<T> {
-        let g = self.guard(key)?;
-        self.while_guarded(&g, fut).await
+    #[track_caller]
+    pub fn while_owner<T>(&self, key: &str, fut: impl Future<Output = T>) -> impl Future<Output = Option<T>> {
+        let at = Location::caller();
+        async move {
+            let g = self.guard_at(key, at)?;
+            self.while_guarded(&g, fut).await
+        }
+    }
+
+    /// [`Cluster::while_guarded`] for work that may take longer than a handoff can wait and that the next owner does again or goes
+    /// on with: it has [`Cluster::patience`] from when `key` starts being handed off, and is dropped then (`None`), as it would be at
+    /// the end of `handoff_timeout`, without the handoff having failed.
+    pub async fn while_guarded_briefly<T>(&self, g: &Guard, fut: impl Future<Output = T>) -> Option<T> {
+        let over = async {
+            g.ending().await;
+            tokio::time::sleep(self.patience()).await;
+        };
+        tokio::select! {
+            biased;
+            v = self.while_guarded(g, fut) => v,
+            () = over => None,
+        }
+    }
+
+    /// How long a handoff waits for what usually takes a moment, and now and then much longer: a third of `handoff_timeout`.
+    pub fn patience(&self) -> Duration {
+        self.inner.cfg.handoff_timeout / 3
     }
 
     /// [`Cluster::while_owner`] for work the next owner starts again (an import): it stops
@@ -1386,6 +1473,12 @@ impl Cluster {
     /// tests; a record doesn't mean the lease is held). Blocks on the backend.
     pub fn lease_record(&self, key: &str) -> Result<Option<(String, i64)>> {
         self.inner.backend()?.holder(key)
+    }
+
+    /// The backend's record of `key`'s lease, and whether it holds: to tell whether anything
+    /// about it changed since it was last asked. Blocks on the backend.
+    pub fn lease_state(&self, key: &str) -> Result<Option<LeaseState>> {
+        self.inner.backend()?.state(key)
     }
 
     /// Who holds `key` by the backend's rule: [`Holder::Free`] for no lease, a released or an
@@ -1779,5 +1872,25 @@ fn leave(inner: &Arc<Inner>, threads: Vec<JoinHandle<()>>) {
 impl Drop for Cluster {
     fn drop(&mut self) {
         self.leave();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a handoff says of those it waited for in vain: those who were there longest, first.
+    #[test]
+    fn a_handoff_names_those_who_held_it_longest() {
+        let mut under = Under::default();
+        under.guards.insert(1, (Duration::from_secs(10), What::Request(Method::POST, None)));
+        under.guards.insert(2, (Duration::from_millis(38_800), What::At(Location::caller())));
+        let said = under.longest(Duration::from_secs(40));
+        assert!(said.starts_with("POST unmatched 30.0s, ") && said.contains("roll-cluster/src/cluster.rs:") && said.ends_with(" 1.2s"), "{said}");
+        assert_eq!(What::Request(Method::from_bytes(b"ANYTHING").unwrap(), None).to_string(), "other unmatched");
+        for i in 3..9 {
+            under.guards.insert(i, (Duration::from_secs(39), What::Request(Method::GET, None)));
+        }
+        assert_eq!(under.longest(Duration::from_secs(40)).split(", ").count(), 5);
     }
 }

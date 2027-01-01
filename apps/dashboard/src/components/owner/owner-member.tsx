@@ -1,5 +1,5 @@
 import { useLocation, useRouter } from "@tanstack/react-router";
-import { ArrowUpRight, Building2, ChartNoAxesColumn, CirclePlay, CreditCard, GitBranch, KeyRound, Link2, MessageSquareCode, PencilLine, ShieldCheck, UserRound, Users, type LucideIcon } from "lucide-react";
+import { ArrowUpRight, Building2, ChartNoAxesColumn, CirclePlay, CreditCard, GitBranch, KeyRound, Link2, MessageSquareCode, Network, PencilLine, ShieldCheck, UserRound, Users, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useAction } from "@/components/code/shared";
 import { OwnerPanels } from "@/components/code/owner";
@@ -12,6 +12,7 @@ import { billingPage } from "@/lib/billing-api";
 import { codeApi, type CodeInfo, type Owner, type Repo } from "@/lib/code-api";
 import { managesOrg, orgsApi, type Org, type OrgMember } from "@/lib/orgs-api";
 import { orgPeople } from "@/lib/orgs-seam";
+import type { WorkspaceProject } from "@/lib/workspace-api";
 import { useWorkspace } from "@/lib/workspace-store";
 import { ConfirmHost } from "../confirm-dialog";
 import { Connecting, ErrorNote, primary } from "../ui";
@@ -24,13 +25,19 @@ import "./owner-settings.css";
  * Loaded only when one of them is opened, never in a reader's first load.
  */
 
-/** Projects: an org's own projects and the canvases this owner's repositories sit on (members only; links into the app). */
+/** How a project that isn't the org's own got into it. */
+const sharedBy = (p: WorkspaceProject, org: Org | null) => {
+  const s = p.shared_with?.find((x) => x.id === org?.id);
+  return s && (s.by ? `Shared by ${s.by}` : "Shared");
+};
+
+/** Projects: an org's own projects, those shared with it and the canvases this owner's repositories sit on (members only; links into the app). */
 export function OwnerProjects({ owner, org }: { owner: string; org: Org | null }) {
   const ws = useWorkspace();
   if (ws.status !== "ready") return <Connecting shape="lines" rows={3} label="Loading projects…" />;
   const mine = ws.projects
     .map((p) => ({ p, repos: p.resources.filter((r) => r.kind === "repo" && r.ref.split("/")[0] === owner).map((r) => r.ref) }))
-    .filter((x) => (org && x.p.owner === org.id) || x.repos.length > 0);
+    .filter((x) => (org && (x.p.owner === org.id || !!sharedBy(x.p, org))) || x.repos.length > 0);
   if (mine.length === 0) return <Empty>{org ? `${owner} has no projects yet.` : `None of ${owner}'s repositories are on a project yet.`}</Empty>;
   return (
     <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
@@ -46,6 +53,7 @@ export function OwnerProjects({ owner, org }: { owner: string; org: Org | null }
               <ArrowUpRight className="ml-auto size-4 shrink-0 text-subtle transition-colors duration-150 group-hover:text-fg" />
             </span>
             {p.description && <span className="mt-1.5 line-clamp-2 text-[13px] text-muted">{p.description}</span>}
+            {sharedBy(p, org) && <span className="mt-1.5 text-[12.5px] text-subtle">{sharedBy(p, org)}</span>}
             <span className="mt-3 flex flex-wrap gap-1.5">
               {repos.map((r) => (
                 <span key={r} className="rounded-full border border-line px-2 py-0.5 font-mono text-[11px] text-muted">
@@ -121,6 +129,7 @@ const places = (owner: string, org: Org | null): Place[] => [
     ? [
         { id: "people", title: "People", icon: Users, says: `Who is in ${owner}, and who is invited.`, holds: ["members", "invites"] },
         { id: "permissions", title: "Permissions", icon: ShieldCheck, says: "What every member can do before anything else is given to them.", holds: ["base", "groups"] },
+        { id: "affiliated", title: "Affiliated organisations", icon: Network, says: `Organisations that belong together. Each keeps its own name, page and people.` },
       ]
     : []),
   { id: "git", title: "Git hosts", icon: GitBranch, says: "Where repositories come from, and where roll keeps a copy of them.", gap: true },

@@ -62,8 +62,8 @@ impl Code {
         let settings = self.settings(r).await;
         let (_, facts) = self.leak_facts.get(&(r.id.clone(), head)).ok_or_else(gone)?;
         let u = facts.unstored.iter().find(|u| u.fingerprint == fingerprint && !u.allowed(&settings.secrets_allow)).ok_or_else(gone)?;
-        let f = self.store.read_file(&r.id, &head, &u.path).await?.ok_or_else(gone)?;
-        if f.mode != code_store::Mode::Regular || f.data.len() as u64 > MAX_FILE {
+        let f = self.store.read_file_within(&r.id, &head, &u.path, MAX_FILE).await?.file().ok_or_else(gone)?;
+        if f.mode != code_store::Mode::Regular {
             return Err(gone());
         }
         let text = String::from_utf8_lossy(&f.data);

@@ -735,6 +735,12 @@ impl Accounts {
         Some(format!("{}/v1/accounts/oauth/{}/visit?r={}{}", self.config.api_url.trim_end_matches('/'), p.as_str(), q(request), if orgs { "&orgs=1" } else { "" }))
     }
 
+    /// The values of `host`'s TXT records, as SSO's domains are looked up.
+    pub async fn txt(&self, host: &str) -> Vec<String> {
+        let lookup = self.txt_lookup();
+        lookup.txt(host).await
+    }
+
     pub(crate) fn txt_lookup(&self) -> Arc<dyn sso::TxtLookup> {
         self.txt.read().unwrap_or_else(|e| e.into_inner()).clone()
     }

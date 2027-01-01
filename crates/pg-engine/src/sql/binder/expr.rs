@@ -5,7 +5,7 @@ use super::ast::{self, inner, inner_box, names, sval, with_pos};
 use super::{Binder, Clause, ScopeRel};
 use crate::error::{Error, Result, SqlFnAt, code};
 use crate::exec::agg::agg_registry;
-use crate::sql::expr::{BoolTest, Expr, Joined, Subquery, SubqueryKind, eval_now};
+use crate::sql::expr::{BoolTest, Expr, HashedExists, Joined, Subquery, SubqueryKind, eval_now};
 use crate::sql::func::{
     self, FuncDef, Resolved, resolve_binop, resolve_function, resolve_prefix, select_candidate,
 };
@@ -1745,8 +1745,13 @@ impl Binder<'_, '_> {
                 loc,
             ));
         }
-        let i = number as usize - 1;
+        let mut i = number as usize - 1;
         if let Some(&fl) = self.fn_levels.last() {
+            // (In PL/pgSQL `$n` is a name: the parameter's, or an integer loop's variable called so.)
+            let level = &self.levels[fl];
+            if level.var_conflict.is_some() {
+                i = level.fn_arg_index(&format!("${number}")).unwrap_or(usize::MAX);
+            }
             let ty = match self.levels[fl].fn_args.as_ref().and_then(|a| a.get(i)) {
                 Some((_, t)) => t.clone(),
                 None => {
@@ -4289,6 +4294,10 @@ impl Binder<'_, '_> {
             let e = self.bind_expr(a)?;
             args.push(self.coerce_bool_at(e, what, a)?);
         }
+        // (What a constant beside it drops is still in the clause as pull_up_sublinks looks at it.)
+        if args.iter().any(|a| matches!(a, Expr::Const(..))) && args.iter().any(crate::exec::epq::asks_volatile) {
+            self.level().written.where_volatile = true;
+        }
         // (A constant deciding the AND / OR after an argument that failed to fold:
         // simplify_and_arguments simplified that argument first, so planning the level
         // fails; the constant goes, so nothing makes a dummy relation of the clause first.)
@@ -5564,6 +5573,7 @@ impl Binder<'_, '_> {
                 qual: self.binding_qual(),
                 tlist: self.binding_tlist(),
                 joined: Joined::No,
+                hashed: None,
             }));
             let rs = if one {
                 vec![sq]
@@ -5594,7 +5604,108 @@ impl Binder<'_, '_> {
             qual: self.binding_qual(),
             tlist: self.binding_tlist(),
             joined: Joined::No,
+            hashed: None,
         })))
+    }
+
+    /// convert_EXISTS_to_ANY: the other plan of an EXISTS that stays a sub-plan. Only of one whose runs can be seen, as it calls something
+    /// volatile outside its WHERE clause: then it counts that PostgreSQL runs it once.
+    fn hashed_exists(
+        &mut self,
+        q: &Node,
+        written: super::Written,
+        plan: &Plan,
+        keys: &[Option<super::HashKey>],
+        loc: i32,
+    ) -> Result<Option<Arc<HashedExists>>> {
+        // (`plan_observable` leaves a WITH's queries out.)
+        fn observable(p: &Plan) -> bool {
+            crate::sql::explain::plan_observable(p) || crate::sql::explain::plan_children(p).iter().any(|c| observable(c))
+        }
+        let Some(NodeEnum::SelectStmt(select)) = inner(q) else { return Ok(None) };
+        let Some(cond) = select.where_clause.as_deref() else { return Ok(None) };
+        if self.deparse
+            || self.deps.is_some()
+            || self.refs.is_some()
+            || written.shaped
+            || written.from_reads
+            || !super::fold::exists_query(Some(q))
+            || !super::fold::exists_simplified(plan)
+            || !observable(plan)
+        {
+            return Ok(None);
+        }
+        let conds = match inner(cond) {
+            Some(NodeEnum::BoolExpr(b)) if b.boolop == pb::BoolExprType::AndExpr as i32 => b.args.clone(),
+            _ => vec![cond.clone()],
+        };
+        if conds.len() != keys.len() {
+            return Ok(None);
+        }
+        let (mut targets, mut rest) = (Vec::new(), Vec::new());
+        for (c, key) in conds.into_iter().zip(keys) {
+            let Some(key) = key else {
+                rest.push(c);
+                continue;
+            };
+            let Some(NodeEnum::AExpr(e)) = inner(&c) else { return Ok(None) };
+            let Some(side) = (if key.outer_left { &e.rexpr } else { &e.lexpr }) else { return Ok(None) };
+            let target = pb::ResTarget { val: Some(side.clone()), location: -1, ..Default::default() };
+            targets.push(Node { node: Some(NodeEnum::ResTarget(Box::new(target))) });
+        }
+        let mut select = select.clone();
+        select.target_list = targets;
+        select.where_clause = match rest.len() {
+            0 | 1 => rest.pop().map(Box::new),
+            _ => {
+                let and = pb::BoolExpr { xpr: None, boolop: pb::BoolExprType::AndExpr as i32, args: rest, location: -1 };
+                Some(Box::new(Node { node: Some(NodeEnum::BoolExpr(Box::new(and))) }))
+            }
+        };
+        select.distinct_clause.clear();
+        select.group_clause.clear();
+        select.window_clause.clear();
+        select.sort_clause.clear();
+        select.limit_count = None;
+        let saved = (self.arm_limit.take(), self.defer_level.take(), std::mem::take(&mut self.deferred));
+        let bound = self.bind_subquery(&Node { node: Some(NodeEnum::SelectStmt(select)) });
+        (self.arm_limit, self.defer_level, self.deferred) = saved;
+        // (The rest of the sub-select must not read the query around.)
+        let Ok((plan, cols, params)) = bound else { return Ok(None) };
+        let keys: Vec<_> = keys.iter().flatten().collect();
+        if !params.is_empty() || cols.len() != keys.len() {
+            return Ok(None);
+        }
+        let left = keys.iter().map(|k| k.outer.clone()).collect();
+        let (outer, ops, plan) = self.sublink_comparisons("=", left, &cols, plan, true, false, loc)?;
+        if ops.iter().zip(&keys).any(|(o, k)| o.name != "=" || format!("{:?}", o.coll) != format!("{:?}", k.op.coll)) {
+            return Ok(None);
+        }
+        let left = outer.iter().map(|e| {
+            e.clone().transform(&mut |x| Ok(match x {
+                Expr::Outer(1, i, ty) => Expr::Col(i, ty),
+                x => x,
+            }))
+        }).collect::<Result<_>>()?;
+        let any = Subquery {
+            id: self.fresh_id(),
+            kind: SubqueryKind::Any,
+            plan,
+            params: Vec::new(),
+            left,
+            ops,
+            ty: DataType::Bool,
+            func: None,
+            call: None,
+            test_op: None,
+            names: Default::default(),
+            qual: self.binding_qual(),
+            tlist: self.binding_tlist(),
+            joined: Joined::No,
+            hashed: None,
+        };
+        crate::sql::explain::HASHED_EXISTS.set(true);
+        Ok(Some(Arc::new(HashedExists { any, outer, chosen: Default::default() })))
     }
 
     fn bind_sublink(&mut self, s: &pb::SubLink) -> Result<Expr> {
@@ -5675,6 +5786,7 @@ impl Binder<'_, '_> {
         let r = self.bind_subquery(s.subselect.as_deref().unwrap());
         let rt_up = (rt_lo, self.fresh_id(), self.last_rt_flat, kind == T::ExistsSublink);
         let written = self.last_written;
+        let hash_keys = self.last_hash_keys.take();
         self.level().sublinks.push(rt_up);
         let deferred = std::mem::take(&mut self.deferred);
         (self.defer_level, self.deferred) = saved_defer;
@@ -5721,6 +5833,12 @@ impl Binder<'_, '_> {
             }
             _ => Joined::No,
         };
+        let hashed = match (kind, hash_keys) {
+            (T::ExistsSublink, Some(keys)) if !params.is_empty() && !self.level().st.as_written && matches!(joined, Joined::No | Joined::Apart) => {
+                self.hashed_exists(s.subselect.as_deref().unwrap(), written, &plan, &keys, loc)?
+            }
+            _ => None,
+        };
         if let Some((op, l, oploc)) = row {
             return self.rowcompare_sublink(id, op, l, oploc, plan, cols, params);
         }
@@ -5741,6 +5859,7 @@ impl Binder<'_, '_> {
                 qual: self.binding_qual(),
                 tlist: self.binding_tlist(),
                 joined,
+                hashed,
             }))),
             T::ExprSublink => {
                 if cols.len() != 1 {
@@ -5782,6 +5901,7 @@ impl Binder<'_, '_> {
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
                     joined: Joined::No,
+                    hashed: None,
                 })))
             }
             T::ArraySublink => {
@@ -5832,6 +5952,7 @@ impl Binder<'_, '_> {
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
                     joined: Joined::No,
+                    hashed: None,
                 })))
             }
             T::AnySublink | T::AllSublink => {
@@ -5914,6 +6035,7 @@ impl Binder<'_, '_> {
                             qual: self.binding_qual(),
                             tlist: self.binding_tlist(),
                             joined,
+                            hashed: None,
                         })));
                     }
                 }
@@ -5961,6 +6083,7 @@ impl Binder<'_, '_> {
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
                     joined,
+                    hashed: None,
                 })))
             }
             _ => Err(crate::error::unsupported("this kind of subquery")),
@@ -9424,6 +9547,36 @@ impl Binder<'_, '_> {
         matches!(&**input, Plan::One) && exprs.iter().all(|e| (!fdef.strict || e.calls_only_strict()) && frozen(e))
     }
 
+    /// evaluate_function: whether a call of `fdef` gives NULL without being called, one of its arguments being a constant NULL; and
+    /// whether all of them could be simplified, which comes first (`Some(false)`: the statement fails with the one that couldn't).
+    pub(crate) fn over_null(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Option<bool> {
+        let null = fdef.strict && !fdef.returns_set && !self.unplanned && args.iter().any(|a| matches!(a, Expr::Const(Value::Null, _)));
+        null.then(|| !(self.folds_failed() && args.iter().any(|a| super::fold::fails(a, self.ctx, self.fold_err.as_deref().unwrap_or(&[])))))
+    }
+
+    /// Whether `plan`, the body of `fdef` bound over `args`, may stand for its call as far as STRICT goes: it gives NULL for a NULL
+    /// argument, as it was written too, where something of it was computed as it was bound (`lo($1 + NULL)` is a constant by now).
+    pub(crate) fn null_for_null(&mut self, fdef: &crate::catalog::Function, args: &[Expr], plan: &Plan) -> bool {
+        use crate::sql::expr::{body_reads, body_strict};
+        if !fdef.strict {
+            return true;
+        }
+        if !body_strict(plan) {
+            return false;
+        }
+        if body_reads(plan, args.len(), &|_| false) {
+            return true;
+        }
+        let known = |i: usize| matches!(&args[i], Expr::Const(v, _) if !v.is_null());
+        if !body_reads(plan, args.len(), &known) {
+            return false;
+        }
+        let kept = (self.fn_perms.take(), self.fn_folds.take(), self.hidden_rtes);
+        let lets = self.lets_inline(fdef, args);
+        (self.fn_perms, self.fn_folds, self.hidden_rtes) = kept;
+        lets
+    }
+
     /// `f` as a statement: what a function's body returns becomes its declared type by the casts there are when it is
     /// called (check_sql_fn_retval). The definition that calls it has no part in that: the function may have another body by now.
     pub(crate) fn beside_the_caller<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -9589,7 +9742,7 @@ impl Binder<'_, '_> {
         let creating = std::mem::take(&mut self.creating);
         let r = self.asking(fdef.sql_body.is_none() || creating, |b| {
             if by_statement && b.body_writes_ruled_table(fdef) {
-                b.bind_statement(&body)
+                b.bind_statement_within(&body)
                     .map(|bq| ((*bq.plan).clone(), bq.cols.to_vec()))
             } else {
                 // (A statement planned on its own, a SQL function's: its command.)
@@ -10127,25 +10280,19 @@ impl Binder<'_, '_> {
         // evaluate_function: a strict call with a NULL constant argument is NULL, whatever
         // its volatility or other arguments (it would never be called), before any inlining.
         // (Not of a domain, whose constant would lose it.)
-        if fdef.strict
-            && !self.unplanned
-            && fdef.ret_domain.is_none()
-            && coerced.iter().any(|a| matches!(a, Expr::Const(Value::Null, _)))
+        if fdef.ret_domain.is_none()
+            && let Some(simplified) = self.over_null(&fdef, &coerced)
         {
-            // (Its arguments were simplified first: one that failed to stays, and fails what the call is in.)
-            if self.folds_failed() && coerced.iter().any(|a| super::fold::fails(a, self.ctx, self.fold_err.as_deref().unwrap_or(&[]))) {
-                return Ok(Expr::Call(func::display_def(&self.cat, &fdef), coerced, ret));
-            }
-            return Ok(Expr::Const(Value::Null, ret));
+            // (An argument that failed to simplify stays, and fails what the call is in.)
+            return Ok(if simplified { Expr::Const(Value::Null, ret) } else { Expr::Call(func::display_def(&self.cat, &fdef), coerced, ret) });
         }
         let mut at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
-        let a_call = |c: SqlFnCall| SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c };
         // (In a CHECK: a constant of the body that raises is the row's to meet, if the call is reached and runs.)
         if self.in_check
             && let Some(c) = at.filter(|c| matches!(c.at, SqlFnAt::Inlining))
             && !self.lets_inline(&fdef, &coerced)
         {
-            at = Some(a_call(c));
+            at = Some(c.kept());
         }
         let hidden_rtes = self.hidden_rtes;
         // (A body the planner runs (evaluate_function) is planned when it runs: the
@@ -10177,9 +10324,8 @@ impl Binder<'_, '_> {
         // found once it is inlined.)
         let truthful = fdef.volatility != 'i' || mutable_default || crate::sql::expr::body_immutable(&plan) != Some(false);
         // (Nor is a STRICT one merged whose body gives something for a NULL: `$1 || $2` of an array and an element.)
-        let strict = !fdef.strict || crate::sql::expr::body_strict(&plan);
         let at = match at {
-            Some(c) if !(truthful && strict) && matches!(c.at, SqlFnAt::Inlining) => Some(a_call(c)),
+            Some(c) if matches!(c.at, SqlFnAt::Inlining) && !(truthful && self.null_for_null(&fdef, &coerced, &plan)) => Some(c.kept()),
             at => at,
         };
         // (What the body of a call that stays one calls is planned when it runs.)
@@ -10287,6 +10433,7 @@ impl Binder<'_, '_> {
             qual: self.binding_qual(),
             tlist: self.binding_tlist(),
             joined: Joined::No,
+            hashed: None,
         }));
         // evaluate_function: an immutable call over constants is its value (a composite one
         // a constant of its type). (One that fails runs, and fails, when executed.)
@@ -10945,6 +11092,21 @@ pub(crate) struct SqlFnCall {
     /// What its errors while the body is analyzed say: the planner tries to inline a scalar
     /// call (analyzing the body) before it finds the body can't be inlined.
     analyze: SqlFnAt,
+}
+
+impl SqlFnCall {
+    /// A call whose body isn't merged after all: run as the statement it is.
+    pub(crate) fn kept(self) -> SqlFnCall {
+        SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..self }
+    }
+
+    /// `kept` where its body was to be merged and `may` not be.
+    pub(crate) fn merged_if(self, may: bool) -> SqlFnCall {
+        match self.at {
+            SqlFnAt::Inlining if !may => self.kept(),
+            _ => self,
+        }
+    }
 }
 
 /// The frame of SQL function `f` doing `at`.
@@ -12301,7 +12463,7 @@ fn substitute_case_test(e: Expr, v: &Expr) -> Expr {
 }
 
 /// build_function_result_tupdesc: an unnamed OUT parameter's column is `column<N>`.
-pub(super) fn out_col_name(n: &str, i: usize) -> String {
+pub(crate) fn out_col_name(n: &str, i: usize) -> String {
     if n.is_empty() {
         format!("column{}", i + 1)
     } else {

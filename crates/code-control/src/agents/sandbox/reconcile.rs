@@ -13,6 +13,7 @@ use super::store::{self, Observed, SandboxRow};
 use super::{BackendError, BackendState, Desired, EnvChange, PlanLimit, Reconciler, SandboxBackend, SandboxSpec, Seen};
 use crate::Code;
 use agent_proto::{MachineId, SandboxStatus, StreamEvent};
+use roll_cluster::Guard;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,6 +132,8 @@ const BOTS_NEED: [&str; 2] = [agent_proto::feature::BOT_NO_MEMORY, agent_proto::
 /// waiting for it), then at the usual pace.
 const MAKE_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
 const MAKE_AGAIN_FOR: std::time::Duration = std::time::Duration::from_secs(120);
+/// For how long nobody else makes a sandbox whose backend was asked to, from the last sign that it's at it ([`Code::make`]).
+const MAKING: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl Code {
     /// Resume the reconcilers of owners with sandboxes on a single node (in a cluster an owner's
@@ -296,7 +299,14 @@ impl Code {
         let key = format!("{}{owner_id}", crate::cluster::AGENTS_KEY);
         let id = id.to_string();
         tokio::spawn(async move {
-            me.while_owner(&key, me.reconcile_locked(&*backend, &id)).await;
+            match me.cluster() {
+                None => me.reconcile_locked(&*backend, &id, None).await,
+                Some(c) => {
+                    if let Some(g) = c.guard(&key) {
+                        c.while_guarded_briefly(&g, me.reconcile_locked(&*backend, &id, Some(&g))).await;
+                    }
+                }
+            }
         });
     }
 
@@ -323,9 +333,9 @@ impl Code {
         loop {
             rc.kicked.store(false, Ordering::SeqCst);
             let live = match self.cluster() {
-                None => Some(self.reconcile_owner(&owner_id, || false).await),
+                None => Some(self.reconcile_owner(&owner_id, None).await),
                 Some(c) => match c.guard(&key) {
-                    Some(g) => c.while_guarded(&g, self.reconcile_owner(&owner_id, || g.is_ending())).await,
+                    Some(g) => c.while_guarded_briefly(&g, self.reconcile_owner(&owner_id, Some(&g))).await,
                     None => None,
                 },
             };
@@ -358,10 +368,12 @@ impl Code {
     }
 
     /// One look at every sandbox of the owner: how many aren't deleted yet. It ends between two
-    /// looks once `ending` says the owner is being handed off: the next holder starts a round of
+    /// looks once `guard` says the owner is being handed off: the next holder starts a round of
     /// its own, and a whole round (a backend that's slow or refuses) can outlast the handoff,
-    /// which undoes a deploy. Never in the middle of a look, which may be creating or starting one.
-    async fn reconcile_owner(&self, owner_id: &str, ending: impl Fn() -> bool) -> usize {
+    /// which undoes a deploy. One look can be as slow: it's left where it is when the handoff has waited for a while
+    /// ([`roll_cluster::Cluster::while_guarded_briefly`]), before the next holder begins, so there are never two at one sandbox. That one
+    /// reads what the backend has, as after a crash. Only making one goes on ([`Code::make`]).
+    async fn reconcile_owner(&self, owner_id: &str, guard: Option<&Guard>) -> usize {
         let Some(backend) = self.sandboxes.backend.clone() else { return 0 };
         let mut rows = match store::live(self.db.sql(), owner_id) {
             Ok(r) => r,
@@ -372,10 +384,10 @@ impl Code {
         };
         rows.sort_by_key(|s| !matches!(s.status, SandboxStatus::Creating | SandboxStatus::Starting));
         for row in rows {
-            if ending() {
+            if guard.is_some_and(|g| g.is_ending()) {
                 break;
             }
-            self.reconcile_locked(&*backend, &row.id).await;
+            self.reconcile_locked(&*backend, &row.id, guard).await;
         }
         store::live_count(self.db.sql(), owner_id).map_or(1, |n| n.max(0) as usize)
     }
@@ -383,21 +395,42 @@ impl Code {
     /// Look at one sandbox now (a request's start, stop or delete): it, after.
     pub(crate) async fn reconcile_now(&self, owner_id: &str, id: &str) -> crate::Result<Option<SandboxRow>> {
         if let Some(backend) = self.sandboxes.backend.clone() {
-            self.reconcile_locked(&*backend, id).await;
+            match self.cluster() {
+                None => self.reconcile_locked(&*backend, id, None).await,
+                // One that is being handed off is looked at by its next holder, for what was asked too.
+                Some(c) => {
+                    if let Some(g) = c.guard(&format!("{}{owner_id}", crate::cluster::AGENTS_KEY)) {
+                        c.while_guarded_briefly(&g, self.reconcile_locked(&*backend, id, Some(&g))).await;
+                    }
+                }
+            }
         }
         self.kick_sandboxes(owner_id);
         Ok(store::sandbox(self.db.sql(), id)?)
     }
 
     /// One look at a sandbox at a time (the reconciler's or a request's), on its latest record: a
-    /// slow create holds up only its own sandbox.
-    async fn reconcile_locked(&self, b: &dyn SandboxBackend, id: &str) {
-        let ready = self.sandboxes.namespaces_ready.notified();
-        if self.config.sandboxes.wait_for_namespaces && self.sandboxes.namespaces.get().is_none() {
-            ready.await;
-        }
-        let lock = self.sandboxes.lock(id);
-        let _one = lock.lock().await;
+    /// slow create holds up only its own sandbox. Its turn may be a while away: one that hasn't begun when the owner (`guard`) is
+    /// handed off doesn't, as the next holder starts with a round.
+    async fn reconcile_locked(&self, b: &dyn SandboxBackend, id: &str, guard: Option<&Guard>) {
+        let turn = async {
+            let ready = self.sandboxes.namespaces_ready.notified();
+            if self.config.sandboxes.wait_for_namespaces && self.sandboxes.namespaces.get().is_none() {
+                ready.await;
+            }
+            self.sandboxes.lock(id).lock_owned().await
+        };
+        let ending = async {
+            match guard {
+                Some(g) => g.ending().await,
+                None => std::future::pending().await,
+            }
+        };
+        let _one = tokio::select! {
+            biased;
+            () = ending => return,
+            one = turn => one,
+        };
         match store::sandbox(self.db.sql(), id) {
             Ok(Some(s)) if s.deleted_at.is_none() => self.reconcile_sandbox(b, s).await,
             Ok(_) => {}
@@ -711,12 +744,18 @@ impl Code {
         }
         // A copy is made in the account of the sandbox it's of; the look moves it to its own.
         let account = account.filter(|_| spec.copy_of.is_none());
-        match b.create_missing(&spec).await {
+        if let Some(why) = unresolved {
+            self.secrets_unset(s, why.as_deref());
+        }
+        let made = match self.make(spec).await {
+            Ok(Some(id)) => Ok(id),
+            // The holder before this one asked already: found once it's there.
+            Ok(None) => return None,
+            Err(e) => Err(e),
+        };
+        match made {
             Ok(id) => {
                 tracing::info!(sandbox = %s.id, backend = %s.backend, id = %id, account = account.unwrap_or("-"), "created a sandbox");
-                if let Some(why) = unresolved {
-                    self.secrets_unset(s, why.as_deref());
-                }
                 if let Some(account) = account
                     && let Err(e) = store::set_account(self.db.sql(), &s.id, account)
                 {
@@ -740,6 +779,43 @@ impl Code {
                 None
             }
         }
+    }
+
+    /// Have the backend make it: its id. That goes on to its end whatever becomes of the look that asked (its owner's agents may move
+    /// meanwhile), and the record has the id then. `None`: somebody else asked, and the backend may be at it. A process that ends leaves
+    /// it for at most [`MAKING`], after which it's found, or made again.
+    async fn make(&self, spec: SandboxSpec) -> Result<Option<String>, BackendError> {
+        let Some(b) = self.sandboxes.backend.clone() else { return Ok(None) };
+        let db = self.db.sql().clone();
+        let until = |db: &code_sql::Db| db.now_ms().map(|now| (now, now + MAKING.as_millis() as i64));
+        let unread = |e: code_sql::Error| BackendError::Transient(format!("the sandbox's record: {e}"));
+        let (now, by) = until(&db).map_err(unread)?;
+        if !store::make(&db, &spec.id, now, by).map_err(unread)? {
+            return Ok(None);
+        }
+        let stay = self.cluster().map(|c| c.stay());
+        let job = tokio::spawn(async move {
+            let _stay = stay;
+            let made = {
+                let mut make = std::pin::pin!(b.create_missing(&spec));
+                loop {
+                    tokio::select! {
+                        biased;
+                        made = &mut make => break made,
+                        () = tokio::time::sleep(MAKING / 3) => {
+                            if let Err(e) = until(&db).and_then(|(_, by)| store::making(&db, &spec.id, by)) {
+                                tracing::warn!(sandbox = %spec.id, error = %e, "recording that a sandbox is being made");
+                            }
+                        }
+                    }
+                }
+            };
+            if let Err(e) = store::made(&db, &spec.id, made.as_ref().ok().map(String::as_str)) {
+                tracing::warn!(sandbox = %spec.id, error = %e, "recording that a sandbox was made");
+            }
+            made
+        });
+        job.await.map_err(|e| BackendError::Transient(format!("making it stopped: {e}")))?.map(Some)
     }
 
     /// What the values copied into `s` from roll secrets are now: read again as their copier may
@@ -861,10 +937,16 @@ impl Code {
         let id = match &s.backend_id {
             _ if elsewhere => None,
             Some(id) => Some(id.clone()),
-            None => match b.find(&s.id).await {
-                Ok(found) => found,
-                Err(e) => return self.note(s, SandboxStatus::Deleting, Some(e.into()), None, false).await,
-            },
+            None => {
+                // Asked first: what was made by then is found.
+                let being_made = store::being_made(self.db.sql(), &s.id).unwrap_or(true);
+                match b.find(&s.id).await {
+                    // It may be there in a moment, and would stay.
+                    Ok(None) if being_made => return self.note(s, SandboxStatus::Deleting, None, None, false).await,
+                    Ok(found) => found,
+                    Err(e) => return self.note(s, SandboxStatus::Deleting, Some(e.into()), None, false).await,
+                }
+            }
         };
         if let Some(id) = id
             && let Err(e) = b.delete(&id).await

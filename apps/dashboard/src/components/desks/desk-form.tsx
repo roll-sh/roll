@@ -3,7 +3,7 @@ import { Check, Container, House, Inbox } from "lucide-react";
 import { useRef } from "react";
 import { useRosterRows } from "@/lib/bots-roster";
 import { goDesk, land, removeDesk } from "@/lib/desk-switch";
-import { changeDesk, DAY_MS, DESK_PAGES, deskBefore, deskById, endsIn, isOn, makeDesk, NEW, placeOn, putAll, putOn, scopeOfName, scopeOfProject, useDesks } from "@/lib/desks";
+import { changeDesk, DAY_MS, DESK_PAGES, deskBefore, deskById, endsIn, isOn, makeDesk, NEW, placeOn, putAll, putOn, scopeOfName, scopeOfProject, scopesOfProject, useDesks } from "@/lib/desks";
 import { pickable, putRow, rowsOf } from "@/lib/on-space";
 import { useOrgs, type Scope } from "@/lib/org-scope";
 import { useWorkspace } from "@/lib/workspace-store";
@@ -61,7 +61,7 @@ export function DeskForm({ id }: { id: string }) {
 
   const things: Thing[] = [
     ...groups.flatMap((g) => g.bots.filter((r) => isOn(desk, "bots", r.bot.id, g.scope)).map((r) => ({ id: r.bot.id, name: r.bot.display_name || r.bot.handle, owner: g.name, bot: r, off: () => putOn(id, "bots", r.bot.id, g.scope, false) }))),
-    ...groups.flatMap((g) => g.projects.filter((p) => isOn(desk, "projects", p.id, g.scope)).map((p) => ({ id: p.id, name: p.name, owner: g.name, project: p, off: () => putOn(id, "projects", p.id, g.scope, false) }))),
+    ...groups.flatMap((g) => g.projects.filter((p) => isOn(desk, "projects", p.id, scopesOfProject(p, orgs))).map((p) => ({ id: p.id, name: p.name, owner: g.name, project: p, off: () => putOn(id, "projects", p.id, scopesOfProject(p, orgs), false) }))),
   ];
 
   return (
@@ -110,7 +110,7 @@ export function DeskForm({ id }: { id: string }) {
                         </Item>
                       ))}
                       {g.projects.map((p) => (
-                        <Item key={p.id} id={p.id} on={isOn(desk, "projects", p.id, g.scope)} onPress={(on) => putOn(id, "projects", p.id, g.scope, on)} name={p.name}>
+                        <Item key={p.id} id={p.id} on={isOn(desk, "projects", p.id, scopesOfProject(p, orgs))} onPress={(on) => putOn(id, "projects", p.id, scopesOfProject(p, orgs), on)} name={p.name}>
                           <ProjectIcon project={p} className="size-5" />
                         </Item>
                       ))}

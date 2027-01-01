@@ -276,6 +276,36 @@ fn edge_env(certs: &Path) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// A node that stops: once its rolld takes no more connections, one that still comes is refused at once, while the process goes on
+/// with what it has (here a connection that says nothing, for some seconds).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_stops_refuses_what_comes_too_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = edge_env(&dir.path().join("certs"));
+    env.push(("ROLL_EDGE_DRAIN_DELAY", "1".into()));
+    let mut node = start(dir.path(), "tasks", ",ROLL_EDGE_HTTPS=127.0.0.1:0", &env).await;
+    let https = node.shared["ROLL_EDGE_HTTPS"].as_str().unwrap().to_string();
+    let _silent = tokio::net::TcpStream::connect(&https).await.unwrap();
+    unsafe { libc::kill(node.child.id() as libc::pid_t, libc::SIGTERM) };
+    let began = Instant::now();
+    let refused = loop {
+        match tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(&https)).await {
+            Ok(Err(e)) => break e,
+            _ => assert!(began.elapsed() < Duration::from_secs(60), "still taken after a minute\n{}", tail(dir.path())),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    // (A process that ends lets go of its sockets a moment before it's gone.)
+    let at = Instant::now();
+    while node.child.try_wait().unwrap().is_none() {
+        assert!(began.elapsed() < Duration::from_secs(60), "still there after a minute\n{}", tail(dir.path()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    println!("refused after {:?}, gone {:?} later", at - began, at.elapsed());
+    assert!(at.elapsed() > Duration::from_secs(1), "refused only as the process went, {:?} before", at.elapsed());
+}
+
 /// A disposable, otherwise empty Postgres 18 database, shared only by these
 /// nodes (deploy/cloud/README.md, "Swaps"). Run explicitly: it locks a table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -404,10 +434,13 @@ async fn a_swap_to_another_build_fails_no_request() {
     let (new_tls, old_tls) = (https(https_port, roots.clone()).await.unwrap(), kept(https(https_port, roots).await.unwrap()).await);
     assert_eq!(node.answering().await, [IMAGE.to_string()].into());
     desire(&node.source, "new", None);
-    // The old build takes nothing more, and still answers on what it took.
-    while node.answering().await != ["new".to_string()].into() {}
-    let late = [info_on(new, "").await, http2_info_on(new2).await, info_on(old, "").await, info_on(new_tls, "").await, info_on(old_tls, "").await];
+    // It still answers on what it took. Asked at once: it closes what stays silent for 10 s (`HANDOVER_LINGER`), which a busy machine
+    // can take for a few requests one after the other.
+    node.wait("the switch", |r| r["serving"] == "new").await;
+    let late: [_; 5] = tokio::join!(info_on(new, ""), http2_info_on(new2), info_on(old, ""), info_on(new_tls, ""), info_on(old_tls, "")).into();
     assert_eq!(late, std::array::from_fn(|_| Ok(IMAGE.to_string())), "the API's: new, HTTP/2, kept; the edge's: new, kept\n{}", tail(dir.path()));
+    // And takes nothing more.
+    while node.answering().await != ["new".to_string()].into() {}
     node.wait("the old build to hand over and go", |r| r["serving"] == "new" && r["staged"].is_null() && r["retiring"] == 0).await;
     // Past the handover, only the new build answers.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -610,12 +643,48 @@ async fn a_node_never_serves_a_build_the_fleet_left() {
     assert_eq!(node.commit().await, "fleet");
 }
 
+fn children(node: &Node) -> Vec<i32> {
+    let out = Command::new("pgrep").arg("-P").arg(node.child.id().to_string()).output().unwrap();
+    String::from_utf8(out.stdout).unwrap().split_whitespace().map(|p| p.parse().unwrap()).collect()
+}
+
 /// The serving child of `node`'s supervisor, killed as the kernel's OOM killer does.
 fn kill_serving(node: &Node) {
-    let out = Command::new("pgrep").arg("-P").arg(node.child.id().to_string()).output().unwrap();
-    let pids: Vec<i32> = String::from_utf8(out.stdout).unwrap().split_whitespace().map(|p| p.parse().unwrap()).collect();
+    let pids = children(node);
     assert_eq!(pids.len(), 1, "one child serving: {pids:?}");
     unsafe { libc::kill(pids[0], libc::SIGKILL) };
+}
+
+/// When memory runs out in the middle of a swap, the kernel ends the spare, not the one serving:
+/// also where rolld keeps its files in /proc from its own user (Postgres on roll's engine), its
+/// supervisor included.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_process_serving_is_the_last_to_go_when_memory_runs_out() {
+    if std::fs::write("/proc/self/oom_score_adj", "0").is_err() {
+        eprintln!("skipped: whatever runs the tests gave them a score they may not lower");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("roll-engine");
+    std::fs::write(&engine, "never started here").unwrap();
+    let node = start(dir.path(), "postgres", "", &[("ROLL_PG_ENGINE", engine.display().to_string())]).await;
+    rolld_release(&node.source, "new");
+    let score = |pid: i32| std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).ok().and_then(|s| s.trim().parse::<i32>().ok());
+    let old = children(&node)[0];
+    assert!(unsafe { libc::geteuid() } == 0 || std::fs::read(format!("/proc/{old}/environ")).is_err(), "its files are its user's");
+    desire(&node.source, IMAGE, Some("new"));
+    node.wait("the new build to be staged and ready", |r| r["staged"] == "new" && r["staged_ready"] == true).await;
+    let new = children(&node).into_iter().find(|p| *p != old).unwrap();
+    assert_eq!((score(old), score(new)), (Some(0), Some(500)), "staged");
+    desire(&node.source, "new", None);
+    let (since, mut last) = (Instant::now(), None);
+    while let Some(s) = score(old) {
+        last = Some(s);
+        assert!(since.elapsed() < Duration::from_secs(60), "the old build didn't go:\n{}", tail(dir.path()));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!((last, score(new)), (Some(1000), Some(0)), "one leaving, one serving");
 }
 
 /// A build that served well and dies is started again here, on the sockets that stayed open: a

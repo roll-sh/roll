@@ -71,6 +71,25 @@ pub struct Subquery {
     pub tlist: bool,
     /// What PostgreSQL makes of an EXISTS or ANY, from the query as written (`Binder::joined`).
     pub joined: Joined,
+    /// An EXISTS that stays a sub-plan and whose runs can be seen: PostgreSQL's other plan for it.
+    pub hashed: Option<Arc<HashedExists>>,
+}
+
+/// convert_EXISTS_to_ANY's plan of a correlated EXISTS, `outer = ANY (inner values)`, run once and hashed. Its copies (a plan's
+/// conditions, and what a recheck asks) share the choice between the two.
+pub struct HashedExists {
+    /// The ANY, its left sides over the EXISTS's parameters as a row.
+    pub any: Subquery,
+    /// The left sides over `Outer(1, _)`, as the EXISTS has them.
+    pub outer: Vec<Expr>,
+    /// It runs, not the EXISTS (fix_alternative_subplan). Decided once the query level that has the EXISTS is planned.
+    pub chosen: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HashedExists {
+    pub fn runs(&self) -> bool {
+        self.chosen.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// What pull_up_sublinks and pull_up_subqueries make of an EXISTS or ANY sub-select. Decided as it is bound, by where and how it is written: the
@@ -82,6 +101,8 @@ pub enum Joined {
     /// folding brings it to the top of the condition; an EXISTS whose FROM reads the row; and any that isn't a condition's.
     #[default]
     No,
+    /// An EXISTS that has all else a join needs, but whose WHERE clause, as written, doesn't read the row, or calls something volatile: a sub-plan.
+    Apart,
     /// Its tables and conditions are the statement's own.
     Merged,
     /// A subquery of the statement, which has a row of it alone (ROW_MARK_COPY): what is in it isn't asked again.
@@ -488,6 +509,27 @@ pub fn body_strict(p: &crate::sql::plan::Plan) -> bool {
     match p {
         Plan::Project { input, exprs } => body_strict(input) && !exprs.iter().any(Expr::answers_null),
         Plan::Limit { input, .. } | Plan::Context { input, .. } => body_strict(input),
+        _ => true,
+    }
+}
+
+/// Whether each value the body of an SQL function gives, one simple SELECT, is computed from all `n` parameters but those `known` (what
+/// the planner has computed of it already may have been from them), or is NULL whatever they are.
+pub fn body_reads(p: &crate::sql::plan::Plan, n: usize, known: &dyn Fn(usize) -> bool) -> bool {
+    use crate::sql::plan::Plan;
+    match p {
+        Plan::Project { input, exprs } if matches!(**input, Plan::One) => exprs.iter().all(|e| {
+            let mut read = vec![false; n];
+            e.walk(&mut |x| {
+                if let Expr::Outer(1, i, _) = x
+                    && let Some(r) = read.get_mut(*i)
+                {
+                    *r = true;
+                }
+            });
+            e.only_null() || read.iter().enumerate().all(|(i, r)| *r || known(i))
+        }),
+        Plan::Project { input, .. } | Plan::Limit { input, .. } | Plan::Context { input, .. } => body_reads(input, n, known),
         _ => true,
     }
 }
@@ -1090,6 +1132,15 @@ impl Expr {
             | Expr::RowCompare(_)
             | Expr::Xml(_) => true,
             e => e.children().into_iter().any(Expr::answers_null),
+        }
+    }
+
+    /// Whether it is a constant NULL, under casts and a domain maybe, which give NULL for it too or raise.
+    fn only_null(&self) -> bool {
+        match self {
+            Expr::Const(v, _) => v.is_null(),
+            Expr::Cast(x, ..) | Expr::Relabel(x, _) | Expr::Collate(x, ..) | Expr::CoerceToDomain(x, _) => x.only_null(),
+            _ => false,
         }
     }
 
@@ -2567,6 +2618,24 @@ pub fn cast_immutable(from: &DataType, to: &DataType) -> bool {
         (f, t) if text(f) && !text(t) => !stable_in(t),
         _ => true,
     }
+}
+
+/// Whether a constant's cast may be worked out once for all (eval_const_expressions): not one by a stable function, which is run by each
+/// execution. Beside `cast_immutable`'s, those by a reg* type's name or an aclitem's, which the catalog and the search path give.
+pub fn cast_folds(from: &DataType, to: &DataType) -> bool {
+    use DataType as T;
+    let named = |t: &DataType| {
+        matches!(
+            t,
+            T::Regclass | T::Regtype | T::Regproc | T::Regprocedure | T::Regnamespace | T::Regrole | T::Regconfig | T::Regdictionary
+                | T::Regoper | T::Regoperator | T::Regcollation | T::Aclitem
+        )
+    };
+    let text = |t: &DataType| matches!(t, T::Text | T::Varchar(_) | T::Bpchar(_) | T::Name | T::Char);
+    if let (T::Array(a), T::Array(b)) = (from, to) {
+        return cast_folds(a, b);
+    }
+    cast_immutable(from, to) && (matches!(from, T::Unknown) || !(named(from) && text(to) || text(from) && named(to)))
 }
 
 /// Whether `e` is a `raising` expression.

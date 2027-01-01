@@ -12,7 +12,9 @@ import { controlsFor, developerReach, grantable, groupControlsFor, groupGrantabl
 import { resourceKey } from "@/lib/resource-key";
 import { missing } from "@/lib/workspace-resources";
 import { useWorkspace } from "@/lib/workspace-store";
-import { goesWith, invitesPath, useProjectPeople, type Person } from "./people";
+import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
+import { useOrgs } from "@/lib/org-scope";
+import { goesWith, groupCalled, invitesPath, orgOf, useProjectPeople, type Person } from "./people";
 import { Asks } from "./asks";
 import { openTeam } from "./open";
 import { endKeys, type MadeKey } from "./keys";
@@ -166,6 +168,19 @@ const Away = ({ word, press, focus }: { word: string; press: () => void; focus?:
   </button>
 );
 
+/** A group's face, or the picture of the organisation it's shared with. */
+const GroupFace = ({ org }: { org?: string }) =>
+  org ? (
+    <Portrait name={org} size={28} org />
+  ) : (
+    <i className="tw-letter">
+      <Users size={14} strokeWidth={1.5} />
+    </i>
+  );
+const calledOrg = (o: Pick<Org, "name" | "display_name">) => o.display_name || o.name;
+/** As many organisations are offered before anything is typed. */
+const OFFERED = 3;
+
 const Letter = ({ of }: { of: string }) => <i className="tw-letter">{(of[0] ?? "?").toUpperCase()}</i>;
 
 /** Who's in the project, what each may do, and letting one more in. */
@@ -178,6 +193,7 @@ export default function PeoplePanel({ project, first, invite: typed, draft: wish
   const { people, groups, unseen, error, again } = useProjectPeople(project);
   const invites = useKnown<Invite[]>(manages(me) ? invitesPath(project.id) : null);
   const mine = useKnown<Group[]>(manages(me) ? "/v1/workspace/groups" : null);
+  const { orgs } = useOrgs();
   const while_ = usePolicy(project.id).value;
   // Whoever may ask for a role goes there from here, and is asked where at once.
   const envs = useKnown<Named[]>(manages(me) || while_?.enabled ? `/v1/secrets/projects/${encodeURIComponent(project.id)}/environments` : null, { read: () => secretsApi(project.id).environments() });
@@ -192,7 +208,7 @@ export default function PeoplePanel({ project, first, invite: typed, draft: wish
   const called = (slug: string) => envs.value?.find((e) => e.slug === slug)?.name ?? envName(slug);
 
   const [mail, setMail] = useState(typed ?? "");
-  const [draft, setDraft] = useState<(Rights & { group?: Group }) | undefined>(typed && wished && grantable(me).includes(wished.role) ? { role: wished.role, environments: wished.environments } : undefined);
+  const [draft, setDraft] = useState<(Rights & { group?: Group; org?: Org }) | undefined>(typed && wished && grantable(me).includes(wished.role) ? { role: wished.role, environments: wished.environments } : undefined);
   const [link, setLink] = useShownOnce<{ email: string; url: string; mailed?: boolean; replaced_repos?: InvitedRepo[] }>("the link");
   const [copied, setCopied] = useState(false);
   const [opened, setOpened] = useState(at ?? "");
@@ -274,13 +290,15 @@ export default function PeoplePanel({ project, first, invite: typed, draft: wish
   /** A whole group goes: who is out with it, and what they leave behind. */
   const leavingGroup = (g: GroupRole): Omit<Leaving, "face"> => {
     const { out: goers, stay } = goesWith(g.group, people ?? []);
-    const others = unseen.filter((u) => u !== `the group ${g.name}`);
+    const others = unseen.filter((u) => u !== groupCalled(g));
+    const org = orgs.find((o) => o.id === orgOf(g));
     const all = goers.map((p) => p.handle);
     const iGo = goers.some((p) => p.user === self);
     const onlyMe = iGo && all.length === 1;
     const who = onlyMe ? "You" : list(all);
-    const remove = () => workspaceApi.removeGroupRole(project.id, g.group);
-    const says = unseen.includes(`the group ${g.name}`)
+    // Whoever runs the organisation takes it out from there, whatever they may do here.
+    const remove = () => (org && !groupGrantable(me).includes(g.role) ? orgsApi.endShare(org.id, project.id) : workspaceApi.removeGroupRole(project.id, g.group));
+    const says = unseen.includes(groupCalled(g))
       ? `Whoever is only in through ${g.name} will be out at once. You can't see who that is, so the keys they made can't be named here. They go on working.`
       : g.members === 0
         ? `Nobody is in ${g.name}, so nobody will be out.`
@@ -295,7 +313,7 @@ export default function PeoplePanel({ project, first, invite: typed, draft: wish
     return {
       at: g.group,
       name: g.name,
-      sure: "Remove",
+      sure: orgOf(g) ? "Stop sharing" : "Remove",
       says,
       made: goers.length ? { project, whose: goers.map(whoseOf), who, named: all.length === 1 ? undefined : nameOf, iGo, yeses: iGo ? [] : yeses.filter((y, i) => yeses.findIndex((x) => x.id === y.id) === i), mayEnd: manages(me) } : undefined,
       run: (end, left, over) =>
@@ -311,10 +329,15 @@ export default function PeoplePanel({ project, first, invite: typed, draft: wish
   };
   const Wrong = ({ at }: { at: string }) => (wrong?.at === at ? <p role="alert" className="tw-wrong">{wrong.says}</p> : null);
 
-  const inGroups = me === undefined ? undefined : new Set((mine.value ?? []).filter((g) => g.yours).map((g) => g.id));
+  const inGroups = me === undefined ? undefined : new Set([...(mine.value ?? []).filter((g) => g.yours).map((g) => g.id), ...(groups ?? []).filter((g) => orgs.some((o) => o.id === orgOf(g))).map((g) => g.group)]);
   const owners = (people ?? []).filter((p) => p.direct?.role === "owner" && !p.inactive).length;
   const wanted = mail.trim();
   const offered = wanted.length > 0 && !wanted.includes("@") ? (mine.value ?? []).filter((g) => !groups?.some((h) => h.group === g.id) && (!inGroups || inGroups.has(g.id)) && g.name.toLowerCase().includes(wanted.toLowerCase())).slice(0, 4) : [];
+
+  /** Organisations it can be shared with: those they're in that aren't in on it yet. Read once it's known which are. */
+  const shareable = manages(me) && groups ? orgs.filter((o) => o.id !== project.owner && !groups.some((g) => orgOf(g) === o.id)) : [];
+  const named = (o: Org) => [o.name, o.display_name].some((n) => n.toLowerCase().includes(wanted.toLowerCase()));
+  const offeredOrgs = wanted.includes("@") ? [] : wanted ? shareable.filter(named).slice(0, 4) : shareable.slice(0, OFFERED);
 
   const change = async (p: Person, to: Rights) => {
     const was: Rights = { role: p.direct!.role, environments: p.direct!.environments };
@@ -330,6 +353,7 @@ export default function PeoplePanel({ project, first, invite: typed, draft: wish
     e.preventDefault();
     protect.fresh();
     code.fresh();
+    if (offeredOrgs.length) return setDraft({ role: "developer", environments: null, org: offeredOrgs[0] });
     if (offered.length) return setDraft({ role: "developer", environments: null, group: offered[0] });
     const says = !/^\S+@\S+\.\S+$/.test(wanted) ? "Not a whole e-mail address" : people?.some((p) => p.email?.toLowerCase() === wanted.toLowerCase()) ? `${wanted} is in already` : "";
     if (says) return setWrong({ at: "mail", says });
@@ -375,38 +399,35 @@ export default function PeoplePanel({ project, first, invite: typed, draft: wish
   if (leaving) return <Sure of={leaving} busy={busy} cancel={put} wrong={<Wrong at={leaving.at} />} />;
 
   if (draft) {
-    const { group } = draft;
-    const filled = !group && !!wished && wanted === typed;
+    const { group, org } = draft;
+    const filled = !group && !org && !!wished && wanted === typed;
     return (
       <form
         className="tw-invite"
         onSubmit={async (e) => {
           e.preventDefault();
           const ok = await act("draft", async () => {
-            if (group) await workspaceApi.setGroupRole(project.id, group.id, draft.role as GroupRoleName, draft.environments);
+            if (org) await workspaceApi.shareWithOrg(project.id, org.id, draft.role as GroupRoleName, draft.environments);
+            else if (group) await workspaceApi.setGroupRole(project.id, group.id, draft.role as GroupRoleName, draft.environments);
             else {
               const made = await workspaceApi.invite(project.id, wanted, draft.role, draft.environments, draft.role === "viewer" ? [] : code.chosen());
               setLink(made, { name: `The invite for ${made.email}`, unseen: "its link", end: () => workspaceApi.revokeInvite(project.id, made.id).then(invites.again) });
             }
           });
           if (!ok) return;
+          if (org) showNotice({ text: `${project.name} is shared with ${calledOrg(org)}` });
           setMail("");
           setDraft(undefined);
         }}
       >
         <h2>
-          {group ? (
-            <i className="tw-letter">
-              <Users size={14} strokeWidth={1.5} />
-            </i>
-          ) : (
-            <Letter of={wanted} />
-          )}
-          {group ? group.name : wanted}
-          {group && <small>{group.members === 1 ? "1 person" : `${group.members} people`}</small>}
+          {org || group ? <GroupFace org={org?.name} /> : <Letter of={wanted} />}
+          {org ? calledOrg(org) : group ? group.name : wanted}
+          {(org || group) && <small>{(org ?? group)!.members === 1 ? "1 person" : `${(org ?? group)!.members} people`}</small>}
         </h2>
+        {org && <p className="tw-fine">Everybody in {calledOrg(org)} gets in, whoever joins later too. {project.owner === user?.id ? "It stays yours, and on your bill." : "Who owns it and pays for it doesn't change."}</p>}
         {filled && <p className="tw-fine">A link filled this in. Check it before you send it.</p>}
-        <RightsOf {...shown} of={draft} code={group ? undefined : code} roles={group ? groupGrantable(me) : grantable(me)} change={(to) => setDraft({ ...to, group })} />
+        <RightsOf {...shown} of={draft} code={group || org ? undefined : code} roles={group || org ? groupGrantable(me) : grantable(me)} change={(to) => setDraft({ ...to, group, org })} />
         <Wrong at="draft" />
         {!protect.asking && (
           <footer>
@@ -415,7 +436,7 @@ export default function PeoplePanel({ project, first, invite: typed, draft: wish
               Back
             </button>
             <button className="tw-main" disabled={busy || protect.busy}>
-              {busy ? "Sending…" : group ? "Add group" : "Send invite"}
+              {busy ? (org ? "Sharing…" : "Sending…") : org ? "Share" : group ? "Add group" : "Send invite"}
             </button>
           </footer>
         )}
@@ -454,7 +475,9 @@ export default function PeoplePanel({ project, first, invite: typed, draft: wish
           )}
           {people.length === 0 && <li className="tw-say">Nobody is in {project.name} yet.</li>}
           {rows!.filter((p) => found(find, p.handle, p.email, p.ways[0].role)).map((p) => {
-            const [top, ...more] = p.ways;
+            const [top, ...others] = p.ways;
+            // Who owns it may do everything already: what else lets them in adds nothing.
+            const more = top.from === "direct" && top.role === "owner" ? [] : others;
             /** What they keep when their own role goes. */
             const still = p.ways.find((w) => w.from !== "direct");
             const may = p.direct && controlsFor(me, self, p.direct, owners);
@@ -544,37 +567,23 @@ export default function PeoplePanel({ project, first, invite: typed, draft: wish
           })}
           {groups?.map((g) => {
             const may = groupControlsFor(me, g, inGroups);
+            const org = orgOf(g);
+            const its = orgs.find((o) => o.id === org);
+            /** The organisation's owners and admins may end it from their side. */
+            const ends = may.remove || (!!its && managesOrg(its.role));
+            const face = <GroupFace org={org && (its?.name ?? g.name)} />;
             return (
               <Row
                 key={g.group}
-                face={
-                  <i className="tw-letter">
-                    <Users size={14} strokeWidth={1.5} />
-                  </i>
-                }
+                face={face}
                 name={g.name}
-                lines={[`Group, ${g.members === 1 ? "1 person" : `${g.members} people`}`]}
+                lines={[`${org ? "Everybody in it" : "Group"}, ${g.members === 1 ? "1 person" : `${g.members} people`}`]}
                 role={roleName(g.role)}
                 open={opened === g.group}
-                onOpen={may.change || may.remove ? () => (setOpened(opened === g.group ? "" : g.group), protect.ask()) : undefined}
+                onOpen={may.change || ends ? () => (setOpened(opened === g.group ? "" : g.group), protect.ask()) : undefined}
               >
                 {may.change && <RightsOf {...shown} of={g} roles={groupGrantable(me)} change={(to) => void act(g.group, () => workspaceApi.setGroupRole(project.id, g.group, to.role as GroupRoleName, to.environments))} />}
-                {may.remove && (
-                  <Away
-                    word={`Remove from ${project.name}`}
-                    focus={stays === g.group}
-                    press={() =>
-                      setLeaving({
-                        ...leavingGroup(g),
-                        face: (
-                          <i className="tw-letter">
-                            <Users size={14} strokeWidth={1.5} />
-                          </i>
-                        ),
-                      })
-                    }
-                  />
-                )}
+                {ends && <Away word={org ? `Stop sharing with ${g.name}` : `Remove from ${project.name}`} focus={stays === g.group} press={() => setLeaving({ ...leavingGroup(g), face })} />}
                 <Wrong at={g.group} />
               </Row>
             );
@@ -607,7 +616,7 @@ export default function PeoplePanel({ project, first, invite: typed, draft: wish
       {manages(me) && (
         <form className="tw-add" noValidate onSubmit={next}>
           <UserPlus size={15} strokeWidth={1.5} />
-          <input ref={field} value={mail} onChange={(e) => (setMail(e.target.value), setWrong(undefined))} placeholder={mine.value?.length ? "Email or group" : "Invite by email"} aria-label="Invite by email" inputMode="email" autoComplete="off" autoCapitalize="none" spellCheck={false} aria-invalid={wrong?.at === "mail" || undefined} aria-describedby={wrong?.at === "mail" ? "tw-mail" : undefined} />
+          <input ref={field} value={mail} onChange={(e) => (setMail(e.target.value), setWrong(undefined))} placeholder={mine.value?.length ? "Email or group" : shareable.length > OFFERED ? "Email or organisation" : "Invite by email"} aria-label="Invite by email" inputMode="email" autoComplete="off" autoCapitalize="none" spellCheck={false} aria-invalid={wrong?.at === "mail" || undefined} aria-describedby={wrong?.at === "mail" ? "tw-mail" : undefined} />
           <button className="tw-small tw-solid" disabled={!wanted}>
             Next
           </button>
@@ -616,8 +625,13 @@ export default function PeoplePanel({ project, first, invite: typed, draft: wish
               {wrong.says}
             </small>
           )}
-          {offered.length > 0 && (
+          {offeredOrgs.length + offered.length > 0 && (
             <div className="tw-offer">
+              {offeredOrgs.map((o) => (
+                <button type="button" key={o.id} onClick={() => (protect.fresh(), setWrong(undefined), setDraft({ role: "developer", environments: null, org: o }))}>
+                  <Portrait name={o.name} size={18} org /> Everybody in {calledOrg(o)}
+                </button>
+              ))}
               {offered.map((g) => (
                 <button type="button" key={g.id} onClick={() => setDraft({ role: "developer", environments: null, group: g })}>
                   <Users size={14} strokeWidth={1.5} /> {g.name}

@@ -17,6 +17,7 @@ use code_sql::{OptionalExtension, ValueRef, params};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ImportReport {
@@ -33,24 +34,55 @@ pub struct ImportReport {
 const CHUNK: usize = 2000;
 const CHUNK_BYTES: usize = 128 << 20;
 
+/// What one write of trees takes.
+const TREES_AT_ONCE: usize = 8 << 20;
+
 /// The most files and folders the commits of one import change together: this many, and so many
 /// more for each commit.
 const MAX_CHANGES: usize = 6_000_000;
 const MAX_CHANGES_PER_COMMIT: usize = 2000;
+
+/// So long an import computes before it gives way.
+const PIECE: Duration = Duration::from_millis(5);
+
+/// Lets whoever drives an import look up between two pieces of its work: others get their turn, and it ends here if nobody waits for
+/// it any more. So it's only asked where what's written is complete in itself.
+struct Pieces(Instant);
+
+impl Pieces {
+    async fn next(&mut self) {
+        if self.0.elapsed() > PIECE {
+            tokio::task::yield_now().await;
+            self.0 = Instant::now();
+        }
+    }
+}
 
 impl Store {
     /// Import raw git objects. Blobs and trees may come in any order. Commits may arrive in any
     /// order, but their parents must be in this call or already imported, and their trees and
     /// blobs too. Already-known objects are skipped, so imports can be resumed or chunked:
     /// blobs and trees first, then commits.
+    ///
+    /// That's hashing, parsing and comparing for as long as there are objects: never on one of the runtime's own threads.
     pub async fn import_git(&self, repo: &str, objects: Vec<(Kind, Bytes)>) -> anyhow::Result<ImportReport> {
+        self.import_git_telling(repo, objects, &|_| Ok(())).await
+    }
+
+    /// [`import_git`](Self::import_git) that tells `before` which changesets are new, a part of them at a time, before that part is
+    /// stored: an error of its stores no more of them.
+    pub async fn import_git_telling(
+        &self, repo: &str, objects: Vec<(Kind, Bytes)>, before: &(dyn Fn(&[ChangesetId]) -> anyhow::Result<()> + Send + Sync),
+    ) -> anyhow::Result<ImportReport> {
         self.check_repo(repo)?;
         let mut report = ImportReport::default();
         let mut blobs = Vec::new();
         let mut trees = Vec::new();
         let mut commits: HashMap<Oid, Bytes> = HashMap::new();
         let mut tags = Vec::new();
+        let mut pieces = Pieces(Instant::now());
         for (kind, data) in objects {
+            pieces.next().await;
             let oid = Oid::hash_object(kind.as_str(), &data);
             match kind {
                 Kind::Blob => blobs.push((oid, data)),
@@ -62,7 +94,10 @@ impl Store {
             }
         }
 
+        // A client that finds nothing in common sends everything: what's there already is asked for, and never sent to the database again.
         report.blobs = blobs.len();
+        let there = self.blob_sizes(repo, &blobs.iter().map(|(oid, _)| *oid).collect::<Vec<_>>())?;
+        blobs.retain(|(oid, _)| !there.contains_key(oid));
         let mut uploads = futures::stream::iter(blobs.into_iter().map(|(oid, data)| self.put_blob_with_oid(repo, oid, data)))
             .buffer_unordered(32);
         while let Some(r) = uploads.next().await {
@@ -72,26 +107,31 @@ impl Store {
 
         report.trees = trees.len();
         report.tags = tags.len();
+        let there = self.git_rows::<Vec<u8>>(repo, &trees.iter().map(|(oid, _)| *oid).collect::<Vec<_>>(), "trees", "oid")?;
+        trees.retain(|(oid, _)| !there.contains_key(oid));
         for (_, data) in &trees {
+            pieces.next().await;
             git::parse_tree(data)?;
         }
-        let mut steps = crate::db::Steps::default();
-        steps.trees(repo, trees.iter().map(|(o, d)| (o, d)));
-        steps.insert(
-            "INSERT OR IGNORE INTO git_raw (repo, oid, kind, data)",
-            "",
-            tags.iter().map(|(oid, data)| vec![ValueRef::Text(repo), ValueRef::Blob(&oid.0), ValueRef::Int(Kind::Tag.db_code()), ValueRef::Blob(data)]).collect(),
-        );
-        self.db.write(|c| steps.run(c))?;
-        drop(steps);
+        // (A tree without those under it is nobody's yet: a commit is only stored once all that it changes is there.)
+        let mut rest = &trees[..];
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let n = rest.iter().take_while(|(_, data)| { bytes += data.len(); bytes <= TREES_AT_ONCE }).count().max(1);
+            let (now, later) = rest.split_at(n);
+            let mut steps = crate::db::Steps::default();
+            steps.trees(repo, now.iter().map(|(o, d)| (o, d)));
+            self.db.write(|c| steps.run(c))?;
+            pieces.next().await;
+            rest = later;
+        }
         drop(trees);
 
         // Commits, parents first.
         let mut parsed: HashMap<Oid, git::CommitParts> = HashMap::new();
-        for (oid, data) in &commits {
-            if self.changeset_of_git(repo, oid)?.is_some() {
-                continue;
-            }
+        let there = self.git_rows::<Vec<u8>>(repo, &commits.keys().copied().collect::<Vec<_>>(), "git_commits", "oid")?;
+        for (oid, data) in commits.iter().filter(|(oid, _)| !there.contains_key(oid)) {
+            pieces.next().await;
             parsed.insert(*oid, git::parse_commit(data).map_err(|e| invalid(format!("commit {oid}: {e}")))?);
         }
         let order = topo_order(&parsed);
@@ -102,6 +142,7 @@ impl Store {
         let (mut held, mut changed) = (0, 0);
         let most = MAX_CHANGES + MAX_CHANGES_PER_COMMIT * parsed.len();
         for oid in order {
+            pieces.next().await;
             let parts = &parsed[&oid];
             let raw = commits[&oid].clone();
             let mut parents = Vec::with_capacity(parts.parents.len());
@@ -175,19 +216,32 @@ impl Store {
             rows.push((meta, oid, parts.tree, raw));
             if rows.len() >= CHUNK || held >= CHUNK_BYTES {
                 held = 0;
-                self.write_imported(repo, &mut rows)?;
+                self.write_imported(repo, &mut rows, before)?;
                 pending.clear();
                 pending_meta.clear();
             }
         }
-        self.write_imported(repo, &mut rows)?;
+        self.write_imported(repo, &mut rows, before)?;
+        // Last: a tag that's there has what it names.
+        if !tags.is_empty() {
+            let mut steps = crate::db::Steps::default();
+            steps.insert(
+                "INSERT OR IGNORE INTO git_raw (repo, oid, kind, data)",
+                "",
+                tags.iter().map(|(oid, data)| vec![ValueRef::Text(repo), ValueRef::Blob(&oid.0), ValueRef::Int(Kind::Tag.db_code()), ValueRef::Blob(data)]).collect(),
+            );
+            self.db.write(|c| steps.run(c))?;
+        }
         Ok(report)
     }
 
-    fn write_imported(&self, repo: &str, rows: &mut Vec<(Arc<Meta>, Oid, Oid, Bytes)>) -> anyhow::Result<()> {
+    fn write_imported(
+        &self, repo: &str, rows: &mut Vec<(Arc<Meta>, Oid, Oid, Bytes)>, before: &(dyn Fn(&[ChangesetId]) -> anyhow::Result<()> + Send + Sync),
+    ) -> anyhow::Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
+        before(&rows.iter().map(|(meta, ..)| meta.id).collect::<Vec<_>>())?;
         let changesets: Vec<crate::ChangesetRow> = rows.iter().map(|(meta, ..)| crate::ChangesetRow::new(meta)).collect();
         let git: Vec<(ChangesetId, Oid, Oid, Bytes)> = rows.iter().map(|(meta, oid, tree, raw)| (meta.id, *oid, *tree, raw.clone())).collect();
         let mut steps = crate::db::Steps::default();

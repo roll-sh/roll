@@ -1318,10 +1318,13 @@ pub fn find(method: &str, route: &str, path: &str) -> Option<Found> {
     by_path(method, path)
 }
 
+/// Makes a project the home of a resource.
+pub const HOME_ROUTE: &str = "/v1/workspace/projects/{id}/homes/{kind}/{ref}";
+
 /// A workspace membership change (`PUT`/`DELETE …/projects/{id}/resources/{kind}/{ref}`): the
 /// product and id of the resource being moved, which the evaluator also checks.
 pub fn placement(row: &Row, params: &[(String, String)]) -> Option<(&'static str, String)> {
-    if !matches!(row.route, "/v1/workspace/projects/{id}/resources/{kind}/{ref}" | "/v1/workspace/projects/{id}/homes/{kind}/{ref}") {
+    if !matches!(row.route, "/v1/workspace/projects/{id}/resources/{kind}/{ref}" | HOME_ROUTE) {
         return None;
     }
     let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
@@ -2511,6 +2514,10 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/workspace/projects/{id}", "workspace", D, one(&["id"], "project")).takes_out(TakesOut::Project),
     row("PUT", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")).takes_out(TakesOut::Card),
     row("DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", "workspace", W, one(&["id"], "project")).takes_out(TakesOut::Card),
+    // One thing shared with another project: its own project's admins decide; the workspace asks
+    // what the other project takes.
+    row("PUT", "/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}", "workspace", ADMIN, one(&["id"], "project")),
+    row("DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}", "workspace", ADMIN, one(&["id"], "project")),
     // Only where cards already here stand: a developer's too, by their rule for this one part.
     row("PATCH", "/v1/workspace/projects/{id}/canvas", "workspace", W, one(&["id"], "project")).part(roll_auth::scope::CANVAS),
     // What the caller may do on each card, for a page to know which buttons to show
@@ -2548,6 +2555,10 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/workspace/projects/{id}/groups", "workspace", R, one(&["id"], "project")),
     row("PUT", "/v1/workspace/projects/{id}/groups/{group}", "workspace", ADMIN, one(&["id"], "project")),
     row("DELETE", "/v1/workspace/projects/{id}/groups/{group}", "workspace", ADMIN, one(&["id"], "project")),
+    // Sharing a project with an org (docs/orgs.md, "Sharing a project"): a group's role, for the
+    // org's people; the workspace also asks that the caller is in the org.
+    row("PUT", "/v1/workspace/projects/{id}/orgs/{org}", "workspace", ADMIN, one(&["id"], "project")),
+    row("DELETE", "/v1/workspace/projects/{id}/orgs/{org}", "workspace", ADMIN, one(&["id"], "project")),
     // The built-in roles and their rules: any grant.
     row("GET", "/v1/workspace/roles", "workspace", R, Tgt::AnyGrant),
     // Moving a project into an org (docs/orgs.md, "Transfer"): admin on the project; the workspace
@@ -2580,6 +2591,17 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/orgs/{org}/groups", "workspace", ADMIN, one(&["org"], "org")),
     row("PUT", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
     row("DELETE", "/v1/orgs/{org}/groups/{group}", "workspace", ADMIN, one(&["org"], "org")),
+    // A project shared with the org goes out of it: who manages its people decides what reaches them.
+    row("DELETE", "/v1/orgs/{org}/shared/{project}", "workspace", ADMIN, one(&["org"], "org")),
+    // Affiliated orgs (docs/orgs.md, "Affiliated organisations"): a member reads which; linking,
+    // changing and ending are the org's `admin` here, and the workspace asks an owner's rules, on
+    // the other org too wherever it does something at once rather than asking its owners.
+    row("GET", "/v1/orgs/{org}/affiliated", "workspace", R, one(&["org"], "org")),
+    row("POST", "/v1/orgs/{org}/affiliated", "workspace", ADMIN, one(&["org"], "org")),
+    row("PUT", "/v1/orgs/{org}/affiliated/{other}", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/affiliated/{other}", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/affiliated/asks/{ask}", "workspace", ADMIN, one(&["org"], "org")),
+    row("POST", "/v1/orgs/{org}/affiliated/asks/{ask}/accept", "workspace", ADMIN, one(&["org"], "org")),
     // An org's billing (docs/billing.md): its members read where it stands this month and
     // what it used a day (totals alone); its owners and admins read statements (every resource's line) and set the spend cap. Checkout and the
     // portal answer a Stripe link that manages the org's payment: a person's signed-in session's,
@@ -2778,7 +2800,7 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/queues/overview", "queues", R, Tgt::Product),
     row("GET", "/v1/queues/rates", "queues", R, Tgt::Product),
     row("GET", "/v1/queues/usage", "queues", R, Tgt::Product),
-    row("GET", "/v1/queues/vhosts", "queues", R, list("name")),
+    row("GET", "/v1/queues/vhosts", "queues", R, list_of("vhost", "name")),
     row("POST", "/v1/queues/vhosts", "queues", W, create("queue", "name")).reveals(QUEUE_SECRETS),
     row("DELETE", "/v1/queues/vhosts/{vhost}", "queues", D, one(&["vhost"], "vhost")),
     // A password for the vhost's own user, or for `user`: the answer is a credential (reveal). A
@@ -4201,6 +4223,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/agents/{owner}/bots", "agents", ADMIN, one(&["owner"], "owner")).publishes("bot", creates_public),
     row("*", "/v1/code/agents/{owner}/bots/{handle}", "agents", ADMIN, one(&["owner"], "owner")).publishes("bot", sets_public).lands(Lands::BotProfile),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}", "agents", R, one(&["owner"], "owner")),
+    // A copy in another owner takes what the bot remembers there: the person who manages both.
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/copy", "agents", ADMIN, one(&["owner"], "owner")).session_only("copying a bot to another owner", "/dashboard/bots/{owner}/{handle}"),
     row("*", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", R, one(&["owner"], "owner")),
     // What a bot is told (every edit a revision) and what it remembers (§7.8): reading them is

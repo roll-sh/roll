@@ -155,6 +155,10 @@ impl EngineDriver {
             .env_clear()
             .env("ROLL_ENGINE_PASSWORD", spec.password)
             .env("ROLL_ENGINE_REMOTE", &socket)
+            // The size it's ended over (`supervise`), which it can't see: the cgroup is all computes'. An older engine ignores it.
+            .env("ROLL_ENGINE_MEMORY_MB", spec.mem_mb.to_string())
+            // The files a large DELETE leaves are merged, not written anew as it reads. To be taken out with the next engine.
+            .env("ROLL_SCAN_REWRITE", "0")
             .args(["--listen", "127.0.0.1:0", "--user", crate::control::SUPERUSER, "--shared-preload-libraries", "pg_stat_statements"])
             .args(["--memory-budget-mb", &(spec.mem_mb / 8).max(16).to_string(), "-c", &format!("max_connections={MAX_CONNECTIONS}")])
             .arg("--addr-file")
@@ -178,6 +182,7 @@ impl EngineDriver {
         }
 
         let (begun, mut pause) = (Instant::now(), Duration::from_millis(2));
+        let mut first = goes_first(pid);
         let port = loop {
             if let Ok(addr) = std::fs::read_to_string(&addr_file) {
                 break addr.parse::<SocketAddr>().context("the compute's address")?.port();
@@ -190,7 +195,14 @@ impl EngineDriver {
             }
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(Duration::from_millis(50));
+            // (The kernel hands its files over a moment after the exec that `spawn` waits for.)
+            if first.is_err() {
+                first = goes_first(pid);
+            }
         };
+        if let Err(e) = first {
+            warn!(endpoint = spec.endpoint_id, error = %e, "the engine wouldn't go before roll when memory runs out");
+        }
         make_main(port, spec.password).await?;
 
         let (stop, gone) = (watch::Sender::new(false), watch::Sender::new(false));
@@ -392,22 +404,26 @@ fn keep_environment_private() {
     }
 }
 
-/// In a compute's process before it's the engine: end when roll does, and go first when the
-/// machine is out of memory.
+/// In a compute's process before it's the engine: end when roll does.
 fn end_with_parent() -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
-    // SAFETY: prctl, open, write and close are async-signal-safe; the paths are C strings.
+    // SAFETY: prctl is async-signal-safe and only sets a flag of this process.
     unsafe {
         if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let f = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-        if f >= 0 {
-            libc::write(f, c"1000".as_ptr().cast(), 4);
-            libc::close(f);
-        }
     }
     Ok(())
+}
+
+/// Compute `pid` goes first when the machine is out of memory. Set from here once it's the engine:
+/// between fork and exec it's as private as roll is ([`keep_environment_private`]), so its files in
+/// /proc are root's.
+fn goes_first(pid: u32) -> std::io::Result<()> {
+    match cfg!(target_os = "linux") {
+        true => std::fs::write(format!("/proc/{pid}/oom_score_adj"), "1000"),
+        false => Ok(()),
+    }
 }
 
 /// The memory a process holds of its own, in bytes (what it maps of files isn't).
@@ -428,4 +444,28 @@ fn cpu_seconds(pid: u32) -> Option<f64> {
     let ticks: f64 = fields.next()?.parse::<f64>().ok()? + fields.next()?.parse::<f64>().ok()?;
     // SAFETY: as above.
     Some(ticks / unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// roll's own files in /proc are kept from its user, and a process it starts is as private
+    /// until it's the engine.
+    #[test]
+    fn a_compute_goes_before_roll_when_memory_runs_out() {
+        keep_environment_private();
+        let mut command = std::process::Command::new("sleep");
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe { std::os::unix::process::CommandExt::pre_exec(command.arg("60"), end_with_parent) };
+        let mut compute = command.spawn().unwrap();
+        let begun = Instant::now();
+        while goes_first(compute.id()).is_err() && begun.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let score = std::fs::read_to_string(format!("/proc/{}/oom_score_adj", compute.id()));
+        compute.kill().unwrap();
+        compute.wait().unwrap();
+        assert_eq!(score.unwrap().trim(), "1000");
+    }
 }

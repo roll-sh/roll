@@ -13,15 +13,17 @@ Metadata:
       - Label: { default: Fleet }
         Parameters: [Nodes, MaxNodes, InstanceType, InstanceType2, InstanceType3, OnDemandInstances, OnDemandAbovePercent, MinInstances, MaxInstances, DesiredInstances, NodeCpu, NodeMemory, DiskGiB]
       - Label: { default: Products }
-        Parameters: [Sqlite, SqliteTrial, Apps, AppsTrial, AppsAccountUsd, AppsServiceVcpus]
+        Parameters: [Sqlite, SqliteTrial, Apps, AppsTrial, AppsAccountUsd, AppsServiceVcpus, AppsCustomDomains]
       - Label: { default: Edge }
         Parameters: [Domain, SiteDomain, AcmeEmail, UseElasticIps]
       - Label: { default: Alarms and scaling }
-        Parameters: [ResetsPerMinute, ErrorsPerMinute, LatencyP99Ms, ConnectionsPerNode, DashboardErrorsPer5Min, DashboardStaleErrorsPer5Min]
+        Parameters: [ResetsPerMinute, ErrorsPerMinute, LatencyP99Ms, ConnectionsPerNode, DatabaseConnectionsPerNode, DashboardErrorsPer5Min, DashboardStaleErrorsPer5Min]
       - Label: { default: GitHub }
         Parameters: [GitHubRepo, GitHubOidcProviderArn, GitHubAppId, GitHubAppSlug, GitHubAppClientId]
       - Label: { default: Slack }
         Parameters: [SlackClientId]
+      - Label: { default: Billing }
+        Parameters: [StripePricePro, StripePriceTeam, StripePriceScale, StripePortal]
       - Label: { default: Isolated work }
         Parameters: [PreviewPort, ChecksOnSpot, ChecksWatched, PreviewsBrowser, PreviewsClosedEgress, PreviewsMirrorDockerHubSecret, PreviewsMirrorGitHubSecret, MachinesImage, MachinesUrl, SandboxImage, CiActionsImage, CiActionsOwners, CiChecksImage]
 
@@ -92,8 +94,7 @@ Parameters:
     Default: "false"
     AllowedValues: ["true", "false"]
     Description: >-
-      roll sqlite on every node (docs/databases/sqlite-on.md has the steps, and the way back). It
-      needs instances with 8 GB: rolld doesn't start with it on less, and the rule below refuses it.
+      roll sqlite on every node (docs/databases/sqlite-on.md has the steps, and the way back).
   SqliteTrial:
     Type: String
     Default: "true"
@@ -129,6 +130,14 @@ Parameters:
     Default: 4
     MinValue: 0.25
     Description: "With Apps: the most vCPUs one service's instances may take together (cpu x max_instances)."
+  AppsCustomDomains:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      With Apps: customers' own domains answer over HTTPS, as Cloudflare for SaaS custom hostnames
+      on SiteDomain's zone (ROLL_APPS_TLS=cloudflare). Before "true": cloudflare/apply.mjs has run
+      (it sets the fallback origin), and the Cloudflare token has SSL and Certificates Write there.
   DiskGiB:
     Type: Number
     Default: 30
@@ -187,6 +196,15 @@ Parameters:
       ROLL_SYSTEM_DB_CONNECTIONS, the system database connections each node may open across its
       products. Keep (MaxNodes + 2) x this under the database's max_connections, less what the
       provider keeps for itself (a deploy runs a canary and one extra node).
+  SystemDbSessionSeconds:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 86400
+    Description: >-
+      ROLL_SYSTEM_DB_SESSION_SECONDS, about how old such a connection gets before its node closes
+      it once nobody uses it. What the database keeps for a session grows with its age; shorter
+      means more logins. 0: never.
   LatencyP99Ms:
     Type: Number
     Default: 2000
@@ -198,6 +216,13 @@ Parameters:
     Type: Number
     Default: 20000
     Description: Scale out above this many NLB flows per node.
+  DatabaseConnectionsPerNode:
+    Type: Number
+    Default: 4000
+    Description: >-
+      The same while roll sqlite or roll mysql is on, whose connections are bounded by a node's memory (budget::counts::connections):
+      10,134 with 4 GB, of which who holds many gets none once three quarters are taken. With three nodes each flow takes 1.7 of them, as most
+      databases are at another node. With 8 GB 8000.
   GitHubRepo:
     Type: String
     # The repository uses GitHub's immutable OIDC subject (owner@id/repo@id): read it with
@@ -347,27 +372,41 @@ Parameters:
     Type: String
     Default: ""
     Description: "ROLL_SLACK_CLIENT_ID, the Slack app's client id (its events are https://api.<Domain>/v1/code/chat/slack/events). Empty: Slack is off."
+  # Paid plans (docs/billing.md, "Turning it on"): billing is off until StripePricePro is set. Put
+  # Stripe's key and the webhook's signing secret in their Secrets Manager entries first.
+  StripePricePro:
+    Type: String
+    Default: ""
+    AllowedPattern: "(price_[A-Za-z0-9]+)?"
+    Description: "ROLL_STRIPE_PRICE_PRO, Stripe's price id of Pro (Stripe sends its events to https://api.<Domain>/v1/billing/stripe/webhook). Empty: billing is off."
+  StripePriceTeam:
+    Type: String
+    Default: ""
+    AllowedPattern: "(price_[A-Za-z0-9]+)?"
+    Description: "ROLL_STRIPE_PRICE_TEAM, Stripe's price id of Team. Empty: nobody can buy it."
+  StripePriceScale:
+    Type: String
+    Default: ""
+    AllowedPattern: "(price_[A-Za-z0-9]+)?"
+    Description: "ROLL_STRIPE_PRICE_SCALE, Stripe's price id of Scale. Empty: nobody can buy it."
+  StripePortal:
+    Type: String
+    Default: ""
+    AllowedPattern: "(bpc_[A-Za-z0-9]+)?"
+    Description: "ROLL_STRIPE_PORTAL, the billing portal's configuration. Empty: the Stripe account's default."
   EcsAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id
 
-Rules:
-  # A node that is too small doesn't start with roll sqlite, and then no node does.
-  SqliteNeedsLargeNodes:
-    RuleCondition: !Equals [!Ref Sqlite, "true"]
-    Assertions:
-      - Assert: { "Fn::Contains": [[t4g.large, m6g.large, m7g.large, m8g.large, t4g.xlarge, c6g.xlarge, c7g.xlarge, m6g.xlarge, m7g.xlarge], !Ref InstanceType] }
-        AssertDescription: Sqlite needs an InstanceType with at least 8 GB of memory.
-      - Assert: { "Fn::Contains": [["", t4g.large, m6g.large, m7g.large, m8g.large, t4g.xlarge, c6g.xlarge, c7g.xlarge, m6g.xlarge, m7g.xlarge], !Ref InstanceType2] }
-        AssertDescription: Sqlite needs an InstanceType2 with at least 8 GB of memory, or none.
-      - Assert: { "Fn::Contains": [["", t4g.large, m6g.large, m7g.large, m8g.large, t4g.xlarge, c6g.xlarge, c7g.xlarge, m6g.xlarge, m7g.xlarge], !Ref InstanceType3] }
-        AssertDescription: Sqlite needs an InstanceType3 with at least 8 GB of memory, or none.
-
 Conditions:
   HasSqlite: !Equals [!Ref Sqlite, "true"]
+  # Either of the two that share a node's memory. (With roll mysql it's an !Or.)
+  HasDatabases: !Equals [!Ref Sqlite, "true"]
+  ScalesByDatabases: !And [!Condition HasDatabases, !Condition Bootstrapped]
   TriesSqlite: !And [!Condition HasSqlite, !Equals [!Ref SqliteTrial, "true"]]
   HasApps: !Equals [!Ref Apps, "true"]
   TriesApps: !And [!Condition HasApps, !Equals [!Ref AppsTrial, "true"]]
+  HasCustomDomains: !And [!Condition HasApps, !Equals [!Ref AppsCustomDomains, "true"]]
   Bootstrapped: !Not [!Equals [!Ref ImageTag, none]]
   HasType2: !Not [!Equals [!Ref InstanceType2, ""]]
   HasType3: !Not [!Equals [!Ref InstanceType3, ""]]
@@ -391,6 +430,7 @@ Conditions:
   HasGitHubApp: !Not [!Equals [!Ref GitHubAppId, ""]]
   HasGitHubAppOAuth: !And [!Condition HasGitHubApp, !Not [!Equals [!Ref GitHubAppClientId, ""]]]
   HasSlack: !Not [!Equals [!Ref SlackClientId, ""]]
+  HasStripe: !Not [!Equals [!Ref StripePricePro, ""]]
 
 Resources:
   # ── network: three public subnets, no NAT; S3 and DynamoDB through free gateway endpoints ──
@@ -1243,7 +1283,7 @@ Resources:
     Type: AWS::SecretsManager::Secret
     Properties:
       Name: !Sub ${AWS::StackName}/cloudflare-api-token
-      Description: ROLL_CLOUDFLARE_API_TOKEN, DNS edit on both zones (ACME DNS-01). Put the real value before the first deploy.
+      Description: ROLL_CLOUDFLARE_API_TOKEN, DNS edit on both zones (ACME DNS-01), and SSL and Certificates edit on SiteDomain's (customers' own domains). Put the real value before the first deploy.
       KmsKeyId: !Ref Key
       SecretString: unset
   SystemDatabase:
@@ -1343,6 +1383,25 @@ Resources:
     Properties:
       Name: !Sub ${AWS::StackName}/slack-signing-secret
       Description: ROLL_SLACK_SIGNING_SECRET, the Slack app's signing secret. Put the real value before setting SlackClientId.
+      KmsKeyId: !Ref Key
+      SecretString: unset
+  # Stripe (docs/billing.md, "Turning it on"): read only when StripePricePro is set.
+  StripeKey:
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${AWS::StackName}/stripe-key
+      Description: ROLL_STRIPE_SECRET_KEY, a restricted key of roll's Stripe account (rk_live_…). Put the real value before setting StripePricePro.
+      KmsKeyId: !Ref Key
+      SecretString: unset
+  StripeWebhookSecret:
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${AWS::StackName}/stripe-webhook-secret
+      Description: ROLL_STRIPE_WEBHOOK_SECRET, the signing secret of roll's webhook endpoint at Stripe (whsec_…). Put the real value before setting StripePricePro.
       KmsKeyId: !Ref Key
       SecretString: unset
   GoogleOAuthSecret:
@@ -1588,7 +1647,7 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: [!Ref ClusterSecret, !Ref SecretKey, !Ref AdminToken, !Ref QueuesPassword, !Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref MachinesKey, !Ref CiActionsKey, !Ref CiChecksKey, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]
+                Resource: [!Ref ClusterSecret, !Ref SecretKey, !Ref AdminToken, !Ref QueuesPassword, !Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref MachinesKey, !Ref CiActionsKey, !Ref CiChecksKey, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret, !Ref StripeKey, !Ref StripeWebhookSecret]
               - Effect: Allow
                 Action: kms:Decrypt
                 Resource: !GetAtt Key.Arn
@@ -2241,6 +2300,9 @@ Resources:
                   - !If [HasSqlite, sqlite, !Ref AWS::NoValue]
                   - !If [HasApps, apps, !Ref AWS::NoValue]
             - !If [TriesSqlite, { Name: ROLL_SQLITE_TRIAL, Value: "1" }, !Ref AWS::NoValue]
+            # While billing is off every account has the free plan's limits in roll sqlite and roll mysql
+            # (docs/databases/README.md, "What an account may have"). With billing, its own plan's.
+            - { Name: ROLL_DATABASES_PLAN, Value: free }
             # roll apps (docs/apps/README.md, "On the fleet"): its settings are read only with it on.
             - !If [TriesApps, { Name: ROLL_APPS_TRIAL, Value: "1" }, !Ref AWS::NoValue]
             - !If [HasApps, { Name: ROLL_APPS_RUNTIME, Value: fargate }, !Ref AWS::NoValue]
@@ -2256,6 +2318,7 @@ Resources:
             - !If [HasApps, { Name: ROLL_APPS_CODEBUILD_PUSH_ROLE, Value: !GetAtt AppsPushRole.Arn }, !Ref AWS::NoValue]
             - !If [HasApps, { Name: ROLL_APPS_ACCOUNT_USD, Value: !Ref AppsAccountUsd }, !Ref AWS::NoValue]
             - !If [HasApps, { Name: ROLL_APPS_SERVICE_VCPUS, Value: !Ref AppsServiceVcpus }, !Ref AWS::NoValue]
+            - !If [HasCustomDomains, { Name: ROLL_APPS_TLS, Value: cloudflare }, !Ref AWS::NoValue]
             # Postgres runs on roll's own engine, the build crates/rolld/src/pg-engine.json names
             # (docs/cloud/README.md, "Postgres on the fleet"), at most 512 MB a database (2 CU).
             # For roll's admins alone until the engine is ready for customers.
@@ -2264,6 +2327,7 @@ Resources:
             - { Name: ROLL_MEM_PER_CU, Value: "256" }
             - { Name: ROLL_QUEUES_USER, Value: roll-admin }
             - { Name: ROLL_SYSTEM_DB_CONNECTIONS, Value: !Ref SystemDbConnections }
+            - { Name: ROLL_SYSTEM_DB_SESSION_SECONDS, Value: !Ref SystemDbSessionSeconds }
             # Accounts and sign-in (docs/accounts.md): each method is on once its parameter is.
             - !If [HasMail, { Name: ROLL_ACCOUNTS_MAIL_FROM, Value: !Ref MailFrom }, !Ref AWS::NoValue]
             - !If [HasGitHubSignIn, { Name: ROLL_ACCOUNTS_GITHUB_CLIENT_ID, Value: !Ref GitHubOAuthClientId }, !Ref AWS::NoValue]
@@ -2274,6 +2338,11 @@ Resources:
             - !If [HasGitHubAppOAuth, { Name: ROLL_GITHUB_CLIENT_ID, Value: !Ref GitHubAppClientId }, !Ref AWS::NoValue]
             # roll's Slack app, Rollie (docs/code/chatops.md): on once SlackClientId is.
             - !If [HasSlack, { Name: ROLL_SLACK_CLIENT_ID, Value: !Ref SlackClientId }, !Ref AWS::NoValue]
+            # Paid plans (docs/billing.md): on once StripePricePro is.
+            - !If [HasStripe, { Name: ROLL_STRIPE_PRICE_PRO, Value: !Ref StripePricePro }, !Ref AWS::NoValue]
+            - !If [HasStripe, { Name: ROLL_STRIPE_PRICE_TEAM, Value: !Ref StripePriceTeam }, !Ref AWS::NoValue]
+            - !If [HasStripe, { Name: ROLL_STRIPE_PRICE_SCALE, Value: !Ref StripePriceScale }, !Ref AWS::NoValue]
+            - !If [HasStripe, { Name: ROLL_STRIPE_PORTAL, Value: !Ref StripePortal }, !Ref AWS::NoValue]
           Secrets:
             - { Name: ROLL_CLUSTER_SECRET, ValueFrom: !Ref ClusterSecret }
             - { Name: ROLL_SECRET_KEY, ValueFrom: !Ref SecretKey }
@@ -2291,6 +2360,8 @@ Resources:
             - !If [HasGitHubAppOAuth, { Name: ROLL_GITHUB_CLIENT_SECRET, ValueFrom: !Ref GitHubAppClientSecret }, !Ref AWS::NoValue]
             - !If [HasSlack, { Name: ROLL_SLACK_CLIENT_SECRET, ValueFrom: !Ref SlackClientSecret }, !Ref AWS::NoValue]
             - !If [HasSlack, { Name: ROLL_SLACK_SIGNING_SECRET, ValueFrom: !Ref SlackSigningSecret }, !Ref AWS::NoValue]
+            - !If [HasStripe, { Name: ROLL_STRIPE_SECRET_KEY, ValueFrom: !Ref StripeKey }, !Ref AWS::NoValue]
+            - !If [HasStripe, { Name: ROLL_STRIPE_WEBHOOK_SECRET, ValueFrom: !Ref StripeWebhookSecret }, !Ref AWS::NoValue]
           # A deploy's next step waits for this. Generous retries: during a DynamoDB or system
           # database blip every node is unhealthy for a few seconds, and ECS must not replace
           # them all for it.
@@ -2438,7 +2509,7 @@ Resources:
       PolicyType: TargetTrackingScaling
       ScalingTargetId: !Ref NodeScaling
       TargetTrackingScalingPolicyConfiguration:
-        TargetValue: !Ref ConnectionsPerNode
+        TargetValue: !If [HasDatabases, !Ref DatabaseConnectionsPerNode, !Ref ConnectionsPerNode]
         ScaleOutCooldown: 120
         ScaleInCooldown: 600
         CustomizedMetricSpecification:
@@ -2464,6 +2535,44 @@ Resources:
             - Id: perNode
               Expression: flows / nodes
               Label: flows per node
+              ReturnData: true
+  # roll sqlite and roll mysql take no more than others leave of a node, so their need isn't in its memory: clients wait, or are refused,
+  # on a node that looks half empty to the rule above. rolld counts for how long that was so, for more than one account (docs/databases/README.md,
+  # "More than three nodes hold"). One node more at a time; while it stays so none goes.
+  NodeDatabasesScaling:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Condition: ScalesByDatabases
+    Properties:
+      PolicyName: rolld-databases
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref NodeScaling
+      TargetTrackingScalingPolicyConfiguration:
+        # 10 s of each minute, in ms, on average over the nodes.
+        TargetValue: 10000
+        ScaleOutCooldown: 300
+        ScaleInCooldown: 600
+        CustomizedMetricSpecification:
+          Metrics:
+            - Id: full
+              ReturnData: false
+              MetricStat:
+                Metric:
+                  Namespace: RollCloud
+                  MetricName: DatabasesNodeFull
+                  Dimensions: [{ Name: service, Value: rolld }]
+                Stat: Average
+            - Id: nodes
+              ReturnData: false
+              MetricStat:
+                Metric:
+                  Namespace: AWS/ECS
+                  MetricName: CPUUtilization
+                  Dimensions: [{ Name: ClusterName, Value: !Ref Cluster }, { Name: ServiceName, Value: !GetAtt NodeService.Name }]
+                Stat: SampleCount
+            # Target tracking wants nodes in proportion to this. However long it was, that's one more.
+            - Id: need
+              Expression: IF(full > 10000, 10000 * (nodes + 0.9) / nodes, full)
+              Label: for how long nodes had no memory for databases
               ReturnData: true
 
   # ── the NLB: TCP passthrough on every public port, PROXY protocol v2 to the nodes ──
@@ -3194,7 +3303,7 @@ Resources:
               - Sid: SecretsFilled
                 Effect: Allow
                 Action: secretsmanager:ListSecretVersionIds
-                Resource: [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref MachinesKey, !Ref CiActionsKey, !Ref CiChecksKey, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]
+                Resource: [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref MachinesKey, !Ref CiActionsKey, !Ref CiChecksKey, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret, !Ref StripeKey, !Ref StripeWebhookSecret]
 
 Outputs:
   LoadBalancerDnsName:
@@ -3230,8 +3339,8 @@ Outputs:
     Description: The alarms a canary's bake watches (and that roll a deploy back).
     Value: !Join [",", [!Ref CapacityAlarm, !Ref ResetsAlarm, !Ref TaskFailuresAlarm, !Ref ErrorsAlarm, !Ref LatencyAlarm, !Ref HandoffFailuresAlarm, !Ref TakeoversAlarm]]
   SuppliedSecrets:
-    Description: Secrets to fill in after creation (deploy/cloud/README.md); the OAuth ones before turning their sign-in on, the machines key before setting MachinesImage, the GitHub App's before setting GitHubAppId (its client secret before GitHubAppClientId), the Slack app's before setting SlackClientId.
-    Value: !Join [",", [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref MachinesKey, !Ref CiActionsKey, !Ref CiChecksKey, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret]]
+    Description: Secrets to fill in after creation (deploy/cloud/README.md); the OAuth ones before turning their sign-in on, the machines key before setting MachinesImage, the GitHub App's before setting GitHubAppId (its client secret before GitHubAppClientId), the Slack app's before setting SlackClientId, Stripe's before setting StripePricePro.
+    Value: !Join [",", [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref MachinesKey, !Ref CiActionsKey, !Ref CiChecksKey, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret, !Ref SlackClientSecret, !Ref SlackSigningSecret, !Ref StripeKey, !Ref StripeWebhookSecret]]
   MailDkimRecords:
     Description: The CNAMEs SES's Easy DKIM needs in the domain's DNS (name=value).
     Value: !Join

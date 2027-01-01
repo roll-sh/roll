@@ -50,7 +50,7 @@ GET /v1/code → {storage, git_url /* the base of clone URLs: the web app's addr
                 null without ROLL_SECRET_KEY.
 
 GET /v1/code/names/{owner}/{repo} → same shape, for a repo name within an owner
-GET /v1/code/names/{name} → {name, available: bool, reason: null | "taken" | "reserved" | "invalid", message: string | null}
+GET /v1/code/names/{name} → {name, available: bool, reason: null | "taken" | "reserved" | "invalid" | "kept_for", message: string | null, domain: string | null /* kept_for: a well-known name, whoever's proves this domain */}   "taken" too for a name an org gave up in the last 90 days, unless it was the caller's (docs/orgs.md, "Names")
 
 GET /v1/code/health → 200 | 503 {status: "ok" | "unavailable", database: bool /* Postgres or SQLite answered within 5 s */,
                 cluster: null /* one node */ | {node, healthy: bool /* a member whose leases are within their local
@@ -135,7 +135,11 @@ GET /v1/code/owners/{owner}/profile?year=YYYY&day=N → {
   people?: {count: number, items: Owner[]},
                                     // an org only (absent for a person): how many members it has, and the
                                     // members named to this caller, owners first, then by name, 100 at most
+  affiliated?: {parent: AffiliatedOrg | null, orgs: AffiliatedOrg[]},
+                                    // an org only (docs/orgs.md, "Affiliated organisations"): what's public,
+                                    // and for its own people also what isn't
 }
+AffiliatedOrg = {name: string, display_name: string, bio: string | null, repos_count: number, members_count: number, public: boolean}
 RepoCount = {repo: string | null, count: number}   // most first, then by name; repo is "owner/name"
 PUT    /v1/code/owners/{owner}/follow → 204       the caller follows the owner; again is the same
 DELETE /v1/code/owners/{owner}/follow → 204       and stops; not following is the same
@@ -354,6 +358,12 @@ GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the fil
 GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header). `HEAD` answers the same headers
     without reading the file (Content-Length its size, Content-Type by its name): the dashboard asks before it downloads
      Range: bytes=… → 206 with that part (Content-Range; 416 past the end; If-Range with another ETag: the whole file); Accept-Ranges: bytes on every answer
+     A file over 64 KiB, and the list of a folder of more than some 1,500 entries, take room on the node until they're sent
+     (docs/cloud/README.md, "What requests take of a node"): 503 with Retry-After when there's none for 5 s; 413 `file_too_long` (over
+     128 MiB; without a sign-in over 100) and `folder_too_long` (some 200,000 entries): clone it. One account has 256 MiB at a time, a
+     file counting twice while it's read: two of more than 86 MiB each at once don't fit, and the second is a 503 (an org's token is
+     one account: jobs that run side by side share it). While others wait, a client that takes nothing for two minutes, or less than
+     8 KiB/s (64 KiB/s of a file over 4 MiB), is cut off: the body ends before its Content-Length.
 GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo>-<rev>/` (a download: Content-Disposition;
      streamed as it's built; submodules have no files, symlinks stay symlinks, a path with an empty, `.` or `..` part
      is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
@@ -408,7 +418,8 @@ and `changesets` that aren't on the default branch; `/blob` and `?format=diff` a
 `x-roll-outside: true` header. A team's own branches and changes don't.
 
 ChangesetSummary = {id, git_commit: sha | null, generation, parents: string[],
-                    author: Author, message, files_changed}
+                    author: Author, message, files_changed,
+                    message_cut?: true /* in a list (the log, a compare): the message is longer than 64 KiB; the changeset has all of it */}
 Author = {name, email, time, handle? /* the roll person whose address it is, where they have a hand in the repo: they can work in it, or
           landed, opened or reviewed something there. Their account's address, their linked GitHub or Google account's, GitHub's private
           one, or roll's `<handle>@users.roll.sh`. A commit says any address it likes: it's who it says it's by, never proof. In a log,
@@ -445,18 +456,20 @@ person given `read` or `write` (never admin: the repo's settings stay its owner'
 they accept its admins' invitation;
 it's carried by their signed-in session (never an owner token, a bot's or an agent's), looked up
 on every request, and taken back at once. It never reaches the owner (tokens, billing, bots,
-packages).
+packages). An organisation stands there too: everybody in it has the level while they're in it.
 
 ```
-GET    /collaborators → {name, display_name, permission, state: "invited" | "accepted", invited_by, created_at,
+GET    /collaborators → {name, kind: "user" | "org", display_name, permission, state: "invited" | "accepted", invited_by, created_at,
        accepted_at}[]    whoever writes the repo; an invitation a week old is left out
 PUT    /collaborators/{name} {permission?: "read" | "write" /* write */} → {name, permission, state}
-       the repo's admins in their own session (403 otherwise; `not_a_person` for any token); a person (400 for an
-       org, a bot, nobody, or its owner); invites them, or changes an accepted one's level; audited; 409
+       the repo's admins in their own session (403 otherwise; `not_a_person` for any token); a person or an org (400
+       for a bot, nobody, or its owner); invites them, or changes an accepted one's level; an org the caller is in
+       (403 for another) has it at once, `accepted`; audited; 409
        `recently_declined` (30 days), 422 past 1,000 a repo, 429 `too_many_invitations` (50 waiting for one person,
        50 sent a day)
-DELETE /collaborators/{name} → 204    an admin takes them (or the invitation) off, or the person leaves (their own
-       session; any miss is the 404 of a repo they can't see); audited
+DELETE /collaborators/{name} → 204    an admin takes them (or the invitation) off, or the person leaves, or an
+       owner or admin of the org takes it out of it (their own session; any miss is the 404 of a repo they can't
+       see); audited
 POST   /collaborators/{name}/accept → {repo, permission, state}    the invited person themselves (403 `not_a_person`
        for a token with no person, 404 for anyone else and for no invitation or one a week old)
 POST   /collaborators/{name}/decline → 204    the same; the repo doesn't ask them again for 30 days
@@ -1797,6 +1810,9 @@ POST   /v1/code/agents/{owner}/bots/{handle}/memory/{id}/confirm {owner_wide?: b
        admin: no longer `untrusted` (`confirmed_by` is them), and with `owner_wide` for every repo (`repo: null`). 400 a
        non-boolean `owner_wide`, 404.
 DELETE /v1/code/agents/{owner}/bots/{handle}/memory/{id} → 204                        admin
+POST   /v1/code/agents/{owner}/bots/{handle}/copy {to, handle?} → 201 Bot             who manages both owners, in their
+       session (403 `needs_session` for any token): a new bot of `to` (bots.md §2.4); the original stays. 400 for its own
+       owner, 404 for an owner they aren't in, 409 `handle_taken` (give another `handle`).
 GET    /v1/code/agents/{owner}/bots/{handle}/schedules → ScheduledAsk[]               member; oldest first
 POST   /v1/code/agents/{owner}/bots/{handle}/schedules ScheduledAskInput → 201 ScheduledAsk
        admin, as a person (403 an org's token and the operator: each run acts within its maker's rights); a bot's turn makes
@@ -2014,9 +2030,9 @@ as it moves. `live` and `log` come from the home's mirror and are gone when it f
 What a bot may not do (§4.2), whatever its access: push anywhere but `bot/<handle>/…` or the
 branch of the change its turn is on (git refuses the whole push, `bot_ref: …`), delete a branch,
 land, enqueue, set a lane or bypass (403 `bot_land`), approve a change or a fork's run (403
-`bot_approve`), or resolve a thread it didn't start (403 `bot_resolve`). A change with a
-changeset a bot wrote holds with the blocker `bot_authored` until a person with write access
-approves it at its current revision.
+`bot_approve`), or resolve a thread it didn't start (403 `bot_resolve`). A change a bot
+opened or gave its head, or with a changeset a bot brought, holds with the blocker `bot_authored`
+until a person with write access approves it at its current revision.
 
 ### Settings, plans and requests
 
@@ -2670,7 +2686,7 @@ DELETE /v1/code/agents/{owner}/gateway/members/{machine} → GatewayPlan
        `endpoint.remove {endpoint: "roll-gateway"}` to the member (best effort: it may be gone or
        offline) and `gateway.client.revoke` to the host, then the plan without it. A host that doesn't
        revoke keeps the member, with `error`, and answers its status. 404 not a member.
-POST /v1/code/agents/{owner}/gateway/move GatewayMove {to} → GatewayMoved {plan, left?: [{what, why}], wiped}
+POST /v1/code/agents/{owner}/gateway/move GatewayMove {to, org?} → GatewayMoved {plan, left?: [{what, why}], wiped}
        Moves the gateway to `to` (docs/code/gateway.md, "Moving it"): `gateway.export {move_id,
        seal_key}` to the host with `to`'s seal key from its last `hello`, `gateway.import {move_id,
        settings, sealed}` to `to` with the host's box unchanged and the host's settings without its
@@ -2685,6 +2701,10 @@ POST /v1/code/agents/{owner}/gateway/move GatewayMove {to} → GatewayMoved {pla
        too old to export (it answers `gateway.export` with `UNKNOWN_COMMAND`) still moves: `to` gets
        `gateway.configure` with the settings and nothing sealed, and `left` names each sealed key
        (`why`: `MOVE_OLD_KEY`), each account (`MOVE_OLD_SIGNIN`) and the public address's keys.
+       With `org`, a person's gateway becomes that organization's (docs/code/gateway.md, "To an
+       organization") and `plan` is the organization's: `to` is one of its machines. 400 `{owner}`
+       is an organization; 403 the person doesn't run `org`; 404 `to` isn't `org`'s; 409 `org` has
+       a gateway of its own.
 PUT /v1/code/agents/{owner}/gateway/public GatewayPublicSet {on} → GatewayPlan
        The public address on or off (docs/code/gateway.md, "The public address"). The first time, the
        plan gets `public: {slug, on, url}`, `slug` `<owner>-<four letters>` and kept from then on; off,
@@ -2738,6 +2758,24 @@ members, signed in; 401 anonymous, 403 agent tokens, bots, review apps and anyon
 accounts and keys are the ones they added or made (`added_by`, `created_by`, set by the relay to the
 person asking); whoever manages the gateway acts on anyone's. 404 no plan; 409 the host is gone; a
 daemon's failure as for members.
+
+A person's gateway in the organizations they run (docs/code/gateway.md, "In an organization"). Whoever
+manages `{owner}`: signed in, never an agent token.
+
+GET /v1/code/agents/{owner}/gateway/shares → {shares: [{org: {id, name}, sandboxes, since, active,
+       machines: [{id, name, joined, error}], bots}], orgs: [{id, name, uses: {id, name} | null}]}
+       The organizations on it, and the others the person runs: `uses` is whose gateway one is on
+       already (its own id: its own). `active: false` while it can't stand. `since` in milliseconds.
+PUT /v1/code/agents/{owner}/gateway/shares/{org} {sandboxes?: bool = true} → as GET
+       That organization's bots, and its sandboxes, run on it. 400 `{owner}` is an organization;
+       403 the person doesn't run `{org}`; 404 no plan; 409 it has a gateway of its own or another
+       person's, or this roll serves no public addresses.
+DELETE /v1/code/agents/{owner}/gateway/shares/{org} → 204
+       Its keys are refused at once. 204 too when there was nothing.
+GET /v1/code/agents/{owner}/gateway/shared → null | {from: {id, name}, sandboxes, since, machines,
+       bots, providers: [{provider, ready}]}
+       The organization's side: whose it runs on, and never an account.
+DELETE /v1/code/agents/{owner}/gateway/shared → 204
 
 GET /v1/code/agents/{owner}/gateway/me → GatewayMe {owner, person, name, role: owner|admin|member,
        manages, host, seal_key?, signins, live, url?, accounts, others: [{provider, state}], keys,

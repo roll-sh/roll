@@ -20,6 +20,7 @@ import { ago } from "../shared";
 import { cn } from "../ui";
 import { useAgents } from "../use-agents";
 import { GatewayNotice } from "./notice";
+import { useSharing } from "./sharing";
 import { hostOfEndpoint, iconBtn, message, RunState, smallBtn, textBtn, useGatewayPlan } from "./shared";
 import { hostProblem } from "@/lib/model-access";
 import { OneClickLine, useOneClick } from "../model-access";
@@ -48,6 +49,8 @@ function ManageLink() {
 
 export function GatewayMachineCard({ machine }: { machine: Machine }) {
   const g = useGatewayPlan();
+  const { services, owner } = useAgents();
+  const { sharing } = useSharing(services?.gateway, owner, g.plan === null);
   const one = useOneClick();
   const going = one.state.phase !== "idle";
   const was = useRef(going);
@@ -60,7 +63,8 @@ export function GatewayMachineCard({ machine }: { machine: Machine }) {
   if (g.unavailable || g.plan === undefined) return null;
   // Another computer runs it: this machine's part is its endpoint (Endpoints, below).
   if (!hosts && g.plan) return null;
-  if (!hosts && hostProblem(machine)) return null;
+  // Nor is one offered where the organization runs on somebody's.
+  if (!hosts && (hostProblem(machine) || sharing?.shared)) return null;
   const members = (g.plan?.members ?? []).filter((m) => m.machine !== machine.id);
   const ups = info?.settings.upstreams ?? [];
   return (

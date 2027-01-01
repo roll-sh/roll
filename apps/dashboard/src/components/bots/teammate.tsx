@@ -21,6 +21,7 @@ import { Failed, Rows, useLoad, useWho } from "./app-ui";
 import { errorText } from "@/lib/error-text";
 import { BotAvatar } from "./bot-avatar";
 import { gone, ProfileBody, removeBot, RepositoryAccess, SETTINGS_GROUPS, type SettingsGroup } from "./bot-settings";
+import { CopyTo } from "./copy-to";
 import { ChatTranscript, Composer, useOlderOnScroll, type ChatContext } from "./chat";
 import { useNow } from "./clock";
 import { useOwnerContext, predict, type OwnerContext } from "./owner-context";
@@ -247,6 +248,7 @@ function Header({ bot: b, ctx, viewer, props: p, onChanged, onFresh }: { bot: Bo
             <ListTodo className="size-3.5" />
             Work
           </MenuItem>
+          <CopyTo bot={b} />
           {pauses && !stopped && (
             <MenuItem disabled={busy} onClick={() => void run(() => (b.state === "active" ? viewerBots.pause(b.owner, b.handle) : viewerBots.resume(b.owner, b.handle)))}>
               {b.state === "active" ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}

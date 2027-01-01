@@ -125,10 +125,7 @@ impl search_es::xpack::security::turns::Turns for OfCluster {
 impl Check<'_> {
     /// Runs `f`, which hashes, with this thread's other work handed to another.
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
-            _ => f(),
-        }
+        steps::aside(f)
     }
 
     /// The caller was refused: what it cost is its address's.

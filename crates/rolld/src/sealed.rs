@@ -51,7 +51,7 @@ pub async fn unseal(args: &Args, home: &Path, sealed: Sealed, listeners: &[(&'st
         anyhow::ensure!(std::env::var(var).ok().is_none_or(|v| v.trim().is_empty()), "ROLL_SECRET_KEY_SEALED and {var} can't both be set: a sealed node's key comes only from its shares (finish a key rotation before starting sealed)");
     }
     let (target, pg) = crate::secrets::store(args, home)?;
-    let (unsealer, key) = tokio::task::block_in_place(|| Unsealer::new(sealed, roll_secrets::open_db(&target, pg)?))?;
+    let (unsealer, key) = steps::aside(|| Unsealer::new(sealed, roll_secrets::open_db(&target, pg)?))?;
     let listener = Arc::new(crate::listen::bind(args.api)?);
     if let Some(path) = &args.addr_file {
         crate::listen::announce(path, listeners, true)?;

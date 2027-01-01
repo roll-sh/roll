@@ -4741,6 +4741,20 @@ pub fn domain_diagnosis(host: &str, target: &str, challenge: &str, token: &str, 
     }
 }
 
+/// Whether a name is the top of a domain (`example.com`, `example.co.uk`), which can't have a CNAME.
+pub fn is_apex(host: &str) -> bool {
+    let labels = host.split('.').count();
+    let second_level = ["co", "com", "org", "net", "ac", "gov", "edu"];
+    labels == 2 || (labels == 3 && second_level.contains(&host.split('.').nth(1).unwrap_or("")))
+}
+
+/// `tls_error` of an apex whose certificate's provider wants a record of its own (Cloudflare for
+/// SaaS, `roll_edge::saas::Pending`). The dashboard and `roll domains` read the record out of it
+/// (`recordsOf` in domain-records.ts, `provider_record` in roll-cli's apps.rs): keep its start.
+pub fn proof_missing(name: &str, value: &str, host: &str) -> String {
+    format!("no TXT {name} with {value} seen yet: {host} can't have a CNAME, so its certificate needs this record too (not where its DNS is on Cloudflare)")
+}
+
 /// What to change for a failure roll knows (Heroku's error codes, Render's pointers): one line
 /// naming the setting and its command. None for anything else: the error and its detail say it.
 pub fn fix_for(error: &str, detail: Option<&str>) -> Option<String> {
@@ -4759,7 +4773,7 @@ pub fn fix_for(error: &str, detail: Option<&str>) -> Option<String> {
     } else if all.contains('\r') || has("^m") || has("\\r'") || has("\\r\"") {
         "A script has Windows line endings (CRLF), so its `#!` line names a program that doesn't exist: convert it to LF (`dos2unix start.sh`, or `* text=auto eol=lf` in .gitattributes and `git add --renormalize .`)."
     } else if has("exec format error") {
-        "The image is for another processor than the one it runs on (an Apple Silicon build is arm64): build it for linux/amd64 (`docker build --platform linux/amd64`), or for both with `docker buildx build --platform linux/amd64,linux/arm64`."
+        "The image, or a program in it, is for another processor than the one it runs on: build it for both with `docker buildx build --platform linux/amd64,linux/arm64`, and download programs for the build's own processor (`$TARGETARCH`), not always amd64."
     } else if (has("econnrefused") || has("connection refused")) && ["127.0.0.1:5432", "localhost:5432", "::1:5432", "127.0.0.1:6379", "localhost:6379", "127.0.0.1:3306", "localhost:3306", "127.0.0.1:27017", "localhost:27017"].iter().any(|a| has(a)) {
         "It looks for a database on its own machine, which has none: link one (the service's Links, `roll apps link`) and read its address from DATABASE_URL or REDIS_URL instead of localhost."
     } else if has("eaddrinuse") || has("address already in use") {

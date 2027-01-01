@@ -507,6 +507,7 @@ async fn bot_routes_follow_the_auth_matrix() {
         ("PATCH", format!("{bots}/spare/memory/bmm_nope")),
         ("DELETE", format!("{bots}/spare/memory/bmm_nope")),
         ("POST", format!("{bots}/spare/memory/bmm_nope/confirm")),
+        ("POST", format!("{bots}/spare/copy")),
         ("PUT", format!("{bots}/settings")),
         ("PUT", format!("{bots}/me")),
         ("POST", format!("{bots}/requests/brq_nope/answer")),
@@ -1285,6 +1286,7 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
     let signin = json!({ "provider": "claude" });
     let paste = json!({ "sealed": { "v": 1, "epk": "E".repeat(43), "nonce": "N".repeat(16), "ct": "C".repeat(48) } });
     let pause = json!({ "paused": true });
+    let share = json!({ "sandboxes": true });
     let routes = [
         ("GET", base.to_string(), None),
         ("PUT", base.to_string(), Some(&plan)),
@@ -1298,6 +1300,11 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
         ("POST", format!("{base}/links"), Some(&guest)),
         ("DELETE", format!("{base}/links/gwl_guest"), None),
         ("DELETE", format!("{base}/keys/gwc_0000000000000001"), None),
+        ("GET", format!("{base}/shares"), None),
+        ("PUT", format!("{base}/shares/acme"), Some(&share)),
+        ("DELETE", format!("{base}/shares/acme"), None),
+        ("GET", format!("{base}/shared"), None),
+        ("DELETE", format!("{base}/shared"), None),
         ("GET", format!("{base}/me"), None),
         ("POST", format!("{base}/signins"), Some(&signin)),
         ("GET", format!("{base}/signins/gws_1"), None),
@@ -1330,7 +1337,7 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
     }
     assert_eq!(call(a, "GET", &format!("{base}/me"), None, acme).await, NOT_FOUND, "no gateway: no page");
     // (A roll that serves no public addresses says so first: 409 below.)
-    for (m, p, body) in routes.iter().filter(|(m, p, _)| *m != "PUT" && *m != "GET" && !p.ends_with("/keys")) {
+    for (m, p, body) in routes.iter().filter(|(m, p, _)| *m != "PUT" && *m != "GET" && !p.ends_with("/keys") && !p.contains("/share")) {
         assert_eq!(call(a, m, p, *body, acme).await, NOT_FOUND, "owner: {m} {p}");
     }
     assert_eq!(call(a, "PUT", base, Some(&plan), acme).await, OK);
@@ -1339,6 +1346,13 @@ async fn agents_gateway_routes_follow_the_auth_matrix() {
     assert_eq!(call(a, "POST", &format!("{base}/members"), Some(&join), acme).await, StatusCode::CONFLICT);
     assert_eq!(call(a, "DELETE", &format!("{base}/members/{host}"), None, acme).await, NOT_FOUND);
     assert_eq!(call(a, "POST", &format!("{base}/move"), Some(&to), acme).await, StatusCode::BAD_REQUEST, "the gateway runs there already");
+    // An org's own isn't shared with another space; ending what isn't shared is done.
+    assert_eq!(a.req("GET", &format!("{base}/shares"), None, acme).await, (OK, json!({ "shares": [], "orgs": [] })));
+    assert_eq!(a.req("GET", &format!("{base}/shared"), None, acme).await, (OK, serde_json::Value::Null));
+    assert_eq!(call(a, "PUT", &format!("{base}/shares/acme"), Some(&share), acme).await, StatusCode::BAD_REQUEST);
+    for p in ["shares/acme", "shared"] {
+        assert_eq!(call(a, "DELETE", &format!("{base}/{p}"), None, acme).await, StatusCode::NO_CONTENT);
+    }
     // No public addresses on this roll (`Config::gateway_public_url`): turning one on or minting a
     // key is a 409; revoking one that isn't there is done.
     assert_eq!(call(a, "PUT", &format!("{base}/public"), Some(&public), acme).await, StatusCode::CONFLICT);

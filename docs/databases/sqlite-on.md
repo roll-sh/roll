@@ -16,12 +16,9 @@ already end uploads and write under the whole bucket.
 
 ## To decide first
 
-1. **Larger instances, about twice the price.** rolld refuses to start with roll sqlite on less than 8 GB, and the template's
-   nodes have 4 (t4g.medium). Three t4g.large are $147.17 a month instead of $73.58 (Amazon's list on 2026-12-28, the instances only).
-   `ROLL_DATABASES_ON_SMALL_NODES` would start it on 4 GB. It's there for trying things out: don't use it here.
-2. **When it opens to everybody.** Steps 1 to 4 are a trial with our own databases. Step 5 opens it, once the trial's numbers are
+1. **When it opens to everybody.** Steps 1 to 4 are a trial with our own databases. Step 5 opens it, once the trial's numbers are
    good: a decision of its own.
-3. **Connections to the system database.** A node has 7 for all products (`SystemDbConnections`), 3 or 4 for each process during a
+2. **Connections to the system database.** A node has 7 for all products (`SystemDbConnections`), 3 or 4 for each process during a
    swap. roll sqlite looks each request's token up there. How much that takes from the others is measured in step 4. A larger
    `max_connections` at the provider is wanted for other reasons too (deploy/cloud/README.md, "Deploy status").
 
@@ -55,6 +52,9 @@ that doesn't know it. A node that is missing hasn't said anything: ask again unt
 Then pause deploys, and let one that runs finish: `gh workflow disable deploy.yml`.
 
 ## 1. The bucket's rule, and larger nodes
+
+Larger nodes are a choice: roll sqlite runs on those of today, with 4 GB, where fewer databases are in use at a time (README.md, "What a node gives away").
+To keep them, leave `$LARGE` out below: then this is the bucket's rule alone, and no node is replaced.
 
 One stack update. `NodeMemory` makes the nodes move: a task that asks for 6 GB fits no instance of today, so for each
 one the capacity provider starts a larger instance, and the old one goes once it's empty.
@@ -128,8 +128,8 @@ Checks:
   Two such tasks never fit one instance, neither today nor then. So one further instance is there at a time, first for the canary and then for
   the roll, and it goes afterwards. The last time that was measured it took about 22 minutes for three nodes.
 - **A stack update** that changes the task definition replaces the tasks too, without the canary: steps 1, 3 and 5.
-- **rolld's own look at 8 GB** reads the machine's memory, or the container's hard limit if that is less. The template sets none, so it sees
-  the instance's. **Don't add one below 7,000 MB** (`Memory` in the task's container): rolld would refuse to start with roll sqlite.
+- **What rolld gives away goes by the machine's memory**, or the container's hard limit if that is less. The template sets none, so it sees
+  the instance's.
 
 **Back:** there's no hurry. Larger nodes run everything that the small ones did, and cost more: whatever goes wrong with roll sqlite is
 undone by `Sqlite=false` (step 3) alone. To have the small ones again, after that:
@@ -278,7 +278,7 @@ Afterwards:
 1. The docs that say it isn't on roll.sh: `docs/sqlite/README.md`, and `docs/cloud/README.md` under "Hostnames", "Ownership
    keys", "Products" and "Node settings".
 2. `UNRELEASED` in the Add menu (`components/workspace/add/items.ts`), and `Product::UNRELEASED`, for `sqlite`. Every rolld whose
-   `ROLL_PRODUCTS` isn't set runs it from then on, but those with less than 8 GB: they leave it out and say so in the log.
+   `ROLL_PRODUCTS` isn't set runs it from then on.
 
 ## What this rests on
 

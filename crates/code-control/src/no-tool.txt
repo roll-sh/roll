@@ -37,6 +37,11 @@ POST /v1/code/agents/{owner}/gateway/members                                    
 DELETE /v1/code/agents/{owner}/gateway/members/{machine}                        a person's: the gateway's members
 POST /v1/code/agents/{owner}/gateway/move                                       a credential: carries the gateway's sign-ins and keys, sealed host to host
 PUT /v1/code/agents/{owner}/gateway/public                                      a person's: who reaches the gateway from outside
+DELETE /v1/code/agents/{owner}/gateway/shared                                   a person's: whose model access an organization runs on
+GET /v1/code/agents/{owner}/gateway/shared                                      a person's: whose model access an organization runs on
+GET /v1/code/agents/{owner}/gateway/shares                                      a person's: which organizations use their own accounts
+DELETE /v1/code/agents/{owner}/gateway/shares/{org}                             a person's: which organizations use their own accounts
+PUT /v1/code/agents/{owner}/gateway/shares/{org}                                a person's: which organizations use their own accounts
 POST /v1/code/agents/{owner}/gateway/signins                                    a person's: signing their own subscription in, in their browser
 DELETE /v1/code/agents/{owner}/gateway/signins/{id}                             a person's: signing their own subscription in, in their browser
 GET /v1/code/agents/{owner}/gateway/signins/{id}                                a person's: signing their own subscription in, in their browser

@@ -67,19 +67,76 @@ async fn a_wrong_password_costs_a_look_at_the_users() {
     for (what, user, db) in each {
         let before = asked.load(SeqCst);
         let began = Instant::now();
-        let all = (0..32).map(|_| { let (n, db) = (n.clone(), db.clone()); tokio::spawn(async move {
-            for _ in 0..25 {
-                assert_eq!(login(&n, &db, user, "rlmy_wrong").await.map(drop).unwrap_err(), 1045);
-            }
+        // (Twenty of each in all: after that they are braked, and cost not even the look.)
+        let all = (0..10).map(|_| { let (n, db) = (n.clone(), db.clone()); tokio::spawn(async move {
+            assert_eq!(login(&n, &db, user, "rlmy_wrong").await.map(drop).unwrap_err(), 1045);
         }) }).collect::<Vec<_>>();
         for t in all {
             t.await.unwrap();
         }
-        took.push(format!("{what}: 800 in {:?}, payer asked {} times", began.elapsed(), asked.load(SeqCst) - before));
+        took.push(format!("{what}: 10 in {:?}, payer asked {} times", began.elapsed(), asked.load(SeqCst) - before));
         assert_eq!(n.engine.node.loaded(), 0, "{what} woke it");
     }
     println!("{took:#?}");
     assert_eq!(asked.load(SeqCst), 0, "{took:?}");
+}
+
+/// A password that was replaced is known as such for a week after its last try, and lets nobody in: whichever way it was replaced, and
+/// on a node that has only just started.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_password_is_known_and_lets_nobody_in() {
+    let shared = Shared::new("mysql_old_password");
+    let n = shared.node("a", None).await;
+    let (id, url) = n.create("shop").await;
+    let first = url.split(':').nth(2).unwrap().split('@').next().unwrap().to_string();
+    let mut c = n.connect(&url).await.unwrap();
+    c.query_drop(format!("CREATE USER ann IDENTIFIED BY '{ONE}'")).await.unwrap();
+    c.query_drop("GRANT SELECT ON app.* TO ann").await.unwrap();
+    c.query_drop(format!("ALTER USER ann IDENTIFIED BY '{TWO}'")).await.unwrap();
+    drop(c);
+    let second = n.mysql.users.rotate(&id, "app").unwrap().password;
+    let old = |user: &str| n.mysql.users.records(&id, user).unwrap().unwrap()[0].before;
+    let is = |user: &str, password: &str| old(user).is_some_and(|b| b.verifier == mysql_proto::auth::verifier(password));
+    assert!(is("app", &first) && is("ann", ONE));
+    // More than the brake lets through of wrong ones.
+    let other = shared.node("b", None).await;
+    for (user, before, now) in [("app", &*first, &*second), ("ann", ONE, TWO)] {
+        for _ in 0..30 {
+            assert_eq!(login(&other, &id, user, before).await.map(drop), Err(1045));
+        }
+        let began = Instant::now();
+        login(&other, &id, user, now).await.unwrap();
+        assert!(began.elapsed() < Duration::from_secs(1), "{user} waited {:?}", began.elapsed());
+    }
+    // A try is written after some hours, and a week after the last one it's over.
+    let sql = n.mysql.control.catalog.sql().clone();
+    let ago = |hours: i64| _ = sql.execute("UPDATE logins SET old_ms = ?1", [code_sql::now_ms() - hours * 3_600_000]).unwrap();
+    ago(5 * 24);
+    assert_eq!(login(&other, &id, "app", &first).await.map(drop), Err(1045));
+    let written = async {
+        while old("app").unwrap().tried_ms < code_sql::now_ms() - 60_000 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), written).await.expect("its try is written");
+    assert!(old("ann").unwrap().tried_ms < code_sql::now_ms() - 60_000, "nobody tried that");
+    ago(7 * 24 + 1);
+    assert!(old("app").is_none() && old("ann").is_none());
+    n.mysql.control.housekeeping().await.unwrap();
+    let left = || sql.query_row("SELECT COUNT(*) FROM logins WHERE old_verifier IS NOT NULL OR old_ms IS NOT NULL", (), |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(left(), 0);
+    // One that leaked isn't kept, neither as this one's nor as the one before.
+    let third = n.mysql.users.rotate(&id, "app").unwrap().password;
+    assert!(is("app", &second));
+    n.mysql.revoke_leaked(&second).unwrap();
+    assert!(old("app").is_none());
+    n.mysql.revoke_leaked(&third).unwrap();
+    assert!(old("app").is_none() && left() == 0);
+    // A user made anew under the same name has none, nor has a branch's.
+    n.mysql.users.rotate(&id, "app").unwrap();
+    n.mysql.users.delete(&id, "app").unwrap();
+    n.mysql.users.create(&id, "app", mysql_control::users::Access::Full).unwrap();
+    assert!(old("app").is_none());
 }
 
 /// Whoever may make users doesn't shut the API's out, whose password only the API changes.
@@ -110,7 +167,7 @@ async fn a_rename_doesnt_take_a_name_the_api_has() {
     let n = shared.node("test", None).await;
     let (id, _) = n.create("shop").await;
     let sql = mysql_control::users::Logins { users: n.mysql.users.clone(), db: id.clone() };
-    let record = |user: &str| LoginRecord { id: 77, user: user.into(), host: "10.%".into(), verifier: Verifier::Unchanged, locked: false, require_tls: false, max_connections: 0, owners: false };
+    let record = |user: &str| LoginRecord { id: 77, user: user.into(), host: "10.%".into(), verifier: Verifier::Unchanged, locked: false, require_tls: false, max_connections: 0, owners: false, before: None };
     sql.put(record("mine")).await.unwrap();
     n.mysql.users.create(&id, "clerk", mysql_control::users::Access::Full).unwrap();
     assert_eq!(sql.put(record("clerk")).await.map_err(|e| e.code), Err(1396));

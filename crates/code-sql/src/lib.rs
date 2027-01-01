@@ -41,7 +41,7 @@ mod away;
 mod value;
 
 pub use away::{Patience, away_so_far, set_patience};
-pub use pg::{ConnectionLimit, Opened, Turns, blocking, ends_alone, in_recovery, in_turn, limit_connections, lock, opened_so_far, pg_config, read_only_server, set_each, started, starting};
+pub use pg::{ConnectionLimit, Ended, Opened, Turns, blocking, ended_so_far, ends_alone, in_recovery, in_turn, limit_connections, lock, longest_waits, opened_so_far, pg_config, read_only_server, set_each, started, starting};
 pub use sqlite::uncounted_allocations;
 pub use value::{FromValue, Params, ToValue, Value, ValueRef};
 
@@ -239,11 +239,14 @@ pub struct PgOptions {
     pub acquire_timeout: Duration,
     /// How long one waits for a server that says nothing.
     pub patience: Patience,
+    /// For so long after it was opened a connection goes from one pool to another ([`limit_connections`]). What Postgres keeps for it
+    /// grows with each schema that it has seen.
+    pub hands_on_for: Duration,
 }
 
 impl Default for PgOptions {
     fn default() -> Self {
-        PgOptions { max_connections: 16, ca: None, statement_timeout: Duration::from_secs(60), silent_within: Duration::from_secs(120), acquire_timeout: Duration::from_secs(30), patience: away::patience() }
+        PgOptions { max_connections: 16, ca: None, statement_timeout: Duration::from_secs(60), silent_within: Duration::from_secs(120), acquire_timeout: Duration::from_secs(30), patience: away::patience(), hands_on_for: Duration::from_secs(20 * 60) }
     }
 }
 

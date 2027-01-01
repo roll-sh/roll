@@ -7328,8 +7328,9 @@ AWS access keys, GitHub, Slack, Stripe live, Google, Anthropic and OpenAI keys, 
 - **What is checked.** Each run of lines the change adds since its merge base (O(change), with the
   limits above: no binary files, files over 1 MiB or lines over 4 KiB). A match counts when roll
   secrets doesn't hold it (it's matched by fingerprint with the candidates; one roll holds is a
-  `secret_leak`), it isn't obviously a placeholder, and the repo's allow-list doesn't keep it. At
-  most 200 are kept per change; the first 20 are shown and one more line counts the rest. Without
+  `secret_leak`), it isn't obviously a placeholder, and the repo's allow-list doesn't keep it
+  (`.roll/secrets-allow` is read up to 1 MiB; a longer one keeps nothing, and the server's log says
+  so). At most 200 are kept per change; the first 20 are shown and one more line counts the rest. Without
   roll secrets on the server it still runs, and nothing counts as stored.
 - **What it says.** A `secret_unstored` notice on the change ("Worth knowing"), naming the kind,
   file and line, never the value: `adds what looks like an AWS access key at deploy.py:2, which roll
@@ -7683,7 +7684,10 @@ has the commit before roll hears of it, so a value found is a leak.
     since as the branch's. A long branch that merged main ran out of candidates in main's own
     files ("Read 0 new commits and the branch since it left the default branch … past 20000
     candidates") and failed without having found anything.
-  - **No merge base.** A branch whose walk back passes 5,000 of its own commits (ones the default
+  - **A default branch far ahead.** Where it's more than 5,000 commits ahead of the branch, roll
+    asks only its first-parent line which commits it has, a few questions however far that is.
+    What it has by a merge alone is then read with the push: more than needed, never less.
+  - **No merge base.** A branch whose walk back passes 10,000 of its own commits (ones the default
     branch doesn't have) before it meets the default branch is named as unread, never read whole:
     merging the default branch into it fixes that. A branch that shares no history with the
     default branch at all (an orphan branch, `git checkout --orphan`) has no "since": everything
@@ -7691,10 +7695,15 @@ has the commit before roll hears of it, so a value found is a leak.
     a later clean push still fails while it holds a value, and its summary says it shares no
     history with the default branch. An unrelated history longer than the walk is unread the same
     way (merging doesn't help it).
-- **Bounds.** At most 1,000 commits, 256 MiB read, files up to 64 MiB, lines up to 8 MiB and
-  20,000 candidates a push (one scan). What isn't read is named in the check run and the check
-  fails ("Couldn't read all of this push"): never passed unread. Binary files aren't text and
-  aren't read, as in the pre-receive hook.
+- **Large pushes.** One of more than 1,000 commits or 256 MiB is read apart from the other
+  deliveries, one at a time on a node, so a small push never waits behind it. Its check comes when
+  that's over. If reading it fails (roll secrets doesn't answer, say), it's read again after a
+  minute, then after twice as long each time, up to 6 hours, and the others go first.
+- **Bounds.** At most 10,000 commits, 1 GiB read, files up to 64 MiB, lines up to 8 MiB and
+  100,000 candidates a push (asked about 20,000 at a time). What isn't read is named in the check
+  run and the check fails, its title saying that it's incomplete: never passed unread. A line that
+  the default branch has in the same file isn't the push's: a branch squashed there keeps its old
+  commits. Binary files aren't text and aren't read, as in the pre-receive hook.
 - **Who asks.** The App's installation is a scanner of each project: `scan` only, decided in
   process by roll secrets (no token is made), so it's `POST …/scan`'s check: whole candidates of 16
   characters or more with fair entropy, never a sensitive or personal value, and its limits (its

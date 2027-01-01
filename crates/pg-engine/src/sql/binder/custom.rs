@@ -175,7 +175,10 @@ impl Analyzed {
     /// (`Binder::param_consts`) is needed for these values or for any.
     pub fn bind_values(&self, vals: &[Value], ctx: &ExecCtx) -> Custom {
         match self.values_in(vals, ctx) {
-            Ok(a) => Custom::Plan(a.into_bound(ctx)),
+            Ok(a) => {
+                let _own = ctx.own_planning();
+                Custom::Plan(a.into_bound(ctx))
+            }
             Err(Bail::Rebind) => Custom::Rebind,
             Err(Bail::Never) => Custom::Never,
         }
@@ -395,7 +398,7 @@ pub fn estimate_casts(plan: &Plan, ctx: &ExecCtx) -> Result<()> {
         let mut found = false;
         e.walk(&mut |x| {
             found |= matches!(x, Expr::Cast(c, from, to, _)
-                if matches!(**c, Expr::Const(ref v, _) if !v.is_null()) && !crate::sql::expr::cast_immutable(from, to));
+                if matches!(**c, Expr::Const(ref v, _) if !v.is_null()) && !crate::sql::expr::cast_folds(from, to));
         });
         found
     }

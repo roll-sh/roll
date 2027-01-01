@@ -143,8 +143,8 @@ pub struct Asker {
 struct Person {
     handle: String,
     admin: bool,
-    /// Their session (memberships' rules and their own), once asked for.
-    session: Option<(Scope, Vec<Membership>)>,
+    /// Their session (memberships' rules, those of what's shared with them and their own), once asked for.
+    session: Option<(Scope, Vec<Membership>, Vec<roll_auth::roles::SharedThing>)>,
 }
 
 impl Access {
@@ -245,7 +245,12 @@ impl Access {
         if member_product && let Target::One(r) = &as_person {
             let mut who: Vec<String> = Vec::new();
             if let Some(ws) = self.workspace.get() {
-                for p in r.project.iter().chain(&r.also_in) {
+                // And of those it's shared with on its own.
+                let shared = match (crate::catalog::workspace_kind(&ask.product).map(roll_workspace::Kind::parse), r.id.as_deref()) {
+                    (Some(Ok(kind)), Some(id)) => ws.shared_to(kind, id).map_err(|e| Error::Internal(format!("reading who it's shared with: {e}")))?,
+                    _ => Vec::new(),
+                };
+                for p in r.project.iter().chain(&r.also_in).chain(&shared) {
                     who.extend(ws.roles_in(p).map_err(|e| Error::Internal(format!("reading members: {e}")))?.into_iter().map(|(u, _)| u));
                 }
             }
@@ -417,7 +422,7 @@ impl Access {
     /// What `user`'s roles in `runs` alone decide for `action` on `target`, their session built
     /// already ([`Self::session_reach`]). `None`: a no there.
     fn through(runs: &[String], user: &str, target: &Target, action: Action, people: &HashMap<String, Option<Person>>) -> Option<(Outcome, Option<Rule>, Value)> {
-        let (_, memberships) = people.get(user)?.as_ref()?.session.as_ref()?;
+        let (_, memberships, _) = people.get(user)?.as_ref()?.session.as_ref()?;
         memberships.iter().filter(|m| runs.contains(&m.project)).find_map(|m| {
             let scope = Scope(roll_auth::roles::rules(m));
             let o = scope.outcome(target, action);
@@ -439,10 +444,12 @@ impl Access {
                 None => Vec::new(),
             };
             let mut scope = roll_auth::roles::session_scope(&memberships);
+            let shared = self.shared_with(user, &memberships)?;
+            scope.0.extend(shared.iter().flat_map(roll_auth::roles::shared_rules));
             scope.0.extend(self.own_rule(product, user));
-            p.session = Some((scope, memberships));
+            p.session = Some((scope, memberships, shared));
         }
-        let Some((scope, memberships)) = &p.session else { return Ok(None) };
+        let Some((scope, memberships, shared)) = &p.session else { return Ok(None) };
         let o = scope.outcome(target, action);
         if o == Outcome::Deny {
             return Ok(None);
@@ -450,7 +457,12 @@ impl Access {
         let role = memberships
             .iter()
             .find(|m| Scope(roll_auth::roles::rules(m)).outcome(target, action) == o)
-            .map_or_else(|| json!({ "own": true }), |m| json!({ "project": m.project, "role": m.role }));
+            .map(|m| json!({ "project": m.project, "role": m.role }))
+            .or_else(|| {
+                let t = shared.iter().find(|t| Scope(roll_auth::roles::shared_rules(t)).outcome(target, action) == o)?;
+                Some(json!({ "project": t.through.project, "role": t.through.role, "shared": t.access }))
+            })
+            .unwrap_or_else(|| json!({ "own": true }));
         Ok(Some((o, deciding(scope, target, action, o).cloned(), role)))
     }
 }

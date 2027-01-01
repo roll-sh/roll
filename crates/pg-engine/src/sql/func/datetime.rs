@@ -86,10 +86,10 @@ fn statement_timestamp(_: &[Value], c: &FnCtx) -> Result<Value> {
     Ok(Value::Timestamptz(c.exec.stmt_time()))
 }
 fn clock_timestamp(_: &[Value], _: &FnCtx) -> Result<Value> {
-    Ok(Value::Timestamptz(dt::Clock::system().now))
+    Ok(Value::Timestamptz(dt::Clock::system().now()))
 }
 fn timeofday(_: &[Value], c: &FnCtx) -> Result<Value> {
-    let ts = dt::Clock::system().now;
+    let ts = dt::Clock::system().now();
     let tz = &c.exec.fmt().tz;
     let Some(t) = tz.localtime(ts) else {
         return Ok(text(String::new()));

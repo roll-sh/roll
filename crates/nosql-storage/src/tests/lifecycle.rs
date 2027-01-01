@@ -258,13 +258,13 @@ async fn a_copy_dropped_for_its_log_had_every_row_there() {
         let counted = Row::new(ck(1)).with_cell(1, Cell::counter(clock, clock, total));
         db.get_table(T6).unwrap().apply(PartitionUpdate::new(key(1)).with_row(counted)).await.unwrap();
     }
-    // A flush that failed halfway, and writes since.
+    // A flush that failed halfway, and writes since. (A flush asks for the log to be stored.)
+    s.shipper.fail.store(true, Ordering::SeqCst);
     assert!(db.flush().await.is_err());
     fill(&db, T4, 40..41, "last").await;
     let want = all(&db).await;
     assert_eq!(want[0].len(), 3 + 4 + 1);
 
-    s.shipper.fail.store(true, Ordering::SeqCst);
     assert!(s.clear("stuck").await.is_err(), "the log isn't stored");
     assert_eq!(all(&s.get("stuck").expect("thrown away")).await, want);
     s.shipper.fail.store(false, Ordering::SeqCst);
@@ -509,4 +509,22 @@ async fn maintenance_flushes_memtables_by_flush_period() {
     tokio::time::sleep(Duration::from_millis(10)).await;
     s.maintain().await.unwrap();
     assert_eq!(db.get_table(T1).unwrap().state().sstables.len(), 1);
+}
+
+/// The wait before something goes is whole, however long the pass took that found it: it counts from
+/// when the manifests were read.
+#[tokio::test]
+async fn a_long_pass_doesnt_shorten_the_wait() {
+    const MIN: i64 = 60_000;
+    let objects = pg_storage::pages::counted().0;
+    objects.put(&manifest::segment_key("n1", 1), Bytes::from_static(b"x")).await.unwrap();
+    // From its start to when every manifest is read: 20 minutes.
+    let pass = async |from: i64| {
+        let asked = std::cell::Cell::new(0);
+        let now = || from + 20 * MIN * asked.replace(asked.get() + 1).min(1);
+        crate::gc::collect_garbage(&objects, Duration::from_secs(3600), now, crate::gc::LogKept::All).await.unwrap().deleted
+    };
+    for (at, deleted) in [(0, 0), (60, 0), (79, 0), (80, 1)] {
+        assert_eq!(pass(at * MIN).await, deleted, "{at} minutes after the first began");
+    }
 }

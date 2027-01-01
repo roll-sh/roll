@@ -1,11 +1,10 @@
 //! PostgreSQL's time zone library (`src/timezone/localtime.c`, `pgtz.c`) and its time zone
 //! abbreviation table (`timezone_abbreviations`).
 //!
-//! Zone data is the reference server's tzdata (2026d), embedded as `zoneinfo.bin.zst`: every
-//! TZif file of `/usr/share/zoneinfo` (v1 data stripped, duplicates shared), indexed by path.
-//! It was built from the `roll-engine-ref` container by copying `/usr/share/zoneinfo` and
-//! packing it as: `PGTZ1\n`, u32 name count, (u16 len, name, u32 blob index)*, u32 blob count,
-//! (u32 len, TZif bytes)*, all little-endian, then `zstd -19`.
+//! Zone data is release 2026f of the tz database as the PostgreSQL 18.6 image has it, embedded as `zoneinfo.bin.zst`: every
+//! TZif file of `/usr/share/zoneinfo` (v1 data stripped, duplicates shared), indexed by path. `tools/zoneinfo.py` packs it, and says
+//! how a new release gets in. (`PGTZ1\n`, u32 name count, (u16 len, name, u32 blob index)*, u32 blob count, (u32 len, TZif bytes)*,
+//! all little-endian, then `zstd -19`.)
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1187,5 +1186,28 @@ mod tests {
         // Year 205000 (far beyond the table) still has DST in July.
         let t = (205_000i64 - 1970) * 31_556_952 + 190 * 86400;
         assert!(pg_localtime(t, &h).unwrap().isdst);
+    }
+}
+
+#[cfg(test)]
+mod rules {
+    /// What release 2026f changed: Cuba, Manitoba and the west of Ontario kept their summer time in November 2026.
+    #[test]
+    fn the_zone_data_is_of_its_release() {
+        let of = |name: &str, t: i64| {
+            let at = super::pg_localtime(t, &super::load_zone(name).expect("a zone")).expect("a time");
+            (at.gmtoff / 60, at.zone)
+        };
+        // 2026-10-15 and 2026-12-15, 12:00 UTC.
+        let (october, december) = (1_792_065_600, 1_797_336_000);
+        for (zone, before, after) in [
+            ("America/Havana", (-240, "CDT"), (-240, "CDT")),
+            ("America/Winnipeg", (-300, "CDT"), (-300, "EST")),
+            ("America/Rainy_River", (-300, "CDT"), (-300, "EST")),
+            ("America/New_York", (-240, "EDT"), (-300, "EST")),
+        ] {
+            assert_eq!((of(zone, october), of(zone, december)), ((before.0, before.1.into()), (after.0, after.1.into())), "{zone}");
+        }
+        assert_eq!(super::zone_names().len(), 599);
     }
 }

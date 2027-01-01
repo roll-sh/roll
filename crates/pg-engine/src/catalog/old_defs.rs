@@ -82,7 +82,7 @@ impl Shape<'_> {
     fn body(self, sql: &str, old: bool) -> Option<Function> {
         let Shape::Body(f) = self else { return None };
         let uses = if old { Default::default() } else { Arc::new(Decisions::recording()) };
-        Some(Function { body: sql.to_string(), uses, ..f.clone() })
+        Some(Function { body: sql.into(), uses, ..f.clone() })
     }
 
     /// Its statements, or its expression, as older builds read them.
@@ -620,7 +620,7 @@ impl Upgrade<'_, '_> {
         if let Some(f) = self.settings.get(&owner) {
             return f.clone();
         }
-        let f = Rc::new(self.sets(owner, &["timezone", "datestyle", "intervalstyle", "timezone_abbreviations"]).format_ctx());
+        let f = Rc::new(self.sets(owner, &["timezone", "datestyle", "intervalstyle", "timezone_abbreviations"]).format_ctx(self.ctx.fmt().clock));
         self.settings.insert(owner, f.clone());
         f
     }
@@ -684,7 +684,7 @@ impl Upgrade<'_, '_> {
         use crate::types::datetime::Clock;
         let plain = FormatCtx::default();
         let mut then = under.clone();
-        then.clock = Clock { now: self.ctx.fmt().clock.now + 40 * 86_400_000_000 };
+        then.clock = Clock::at(self.ctx.fmt().clock.now() + 40 * 86_400_000_000);
         let mut out = Vec::new();
         for (ty, _, text, value) in uses.values() {
             let Some(ty) = DataType::from_oid(ty).filter(|t| matches!(t.category(), Category::DateTime)) else { continue };
@@ -866,7 +866,7 @@ impl Upgrade<'_, '_> {
             let mut f = under.clone();
             f.tz = TimeZone::parse(zone).unwrap_or_default();
             (f.date_style.order, f.interval_style) = (order, style);
-            f.clock = Clock { now: self.ctx.fmt().clock.now + day * 86_400_000_000 };
+            f.clock = Clock::at(self.ctx.fmt().clock.now() + day * 86_400_000_000);
             others.push(f);
         }
         let mut out: Vec<String> = Vec::new();
@@ -949,7 +949,7 @@ impl Upgrade<'_, '_> {
                             left.extend([a.transfn, a.finalfn, a.combinefn, a.mtransfn, a.minvtransfn, a.mfinalfn].map(|p| (PROC, p)));
                         }
                         left.extend(f.ret_domain.map(|d| (TYPE, d)));
-                        let body = f.sql_body.is_some().then(|| Def { sql: f.body.clone(), uses: f.uses.clone() });
+                        let body = f.sql_body.is_some().then(|| Def { sql: f.body.to_string(), uses: f.uses.clone() });
                         for d in body.into_iter().chain(f.defaults.iter().flatten().cloned()) {
                             found.push((f.owner, Self::named(&self.cat, "function", f.schema, &f.name), None, d));
                         }
@@ -1859,11 +1859,11 @@ impl Upgrade<'_, '_> {
             self.cat.publications.insert(n.oid, Arc::new(n));
         }
         for f in self.cat.functions.values().filter(|f| f.sql_body.is_some()).cloned().collect::<Vec<_>>() {
-            let mut def = Def { sql: f.body.clone(), uses: f.uses.clone() };
+            let mut def = Def { sql: f.body.to_string(), uses: f.uses.clone() };
             self.one(f.owner, f.oid, &|cat| Self::named(cat, "function", f.schema, &f.name), Shape::Body(&f), &mut def)?;
             // (Its defaults may have come since.)
             let mut n = self.cat.functions.get(&f.oid).map_or_else(|| (*f).clone(), |f| (**f).clone());
-            (n.uses, n.body) = (def.uses, def.sql);
+            (n.uses, n.body) = (def.uses, def.sql.into());
             self.cat.functions.insert(n.oid, Arc::new(n));
         }
         Ok(())

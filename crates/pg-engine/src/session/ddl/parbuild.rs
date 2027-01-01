@@ -190,7 +190,7 @@ struct Gathered {
     model: Vec<(Key, Vec<u8>)>,
     /// For modelled integer indexes, the row-key tail in entries.data.
     /// Only a row decoded by the general path has a separate model key.
-    int_rows: Vec<IndexRow<Range<u32>>>,
+    int_rows: Vec<IndexRow>,
     /// A row's key values and sort key (`row`'s, kept for the next row: no allocation each).
     vals: Vec<Value>,
     /// The values of `Plan::read` a row holds (`row`'s, kept for the next row).
@@ -206,8 +206,8 @@ struct Gathered {
     reserved: bool,
 }
 
-struct IndexRow<R> {
-    row: R,
+struct IndexRow {
+    row: Range<u32>,
     decoded: Option<Key>,
 }
 
@@ -263,25 +263,108 @@ impl Gathered {
         })?);
         self.entries.data.clear();
         self.entries.ents.clear();
-        if self.entries.sized {
+        if self.keys.is_empty() {
             return Ok(());
         }
-        super::vacuum::sort_measure_keys(&mut self.keys);
-        let keys = &self.keys;
-        self.key_runs.push(RunFile::write(dir, keys.len(), |w| {
-            for k in keys {
-                w.write_all(&k.0[0].to_le_bytes())?;
-                w.write_all(&k.0[1].to_le_bytes())?;
-                w.write_all(&k.2.to_le_bytes())?;
-                let long = k.1.as_deref().unwrap_or(&[]);
-                w.write_all(&(long.len() as u32).to_le_bytes())?;
-                w.write_all(long)?;
-            }
-            Ok(())
-        })?);
+        self.key_runs.push(write_keys(dir, &mut self.keys)?);
         self.keys.clear();
         self.long = 0;
         Ok(())
+    }
+}
+
+/// Measure keys sorted into a run file in `dir`.
+fn write_keys(dir: &std::path::Path, keys: &mut [super::vacuum::MeasureKey]) -> Result<RunFile> {
+    super::vacuum::sort_measure_keys(keys);
+    RunFile::write(dir, keys.len(), |w| {
+        for k in keys {
+            w.write_all(&k.0[0].to_le_bytes())?;
+            w.write_all(&k.0[1].to_le_bytes())?;
+            w.write_all(&k.2.to_le_bytes())?;
+            let long = k.1.as_deref().unwrap_or(&[]);
+            w.write_all(&(long.len() as u32).to_le_bytes())?;
+            w.write_all(long)?;
+        }
+        Ok(())
+    })
+}
+
+/// A btree's measure keys (`vacuum::measure_rows_from`), at most `budget` bytes of them in memory:
+/// the others in sorted runs.
+pub(super) struct MeasureKeys {
+    keys: Vec<super::vacuum::MeasureKey>,
+    /// The bytes of the keys' longer parts, as they are allocated.
+    long: usize,
+    runs: Vec<RunFile>,
+    dir: SpillDir,
+    budget: usize,
+}
+
+impl MeasureKeys {
+    pub(super) fn new(store: &crate::storage::Store, budget: usize) -> MeasureKeys {
+        MeasureKeys { keys: Vec::new(), long: 0, runs: Vec::new(), dir: SpillDir::new(store), budget }
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, k: super::vacuum::MeasureKey) -> Result<()> {
+        const SIZE: usize = std::mem::size_of::<super::vacuum::MeasureKey>();
+        // (Full, the list is copied into one of twice its room.)
+        let room = self.keys.capacity();
+        let list = if self.keys.len() == room { 3 * room } else { room };
+        if list * SIZE + self.long > self.budget && !self.keys.is_empty() {
+            self.spill()?;
+        }
+        self.long += k.1.as_ref().map_or(0, |b| b.len() + b.len() / 8 + 8);
+        self.keys.push(k);
+        Ok(())
+    }
+
+    #[cold]
+    fn spill(&mut self) -> Result<()> {
+        crate::storage::durable::create_dir_all(&self.dir.0)?;
+        self.runs.push(write_keys(&self.dir.0, &mut self.keys)?);
+        self.keys.clear();
+        self.long = 0;
+        Ok(())
+    }
+
+    /// The btree's pages, and its leaves summarized (`vacuum::btree_pages_est`).
+    pub(super) fn pages(mut self, bix: &BoundIndex, types: &[DataType], check: &dyn Fn() -> Result<()>) -> Result<(i32, crate::exec::sizing::btest::BtEst)> {
+        if self.runs.is_empty() {
+            return Ok(super::vacuum::btree_pages_est(bix, types, &mut self.keys));
+        }
+        super::vacuum::sort_measure_keys(&mut self.keys);
+        let n = self.keys.len() + self.runs.iter().map(|r| r.n).sum::<usize>();
+        pages_of_runs(bix, types, vec![std::mem::take(&mut self.keys)], &self.runs, n, check)
+    }
+}
+
+/// `vacuum::btree_pages_sorted` of `n` measure keys, in sorted lists and runs.
+fn pages_of_runs(
+    bix: &BoundIndex,
+    types: &[DataType],
+    keys: Vec<Vec<super::vacuum::MeasureKey>>,
+    runs: &[RunFile],
+    n: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<(i32, crate::exec::sizing::btest::BtEst)> {
+    let err = std::cell::RefCell::new(None);
+    let mut lists: Vec<Box<dyn Iterator<Item = super::vacuum::MeasureKey>>> = keys.into_iter().map(|k| Box::new(k.into_iter()) as Box<dyn Iterator<Item = _>>).collect();
+    for r in runs {
+        lists.push(key_run(r, &err)?);
+    }
+    let (mut seen, stopped) = (0u32, &err);
+    let keys = merge_runs(lists).map_while(|k| match every_so_often(&mut seen, check) {
+        Ok(()) => Some(k),
+        Err(e) => {
+            *stopped.borrow_mut() = Some(e);
+            None
+        }
+    });
+    let r = super::vacuum::btree_pages_sorted(bix, types, keys, n);
+    match err.into_inner() {
+        Some(e) => Err(e),
+        None => Ok(r),
     }
 }
 
@@ -333,6 +416,12 @@ const MIN_SPILL: usize = 4 << 20;
 /// The build's directory for spilled runs, under the store's spill directory (which the store
 /// empties when it opens after a crash), removed with what is left in it when this goes.
 struct SpillDir(std::path::PathBuf);
+
+impl SpillDir {
+    fn new(store: &crate::storage::Store) -> SpillDir {
+        SpillDir(store.spill_dir().join(format!("build-{}", RUN_SEQ.fetch_add(1, Ordering::Relaxed))))
+    }
+}
 
 impl Drop for SpillDir {
     fn drop(&mut self) {
@@ -410,9 +499,19 @@ impl Source<'_> {
     }
 }
 
+/// Looks for a cancel at every 4,096th entry of a merge: it goes on for as long as the build's scan did.
+#[inline]
+fn every_so_often(n: &mut u32, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    *n = n.wrapping_add(1);
+    match n.is_multiple_of(4096) {
+        true => check(),
+        false => Ok(()),
+    }
+}
+
 /// The sources' entries merged in key order, each given to `f` (sort words, key, the row's
-/// part of it, size).
-fn merge_entries(mut srcs: Vec<Source<'_>>, f: &mut dyn FnMut([u64; 2], &[u8], RowPart, u32) -> Result<()>) -> Result<()> {
+/// part of it, size). `check`: `every_so_often`.
+fn merge_entries(mut srcs: Vec<Source<'_>>, check: &dyn Fn() -> Result<()>, f: &mut dyn FnMut([u64; 2], &[u8], RowPart, u32) -> Result<()>) -> Result<()> {
     srcs.retain(|s| s.head().is_some());
     let less = |srcs: &[Source<'_>], a: usize, b: usize| {
         let (x, y) = (srcs[a].head().unwrap(), srcs[b].head().unwrap());
@@ -440,7 +539,9 @@ fn merge_entries(mut srcs: Vec<Source<'_>>, f: &mut dyn FnMut([u64; 2], &[u8], R
     for i in (0..heap.len() / 2).rev() {
         sift(&srcs, &mut heap, i);
     }
+    let mut n = 0u32;
     while let Some(&top) = heap.first() {
+        every_so_often(&mut n, check)?;
         {
             let (w, k, row) = srcs[top].head().unwrap();
             f(w, k, row, srcs[top].size())?;
@@ -515,9 +616,9 @@ fn duplicate_in(sorted: &[Entries]) -> Option<&[u8]> {
 }
 
 /// `duplicate_in` over spilled runs too: the entries stream by, the last checked one copied.
-fn duplicate_in_runs(srcs: Vec<Source<'_>>) -> Result<Option<Vec<u8>>> {
+fn duplicate_in_runs(srcs: Vec<Source<'_>>, check: &dyn Fn() -> Result<()>) -> Result<Option<Vec<u8>>> {
     let mut d = Dups::default();
-    merge_entries(srcs, &mut |w, k, row, _| {
+    merge_entries(srcs, check, &mut |w, k, row, _| {
         d.push(w, k, row);
         Ok(())
     })?;
@@ -538,10 +639,17 @@ trait Seen {
 /// the heap lock before writing the merged run. The merge supplies the
 /// model's key order for ascending integer/date attributes without INCLUDE.
 struct ModelRun<'a> {
-    sources: Vec<Vec<IndexRow<Tid>>>,
+    sources: Vec<ModelRows>,
     sizes: &'a [usize],
     buf: Vec<u8>,
     tree: OrderedBuild,
+}
+
+/// A participant's rows by their ordinals: the entries come in their keys' order, so each is looked up
+/// at a random place. The TIDs lie by themselves for that; few rows, if any, have a key decoded.
+struct ModelRows {
+    tids: Vec<Tid>,
+    decoded: std::collections::HashMap<u32, Key>,
 }
 
 impl ModelRun<'_> {
@@ -549,17 +657,21 @@ impl ModelRun<'_> {
         heap: &Heap,
         start: &[u8],
         sorted: &[Entries],
-        rows: Vec<Vec<IndexRow<Range<u32>>>>,
-    ) -> Option<Vec<Vec<IndexRow<Tid>>>> {
+        rows: Vec<Vec<IndexRow>>,
+    ) -> Option<Vec<ModelRows>> {
         let mut row = start.to_vec();
         let mut sources = Vec::with_capacity(rows.len());
         for (part, entries) in rows.into_iter().zip(sorted) {
-            let source = part.into_iter().map(|IndexRow { row: tail, decoded }| {
+            let mut source = ModelRows { tids: Vec::with_capacity(part.len()), decoded: Default::default() };
+            for (i, IndexRow { row: tail, decoded }) in part.into_iter().enumerate() {
                 row.truncate(start.len());
                 row.extend_from_slice(&entries.data[tail.start as usize..tail.end as usize]);
-                Some(IndexRow { row: heap.tid_of(&row)?, decoded })
-            });
-            sources.push(source.collect::<Option<Vec<_>>>()?);
+                source.tids.push(heap.tid_of(&row)?);
+                if let Some(k) = decoded {
+                    source.decoded.insert(i as u32, k);
+                }
+            }
+            sources.push(source);
         }
         Some(sources)
     }
@@ -569,10 +681,13 @@ impl Seen for ModelRun<'_> {
     fn in_memory(&mut self, source: usize, entries: &Entries, entry: Ent) {
         let end = entries.end(entry);
         let ordinal = u32::from_le_bytes(entries.data[end..end + 4].try_into().unwrap());
-        let IndexRow { row: tid, decoded } = &mut self.sources[source][ordinal as usize];
+        let ModelRows { tids, decoded } = &mut self.sources[source];
+        let tid = &tids[ordinal as usize];
         let values = &entries.data[entry.1 as usize + 8..end - entries.row(entry).tail];
         self.tree.push(values, *tid, || {
-            if let Some(key) = decoded.take() {
+            if !decoded.is_empty()
+                && let Some(key) = decoded.remove(&ordinal)
+            {
                 return key;
             }
             // put_int_key encodes each non-null value as its tag and eight bytes.
@@ -1170,6 +1285,141 @@ fn merge_runs<'a, T: Ord + 'a>(lists: Vec<Box<dyn Iterator<Item = T> + 'a>>) -> 
     })
 }
 
+/// The fewest entries a build puts in as a run of their own: fewer go through the write buffer.
+const RUN_ENTRIES: usize = 1000;
+
+/// Whether a btree's measure can be taken from its entries (`Plan::fused`).
+fn measured_by_entries(ix: &Index, bix: &BoundIndex) -> bool {
+    ix.include.is_empty()
+        && bix.keys.iter().all(|k| relsize::equal_image(&k.ty()))
+        // (A bpchar key without its trailing spaces is keyed by its bytes: `KeyColl::trims_only`.)
+        && ix.columns.iter().enumerate().all(|(i, c)| {
+            !c.desc && !c.nulls_first && bix.colls.get(i).is_none_or(|k| k.as_ref().is_none_or(crate::storage::keys::KeyColl::trims_only))
+        })
+}
+
+/// The entries of a build that reads the rows by itself (`Ddl::build_index_rows`): a share of
+/// maintenance_work_mem of them in memory, the others in sorted runs, merged when all are there.
+/// A unique index's duplicates are found, and a btree is measured, as they are.
+pub(super) struct SerialBuild {
+    g: Gathered,
+    dir: SpillDir,
+    budget: usize,
+    /// They go in (else they only tell the duplicates: a clustered primary key's).
+    stored: bool,
+    unique: bool,
+    nulls_equal: bool,
+    colls: Vec<Option<KeyColl>>,
+    measure: Option<(FusedMeasure, Vec<DataType>)>,
+    n: usize,
+}
+
+impl SerialBuild {
+    /// `measured`: the btree is measured by its entries, if it can be (`measures`).
+    pub(super) fn new(d: &Ddl, ix: &Index, bix: &BoundIndex, colls: Vec<Option<KeyColl>>, measured: bool, stored: bool, unique: bool) -> SerialBuild {
+        let measure = (measured && stored && ix.method == "btree" && measured_by_entries(ix, bix)).then(|| {
+            let types: Vec<DataType> = bix.keys.iter().map(|k| k.ty()).collect();
+            (FusedMeasure::new(bix, &types), types)
+        });
+        let mut g = Gathered::default();
+        g.entries.sized = measure.is_some();
+        // (The measure keys of one that isn't measured by its entries have the other half.)
+        let budget = maintenance_share(d, if measured && measure.is_none() { 2 } else { 1 });
+        SerialBuild {
+            g,
+            dir: SpillDir::new(&d.ctx.sess.db.store),
+            budget,
+            stored,
+            unique,
+            nulls_equal: ix.nulls_not_distinct,
+            colls,
+            measure,
+            n: 0,
+        }
+    }
+
+    pub(super) fn measures(&self) -> bool {
+        self.measure.is_some()
+    }
+
+    /// A row's entry, of the index values `vals`.
+    pub(super) fn row(&mut self, t: &Table, ix: &Index, dkey: &[u8], vals: &[Value], fmt: &crate::types::text::FormatCtx) -> Result<()> {
+        // (Of an index that keeps none nothing is gathered: a GIN, GiST or BRIN index's, `scan::stores_entries`.)
+        if !self.stored && !self.unique {
+            return Ok(());
+        }
+        self.n += 1;
+        let e = &mut self.g.entries;
+        let at = e.data.len();
+        crate::exec::scan::index_entry_key_into(&mut e.data, t, ix, vals, dkey, &self.colls);
+        e.push_at(at, dkey.len().saturating_sub(8), self.unique && (self.nulls_equal || !vals.iter().any(Value::is_null)));
+        if let Some((_, types)) = &self.measure {
+            let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, fmt);
+            // (`BuildSizes::row` has refused one over INDEX_SIZE_MASK.)
+            let size = relsize::index_tuple(types, vals, &text);
+            self.g.entries.data.extend_from_slice(&(size as u16).to_le_bytes());
+        }
+        match self.g.held() > self.budget {
+            true => self.g.spill(&self.dir.0),
+            false => {
+                self.g.reserve(self.budget);
+                Ok(())
+            }
+        }
+    }
+
+    /// The entries go in, in their order: as one run if they are many (`RUN_ENTRIES`) and none are there
+    /// (`Txn::index_runs_direct`). The btree's pages, if they measure it. A duplicate is the error.
+    pub(super) fn finish(mut self, d: &Ddl, t: &Table, ix: &Index, bix: &BoundIndex) -> Result<Option<(i32, crate::exec::sizing::btest::BtEst)>> {
+        self.g.entries.sort();
+        let (runs, sorted) = (std::mem::take(&mut self.g.runs), [std::mem::take(&mut self.g.entries)]);
+        crate::exec::parscan::count_build_spills(runs.len());
+        let start = crate::storage::keys::index_prefix(t.oid, 0);
+        let mut measure = self.measure.take().map(|m| m.0);
+        let mut dups = Dups::default();
+        let many = !runs.is_empty() || self.n >= RUN_ENTRIES;
+        let first = crate::storage::keys::index_prefix(t.oid, ix.id);
+        let put = if self.stored && many && d.ctx.txn.borrow().index_runs_direct(&first, &crate::storage::keys::prefix_end(&first))? {
+            match self.unique {
+                true => d.put_runs(&start, &sorted, &runs, measure.as_mut(), &mut dups),
+                false => d.put_runs(&start, &sorted, &runs, measure.as_mut(), &mut ()),
+            }
+        } else if self.stored || self.unique {
+            let check = d.ctx.interrupts();
+            let mut txn = d.ctx.txn.borrow_mut();
+            merge_entries(sources(&sorted, &runs)?, &check, &mut |w, k, row, size| {
+                let at = k.len() - row.tail;
+                if self.unique {
+                    dups.push(w, k, row);
+                }
+                if let Some(m) = &mut measure {
+                    m.push(w, &k[8..at], size);
+                }
+                if self.stored {
+                    let mut dkey = Vec::with_capacity(8 + k.len() - at);
+                    dkey.extend_from_slice(&start);
+                    dkey.extend_from_slice(&k[at..]);
+                    txn.put_new_index_entry(k.to_vec(), dkey)?;
+                }
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        if let Some(first) = dups.first() {
+            return Err(d.duplicate_of(t, bix, ix, &first));
+        }
+        put?;
+        Ok(measure.map(FusedMeasure::finish))
+    }
+}
+
+/// The bytes one of `n` lists of a build may hold: its share of maintenance_work_mem.
+pub(super) fn maintenance_share(d: &Ddl, n: usize) -> usize {
+    let kb = d.ctx.sess.settings.borrow().get_str("maintenance_work_mem").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(65536);
+    crate::exec::parscan::build_spill_bytes().unwrap_or((kb.saturating_mul(1024) / n.max(1)).max(MIN_SPILL)).min(MOST_HELD)
+}
+
 /// CREATE INDEX's workers as PostgreSQL's plan_create_index_workers counts them: by the
 /// heap's pages against min_parallel_table_scan_size (one more for each tripling, or the
 /// table's parallel_workers), at most max_parallel_maintenance_workers, fewer while
@@ -1294,12 +1544,7 @@ impl Ddl<'_, '_> {
         };
         let mwm_kb = self.ctx.sess.settings.borrow().get_str("maintenance_work_mem").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(65536);
         let fixed = relsize::fixed_index_tuple(&ix_types);
-        let simple = ix.include.is_empty()
-            && bix.keys.iter().all(|k| relsize::equal_image(&k.ty()))
-            // (A bpchar key without its trailing spaces is keyed by its bytes: `KeyColl::trims_only`.)
-            && ix.columns.iter().enumerate().all(|(i, c)| {
-                !c.desc && !c.nulls_first && bix.colls.get(i).is_none_or(|k| k.as_ref().is_none_or(crate::storage::keys::KeyColl::trims_only))
-            });
+        let simple = measured_by_entries(ix, bix);
         let fused = !model && simple;
         let ints = fixed
             .filter(|&size| {
@@ -1343,12 +1588,12 @@ impl Ddl<'_, '_> {
                 chunks.into_iter().map(|(i, rows)| (i, BuildChunk::Scan(Box::new(rows)))).collect()
             }
         };
-        let spill = (!model).then(|| {
-            let dir = self.ctx.sess.db.store.spill_dir().join(format!("build-{}", RUN_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let spill_dir = (!model).then(|| {
+            let dir = SpillDir::new(&self.ctx.sess.db.store);
             let budget = crate::exec::parscan::build_spill_bytes().unwrap_or((mwm_kb.saturating_mul(1024) / (got + 1)).max(MIN_SPILL)).min(MOST_HELD);
             (dir, budget)
         });
-        let _spill_dir = spill.as_ref().map(|(d, _)| SpillDir(d.clone()));
+        let spill = spill_dir.as_ref().map(|(d, budget)| (d.0.clone(), *budget));
         let mut prefix = [0u8; 8];
         prefix[..4].copy_from_slice(&t.oid.to_be_bytes());
         prefix[4..].copy_from_slice(&ix.id.to_be_bytes());
@@ -1492,7 +1737,7 @@ impl Ddl<'_, '_> {
                 // row sized from its stored bytes, none past the TOAST threshold, none of this
                 // transaction's own. Its xmins aren't read: `XMINS_UNKNOWN`, which VACUUM
                 // doesn't take, measuring the rows itself as before.)
-                if !may_toast && self.ctx.txn.borrow().writes_in(&start, &crate::storage::keys::prefix_end(&start))?.is_empty() {
+                if !may_toast && !self.ctx.txn.borrow().wrote_in(&start, &crate::storage::keys::prefix_end(&start))? {
                     let db = &self.ctx.sess.db;
                     let xmin = crate::txn::unchanged::XMINS_UNKNOWN;
                     let m = crate::txn::unchanged::Measured { ts: snap, armed: 0, from_load: false, layout, rows, live, xmin, may_toast };
@@ -1529,18 +1774,7 @@ impl Ddl<'_, '_> {
         progress.scanned_all(tuples as u64);
         let (pages, est) = match key_runs.is_empty() {
             true => super::vacuum::btree_pages_sorted(bix, &plan.ix_types, merge_sorted(keys), tuples),
-            false => {
-                let err = std::cell::RefCell::new(None);
-                let mut lists: Vec<Box<dyn Iterator<Item = super::vacuum::MeasureKey>>> = keys.into_iter().map(|k| Box::new(k.into_iter()) as Box<dyn Iterator<Item = _>>).collect();
-                for r in &key_runs {
-                    lists.push(key_run(r, &err)?);
-                }
-                let r = super::vacuum::btree_pages_sorted(bix, &plan.ix_types, merge_runs(lists), tuples);
-                if let Some(e) = err.into_inner() {
-                    return Err(e);
-                }
-                r
-            }
+            false => pages_of_runs(bix, &plan.ix_types, keys, &key_runs, tuples, &|| self.ctx.check_now())?,
         };
         drop(key_runs);
         if ix.method == "btree" {
@@ -1766,10 +2000,11 @@ impl Ddl<'_, '_> {
             true => Err(crate::error::internal("a unique index build's duplicate")),
             false => Ok(()),
         };
+        let check = self.ctx.interrupts();
         if !runs.is_empty() {
             let mut srcs = Some(sources(sorted, runs)?);
             return self.ctx.txn.borrow_mut().put_index_run(start, &mut |emit| {
-                merge_entries(srcs.take().expect("one merge"), &mut |w, k, row, size| {
+                merge_entries(srcs.take().expect("one merge"), &check, &mut |w, k, row, size| {
                     let tail = row.tail;
                     seen.push(w, k, row);
                     if let Some(m) = measure.as_deref_mut() {
@@ -1782,6 +2017,7 @@ impl Ddl<'_, '_> {
         }
         self.ctx.txn.borrow_mut().put_index_run(start, &mut |emit| {
             let mut at = vec![0usize; sorted.len()];
+            let mut n = 0u32;
             // (Whether source `a`'s current entry sorts before source `b`'s.)
             let before = |at: &[usize], a: usize, b: usize| {
                 let (x, y) = (sorted[a].ents[at[a]], sorted[b].ents[at[b]]);
@@ -1811,7 +2047,12 @@ impl Ddl<'_, '_> {
                 });
                 let mut i = at[m];
                 loop {
+                    every_so_often(&mut n, &check)?;
                     let x = e.ents[i];
+                    // (The entries lie in the rows' order, read here in their keys': fetched some ahead.)
+                    if let Some(&y) = e.ents.get(i + 12) {
+                        crate::storage::sst::prefetch(&e.data[y.1 as usize..], 1);
+                    }
                     let (k, row) = (e.key(x), e.row(x));
                     let tail = row.tail;
                     seen.push(x.0, k, row);
@@ -1839,7 +2080,7 @@ impl Ddl<'_, '_> {
     fn unique_check(&self, t: &Table, bix: &BoundIndex, ix: &Index, sorted: &[Entries], runs: &[RunFile]) -> Result<()> {
         let first = match runs.is_empty() {
             true => duplicate_in(sorted).map(<[u8]>::to_vec),
-            false => duplicate_in_runs(sources(sorted, runs)?)?,
+            false => duplicate_in_runs(sources(sorted, runs)?, &self.ctx.interrupts())?,
         };
         let Some(first) = first else { return Ok(()) };
         Err(self.duplicate_of(t, bix, ix, &first))

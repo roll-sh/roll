@@ -70,6 +70,52 @@ pub enum Org {
     Remove { org: String, user: String },
     /// Leave an org (its last owner can't).
     Leave { org: String },
+    /// The org one is affiliated with, and the orgs affiliated with it.
+    Affiliated { org: String },
+    /// Affiliate two orgs, or change what that does. Where the other org's owners have to agree,
+    /// it asks them. `--new` makes `other`, affiliated with `org`.
+    ///   roll org affiliate acme rocket --new
+    ///   roll org affiliate acme rocket --pays on --access admins
+    Affiliate {
+        org: String,
+        other: String,
+        /// Make `other`: unless you say otherwise, `org` pays for it and its people are in it.
+        #[arg(long, conflicts_with = "under")]
+        new: bool,
+        /// `org` is affiliated with `other`, rather than `other` with `org`.
+        #[arg(long)]
+        under: bool,
+        /// Both orgs' pages say so: on or off.
+        #[arg(long, value_parser = ["on", "off"])]
+        public: Option<String>,
+        /// The one the other is affiliated with pays for both: on or off.
+        #[arg(long, value_parser = ["on", "off"])]
+        pays: Option<String>,
+        /// Which of its people are in the affiliated org too, with the same role: none, admins
+        /// (its owners and admins) or everyone.
+        #[arg(long, value_parser = ["none", "admins", "everyone"])]
+        access: Option<String>,
+    },
+    /// End what two orgs have, or take back or refuse an ask (`oaf_…`).
+    Unaffiliate { org: String, other: String },
+    /// Say yes to another org's ask (`oaf_…`, from `roll org affiliated`).
+    AcceptAffiliation { org: String, ask: String },
+    /// Let everyone in an org into a project (id or name), or change what they may do there. It
+    /// stays yours, and you go on paying for it.
+    ///   roll org share shop acme --role viewer
+    Share {
+        project: String,
+        org: String,
+        /// viewer, developer or admin (never more than your own role).
+        #[arg(long, default_value = "developer")]
+        role: String,
+        /// A developer's environments (default: every environment that isn't protected).
+        #[arg(long = "env", value_delimiter = ',')]
+        environments: Vec<String>,
+    },
+    /// Stop sharing a project with an org: from the project's side, or from the org's for one who
+    /// runs the org and not the project.
+    Unshare { project: String, org: String },
     /// Move a workspace project (id or name) into an org you administer.
     TransferProject { project: String, org: String },
     /// Move a repo (`owner/name`) to an org you manage.
@@ -84,6 +130,35 @@ fn print_org(o: &Value) {
 fn print_member(m: &Value) {
     let note = if m["inactive"].as_bool() == Some(true) { "  (can't sign in)" } else { "" };
     println!("{:<20} {:<8} {} {}{note}", s(&m["handle"]), s(&m["role"]), s(&m["user"]), ago(m["added_at"].as_i64().unwrap_or(0)));
+}
+
+/// What a link between two orgs does, in words.
+fn terms(a: &Value) -> String {
+    let mut out = vec![if a["public"] == true { "shown publicly" } else { "not shown publicly" }.to_string()];
+    if a["pays"] == true {
+        out.push("one bill".into());
+    }
+    match a["access"].as_str() {
+        Some("admins") => out.push("owners and admins have access".into()),
+        Some("everyone") => out.push("everyone has access".into()),
+        _ => {}
+    }
+    out.join(", ")
+}
+
+fn print_affiliated(v: &Value) {
+    if v["parent"].is_object() {
+        println!("affiliated with {}: {}", s(&v["parent"]["name"]), terms(&v["parent"]));
+    }
+    for o in v["orgs"].as_array().into_iter().flatten() {
+        println!("{:<24} {} members  {}", s(&o["name"]), o["members"], terms(o));
+    }
+    for a in v["asks"].as_array().into_iter().flatten() {
+        println!("{:<20} {} {}: {}", s(&a["id"]), if a["sent"] == true { "you asked" } else { "asked by" }, s(&a["name"]), terms(a));
+    }
+    if v["parent"].is_null() && ["orgs", "asks"].iter().all(|k| v[k].as_array().is_none_or(Vec::is_empty)) {
+        println!("no affiliated orgs");
+    }
 }
 
 /// A member by `usr_…` id or handle.
@@ -200,6 +275,69 @@ pub async fn org(api: &Api, as_json: bool, cmd: Org) -> anyhow::Result<()> {
         Org::Leave { org } => {
             api.call(Method::DELETE, &format!("/v1/orgs/{org}/members/me"), None).await?;
             (json!({ "left": org }), Some(format!("left {org}")))
+        }
+        Org::Affiliated { org } => {
+            let v = api.get(&format!("/v1/orgs/{org}/affiliated")).await?;
+            if !as_json {
+                print_affiliated(&v);
+                return Ok(());
+            }
+            (v, None)
+        }
+        Org::Affiliate { org, other, new, under, public, pays, access } => {
+            let on = |v: Option<String>| v.map(|v| v == "on");
+            let mut body = serde_json::Map::new();
+            for (k, v) in [("public", on(public).map(Value::from)), ("pays", on(pays).map(Value::from)), ("access", access.map(Value::from))] {
+                body.extend(v.map(|v| (k.to_string(), v)));
+            }
+            if new {
+                body.insert("name".into(), json!(other));
+                let v = api.post(&format!("/v1/orgs/{org}/affiliated"), Value::Object(body)).await?;
+                let said = format!("made {} ({}), affiliated with {org}", s(&v["name"]), s(&v["id"]));
+                (v, Some(said))
+            } else {
+                // Left out when they're affiliated already: which way round is known then.
+                if under {
+                    body.insert("as".into(), json!("parent"));
+                }
+                let v = api.call(Method::PUT, &format!("/v1/orgs/{org}/affiliated/{other}"), Some(Value::Object(body))).await?;
+                let said = match v["ask"].as_object() {
+                    Some(a) => format!("asked {other}'s owners ({}): {}", s(&a["id"]), terms(&v["ask"])),
+                    None => format!("{org} and {other} are affiliated: {}", terms(&v["affiliation"])),
+                };
+                (v, Some(said))
+            }
+        }
+        Org::Unaffiliate { org, other } => {
+            let ask = if other.starts_with("oaf_") { "asks/" } else { "" };
+            api.call(Method::DELETE, &format!("/v1/orgs/{org}/affiliated/{ask}{other}"), None).await?;
+            (json!({ "ended": other }), Some(if ask.is_empty() { format!("{org} and {other} aren't affiliated any more") } else { format!("{other} is closed") }))
+        }
+        Org::AcceptAffiliation { org, ask } => {
+            let v = api.post(&format!("/v1/orgs/{org}/affiliated/asks/{ask}/accept"), json!({})).await?;
+            if !as_json {
+                print_affiliated(&v);
+                return Ok(());
+            }
+            (v, None)
+        }
+        Org::Share { project, org, role, environments } => {
+            let p = project_id(api, &project).await?;
+            let environments = if environments.is_empty() { Value::Null } else { json!(environments) };
+            let v = api.call(Method::PUT, &format!("/v1/workspace/projects/{p}/orgs/{org}"), Some(json!({ "role": role, "environments": environments }))).await?;
+            let said = format!("{project} is shared with {} ({})", s(&v["name"]), s(&v["role"]));
+            (v, Some(said))
+        }
+        Org::Unshare { project, org } => {
+            let all = api.get("/v1/workspace/projects").await?;
+            let Some(p) = all.as_array().into_iter().flatten().find(|x| x["name"] == project.as_str() || x["id"] == project.as_str()) else { anyhow::bail!("no workspace project {project}") };
+            let id = s(&p["id"]);
+            let path = match p["role"].as_str() {
+                Some("viewer" | "developer") => format!("/v1/orgs/{org}/shared/{id}"),
+                _ => format!("/v1/workspace/projects/{id}/orgs/{org}"),
+            };
+            api.call(Method::DELETE, &path, None).await?;
+            (json!({ "project": id, "org": org }), Some(format!("{project} isn't shared with {org} any more")))
         }
         Org::TransferProject { project, org } => {
             let p = project_id(api, &project).await?;

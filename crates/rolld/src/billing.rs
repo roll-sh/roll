@@ -24,6 +24,16 @@ pub struct Started {
     pub orgs: Arc<Orgs>,
 }
 
+impl Started {
+    /// Its background work, once billing knows who is roll's own ([`Orgs::set_accounts`]): a pass
+    /// before that holds an admin's own machines to free's limits, and puts them to sleep.
+    pub fn run(billing: &Option<Arc<roll_billing::Billing>>) {
+        if let Some(b) = billing {
+            b.spawn(std::time::Duration::from_secs(30));
+        }
+    }
+}
+
 /// Orgs by id or name, from the workspace, and who is roll's own, from the workspace and the
 /// people's accounts, as they are now.
 pub struct Orgs {
@@ -32,6 +42,10 @@ pub struct Orgs {
 }
 
 impl Orgs {
+    pub fn new(workspace: Arc<roll_workspace::Workspace>) -> Self {
+        Orgs { workspace, accounts: OnceLock::new() }
+    }
+
     /// Accounts open after billing: until then nobody is an admin to billing.
     pub fn set_accounts(&self, accounts: Arc<roll_accounts::Accounts>) {
         let _ = self.accounts.set(accounts);
@@ -75,6 +89,52 @@ impl roll_billing::Directory for Orgs {
         let operator = by == "operator" || by.starts_with("token:") || (by.starts_with("usr_") && self.admin(by)?);
         Ok(operator.then_some(Internal::Operator))
     }
+
+    /// Whoever made an org, whether they're still in it: one that changes hands takes no second
+    /// free month along.
+    fn maker(&self, account: &str) -> Result<Option<String>, String> {
+        if !account.starts_with("org_") {
+            return Ok(account.starts_with("usr_").then(|| account.to_string()));
+        }
+        match self.workspace.org(roll_workspace::Scope::All, account) {
+            Ok(o) => Ok(Some(o.created_by).filter(|by| by.starts_with("usr_"))),
+            Err(roll_workspace::Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn payers(&self, account: &str) -> Result<Vec<roll_billing::Paid>, String> {
+        let all = self.workspace.payers(account).map_err(|e| e.to_string())?;
+        Ok(all.into_iter().map(|(payer, since, until)| roll_billing::Paid { payer, since, until }).collect())
+    }
+
+    fn pays_for(&self, account: &str) -> Result<Vec<String>, String> {
+        self.workspace.pays_for(account).map_err(|e| e.to_string())
+    }
+
+    fn names(&self, org: &str) -> Result<Option<(String, String)>, String> {
+        self.workspace.org_names(org).map_err(|e| e.to_string())
+    }
+
+    fn knows(&self, user: &str, payer: &str, org: &str) -> Result<bool, String> {
+        self.workspace.knows_affiliation(user, payer, org).map_err(|e| e.to_string())
+    }
+}
+
+/// Whether an org may be paid for by another (docs/orgs.md, "Affiliated organisations").
+pub struct AffiliateRules(pub Arc<roll_billing::Billing>);
+
+fn unread(e: roll_billing::Error) -> roll_workspace::Refusal {
+    roll_workspace::Refusal { status: 503, code: "unavailable".into(), message: format!("reading billing: {e}") }
+}
+
+impl roll_workspace::AffiliateRules for AffiliateRules {
+    fn may_be_paid_for(&self, org: &str) -> Result<(), roll_workspace::Refusal> {
+        match self.0.bars_paying_for(org).map_err(unread)? {
+            None => Ok(()),
+            Some(why) => Err(roll_workspace::Refusal { status: 409, code: "has_plan".into(), message: format!("the organisation {why}") }),
+        }
+    }
 }
 
 /// The cluster's singleton, off the async workers (it may wait on the backend).
@@ -90,7 +150,7 @@ impl roll_billing::Leader for Leader {
 
 pub fn start(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, cluster: Arc<roll_cluster::Cluster>) -> anyhow::Result<Started> {
     let env = |k: &str| std::env::var(k).ok();
-    let orgs = Arc::new(Orgs { workspace, accounts: OnceLock::new() });
+    let orgs = Arc::new(Orgs::new(workspace));
     let Some(stripe) = roll_billing::stripe::StripeConfig::from_lookup(env).map_err(anyhow::Error::msg)? else {
         return Ok(Started { billing: None, router: roll_billing::api::off_router(), orgs });
     };
@@ -102,7 +162,7 @@ pub fn start(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Wor
         code_sql::Target::Sqlite(p) => code_sql::Db::open_sqlite(p, code_sql::SqliteOptions { readers: 2, cache_kib: 2 << 10 })?,
         code_sql::Target::Postgres { url, schema } => {
             let pg = code_sql::PgOptions { max_connections: args.db_budget()?.billing, ca: args.code.code_db_ca.clone(), ..Default::default() };
-            tokio::task::block_in_place(|| code_sql::Db::connect(url, schema, pg))?
+            steps::aside(|| code_sql::Db::connect(url, schema, pg))?
         }
     };
     let machines: Option<Arc<dyn roll_billing::machines::MachinesApi>> = match roll_billing::machines::MachinesConfig::from_lookup(env) {
@@ -116,8 +176,7 @@ pub fn start(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Wor
         let text = std::fs::read_to_string(path.trim()).map_err(|e| anyhow::anyhow!("ROLL_BILLING_PLANS: {e}"))?;
         cfg.plans = roll_billing::plans::Plans::from_json(&text).map_err(anyhow::Error::msg)?;
     }
-    let billing = tokio::task::block_in_place(|| roll_billing::Billing::open(db, cfg, orgs.clone(), Arc::new(Leader(cluster))))?;
-    billing.spawn(std::time::Duration::from_secs(30));
+    let billing = steps::aside(|| roll_billing::Billing::open(db, cfg, orgs.clone(), Arc::new(Leader(cluster))))?;
     tracing::info!(machines = %env("ROLL_MACHINES_API_KEY").is_some_and(|k| !k.trim().is_empty()), "billing on (Stripe)");
     Ok(Started { router: roll_billing::api::router(billing.clone()), billing: Some(billing), orgs })
 }

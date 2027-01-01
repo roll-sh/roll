@@ -69,6 +69,10 @@ pub struct ClusterArgs {
     /// `max_connections`.
     #[arg(long = "system-db-connections", env = "ROLL_SYSTEM_DB_CONNECTIONS")]
     pub system_db_connections: Option<usize>,
+    /// About how many seconds old one of those gets before it's closed, once nobody uses it: what Postgres keeps for a session grows
+    /// with its age. Each goes at a moment between three quarters of that and five. 0: never.
+    #[arg(long, env = "ROLL_SYSTEM_DB_SESSION_SECONDS", default_value_t = 0)]
+    pub system_db_session_seconds: u64,
     #[command(flatten)]
     pub patience: PatienceArgs,
 }
@@ -181,9 +185,10 @@ pub fn cap_system_db(code: &crate::code::CodeArgs, on: crate::products::Products
     code_sql::set_patience(args.patience.patience());
     let (Some(total), Some(url)) = (args.system_db_connections, args.system_database.as_deref().filter(|u| !u.is_empty())) else { return Ok(()) };
     let queues = usize::from(on.on(crate::products::Product::Queues));
+    let age = Some(Duration::from_secs(args.system_db_session_seconds)).filter(|age| !age.is_zero());
     if !crate::listen::supervised() {
         anyhow::ensure!(total > queues, "ROLL_SYSTEM_DB_CONNECTIONS needs room for SQL after queues");
-        code_sql::limit_connections(url, total - queues)?;
+        code_sql::limit_connections(url, total - queues)?.close_after(age);
         return Ok(());
     }
     let dir = std::env::var_os("ROLL_SWAP_DB_DIR").ok_or_else(|| anyhow::anyhow!("missing supervisor database budget directory"))?;
@@ -192,6 +197,7 @@ pub fn cap_system_db(code: &crate::code::CodeArgs, on: crate::products::Products
     anyhow::ensure!(total >= minimum, "ROLL_SYSTEM_DB_CONNECTIONS needs at least {minimum} to run two slots with these products and cluster backend");
     let mut budget = SwapBudget::acquire(dir.as_ref())?;
     let cap = code_sql::limit_connections(url, budget.held.connections(total) - queues)?;
+    cap.close_after(age);
     let resize = move |share: Share| {
         let limit = share.connections(total);
         cap.resize(limit - queues);
@@ -226,6 +232,8 @@ pub struct DbBudget {
     pub search: usize,
     /// Workspace projects (always on; docs/workspace.md).
     pub workspace: usize,
+    /// Who may do what (`roll_access`, always on): nearly every request asks it.
+    pub access: usize,
     /// roll secrets (always on; docs/secrets.md).
     pub secrets: usize,
     /// roll apps' store (its deploy queue, meters and event log).
@@ -246,25 +254,26 @@ pub struct DbBudget {
 
 impl DbBudget {
     /// Each product's own default when no budget is set.
-    pub const DEFAULT: DbBudget = DbBudget { code: 16, nosql: 16, postgres: 8, redis: 8, databases: 4, streams: 8, search: 8, workspace: 2, secrets: 4, apps: 4, packages: 4, accounts: 4, previews: 2, billing: 2, notify: 2, tasks: 2 };
+    pub const DEFAULT: DbBudget = DbBudget { code: 16, nosql: 16, postgres: 8, redis: 8, databases: 4, streams: 8, search: 8, workspace: 2, access: 4, secrets: 4, apps: 4, packages: 4, accounts: 4, previews: 2, billing: 2, notify: 2, tasks: 2 };
 
     /// Split `total` between the pools of the products that are on. Queues keeps one
     /// connection of its own, roll tasks one, roll code one for `LISTEN` and one for roll previews, and workspace
-    /// projects, roll secrets, accounts, billing and notifications (always mounted) one each: they come off the top. The rest
+    /// projects, roll secrets, accounts, billing and notifications (always mounted) one each, and access two: they come off the top. The rest
     /// is shared by weight (roll code's two pools 3 each, nosql 2, postgres, redis, streams, search, apps,
     /// packages, sqlite and mysql 1). Let each code pool borrow a second connection even at a
-    /// small budget: one slow query must not serialize all the other requests.
+    /// small budget: one slow query must not serialize all the other requests. Access' background work has one of its two at a
+    /// time (`roll_access::Access::in_background`), and the other is for requests.
     /// These are ceilings. The shared cap still bounds their sum in use.
     pub fn split(total: Option<usize>, on: crate::products::Products) -> DbBudget {
         use crate::products::Product;
         let Some(total) = total else { return DbBudget::DEFAULT };
         let weight = |p: Product, w: usize| if on.on(p) { w } else { 0 };
-        let reserved = weight(Product::Queues, 1) + weight(Product::Tasks, 1) + weight(Product::Code, 2) + 5;
+        let reserved = weight(Product::Queues, 1) + weight(Product::Tasks, 1) + weight(Product::Code, 2) + 7;
         let weights = [weight(Product::Code, 3), weight(Product::Code, 3), weight(Product::Nosql, 2), weight(Product::Postgres, 1), weight(Product::Redis, 1), weight(Product::Streams, 1), weight(Product::Search, 1), weight(Product::Apps, 1), weight(Product::Packages, 1), weight(Product::Sqlite, 1), weight(Product::Mysql, 1)];
         let sum: usize = weights.iter().sum::<usize>().max(1);
         let left = total.saturating_sub(reserved);
         let share = |w: usize| (left * w / sum).max(1);
-        DbBudget { code: share(3).max(2), nosql: share(2), postgres: share(1), redis: share(1), databases: share(1), streams: share(1), search: share(1), workspace: 1, secrets: 1, apps: share(1), packages: share(1), accounts: 1, previews: 1, billing: 1, notify: 1, tasks: 1 }
+        DbBudget { code: share(3).max(2), nosql: share(2), postgres: share(1), redis: share(1), databases: share(1), streams: share(1), search: share(1), workspace: 1, access: 2, secrets: 1, apps: share(1), packages: share(1), accounts: 1, previews: 1, billing: 1, notify: 1, tasks: 1 }
     }
 }
 
@@ -336,7 +345,7 @@ pub fn handle(code: Option<&code_control::Code>, args: &crate::code::CodeArgs, d
         cfg.held = crate::listen::held();
         let code_control::ClusterBackend::DynamoDb(d) = args.cluster.code_backend(r.backend) else { unreachable!("dynamodb") };
         // Joining blocks on the backend.
-        return Ok(tokio::task::block_in_place(|| Cluster::join(Box::new(roll_cluster::DynamoDb::connect(d)?), cfg))?);
+        return Ok(steps::aside(|| Cluster::join(Box::new(roll_cluster::DynamoDb::connect(d)?), cfg))?);
     }
     let id = r.node_id.unwrap_or_else(ClusterConfig::random_node_id);
     // Nothing is forwarded on one node; the secret only has to be valid.
@@ -423,15 +432,15 @@ mod db_budget_tests {
     #[test]
     fn a_budget_is_split_between_the_pools_of_the_products_that_are_on() {
         assert_eq!(DbBudget::split(None, Products::all()), DbBudget::DEFAULT);
-        // With every product on, 22: less queues', tasks', code's LISTEN, previews', workspace's, secrets'
+        // With every product on, 24: less queues', tasks', code's LISTEN, previews', workspace's, access', secrets',
         // accounts', billing's and notifications' connections, over code 3+3, nosql 2, postgres, redis, streams, search,
         // apps, packages, sqlite and mysql 1 each
         // (each pool gets at least one, so a smaller budget is overrun).
-        let all = DbBudget::split(Some(22), Products::all());
-        assert_eq!(all, DbBudget { code: 2, nosql: 1, postgres: 1, redis: 1, databases: 1, streams: 1, search: 1, workspace: 1, secrets: 1, apps: 1, packages: 1, accounts: 1, previews: 1, billing: 1, notify: 1, tasks: 1 });
-        assert!(2 * all.code + all.nosql + all.postgres + all.redis + 2 * all.databases + all.streams + all.search + all.workspace + all.secrets + all.apps + all.packages + all.accounts + all.previews + all.billing + all.notify + all.tasks + 2 <= 22);
-        let code_only = DbBudget::split(Some(13), Products::from_iter([Product::Code]));
-        assert_eq!(code_only.code, 3, "code's two pools share what's left after LISTEN, previews, projects, secrets, accounts, billing and notifications");
+        let all = DbBudget::split(Some(24), Products::all());
+        assert_eq!(all, DbBudget { code: 2, nosql: 1, postgres: 1, redis: 1, databases: 1, streams: 1, search: 1, workspace: 1, access: 2, secrets: 1, apps: 1, packages: 1, accounts: 1, previews: 1, billing: 1, notify: 1, tasks: 1 });
+        assert!(2 * all.code + all.nosql + all.postgres + all.redis + 2 * all.databases + all.streams + all.search + all.workspace + all.access + all.secrets + all.apps + all.packages + all.accounts + all.previews + all.billing + all.notify + all.tasks + 2 <= 24);
+        let code_only = DbBudget::split(Some(15), Products::from_iter([Product::Code]));
+        assert_eq!(code_only.code, 3, "code's two pools share what's left after LISTEN, previews, projects, access, secrets, accounts, billing and notifications");
         assert_eq!(DbBudget::split(Some(1), Products::all()).redis, 1, "every pool gets at least one");
     }
 }

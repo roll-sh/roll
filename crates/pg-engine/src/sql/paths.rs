@@ -40,6 +40,19 @@ pub(crate) fn plan_volatile_deep(p: &Plan) -> bool {
     unused::plan_volatile(p)
 }
 
+/// Whether `p` calls a volatile SQL function in a FROM, at any level: its call is the join its body was made (`JoinMeta::from_call`), which
+/// `plan_volatile_deep` doesn't take for one.
+pub(crate) fn calls_volatile_sql(p: &Plan) -> bool {
+    if matches!(p, Plan::Join { meta, .. } if meta.from_call.as_ref().is_some_and(|c| c.def.volatility == 'v')) {
+        return true;
+    }
+    let mut exprs = Vec::new();
+    crate::sql::explain::node_exprs(p, &mut exprs);
+    let mut v = false;
+    exprs.iter().for_each(|e| e.walk(&mut |x| v = v || matches!(x, Expr::Subquery(s) if s.func.is_none() && calls_volatile_sql(&s.plan))));
+    v || crate::sql::explain::plan_children(p).iter().any(|c| calls_volatile_sql(c))
+}
+
 /// contain_volatile_functions over an expression (a sub-select by what it runs).
 pub(crate) fn expr_volatile_deep(e: &Expr) -> bool {
     unused::volatile(e)
@@ -47,7 +60,7 @@ pub(crate) fn expr_volatile_deep(e: &Expr) -> bool {
 mod mergeappend;
 pub use mergeappend::{PartOrder, count_members, partition_order, plan_ordered_append};
 mod rowmarks;
-pub use rowmarks::{Copies, KeptCopies, level_scans, locks_rows, pinned, pulled_up, with_rows};
+pub use rowmarks::{Copies, KeptCopies, level_scans, locks_rows, looked_up, pinned, pulled_up, with_rows};
 pub(crate) use rowmarks::{OWN_LOCK, PUSHED_LEVEL};
 pub(crate) mod sublinkcopy;
 pub(crate) use sublinkcopy::make_copy as make_subquery_copy;
@@ -605,7 +618,7 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
     let mut out = Vec::new();
     for b in &bound {
         let ix = b.index.clone();
-        if !ix.valid || !index_readable(ctx, &ix) {
+        if !ix.valid || !index_readable(ctx, &ix) || b.by_a_setting() {
             continue;
         }
         let am = match ix.method.as_str() {
@@ -8454,6 +8467,7 @@ fn plan_level_ordered(
     } else {
         *plan = Arc::try_unwrap(whole).unwrap_or_else(|a| (*a).clone());
     }
+    crate::sql::explain::decide_exists(plan, ctx);
     if let Some(b) = bound {
         note_bound_join_tree(ctx, plan, b);
     }
@@ -8919,6 +8933,7 @@ impl Planner<'_, '_> {
                     qual: false,
                     tlist: false,
                     joined: Default::default(),
+                    hashed: None,
                 }))
             })
             .collect();
@@ -9071,7 +9086,17 @@ fn collation_matches(ii: &IndexInfo, col: usize, ops: &[&Expr]) -> bool {
     let (Some(Some(derived)), Some(index)) = (ii.key_colls.get(col), index_collation(ii, col)) else {
         return true;
     };
-    written_collation(ops).as_deref().unwrap_or(derived) == index
+    // (The key as the operand has it, `(v COLLATE "C")` of a view's column: an implicit one there, and the key's own all the same.)
+    let of_key = || {
+        let key = ii.keys.get(col)?;
+        let mut own = None;
+        ops.iter().find(|o| is_collated_key(o, key))?.walk(&mut |x| match x {
+            Expr::Collate(_, c, _) if own.is_none() && crate::sql::binder::conflict_of(c).is_none() && crate::sql::binder::body_of(c).is_none() => own = Some(c.clone()),
+            _ => {}
+        });
+        own
+    };
+    written_collation(ops).or_else(of_key).as_deref().unwrap_or(derived) == index
 }
 
 /// Index column `col`'s collation, by name: its COLLATE, else the one its key derives;

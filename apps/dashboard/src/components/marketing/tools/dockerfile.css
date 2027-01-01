@@ -1,0 +1,127 @@
+/* The Dockerfile: the first image is an outline that stays behind, the second a container to ship. */
+.tl-stacks {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 0.5rem;
+}
+@media (min-width: 52rem) {
+  .tl-stacks {
+    grid-template-columns: repeat(8, 1fr);
+  }
+}
+.tl-stacks button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 1rem 0.25rem 0.8rem;
+  border-radius: 12px;
+  color: var(--muted);
+  font-size: 13px;
+  transition: background 150ms, color 150ms;
+}
+.tl-stacks button:hover {
+  background: var(--panel-2);
+  color: var(--fg);
+}
+.tl-stacks button[aria-pressed="true"] {
+  background: var(--tl-tint);
+  color: var(--fg);
+}
+.tl-docker-set {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 1.1rem 2rem;
+  margin-top: 1.25rem;
+}
+.tl-docker-set > div > span:first-child {
+  display: block;
+  margin-bottom: 0.45rem;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.tl-docker-start {
+  flex: 1 1 16rem;
+}
+.tl-docker-port {
+  width: 6rem;
+}
+
+.tl-image {
+  position: relative;
+  border-radius: 14px;
+}
+.tl-image h3 {
+  font-size: 14px;
+  font-weight: 500;
+}
+.tl-image-build {
+  padding: 1.15rem clamp(1rem, 2.5vw, 1.75rem) 2.25rem;
+  border: 1.5px dashed var(--line-2);
+  border-bottom: 0;
+  border-radius: 14px 14px 0 0;
+}
+.tl-image-build h3 {
+  color: var(--muted);
+}
+/* A shipping container: its ribs along the top and the bottom, and doors' corners. */
+.tl-image-run {
+  padding: 2.9rem clamp(1rem, 2.5vw, 1.75rem) 3rem;
+  background:
+    repeating-linear-gradient(to right, color-mix(in oklab, var(--tl) 78%, var(--bg)) 0 9px, color-mix(in oklab, var(--tl) 52%, var(--bg)) 9px 18px) top / 100% 1.35rem no-repeat,
+    repeating-linear-gradient(to right, color-mix(in oklab, var(--tl) 78%, var(--bg)) 0 9px, color-mix(in oklab, var(--tl) 52%, var(--bg)) 9px 18px) bottom / 100% 1.35rem no-repeat,
+    color-mix(in oklab, var(--tl) 13%, var(--panel));
+  box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--tl) 62%, var(--bg));
+}
+.tl-image-run h3 {
+  color: var(--tl-ink);
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.tl-steps li {
+  display: grid;
+  gap: 0.5rem 2.5rem;
+  padding: 0.85rem 0;
+  border-top: 1px solid color-mix(in oklab, var(--fg) 9%, transparent);
+}
+.tl-steps li:first-child {
+  border: 0;
+}
+@media (min-width: 60rem) {
+  .tl-steps li {
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  }
+}
+.tl-steps pre {
+  overflow-x: auto;
+  font: 13px/1.65 var(--font-mono);
+}
+.tl-steps b {
+  color: var(--tl-ink);
+  font-weight: 500;
+}
+.tl-steps p {
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+@media (max-width: 60rem) {
+  .tl-steps pre {
+    font-size: 12px;
+  }
+}
+.tl-ignore {
+  display: grid;
+  gap: 1.5rem 4rem;
+  align-items: start;
+  margin-top: 3.25rem;
+}
+@media (min-width: 52rem) {
+  .tl-ignore {
+    grid-template-columns: 1fr 1fr;
+  }
+}

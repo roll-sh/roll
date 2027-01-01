@@ -112,7 +112,7 @@ pub struct EdgeArgs {
     /// Seconds a stopping node keeps its public listeners serving after `/healthz` starts failing,
     /// so the NLB takes it out first: 2 failed checks 5 s apart, then the time the NLB takes to act
     /// on them everywhere. It still sent connections 21 s in (23 December 2026), and one that comes
-    /// later isn't refused under a supervisor, which holds the socket: it hangs.
+    /// later is refused.
     #[arg(long = "edge-drain-delay", env = "ROLL_EDGE_DRAIN_DELAY", default_value_t = 40)]
     pub drain_delay_s: u64,
     /// The dashboard (`roll.sh`), proxied with WebSockets: `http://127.0.0.1:3000` in the task.
@@ -313,7 +313,10 @@ impl Edge {
             return Ok(None);
         }
         roll_edge::install_crypto_provider();
-        let hosts = e.hostnames();
+        let hosts = match args.apps.tls {
+            AppsTls::Cloudflare => e.hostnames().with_custom(),
+            _ => e.hostnames(),
+        };
         let drain = Drain::new();
         // The supervisor's next build: it takes connections once the node switches to it.
         drain.set_held(crate::listen::held());
@@ -799,7 +802,7 @@ impl Routes for HttpRoutes {
             },
             // roll apps: services' hostnames, and any other name (a custom domain, which the apps
             // router knows or answers 404 for).
-            Host::App(_) | Host::Unknown => router(&self.apps),
+            Host::App(_) | Host::Custom | Host::Unknown => router(&self.apps),
             // Public buckets and sites come through the CDN Worker, not straight here.
             Host::Pg(_) | Host::Mysql(_) | Host::Site(_) | Host::Origin => Target::NotFound,
         }
@@ -825,7 +828,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("cluster.db")), "splice").unwrap();
-        let member = tokio::task::block_in_place(|| roll_cluster::Cluster::join(Box::new(roll_cluster::Postgres::new(db)), cfg("member"))).unwrap();
+        let member = steps::aside(|| roll_cluster::Cluster::join(Box::new(roll_cluster::Postgres::new(db)), cfg("member"))).unwrap();
         let routes = splice_routes(&member, &products).unwrap().expect("mounted on a cluster node");
         // Mounted (a plain GET isn't an upgrade); the hop's signature and handlers are roll-edge's.
         let resp = routes.oneshot(axum::http::Request::get(roll_edge::splice::PATH).body(axum::body::Body::empty()).unwrap()).await.unwrap();

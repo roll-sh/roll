@@ -267,7 +267,7 @@ impl Files {
     ) -> std::io::Result<Files> {
         let mut f = Files { cfg, out: [None, None, None], next_rotation: None, current, dir };
         f.mkdir();
-        let now = Clock::system().now;
+        let now = Clock::system().now();
         for k in KINDS {
             if f.wanted(k) {
                 f.out[slot(k)] = Some(f.open_one(k, now, false)?);
@@ -328,7 +328,7 @@ impl Files {
             self.next_rotation = None;
             return;
         }
-        let now = Clock::system().now.div_euclid(1_000_000);
+        let now = Clock::system().now().div_euclid(1_000_000);
         let off = timestamp2tm(now * 1_000_000, Some(&self.cfg.tz)).map_or(0, |(t, _)| t.gmtoff);
         let local = now + off;
         self.next_rotation = Some((local - local.rem_euclid(age) + age - off) * 1_000_000);
@@ -338,7 +338,7 @@ impl Files {
     fn rotate(&mut self, time_based: bool, kinds: [bool; 3]) {
         let at = match (time_based, self.next_rotation) {
             (true, Some(t)) => t,
-            _ => Clock::system().now,
+            _ => Clock::system().now(),
         };
         for k in KINDS {
             let i = slot(k);
@@ -451,7 +451,7 @@ impl Files {
     fn run(&mut self, rx: Receiver<Msg>) {
         loop {
             let wait = self.next_rotation.map_or(Duration::from_secs(3600), |t| {
-                Duration::from_micros((t - Clock::system().now).max(0) as u64)
+                Duration::from_micros((t - Clock::system().now()).max(0) as u64)
             });
             match rx.recv_timeout(wait) {
                 Ok(m) => {
@@ -465,7 +465,7 @@ impl Files {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
-            if self.next_rotation.is_some_and(|t| Clock::system().now >= t) {
+            if self.next_rotation.is_some_and(|t| Clock::system().now() >= t) {
                 self.rotate(true, [true; 3]);
             }
             let limit = self.cfg.rotation_size.max(0) as u64 * 1024;

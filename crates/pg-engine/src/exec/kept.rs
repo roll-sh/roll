@@ -187,6 +187,24 @@ pub(super) fn node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Op
     Some(Box::new(KeptNode { plan: plan.clone(), need: need.map(Rc::from), store: None, at: 0 }))
 }
 
+/// The side of join `p` whose rows it keeps from one run to the next: a hash join's table, a nested loop's Materialize.
+fn kept_side(p: &Plan) -> Option<&Arc<Plan>> {
+    use crate::sql::plan::JoinMethod;
+    let Plan::Join { left, right, hash, params, meta, .. } = p else { return None };
+    let hashed = hash.is_some() && !matches!(meta.method, Some(JoinMethod::Merge));
+    (params.is_empty() && (hashed || meta.material)).then_some(if hashed && meta.swapped { left } else { right })
+}
+
+/// Whether CTE `id`, which stands in for a side of one of `level`'s joins (`Plan::stands_in`), is read again as that side would be: its join
+/// doesn't keep it.
+pub(super) fn read_again(level: &Plan, id: usize) -> bool {
+    let is = |p: &Plan| matches!(p, Plan::CteScan { id: i, .. } if *i == id);
+    match level {
+        Plan::Join { left, right, .. } if is(left) || is(right) => !kept_side(level).is_some_and(|p| is(p)),
+        p => crate::sql::explain::plan_inputs(p).into_iter().any(|p| read_again(p, id)),
+    }
+}
+
 /// Whether `plan` keeps its rows, and running it can be seen (`explain::plan_observable`: any
 /// other gives the same rows again).
 #[inline(never)]
@@ -199,11 +217,8 @@ fn keeps(plan: &Arc<Plan>, ctx: &ExecCtx) -> bool {
         Plan::Distinct { .. } => true,
         Plan::SetOp { all, kind, .. } => !*all || *kind != SetOpKind::Union,
         // (Its inner side's: noted for when that opens.)
-        Plan::Join { left, right, hash, params, meta, .. } => {
-            use crate::sql::plan::JoinMethod;
-            let hashed = hash.is_some() && !matches!(meta.method, Some(JoinMethod::Merge));
-            if params.is_empty() && (hashed || meta.material) {
-                let inner = if hashed && meta.swapped { left } else { right };
+        Plan::Join { .. } => {
+            if let Some(inner) = kept_side(plan) {
                 ctx.kept_entry(inner, || crate::sql::explain::plan_observable(inner), |_, _| ());
             }
             false

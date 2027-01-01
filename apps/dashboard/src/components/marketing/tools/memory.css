@@ -1,0 +1,83 @@
+/* Redis memory: a key as the bytes it takes, at the same scale in both servers. */
+.tl-memory {
+  display: grid;
+  gap: 2.75rem 4rem;
+  align-items: start;
+  padding-top: clamp(1.75rem, 4svh, 2.75rem);
+  padding-bottom: 4.5rem;
+}
+@media (min-width: 62rem) {
+  .tl-memory {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.75fr);
+  }
+}
+.tl-chips {
+  display: grid;
+  gap: 1rem;
+}
+@media (min-width: 40rem) {
+  .tl-chips {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+.tl-chip-memory {
+  min-width: 0;
+  padding: 1.4rem 1.4rem 1.6rem;
+  border-radius: 16px;
+  background: color-mix(in oklab, var(--tl) 9%, var(--panel));
+}
+.tl-chip-memory h2 {
+  color: var(--muted);
+  font-size: 14px;
+}
+.tl-chip-total {
+  margin-top: 0.15rem;
+  font-size: clamp(2.4rem, 10vw, 3.5rem);
+  font-weight: 600;
+  letter-spacing: -0.055em;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+.tl-chip-says {
+  min-height: 2.6rem;
+  margin: 0.35rem 0 1.1rem;
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+.tl-bytes-key {
+  margin-top: 1.25rem;
+  font-size: 14px;
+}
+.tl-bytes-key p {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+}
+.tl-bytes-key b {
+  margin-left: auto;
+  color: var(--fg);
+  font: 500 13.5px var(--font-mono);
+}
+.tl-bytes-key i {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  background: var(--tl);
+}
+.tl-bytes-key i[data-of="kept"] {
+  background: color-mix(in oklab, var(--tl) 42%, var(--panel));
+}
+.tl-bytes-key i[data-of="round"] {
+  background: color-mix(in oklab, var(--fg) 17%, var(--panel));
+}
+.tl-tip {
+  margin-top: 1rem;
+  padding-left: 0.9rem;
+  border-left: 2px solid var(--tl-edge);
+  font-size: 15px;
+  line-height: 1.55;
+}

@@ -7,11 +7,19 @@
 //! only what checks one is stored.
 
 use crate::Address;
-use code_sql::{OptionalExtension, Row, now_ms, params};
-use mysql_engine::{Directory, LoginRecord, Managed, ROLL, Verifier};
+use code_sql::{Backend, OptionalExtension, Row, now_ms, params};
+use mysql_engine::{Before, Directory, LoginRecord, Managed, ROLL, Verifier};
 use mysql_types::Error as SqlError;
 use serde::{Deserialize, Serialize};
-use tenant_control::{Catalog, Error, Result};
+use tenant_control::{Catalog, DAY_MS, Error, Result};
+
+/// No database's or user's name is longer, in bytes.
+const LONGEST: usize = 255;
+
+/// So long after somebody tried it last a replaced password is known as such.
+const OLD_MS: i64 = 7 * DAY_MS;
+/// And its last try is written no more often than this.
+const TRIED_MS: i64 = DAY_MS / 4;
 
 /// Of one database, made through the API.
 pub const MAX_USERS: i64 = 100;
@@ -70,6 +78,16 @@ CREATE TABLE IF NOT EXISTS logins (
 CREATE INDEX IF NOT EXISTS logins_verifier ON logins (verifier);
 CREATE INDEX IF NOT EXISTS logins_id ON logins (db_id, id);
 ";
+
+/// The tables, and what came to them since the first release. `old_verifier` is of the password before this one, and `old_ms` when that was
+/// tried last or replaced: [`mysql_engine::Before`].
+pub(crate) fn add_to(db: &code_sql::Db) -> code_sql::Result<()> {
+    db.ensure_schema(SCHEMA)?;
+    db.add_column("logins", "old_verifier", "TEXT")?;
+    db.add_column("logins", "old_ms", "BIGINT")?;
+    db.ensure_schema("CREATE INDEX IF NOT EXISTS logins_old ON logins (old_verifier) WHERE old_verifier IS NOT NULL;")
+}
+
 const COLS: &str = "name, host, access, verifier IS NOT NULL AND locked = 0, created_ms, password_ms";
 
 /// An API's password is 170 random bits: a plain hash of it can't be guessed back. (One given in SQL has to
@@ -111,7 +129,7 @@ pub struct Users {
 
 impl Users {
     pub fn open(catalog: Catalog, address: Address) -> Result<Self> {
-        catalog.sql().ensure_schema(SCHEMA)?;
+        add_to(catalog.sql())?;
         Ok(Self { catalog, address })
     }
 
@@ -188,7 +206,7 @@ impl Users {
         let (user, host) = parts(name);
         let password = new_password();
         let done = self.catalog.sql().execute(
-            "UPDATE logins SET verifier = ?4, password_ms = ?5 WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND access IS NOT NULL AND inherited = 0",
+            "UPDATE logins SET old_verifier = verifier, old_ms = ?5, verifier = ?4, password_ms = ?5 WHERE db_id = ?1 AND name = ?2 AND host = ?3 AND access IS NOT NULL AND inherited = 0",
             params![db, user, host, verifier(&password), now_ms()],
         )?;
         if done == 0 {
@@ -250,18 +268,68 @@ impl Users {
     /// One question, which looks for both and has a row at least, whatever there is: the time of a refusal is to say little of whether there
     /// is such a database. (Some 10 µs less where there is none, of 340: mysql-control's `how_long_a_refusal_takes`.)
     pub fn records(&self, db: &str, user: &str) -> Result<Option<Vec<LoginRecord>>> {
-        let sql = "SELECT l.id, l.name, l.host, l.verifier, l.locked, l.require_tls, l.max_connections, l.access, d.id FROM (SELECT 1 AS one) one
-                   LEFT JOIN databases d ON d.id = ?1 AND d.deleted_ms IS NULL
-                   LEFT JOIN logins l ON l.db_id = ?1 AND l.name = ?2 AND l.inherited = 0";
+        Ok(self.records_of(&[(db.to_string(), user.to_string())])?.pop().flatten())
+    }
+
+    /// [`Users::records`] of several, each a database and a user, in their order: one question for all of them.
+    pub fn records_of(&self, of: &[(String, String)]) -> Result<Vec<Option<Vec<LoginRecord>>>> {
+        // (These come from clients. One that can't be a name isn't asked for: it would spoil the question for all the others.)
+        let can_be = |name: &str| name.len() <= LONGEST && !name.contains('\0');
+        let asked: Vec<_> = of.iter().enumerate().filter(|(_, (db, user))| can_be(db) && can_be(user)).map(|(n, (db, user))| (n, db, user)).collect();
+        let mut all = vec![None; of.len()];
+        if asked.is_empty() {
+            return Ok(all);
+        }
+        let asked = serde_json::to_string(&asked).unwrap_or_else(|e| unreachable!("numbers and text: {e}"));
+        // (As one value: the statement's text is the same for however many.) Each is looked up by the index. Postgres can't know how
+        // many there are, and joined in one step it reads both tables for a single one, until there are some 10,000.
+        let (row, from, database, login) = match self.catalog.sql().backend() {
+            Backend::Postgres => (
+                "r.v",
+                "json_array_elements(CAST(CAST(?1 AS TEXT) AS json)) AS r (v)",
+                "LATERAL (SELECT id FROM databases WHERE id = q.db AND deleted_ms IS NULL OFFSET 0) d ON TRUE",
+                "LATERAL (SELECT * FROM logins WHERE db_id = q.db AND name = q.name AND inherited = 0 OFFSET 0) l ON TRUE",
+            ),
+            Backend::Sqlite => ("value", "json_each(?1)", "databases d ON d.id = q.db AND d.deleted_ms IS NULL", "logins l ON l.db_id = q.db AND l.name = q.name AND l.inherited = 0"),
+        };
+        let sql = format!(
+            "SELECT l.id, l.name, l.host, l.verifier, l.locked, l.require_tls, l.max_connections, l.access, d.id, q.n, l.old_verifier, l.old_ms
+             FROM (SELECT CAST({row} ->> 0 AS BIGINT) AS n, {row} ->> 1 AS db, {row} ->> 2 AS name FROM {from}) q
+             LEFT JOIN {database}
+             LEFT JOIN {login}"
+        );
         // Each row: whether the database is there, and a login. (One that was deleted still has its logins.)
-        let found = self.catalog.sql().query(sql, [db, user], |r| {
-            let there = r.get::<_, Option<String>>(8)?.is_some();
-            let Some(id) = r.get::<_, Option<i64>>(0)? else { return Ok((there, None)) };
+        let found = self.catalog.sql().query(&sql, [asked], |r| {
+            let (there, n) = (r.get::<_, Option<String>>(8)?.is_some(), r.get::<_, i64>(9)? as usize);
+            let Some(id) = r.get::<_, Option<i64>>(0)? else { return Ok((n, there, None)) };
             // (One that can't be read lets nobody in.)
-            let verifier = r.get::<_, Option<String>>(3)?.and_then(|v| hex::decode(v).ok()?.try_into().ok()).map_or(Verifier::None, Verifier::Is);
-            Ok((there, Some(LoginRecord { id: id as u64, user: r.get(1)?, host: r.get(2)?, verifier, locked: r.get(4)?, require_tls: r.get(5)?, max_connections: r.get::<_, i64>(6)?.try_into().unwrap_or(0), owners: r.get::<_, Option<String>>(7)?.is_some() })))
+            let read = |v: Option<String>| v.and_then(|v| hex::decode(v).ok()?.try_into().ok());
+            let verifier = read(r.get(3)?).map_or(Verifier::None, Verifier::Is);
+            let before = read(r.get(10)?).zip(r.get::<_, Option<i64>>(11)?).map(|(verifier, tried_ms)| Before { verifier, tried_ms }).filter(|b| now_ms() - b.tried_ms < OLD_MS);
+            Ok((n, there, Some(LoginRecord { id: id as u64, user: r.get(1)?, host: r.get(2)?, verifier, locked: r.get(4)?, require_tls: r.get(5)?, max_connections: r.get::<_, i64>(6)?.try_into().unwrap_or(0), owners: r.get::<_, Option<String>>(7)?.is_some(), before })))
         })?;
-        Ok(found.iter().any(|f| f.0).then(|| found.into_iter().filter_map(|f| f.1).collect()))
+        for (n, _, login) in found.into_iter().filter(|(_, there, _)| *there) {
+            if let Some(of) = all.get_mut(n) {
+                of.get_or_insert_with(Vec::new).extend(login);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Somebody tried the password before the one that user `id` of database `db` has: it's still in use somewhere.
+    pub(crate) fn tried_old(&self, db: &str, id: u64, b: &Before) -> Result<()> {
+        let now = now_ms();
+        if now - b.tried_ms >= TRIED_MS {
+            let sql = "UPDATE logins SET old_ms = ?4 WHERE db_id = ?1 AND id = ?2 AND old_verifier = ?3 AND old_ms < ?5";
+            self.catalog.sql().execute(sql, params![db, id as i64, hex::encode(b.verifier), now, now - TRIED_MS / 2])?;
+        }
+        Ok(())
+    }
+
+    /// Forget replaced passwords that nobody has tried for a week.
+    pub(crate) fn forget_old(&self) -> Result<()> {
+        self.catalog.sql().execute("UPDATE logins SET old_verifier = NULL, old_ms = NULL WHERE old_verifier IS NOT NULL AND old_ms < ?1", [now_ms() - OLD_MS])?;
+        Ok(())
     }
 
     /// What access a user of the API has, by when it was made; `None` for any other.
@@ -287,7 +355,9 @@ impl Users {
         let (old, new) = (verifier(password), verifier(&new_password()));
         Ok(self.catalog.sql().write(|c| {
             let of = c.query("SELECT db_id, name, id FROM logins WHERE verifier = ?1 ORDER BY db_id", [&old], |r| Ok(Login { db: r.get(0)?, user: r.get(1)?, account: r.get::<_, i64>(2)? as u64 }))?;
-            c.execute("UPDATE logins SET verifier = ?2, password_ms = ?3 WHERE verifier = ?1", params![old, new, now_ms()])?;
+            c.execute("UPDATE logins SET verifier = ?2, password_ms = ?3, old_verifier = NULL, old_ms = NULL WHERE verifier = ?1", params![old, new, now_ms()])?;
+            // (Nor is it somebody's old one any more, whose application it may be that goes on with it.)
+            c.execute("UPDATE logins SET old_verifier = NULL, old_ms = NULL WHERE old_verifier = ?1", [&old])?;
             Ok::<_, code_sql::Error>(of)
         })?)
     }
@@ -317,23 +387,26 @@ impl Directory for Logins {
         let (id, now) = (l.id as i64, now_ms());
         let kept = self.users.catalog.sql().write(|c| {
             let of_api: bool = c.query_row("SELECT COUNT(*) FROM logins WHERE db_id = ?1 AND name = ?2 AND access IS NOT NULL", [&self.db, &l.user], |r| Ok(r.get::<_, i64>(0)? > 0))?;
-            let was: Option<(String, Option<String>, i64, i64)> =
-                c.query_row("SELECT name, verifier, created_ms, password_ms FROM logins WHERE db_id = ?1 AND id = ?2 AND access IS NULL", params![self.db, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+            type Was = (String, Option<String>, i64, i64, (Option<String>, Option<i64>));
+            let sql = "SELECT name, verifier, created_ms, password_ms, old_verifier, old_ms FROM logins WHERE db_id = ?1 AND id = ?2 AND access IS NULL";
+            let was: Option<Was> = c.query_row(sql, params![self.db, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, (r.get(4)?, r.get(5)?)))).optional()?;
             // The API made one of that name since the engine last read them. (One that had the name before can be
             // changed still.)
             if of_api && was.as_ref().is_none_or(|w| w.0 != l.user) {
                 return Ok(false);
             }
-            let (_, before, created, changed) = was.unwrap_or((l.user.clone(), None, now, now));
-            let (verifier, changed) = match l.verifier {
-                Verifier::Unchanged => (before, changed),
-                Verifier::None => (None, now),
-                Verifier::Is(v) => (Some(hex::encode(v)), now),
+            let (_, before, created, changed, old) = was.unwrap_or((l.user.clone(), None, now, now, (None, None)));
+            let (verifier, changed, old) = match l.verifier {
+                Verifier::Unchanged => (before, changed, old),
+                Verifier::None => (None, now, (None, None)),
+                // (The same one again.)
+                Verifier::Is(v) if before.as_deref() == Some(hex::encode(v).as_str()) => (before, now, old),
+                Verifier::Is(v) => (Some(hex::encode(v)), now, (before.clone(), before.map(|_| now))),
             };
             c.execute("DELETE FROM logins WHERE db_id = ?1 AND access IS NULL AND (id = ?2 OR (name = ?3 AND host = ?4))", params![self.db, id, l.user, l.host])?;
             c.execute(
-                "INSERT INTO logins (db_id, name, host, id, access, inherited, verifier, locked, require_tls, max_connections, created_ms, password_ms) VALUES (?1, ?2, ?3, ?4, NULL, 0, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![self.db, l.user, l.host, id, verifier, l.locked, l.require_tls, l.max_connections as i64, created, changed],
+                "INSERT INTO logins (db_id, name, host, id, access, inherited, verifier, locked, require_tls, max_connections, created_ms, password_ms, old_verifier, old_ms) VALUES (?1, ?2, ?3, ?4, NULL, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![self.db, l.user, l.host, id, verifier, l.locked, l.require_tls, l.max_connections as i64, created, changed, old.0, old.1],
             )?;
             Ok::<_, code_sql::Error>(true)
         });

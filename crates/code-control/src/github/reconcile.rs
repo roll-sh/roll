@@ -63,7 +63,7 @@ pub(crate) fn start(code: &Arc<Code>, repo_id: &str, now: bool) {
             if !hub.reconcilers.lock().contains(&id) || !code.owns_repo(&id) {
                 break;
             }
-            match code.while_owner(&id, reconcile(&code, &hub, &id)).await {
+            match code.while_owner_briefly(&id, reconcile(&code, &hub, &id)).await {
                 None => break,
                 Some(Ok(_)) => {}
                 Some(Err(e)) => tracing::warn!(repo = %id, error = %e, "reconciling with GitHub; trying again later"),

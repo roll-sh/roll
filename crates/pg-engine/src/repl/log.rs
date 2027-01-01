@@ -154,7 +154,7 @@ pub struct Prepared {
 }
 
 pub fn now() -> i64 {
-    crate::types::datetime::Clock::system().now
+    crate::types::datetime::Clock::system().now()
 }
 
 /// The commit record of a transaction ending with `log` (COMMIT PREPARED for a prepared one).
@@ -1061,7 +1061,7 @@ pub fn rollback_prepared(db: &crate::txn::Database, txn: &crate::txn::Txn, write
 /// A prepared transaction rebuilt after a restart logs its changes if it did before: its
 /// log, from its PREPARE record. `unread`: what it logged isn't known, its PREPARE record tells.
 pub fn recovered(db: &crate::txn::Database, txn: &mut crate::txn::Txn, gid: &str, unread: bool) -> Result<()> {
-    if !unread && txn.writes_in(PREFIX, PREFIX_END)?.is_empty() {
+    if !unread && !txn.wrote_in(PREFIX, PREFIX_END)? {
         return Ok(());
     }
     let ts = db.store.visible_ts();

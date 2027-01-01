@@ -24,8 +24,10 @@ pub(crate) mod home_update;
 pub(crate) mod inbox;
 pub(crate) mod limits;
 pub(crate) mod lower;
+pub(crate) mod copy;
 pub(crate) mod manage;
 pub(crate) mod orgs;
+pub(crate) mod outside;
 pub(crate) mod memory;
 pub(crate) mod parked;
 pub(crate) mod platform;
@@ -192,6 +194,20 @@ CREATE TABLE IF NOT EXISTS bot_written (
     bot_id TEXT NOT NULL,
     at INTEGER NOT NULL,
     PRIMARY KEY (repo_id, changeset)
+);
+-- How often something was noted there: what was found of a change's changesets holds until it's more.
+CREATE TABLE IF NOT EXISTS bot_notes (
+    repo_id TEXT PRIMARY KEY,
+    n INTEGER NOT NULL
+);
+-- Changes a bot opened (head ''), and the heads it gave to others', whoever wrote those changesets: the same holds for the first for
+-- good, and for the others while that's their head.
+CREATE TABLE IF NOT EXISTS bot_moved (
+    change_id TEXT NOT NULL,
+    head TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (change_id, head)
 );
 -- Everything done to a bot, without content: ids and setting names only.
 CREATE TABLE IF NOT EXISTS bot_audit (
@@ -411,6 +427,8 @@ pub(crate) const COLUMNS: &[(&str, &str, &str)] = &[
     ("bot_memory", "untrusted", "INTEGER NOT NULL DEFAULT 0"),
     ("bot_memory", "confirmed_by", "TEXT"),
     ("bot_turns", "untrusted", "INTEGER"),
+    // What of an outsider's the turn read (`bots::outside`), for as long as its conversation goes on.
+    ("bot_turns", "read_outside", "TEXT"),
     // The machine where the turn may run threads in full_access (`bots::lower`; "Its own
     // sandbox"), written before any could; when its daemon lowered the turn after outside text.
     ("bot_turns", "full_on", "TEXT"),
@@ -747,7 +765,7 @@ impl Code {
             return Ok(None);
         }
         let orgs = orgs_of(self, &o.id)?;
-        let repos = crate::collaborators::grants_of(self, &o.id)?;
+        let repos = crate::collaborators::grants_of(self, &o.id, &orgs)?;
         Ok(Some(Caller::Owner { id: o.id, name: o.name, token: crate::SESSION_TOKEN_NAME.into(), orgs, bot: None, repos }))
     }
 

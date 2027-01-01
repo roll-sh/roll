@@ -37,6 +37,7 @@ import { endpointsLocked, setEndpointOn, specOf } from "./endpoint-settings";
 import { GatewayMenu, ManageLine } from "./gateway/manage";
 import { openGatewayMe, openGatewayPopup } from "./gateway/popup";
 import { GatewayNotice } from "./gateway/notice";
+import { readSharing, type Sharing } from "./gateway/sharing";
 import { OneClickLine, ProviderList, ProviderMarks, useOneClick } from "./model-access";
 import { PoolNotice } from "./pool-notice";
 import { PoolOnSandbox, poolSettingsHref } from "./pool-sandbox";
@@ -67,6 +68,8 @@ export interface AccessCtx {
   plan: GatewayPlan | null;
   /** Whether the plan has been read (so a card doesn't offer setup before it knows). */
   planKnown: boolean;
+  /** Without a plan: whose gateway the organization runs on, or the person's own it could. */
+  sharing: Sharing | null;
   /** "Set up model access" in one click, quietly (`host`: on that machine instead of a new sandbox). */
   setUpAccess: (host?: MachineId) => void;
   /** The one click is running or failed: its line shows where the button was. */
@@ -90,6 +93,7 @@ function useSources(machines: readonly Machine[]) {
   const [profiles, setProfiles] = useState<EndpointProfile[] | null>(null);
   const [plan, setPlan] = useState<GatewayPlan | null>(null);
   const [planKnown, setPlanKnown] = useState(false);
+  const [sharing, setSharing] = useState<Sharing | null>(null);
   const [pool, setPool] = useState<PoolSummary | null>(null);
   const live = useRef(0);
   const load = useCallback(async () => {
@@ -101,10 +105,12 @@ function useSources(machines: readonly Machine[]) {
       services.gateway ? services.gateway.get(owner).catch(() => undefined) : null,
       services.pool ? services.pool.get(owner).catch(() => null) : null,
     ]);
+    const sh = gp === null && services.gateway ? await readSharing(services.gateway, owner) : null;
     if (n !== live.current) return;
     setProfiles(ps);
     if (gp !== undefined) {
       setPlan(gp);
+      setSharing(sh);
       setPlanKnown(true);
     }
     setPool(pl);
@@ -116,7 +122,7 @@ function useSources(machines: readonly Machine[]) {
     void load();
   }, [load, sig]);
   useEffect(() => onAccessChange(() => void load()), [load]);
-  return { profiles, plan, planKnown, pool, reload: load };
+  return { profiles, plan, planKnown, sharing, pool, reload: load };
 }
 
 export interface AccessState {
@@ -140,7 +146,7 @@ export interface AccessState {
  */
 export function useAccess(machines: readonly Machine[], reveal?: (key: string) => void): AccessState {
   const { client, services, owner, readOnly } = useAgents();
-  const { profiles, plan, planKnown, pool, reload } = useSources(machines);
+  const { profiles, plan, planKnown, sharing, pool, reload } = useSources(machines);
   const [pending, setPending] = useState<ReadonlyMap<string, Pending>>(new Map());
   const editable = !readOnly && !!services;
   const reported = useMemo(() => deriveAccess({ machines, profiles, plan, pool }), [machines, profiles, plan, pool]);
@@ -264,7 +270,9 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
   // The hook's `start` is new each render; what it does isn't.
   const startRef = useRef(oneStart);
   startRef.current = oneStart;
-  const setUpAccess = useCallback((host?: MachineId) => startRef.current(host), []);
+  // Somebody who has model access of their own is offered it here first: the popup asks which.
+  const mine = !!sharing?.mine;
+  const setUpAccess = useCallback((host?: MachineId) => (mine && !host ? openGatewayPopup() : startRef.current(host)), [mine]);
   const gatewayHost = plan ? byId.get(plan.host) : undefined;
   const joinGateway = useCallback(
     async (machine: MachineId) => {
@@ -279,8 +287,8 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
     [byId, cards, plan, services, owner],
   );
   const ctx = useMemo<AccessCtx>(
-    () => ({ cards, links: access.links, linksOf: (m) => access.links.filter((l) => l.machine === m), connect, editable, plan, planKnown, setUpAccess, oneClick, gatewayHost, joinGateway }),
-    [cards, access.links, connect, editable, plan, planKnown, setUpAccess, oneClick, gatewayHost, joinGateway],
+    () => ({ cards, links: access.links, linksOf: (m) => access.links.filter((l) => l.machine === m), connect, editable, plan, planKnown, sharing, setUpAccess, oneClick, gatewayHost, joinGateway }),
+    [cards, access.links, connect, editable, plan, planKnown, sharing, setUpAccess, oneClick, gatewayHost, joinGateway],
   );
 
   const kept = useKept(target);
@@ -317,7 +325,7 @@ export function useAccess(machines: readonly Machine[], reveal?: (key: string) =
     </>
   );
   // With a gateway already, "one click" is joining the machines that aren't on it: its settings.
-  const addModelAccess = useCallback(() => (plan ? openSettings("owner", "Gateway") : setUpAccess()), [plan, setUpAccess]);
+  const addModelAccess = useCallback(() => (plan ? openSettings("owner", "Gateway") : sharing?.shared ? openGatewayPopup() : setUpAccess()), [plan, sharing, setUpAccess]);
   return { ctx, cards: access.cards, links, onDisconnect, layer, addPool, hasPool: !!pool, addModelAccess };
 }
 
@@ -355,7 +363,7 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
   const open = settingsOf(c);
   // The gateway's card opens its popup; its own buttons, links and menus keep their clicks.
   const popup =
-    c.kind === "gateway" && a.plan && a.editable
+    c.kind === "gateway" && (a.plan || a.sharing?.shared) && a.editable
       ? (e: React.MouseEvent<HTMLDivElement>) => {
           const t = e.target as HTMLElement;
           if (!t.closest("[data-card-open]") && t.closest("button, a, input, [role=menu], [role=menuitem], [data-nodrag]")) return;
@@ -392,6 +400,11 @@ export function AccessNode({ cardKey }: { cardKey: string }) {
         {c.kind !== "gateway" && (
           <p className="truncate font-mono text-[11px] text-subtle" title={c.detail}>
             {c.detail}
+          </p>
+        )}
+        {c.kind === "gateway" && a.sharing?.shared && (
+          <p className="truncate text-[11.5px] text-muted">
+            From <span className="font-medium text-fg">@{a.sharing.shared.from.name}</span>
           </p>
         )}
         {host && (

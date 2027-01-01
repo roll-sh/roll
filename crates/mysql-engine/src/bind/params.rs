@@ -476,7 +476,7 @@ impl Binder<'_> {
         if !self.has_params {
             return match list {
                 [c, rest @ ..] if name == "if" => {
-                    let mut all = vec![self.keeping(false, |s| s.expr(c))?];
+                    let mut all = vec![self.keeping(false, |s| { s.stands = Stands::Part; s.expr(c) })?];
                     all.append(&mut self.exprs(rest)?);
                     Ok(all)
                 }
@@ -492,12 +492,17 @@ impl Binder<'_> {
             }
             ("greatest" | "least" | "nullif", _) => self.open_operands(&all, wanted, text, By::Together),
             ("if", [c, a, b]) => {
+                // (Before a variable that has no type yet is given a value further to the right.)
+                let first = if self.opened { Some(self.keeping(false, |s| { s.stands = Stands::Part; s.truth(c) })?) } else { None };
                 let mut two = self.looking_later(|s| { s.sits = s.judged(Sits::Among); s.open_operands(&[a, b], wanted, text, By::Choice) })?;
                 if let Some(beside_text) = self.looks_up.take() {
                     looked_up(two.iter_mut(), beside_text, self.types.env.collation);
                 }
                 self.hands_out = false;
-                two.insert(0, self.keeping(false, |s| s.truth(c))?);
+                two.insert(0, match first {
+                    Some(c) => c,
+                    None => self.keeping(false, |s| { s.stands = Stands::Part; s.truth(c) })?,
+                });
                 Ok(two)
             }
             ("mod" | "abs" | "ceil" | "ceiling" | "floor", _) => self.open_operands(&all, wanted, double(), By::First),
@@ -518,7 +523,7 @@ impl Binder<'_> {
 
     /// Binds what goes into a text column or a quotient, with the digits it has ([`typing::Typing::kept`]), or what goes nowhere itself, the
     /// condition of a choice.
-    pub(super) fn keeping<T>(&mut self, kept: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub(crate) fn keeping<T>(&mut self, kept: bool, f: impl FnOnce(&mut Self) -> T) -> T {
         let around = std::mem::replace(&mut self.types.kept, kept);
         let out = f(self);
         self.types.kept = around;

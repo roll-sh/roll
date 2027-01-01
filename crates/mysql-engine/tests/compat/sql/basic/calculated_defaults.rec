@@ -1,0 +1,495 @@
+>>> 9432660b s1 CREATE DATABASE g1
+  ok 1
+>>> c24a8b05 s1 USE g1
+  ok 0
+>>> db0304c5 s1 CREATE TABLE t (id INT PRIMARY KEY, x INT)
+  ok 0
+>>> cc997f25 s1 INSERT INTO t VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4920e87a s1 ALTER TABLE t ADD c INT NOT NULL DEFAULT (1 + 1)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a744bffe s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g1.t
+# x long(11) charset 63 from g1.t
+# c long(11) charset 63 not_null from g1.t
+  = id | x | c
+  1 | 1 | 2
+  2 | 2 | 2
+  rows 2
+>>> 72207635 s1 USE test
+  ok 0
+>>> 900c598a s1 DROP DATABASE g1
+  ok 1
+>>> f3194bb6 s1 CREATE DATABASE g2
+  ok 1
+>>> 05967124 s1 USE g2
+  ok 0
+>>> da030332 s1 CREATE TABLE t (id INT PRIMARY KEY, x INT)
+  ok 0
+>>> cb997d92 s1 INSERT INTO t VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> 4a20ea0d s1 ALTER TABLE t ADD c INT NOT NULL DEFAULT (1 + 1)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  rows 0
+>>> a844c191 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g2.t
+# x long(11) charset 63 from g2.t
+# c long(11) charset 63 not_null from g2.t
+  = id | x | c
+  1 | 1 | 2
+  2 | 2 | 2
+  rows 2
+>>> c11bc68c s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 712074a2 s1 USE test
+  ok 0
+>>> 11c4a53f s1 DROP DATABASE g2
+  ok 1
+>>> 71610001 s1 CREATE DATABASE g3
+  ok 1
+>>> e51bf10f s1 USE g3
+  ok 0
+>>> d903019f s1 CREATE TABLE t (id INT PRIMARY KEY, x INT)
+  ok 0
+>>> ca997bff s1 INSERT INTO t VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e81fca64 s1 ALTER TABLE t ADD c DATE NOT NULL DEFAULT (CURRENT_DATE), ADD d DATE NOT NULL DEFAULT '2024-01-01', 
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 505cbeb6 s1 SELECT id, c = CURRENT_DATE, d, e FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g3.t
+# c = CURRENT_DATE longlong(1) charset 63 not_null binary
+# d date(10) charset 63 not_null binary from g3.t
+# e date(10) charset 63 binary from g3.t
+  = id | c = CURRENT_DATE | d | e
+  1 | 1 | 2024-01-01 | \N
+  2 | 1 | 2024-01-01 | \N
+  rows 2
+>>> 7020730f s1 USE test
+  ok 0
+>>> b2ddbf94 s1 DROP DATABASE g3
+  ok 1
+>>> d047e5ac s1 CREATE DATABASE g4
+  ok 1
+>>> 2867d72e s1 USE g4
+  ok 0
+>>> d803000c s1 CREATE TABLE t (id INT PRIMARY KEY, x INT)
+  ok 0
+>>> c9997a6c s1 INSERT INTO t VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5c85cdf2 s1 ALTER TABLE t ADD c INT NOT NULL DEFAULT (NULL)
+  error 1048 23000 Column 'c' cannot be null
+>>> 94d9c829 s1 ALTER TABLE t ADD d INT NOT NULL DEFAULT (NULLIF(1, 1))
+  error 1048 23000 Column 'd' cannot be null
+>>> a544bcd8 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g4.t
+# x long(11) charset 63 from g4.t
+  = id | x
+  1 | 1
+  2 | 2
+  rows 2
+>>> 6f20717c s1 USE test
+  ok 0
+>>> 3358d6c9 s1 DROP DATABASE g4
+  ok 1
+>>> 4fccce77 s1 CREATE DATABASE g5
+  ok 1
+>>> 06b02299 s1 USE g5
+  ok 0
+>>> d702fe79 s1 CREATE TABLE t (id INT PRIMARY KEY, x INT)
+  ok 0
+>>> c89978d9 s1 INSERT INTO t VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 64acffde s1 SET sql_mode = ''
+  ok 0
+>>> 93d9c696 s1 ALTER TABLE t ADD d INT NOT NULL DEFAULT (NULLIF(1, 1))
+  ok 2 Records: 2  Duplicates: 0  Warnings: 2
+  warning 1048 Column 'd' cannot be null
+  warning 1048 Column 'd' cannot be null
+>>> 59b15909 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'd' cannot be null
+  Warning | 1048 | Column 'd' cannot be null
+  rows 2
+>>> a644be6b s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g5.t
+# x long(11) charset 63 from g5.t
+# d long(11) charset 63 not_null from g5.t
+  = id | x | d
+  1 | 1 | 0
+  2 | 2 | 0
+  rows 2
+>>> c21bc81f s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 6e206fe9 s1 USE test
+  ok 0
+>>> 55108b5e s1 DROP DATABASE g5
+  ok 1
+>>> 2e1519e2 s1 CREATE DATABASE g6
+  ok 1
+>>> 49fc08b8 s1 USE g6
+  ok 0
+>>> d602fce6 s1 CREATE TABLE t (id INT PRIMARY KEY, x INT)
+  ok 0
+>>> c7997746 s1 INSERT INTO t VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4888dd1e s1 CREATE TABLE u (a INT, b INT AS (NULLIF(a, 1)) STORED NOT NULL)
+  ok 0
+>>> 130b0a9c s1 INSERT INTO u (a) VALUES (1)
+  error 1048 23000 Column 'b' cannot be null
+>>> 0e204e6f s1 INSERT INTO u (a) VALUES (2)
+  ok 1
+>>> 86ca3fe9 s1 SELECT * FROM u
+# a long(11) charset 63 from g6.u
+# b long(11) charset 63 not_null no_default_value from g6.u
+  = a | b
+  2 | 2
+  rows 1
+>>> 11a6a78d s1 CREATE TABLE v (a INT, d INT NOT NULL DEFAULT (NULLIF(1, 1)))
+  ok 0
+>>> 467e8eeb s1 INSERT INTO v (a) VALUES (1)
+  error 1048 23000 Column 'd' cannot be null
+>>> ca162608 s1 SELECT * FROM v
+# a long(11) charset 63 from g6.v
+# d long(11) charset 63 not_null from g6.v
+  = a | d
+  rows 0
+>>> 6d206e56 s1 USE test
+  ok 0
+>>> d6297353 s1 DROP DATABASE g6
+  ok 3
+>>> acfc31ed s1 CREATE DATABASE g7
+  ok 1
+>>> a8e2ee63 s1 USE g7
+  ok 0
+>>> d502fb53 s1 CREATE TABLE t (id INT PRIMARY KEY, x INT)
+  ok 0
+>>> c69975b3 s1 INSERT INTO t VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 10a6a5fa s1 CREATE TABLE v (a INT, d INT NOT NULL DEFAULT (NULLIF(1, 1)))
+  ok 0
+>>> 091177c2 s1 INSERT INTO v VALUES (1, DEFAULT)
+  error 1048 23000 Column 'd' cannot be null
+>>> 716de24c s1 INSERT INTO v (a) VALUES (1), (2)
+  error 1048 23000 Column 'd' cannot be null
+>>> 4e1fa0b8 s1 INSERT INTO v (a) SELECT 1
+  error 1048 23000 Column 'd' cannot be null
+>>> 520ba4d4 s1 INSERT INTO v VALUES (1, 5)
+  ok 1
+>>> 07e08851 s1 UPDATE v SET d = DEFAULT
+  error 1048 23000 Column 'd' cannot be null
+>>> 63acfe4b s1 SET sql_mode = ''
+  ok 0
+>>> 457e8d58 s1 INSERT INTO v (a) VALUES (1)
+  error 1048 23000 Column 'd' cannot be null
+>>> 0a117955 s1 INSERT INTO v VALUES (1, DEFAULT)
+  error 1048 23000 Column 'd' cannot be null
+>>> 79d60924 s1 INSERT INTO v (a) VALUES (2), (3)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 1
+  warning 1048 Column 'd' cannot be null
+>>> 56b15450 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'd' cannot be null
+  rows 1
+>>> e93f890f s1 INSERT INTO v (a) SELECT 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  warning 1048 Column 'd' cannot be null
+>>> 57b155e3 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'd' cannot be null
+  rows 1
+>>> 13eba8a4 s1 INSERT IGNORE INTO v (a) VALUES (6)
+  ok 1
+  warning 1048 Column 'd' cannot be null
+>>> 5cb15dc2 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'd' cannot be null
+  rows 1
+>>> cb16279b s1 SELECT * FROM v
+# a long(11) charset 63 from g7.v
+# d long(11) charset 63 not_null from g7.v
+  = a | d
+  1 | 5
+  2 | 0
+  3 | 0
+  4 | 0
+  6 | 0
+  rows 5
+>>> 06e086be s1 UPDATE v SET d = DEFAULT
+  ok 1 Rows matched: 5  Changed: 1  Warnings: 5
+  warning 1048 Column 'd' cannot be null
+  warning 1048 Column 'd' cannot be null
+  warning 1048 Column 'd' cannot be null
+  warning 1048 Column 'd' cannot be null
+  warning 1048 Column 'd' cannot be null
+>>> 5db15f55 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'd' cannot be null
+  Warning | 1048 | Column 'd' cannot be null
+  Warning | 1048 | Column 'd' cannot be null
+  Warning | 1048 | Column 'd' cannot be null
+  Warning | 1048 | Column 'd' cannot be null
+  rows 5
+>>> ba77f1e0 s1 REPLACE INTO v (a) VALUES (7)
+  error 1048 23000 Column 'd' cannot be null
+>>> cc16292e s1 SELECT * FROM v
+# a long(11) charset 63 from g7.v
+# d long(11) charset 63 not_null from g7.v
+  = a | d
+  1 | 0
+  2 | 0
+  3 | 0
+  4 | 0
+  6 | 0
+  rows 5
+>>> c31bc9b2 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 6c206cc3 s1 USE test
+  ok 0
+>>> 76a4bce8 s1 DROP DATABASE g7
+  ok 2
+>>> 0c80e858 s1 CREATE DATABASE g8
+  ok 1
+>>> 6ccd6ec2 s1 USE g8
+  ok 0
+>>> d402f9c0 s1 CREATE TABLE t (id INT PRIMARY KEY, x INT)
+  ok 0
+>>> c5997420 s1 INSERT INTO t VALUES (1, 1), (2, 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fcf82798 s1 CREATE TABLE w (a INT, d INT NOT NULL DEFAULT (NULLIF(1, 1)))
+  ok 0
+>>> 5d8c4063 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW SET NEW.d = IFNULL(NEW.d, 9)
+  ok 0
+>>> e927d78a s1 INSERT INTO w (a) VALUES (1)
+  ok 1
+>>> a85e7173 s1 SELECT * FROM w
+# a long(11) charset 63 from g8.w
+# d long(11) charset 63 not_null from g8.w
+  = a | d
+  1 | 9
+  rows 1
+>>> d473d5cc s1 CREATE TABLE z (k INT NOT NULL DEFAULT (1 + 1), m CHAR(3) NOT NULL DEFAULT (LEFT('abcd', 3)), n INT 
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0e7bbd9c s1 SELECT * FROM z
+# k long(11) charset 63 not_null from g8.z
+# m string(12) charset 255 not_null from g8.z
+# n long(11) charset 63 not_null from g8.z
+# x long(11) charset 63 from g8.z
+  = k | m | n | x
+  2 | abc | 4 | 1
+  2 | abc | 4 | 2
+  rows 2
+>>> f0ad481e s1 CREATE TABLE z2 (k INT NOT NULL DEFAULT (NULLIF(1, 1))) AS SELECT x FROM t
+  error 1048 23000 Column 'k' cannot be null
+>>> ab44c64a s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g8.t
+# x long(11) charset 63 from g8.t
+  = id | x
+  1 | 1
+  2 | 2
+  rows 2
+>>> 6b206b30 s1 USE test
+  ok 0
+>>> 17bdd73d s1 DROP DATABASE g8
+  ok 3
+>>> 6b67ce03 s1 CREATE DATABASE g9
+  ok 1
+>>> 6bb3bd4d s1 USE g9
+  ok 0
+>>> 5c642536 s1 CREATE TABLE v (a INT PRIMARY KEY, d INT NOT NULL DEFAULT (1 + 1), e INT DEFAULT (a * 10), f DATETIM
+  ok 0
+>>> b4e7f2a5 s1 INSERT INTO v VALUES (1, 5, 5, NULL, 'x'), (2, 6, 6, NULL, 'y')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3ffb7360 s1 CREATE TABLE o (a INT)
+  ok 0
+>>> f9948a81 s1 INSERT INTO o VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 286bdadd s1 UPDATE v SET d = DEFAULT, e = DEFAULT, g = DEFAULT WHERE a = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3a4723cd s1 SELECT a, d, e, g FROM v
+# a long(11) charset 63 not_null pri_key no_default_value part_key from g9.v
+# d long(11) charset 63 not_null from g9.v
+# e long(11) charset 63 from g9.v
+# g var_string(160) charset 255 from g9.v
+  = a | d | e | g
+  1 | 2 | 10 | 0.333333333
+  2 | 6 | 6 | y
+  rows 2
+>>> e38bb16b s1 UPDATE v SET a = a + 10, e = DEFAULT
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 3947223a s1 SELECT a, d, e, g FROM v
+# a long(11) charset 63 not_null pri_key no_default_value part_key from g9.v
+# d long(11) charset 63 not_null from g9.v
+# e long(11) charset 63 from g9.v
+# g var_string(160) charset 255 from g9.v
+  = a | d | e | g
+  11 | 2 | 110 | 0.333333333
+  12 | 6 | 120 | y
+  rows 2
+>>> 7a2082cd s1 USE test
+  ok 0
+>>> 19755972 s1 DROP DATABASE g9
+  ok 2
+>>> d4e9ca21 s1 CREATE DATABASE g10
+  ok 1
+>>> 5eebffaf s1 USE g10
+  ok 0
+>>> 5d6426c9 s1 CREATE TABLE v (a INT PRIMARY KEY, d INT NOT NULL DEFAULT (1 + 1), e INT DEFAULT (a * 10), f DATETIM
+  ok 0
+>>> b3e7f112 s1 INSERT INTO v VALUES (1, 5, 5, NULL, 'x'), (2, 6, 6, NULL, 'y')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 40fb74f3 s1 CREATE TABLE o (a INT)
+  ok 0
+>>> f89488ee s1 INSERT INTO o VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> b5b8db01 s1 INSERT INTO v (a, d, e) VALUES (1, 7, 7) ON DUPLICATE KEY UPDATE d = DEFAULT, e = DEFAULT
+  ok 2
+>>> 384720a7 s1 SELECT a, d, e, g FROM v
+# a long(11) charset 63 not_null pri_key no_default_value part_key from g10.v
+# d long(11) charset 63 not_null from g10.v
+# e long(11) charset 63 from g10.v
+# g var_string(160) charset 255 from g10.v
+  = a | d | e | g
+  1 | 2 | 10 | x
+  2 | 6 | 6 | y
+  rows 2
+>>> b07df6ff s1 INSERT INTO v VALUES (3, DEFAULT, DEFAULT, DEFAULT, DEFAULT)
+  ok 1
+>>> 4bae4b47 s1 REPLACE INTO v VALUES (2, DEFAULT, DEFAULT, DEFAULT, DEFAULT)
+  ok 2
+>>> 50ba85f2 s1 REPLACE INTO v SET a = 1, d = DEFAULT, e = DEFAULT(e)
+  error 3773 HY000 DEFAULT function cannot be used with default value expressions
+>>> 37471f14 s1 SELECT a, d, e, g FROM v
+# a long(11) charset 63 not_null pri_key no_default_value part_key from g10.v
+# d long(11) charset 63 not_null from g10.v
+# e long(11) charset 63 from g10.v
+# g var_string(160) charset 255 from g10.v
+  = a | d | e | g
+  1 | 2 | 10 | x
+  2 | 2 | 20 | 0.333333333
+  3 | 2 | 30 | 0.333333333
+  rows 3
+>>> 7920813a s1 USE test
+  ok 0
+>>> cc041b0e s1 DROP DATABASE g10
+  ok 2
+>>> d56417d6 s1 CREATE DATABASE g11
+  ok 1
+>>> 80a3b444 s1 USE g11
+  ok 0
+>>> 5a642210 s1 CREATE TABLE v (a INT PRIMARY KEY, d INT NOT NULL DEFAULT (1 + 1), e INT DEFAULT (a * 10), f DATETIM
+  ok 0
+>>> b2e7ef7f s1 INSERT INTO v VALUES (1, 5, 5, NULL, 'x'), (2, 6, 6, NULL, 'y')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 41fb7686 s1 CREATE TABLE o (a INT)
+  ok 0
+>>> f794875b s1 INSERT INTO o VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8abf79c5 s1 UPDATE v SET d = DEFAULT(d), e = DEFAULT(e)
+  error 3773 HY000 DEFAULT function cannot be used with default value expressions
+>>> 36471d81 s1 SELECT a, d, e, g FROM v
+# a long(11) charset 63 not_null pri_key no_default_value part_key from g11.v
+# d long(11) charset 63 not_null from g11.v
+# e long(11) charset 63 from g11.v
+# g var_string(160) charset 255 from g11.v
+  = a | d | e | g
+  1 | 5 | 5 | x
+  2 | 6 | 6 | y
+  rows 2
+>>> 2dc9dcad s1 SELECT DEFAULT(d), DEFAULT(e) FROM v
+  error 3773 HY000 DEFAULT function cannot be used with default value expressions
+>>> a81781d6 s1 USE test
+  ok 0
+>>> 2b88d179 s1 DROP DATABASE g11
+  ok 2
+>>> 767d322b s1 CREATE DATABASE g12
+  ok 1
+>>> 3d57ce25 s1 USE g12
+  ok 0
+>>> 5b6423a3 s1 CREATE TABLE v (a INT PRIMARY KEY, d INT NOT NULL DEFAULT (1 + 1), e INT DEFAULT (a * 10), f DATETIM
+  ok 0
+>>> b1e7edec s1 INSERT INTO v VALUES (1, 5, 5, NULL, 'x'), (2, 6, 6, NULL, 'y')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 42fb7819 s1 CREATE TABLE o (a INT)
+  ok 0
+>>> f69485c8 s1 INSERT INTO o VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> cd39d324 s1 CREATE TRIGGER tr BEFORE UPDATE ON v FOR EACH ROW SET NEW.g = CONCAT(NEW.d, '/', NEW.e)
+  ok 0
+>>> 19c88486 s1 UPDATE v SET d = DEFAULT, e = DEFAULT
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 35471bee s1 SELECT a, d, e, g FROM v
+# a long(11) charset 63 not_null pri_key no_default_value part_key from g12.v
+# d long(11) charset 63 not_null from g12.v
+# e long(11) charset 63 from g12.v
+# g var_string(160) charset 255 from g12.v
+  = a | d | e | g
+  1 | 2 | 10 | 2/10
+  2 | 2 | 20 | 2/20
+  rows 2
+>>> a9178369 s1 USE test
+  ok 0
+>>> 6ed4b798 s1 DROP DATABASE g12
+  ok 2
+>>> f8357de0 s1 CREATE DATABASE g13
+  ok 1
+>>> 5dd24e3a s1 USE g13
+  ok 0
+>>> 60642b82 s1 CREATE TABLE v (a INT PRIMARY KEY, d INT NOT NULL DEFAULT (1 + 1), e INT DEFAULT (a * 10), f DATETIM
+  ok 0
+>>> b0e7ec59 s1 INSERT INTO v VALUES (1, 5, 5, NULL, 'x'), (2, 6, 6, NULL, 'y')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 43fb79ac s1 CREATE TABLE o (a INT)
+  ok 0
+>>> fd9490cd s1 INSERT INTO o VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> b5436673 s1 CREATE VIEW w AS SELECT a, d x, e y FROM v
+  ok 0
+>>> 7ff07e96 s1 UPDATE w SET x = DEFAULT, y = DEFAULT WHERE a = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 34471a5b s1 SELECT a, d, e, g FROM v
+# a long(11) charset 63 not_null pri_key no_default_value part_key from g13.v
+# d long(11) charset 63 not_null from g13.v
+# e long(11) charset 63 from g13.v
+# g var_string(160) charset 255 from g13.v
+  = a | d | e | g
+  1 | 5 | 5 | x
+  2 | 2 | 20 | y
+  rows 2
+>>> b3dabc56 s1 INSERT INTO w VALUES (5, DEFAULT, DEFAULT)
+  ok 1
+>>> 334718c8 s1 SELECT a, d, e, g FROM v
+# a long(11) charset 63 not_null pri_key no_default_value part_key from g13.v
+# d long(11) charset 63 not_null from g13.v
+# e long(11) charset 63 from g13.v
+# g var_string(160) charset 255 from g13.v
+  = a | d | e | g
+  1 | 5 | 5 | x
+  2 | 2 | 20 | y
+  5 | 2 | 50 | \N
+  rows 3
+>>> a6177eb0 s1 USE test
+  ok 0
+>>> cdbb9d43 s1 DROP DATABASE g13
+  ok 3

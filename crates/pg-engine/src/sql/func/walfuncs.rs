@@ -79,7 +79,7 @@ fn backup_start(a: &[Value], c: &FnCtx) -> Result<Value> {
         return Err(Error::new(code::INVALID_PARAMETER_VALUE, "backup label too long (max 1024 bytes)"));
     }
     f.switch();
-    let time = crate::types::datetime::Clock::system().now;
+    let time = crate::types::datetime::Clock::system().now();
     f.checkpoints_requested += 1;
     f.checkpoints_performed += 1;
     let (start, checkpoint) = f.checkpoint_at(time);

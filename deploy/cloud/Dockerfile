@@ -102,6 +102,7 @@ COPY --from=dashboard-inputs / ./
 ENV pnpm_config_enable_global_virtual_store=false
 RUN npm install -g "$(node -p 'require("./package.json").packageManager')" && pnpm install --frozen-lockfile --filter dashboard...
 COPY apps/dashboard apps/dashboard
+COPY docs/apps/openapi.json docs/apps/openapi.json
 # The API as browsers reach it, built into the client. The server reaches rolld at ROLL_API_URL.
 ARG VITE_ROLL_API=https://api.roll.sh
 # History already carries every asset of this build. Ship each chunk once.

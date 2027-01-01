@@ -1,12 +1,14 @@
 import { Check, LoaderCircle, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { codeApi, isNotFound, validOwnerName, validRepoName } from "@/lib/code-api";
 
-export type NameState = "idle" | "checking" | "available" | "taken" | "reserved" | "invalid" | "unknown";
+export type NameState = "idle" | "checking" | "available" | "taken" | "reserved" | "invalid" | "kept_for" | "unknown";
 
 export interface NameStatus {
   state: NameState;
   message: string | null;
+  /** `kept_for`: the domain whose owner the name is for. */
+  domain?: string | null;
 }
 
 const DEBOUNCE_MS = 300;
@@ -14,6 +16,7 @@ const DEBOUNCE_MS = 300;
 /** Debounced availability: a local syntax check first, then `check` once typing pauses. */
 function useAvailability(key: string, valid: boolean, invalidMessage: string, check: () => Promise<NameStatus>) {
   const [status, setStatus] = useState<NameStatus>({ state: "idle", message: null });
+  const [round, setRound] = useState(0);
   useEffect(() => {
     if (!key) {
       setStatus({ state: "idle", message: null });
@@ -35,8 +38,10 @@ function useAvailability(key: string, valid: boolean, invalidMessage: string, ch
       alive = false;
       clearTimeout(t);
     };
-  }, [key, valid, invalidMessage]);
-  return status;
+  }, [key, valid, invalidMessage, round]);
+  /** Ask again about the same name. */
+  const again = useCallback(() => setRound((n) => n + 1), []);
+  return { ...status, again };
 }
 
 /** Owner names share one global namespace with roll's own routes. */
@@ -47,6 +52,7 @@ export function useOwnerName(name: string) {
     const state = r.reason ?? "taken";
     return {
       state,
+      domain: r.domain,
       message: r.message ?? (state === "reserved" ? "reserved by roll" : state === "taken" ? "already taken" : null),
     };
   });

@@ -822,3 +822,34 @@ async fn events_recorded_before_a_crash_reach_their_destination_from_the_next_ow
     let delivered: Vec<(String, String, String)> = created(&got).into_iter().map(|(n, e, k)| (n, e.trim_start_matches("s3:").to_string(), k)).collect();
     assert_eq!(delivered, [(f.nodes[new].id.clone(), "ObjectCreated:Put".to_string(), "a.txt".to_string())]);
 }
+
+/// With nothing to follow a standby looks less and less often; with the first new entry it's as often as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_looks_less_often_while_nothing_comes() {
+    let (held, f) = Held::fleet(Kind::Memory, "beat", Duration::from_secs(2)).await.unwrap();
+    let caught_up = async || {
+        let seq = f.store().stats().unwrap().log.seq;
+        eventually(10, "a standby to follow the log", || f.nodes.iter().any(|n| n.storage.status().following.is_some_and(|s| s >= seq))).await;
+    };
+    let quiet = async || {
+        caught_up().await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let before = held.entries.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        held.entries.load(Ordering::SeqCst) - before
+    };
+    let asked = quiet().await;
+    assert!((3..=7).contains(&asked), "{asked} times in four seconds");
+    let c = strict(&f.nodes[0]);
+    c.create_bucket().bucket("beat").send().await.unwrap();
+    caught_up().await;
+    let before = held.entries.load(Ordering::SeqCst);
+    for n in 0..10 {
+        put(&c, "beat", &format!("k{n}"), b"x".to_vec()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let asked = held.entries.load(Ordering::SeqCst) - before;
+    assert!(asked >= 10, "{asked} times in a second");
+    let asked = quiet().await;
+    assert!(asked <= 7, "{asked} times in four seconds");
+}

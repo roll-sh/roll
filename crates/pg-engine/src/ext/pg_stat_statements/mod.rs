@@ -108,7 +108,7 @@ pub fn key(s: &SessionState, queryid: i64, level: u32) -> Key {
 /// statement is planned or run keeps its text as written, as PostgreSQL's does).
 pub fn store(s: &SessionState, st: &Stmt, id: i64, j: &jumble::Jumble, level: u32, kind: Option<Kind>, usage: Usage) {
     let Some(store) = s.cluster.statements() else { return };
-    let now = crate::types::datetime::Clock::system().now;
+    let now = crate::types::datetime::Clock::system().now();
     let k = key(s, id, level);
     store.store(
         k,
@@ -323,7 +323,7 @@ fn reset(a: &[Value], c: &FnCtx, minmax: bool) -> Result<i64> {
     let oid = |i: usize| a.get(i).and_then(Value::as_i64).unwrap_or(0) as u32;
     let queryid = a.get(2).and_then(Value::as_i64).unwrap_or(0);
     let only = minmax && a.get(3) == Some(&Value::Bool(true));
-    Ok(store.reset(oid(0), oid(1), queryid, only, crate::types::datetime::Clock::system().now))
+    Ok(store.reset(oid(0), oid(1), queryid, only, crate::types::datetime::Clock::system().now()))
 }
 
 pub(in crate::ext) fn symbol(sym: &str) -> Option<Native> {

@@ -493,7 +493,7 @@ impl CustomerKms {
 
     // The store calls from its blocking threads (and nothing else may): wait for KMS there.
     fn block<T>(f: impl std::future::Future<Output = T>) -> T {
-        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
+        steps::aside(|| tokio::runtime::Handle::current().block_on(f))
     }
 }
 
@@ -552,7 +552,7 @@ impl RollSts {
 impl roll_secrets::aws::Sts for RollSts {
     fn assume(&self, role_arn: &str, external_id: &str, session_name: &str, seconds: i32, policy: Option<&str>) -> Result<roll_secrets::aws::Session, String> {
         // The store calls from its blocking threads (and nothing else may): wait for STS there.
-        tokio::task::block_in_place(|| {
+        steps::aside(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let conf = self.conf.get_or_init(|| aws_config::load_defaults(aws_config::BehaviorVersion::latest())).await;
                 let out = aws_sdk_sts::Client::new(conf)
@@ -579,7 +579,7 @@ impl roll_secrets::aws::Sts for RollSts {
     /// AssumeRoleWithWebIdentity isn't signed: AWS trusts roll's issuer's token, not a credential
     /// of roll's (none is needed on the server).
     fn assume_web_identity(&self, role_arn: &str, token: &str, session_name: &str, seconds: i32, policy: Option<&str>) -> Result<roll_secrets::aws::Session, String> {
-        tokio::task::block_in_place(|| {
+        steps::aside(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let conf = self.conf.get_or_init(|| aws_config::load_defaults(aws_config::BehaviorVersion::latest())).await;
                 // A server with no AWS settings at all still calls STS: the role's partition's
@@ -643,7 +643,7 @@ impl roll_secrets::aws::Sts for RollSts {
 impl RollSts {
     /// The store calls from its blocking threads (and nothing else may): wait for AWS there.
     fn wait<T>(f: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
-        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
+        steps::aside(|| tokio::runtime::Handle::current().block_on(f))
     }
 
     /// IAM as `role_arn`, assumed for a quarter of an hour with the project's ExternalId (IAM is
@@ -733,7 +733,7 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
         gateways: Some(gateways.clone()),
     };
     // Opening blocks on the database.
-    let secrets = Arc::new(tokio::task::block_in_place(|| Secrets::open(&target, pg, workspace.clone(), opts))?);
+    let secrets = Arc::new(steps::aside(|| Secrets::open(&target, pg, workspace.clone(), opts))?);
     gateways.set_secrets(secrets.clone());
     secrets.set_notifier(Arc::new(notify));
     // How many reads of values a token or a person makes a minute on this node (0: no limit).
@@ -2008,7 +2008,7 @@ impl LinkProvider for Mysql {
     }
 }
 
-/// Queues (a roll queues vhost, by name): where clients reach it (live), and a user of its own
+/// Queues (a roll queues vhost, by its name or its id): where clients reach it (live), and a user of its own
 /// (managed or dynamic) made through `/v1/queues/users` with permissions on that vhost only. The
 /// vhost's own user can't be read back (`…/credentials` shows its password once, and every call
 /// makes a new one), so no credential is live. Option `permission`: `read` (consume), `write`
@@ -2020,10 +2020,15 @@ impl Queue {
     /// The vhost's AMQP URL as roll queues answers it (the admin's user in it: only its scheme,
     /// host, port, path and query are used, never edited into a link's value).
     fn amqp_url(&self, vhost: &str) -> roll_secrets::Result<url::Url> {
-        let list = self.0.call(Method::GET, "/v1/queues/vhosts", None)?;
-        let v = list.as_array().into_iter().flatten().find(|v| v["name"] == vhost).ok_or_else(|| Error::Link(format!("roll queues has no vhost {vhost}")))?;
+        let v = self.vhost(vhost)?;
         let u = v["amqp_url"].as_str().ok_or_else(|| Error::Link("the product didn't return amqp_url".into()))?;
         url::Url::parse(u).map_err(|_| Error::Link("the vhost's AMQP URL doesn't parse".into()))
+    }
+
+    fn vhost(&self, vhost: &str) -> roll_secrets::Result<Json> {
+        let list = self.0.call(Method::GET, "/v1/queues/vhosts", None)?;
+        let all = || list.as_array().into_iter().flatten();
+        all().find(|v| v["id"] == vhost).or_else(|| all().find(|v| v["name"] == vhost)).cloned().ok_or_else(|| Error::Link(format!("roll queues has no vhost {vhost}")))
     }
 
     /// RabbitMQ's `configure`, `write` and `read` patterns for `permission`. A pattern that
@@ -2083,7 +2088,11 @@ impl LinkProvider for Queue {
     }
     fn read(&self, r#ref: &str, field: &str, _: &Link) -> roll_secrets::Result<Value> {
         if field == "vhost" {
-            return Ok(Value::new(r#ref));
+            // What clients know it by is its name.
+            return match mq_core::vhost::reads_like_an_id(r#ref) {
+                true => Ok(Value::new(self.vhost(r#ref)?["name"].as_str().unwrap_or(r#ref))),
+                false => Ok(Value::new(r#ref)),
+            };
         }
         let u = self.amqp_url(r#ref)?;
         match field {
@@ -2506,9 +2515,12 @@ pub struct People {
     pub accounts: Arc<roll_accounts::Accounts>,
     pub code: Option<Arc<code_control::Code>>,
     pub search: Option<Arc<search_control::Control>>,
+    pub queues: Option<Arc<mq_core::Broker>>,
     /// The workspace, for an org's own resources (docs/orgs.md): weak, as the workspace holds
     /// this.
     pub workspace: std::sync::Weak<roll_workspace::Workspace>,
+    /// roll apps, which keeps what project a service is in itself: weak, as it holds the workspace.
+    pub apps: Option<std::sync::Weak<apps_control::Apps>>,
 }
 
 impl People {
@@ -2680,9 +2692,34 @@ impl roll_workspace::Owners for People {
             roll_workspace::Kind::Search => self.search.as_ref()?.store.id_of(r#ref).ok().flatten(),
             // By its id only: an upstream's name can be registered again by someone else.
             roll_workspace::Kind::McpUpstream => r#ref.starts_with("mcpu_").then(|| r#ref.to_string()),
+            // By its name still, where that's good for it: nodes of the version before this one look for nothing else.
+            roll_workspace::Kind::Queue => self.refs(kind, r#ref).into_iter().next(),
             _ => Some(r#ref.to_string()),
         }
     }
+
+    /// A vhost's name and its id, or only its id if the name could have been somebody else's (`Broker::kept_vhost`).
+    fn refs(&self, kind: roll_workspace::Kind, r#ref: &str) -> Vec<String> {
+        let given = || vec![r#ref.to_string()];
+        let Some(b) = self.queues.as_ref().filter(|_| kind == roll_workspace::Kind::Queue) else { return given() };
+        match b.kept_vhost(r#ref) {
+            Some(v) => b.goes_by_name(&v).then(|| v.name.clone()).into_iter().chain(v.id).collect(),
+            None if b.vhost_exists(r#ref) => Vec::new(),
+            None => given(),
+        }
+    }
+    /// A service is in the project roll apps keeps it in (`Access`'s own reading of it), and a
+    /// deleted one in none.
+    fn kept_in(&self, kind: roll_workspace::Kind, r#ref: &str) -> roll_workspace::Result<Option<String>> {
+        let Some(apps) = self.apps.as_ref().filter(|_| kind == roll_workspace::Kind::Service) else { return Ok(None) };
+        let unread = |e: String| roll_workspace::Error::Internal(format!("the project {ref} is in: {e}"));
+        match apps.upgrade().ok_or_else(|| unread("roll apps stopped".into()))?.store.service_any(r#ref) {
+            Ok((s, deleted)) => Ok(deleted.is_none().then_some(s.project)),
+            Err(apps_control::Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(unread(e.to_string())),
+        }
+    }
+
     /// A search cluster with an owner is a person's (a project's has none), live or kept for
     /// restoring (a deleted one's kept home trusts nothing either). A node that can't read it says
     /// so (a move then waits for one that can).
@@ -5052,7 +5089,7 @@ mod tests {
         let issue = |made: Json| {
             *answer.lock().unwrap() = made;
             let (search, link) = (&search, &link);
-            tokio::task::block_in_place(|| search.issue("srch_logs", "api_key", link, "roll secrets ELASTICSEARCH_API_KEY", None).map(|i| i.handle))
+            steps::aside(|| search.issue("srch_logs", "api_key", link, "roll secrets ELASTICSEARCH_API_KEY", None).map(|i| i.handle))
         };
         for wider in [
             json!({ "id": "k_data", "access": "data", "indices": ["logs-app"], "api_key": "x" }),
@@ -5084,7 +5121,7 @@ mod tests {
     }
 
     impl Queues {
-        async fn start(people: Option<super::People>) -> Queues {
+        async fn start(mut people: Option<super::People>) -> Queues {
             let dir = tempfile::tempdir().unwrap();
             let broker = mq_core::Broker::start(mq_core::BrokerConfig::default(), mq_core::meta::MemMeta::new(), mq_core::log::MemStore::new()).await.unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5099,6 +5136,9 @@ mod tests {
             assert_eq!(send(&router, "POST", "/v1/queues/vhosts", Some(json!({ "name": "orders" }))).await.0, 201);
             let api = super::Api::default();
             api.set(router.clone());
+            if let Some(p) = &mut people {
+                p.queues = Some(broker.clone());
+            }
             let (secrets, ws, project) = secrets_on(dir.path(), api, roll_workspace::Kind::Queue, "orders", people);
             Queues { broker, queues: router, secrets, ws, project, _dir: dir }
         }
@@ -5255,7 +5295,7 @@ mod tests {
         let (_, invite, _) = accounts.invite("operator", "dev@example.com", false, None).unwrap();
         let mail = accounts.email_start("chal-test", "dev@example.com", Some(&invite), None, None).unwrap().unwrap();
         let (user, _) = accounts.email_verify("chal-test", mail.subject.split(' ').next().unwrap()).unwrap();
-        let q = Queues::start(Some(super::People { accounts: accounts.clone(), code: None, search: None, workspace: std::sync::Weak::new() })).await;
+        let q = Queues::start(Some(super::People { accounts: accounts.clone(), code: None, search: None, queues: None, workspace: std::sync::Weak::new(), apps: None })).await;
         let mine = q.ws.create(&user, "side-project", "", None).unwrap().id;
         q.ws.place(roll_workspace::Scope::Member(&user), &mine, roll_workspace::Kind::Queue, "orders", 0.0, 0.0).unwrap();
         let path = format!("/v1/secrets/projects/{mine}/environments/production/secrets/AMQP_URL");
@@ -5266,6 +5306,24 @@ mod tests {
         accounts.update_user(&user, Some(true), None).unwrap();
         let (s, e) = send(&roll_secrets::router(q.secrets.clone()), "PUT", &path, Some(queue_link("url", "managed", json!({})))).await;
         assert!((200..300).contains(&s), "{s} {e}");
+
+        // A link with the vhost's id is one to the same, and what it gives an app is the vhost's name.
+        let id = q.broker.vhost_info("orders").unwrap().id.unwrap();
+        for (key, field, mode) in [("HOST", "vhost", "live"), ("AMQP_URL", "url", "managed")] {
+            q.ok("PUT", &format!("/environments/production/secrets/{key}"), Some(json!({ "link": { "kind": "queue", "ref": id, "field": field, "mode": mode } }))).await;
+        }
+        assert_eq!(q.ok("GET", "/environments/production/values", None).await["values"]["HOST"], "orders");
+        assert_eq!(q.ok("GET", "/links", None).await.as_array().unwrap().iter().filter(|t| t["kind"] == "queue").count(), 1);
+        // Put on a canvas by its id, it's kept by its name, and found by both.
+        assert_eq!(q.ws.place(roll_workspace::Scope::All, &q.project, roll_workspace::Kind::Queue, &id, 0.0, 0.0).unwrap().r#ref, "orders");
+        for r in ["orders", id.as_str()] {
+            assert!(q.ws.projects_of("queue", r).unwrap().contains(&q.project), "{r}");
+        }
+        // Once people make vhosts, a stranger's of that name isn't what the canvas and the link had.
+        q.broker.meta.put("vhost_ids", "opened", &json!({ "at": 1 })).await.unwrap();
+        q.broker.apply_change("vhost_ids", "opened").await.unwrap();
+        let (s, e) = q.call("PUT", "/environments/staging/secrets/AMQP_URL", Some(queue_link("url", "managed", json!({})))).await;
+        assert_eq!(s, 400, "{e}");
     }
 
 

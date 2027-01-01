@@ -88,8 +88,7 @@ fn amount(a: &str) -> Value {
 fn print_summary(v: &Value) {
     let past_due = match (&v["past_due_since"], v["on_free_limits"].as_bool()) {
         (Value::Null, _) => String::new(),
-        (_, Some(true)) => "  past due: on free's limits until it's paid".into(),
-        _ => "  past due: pay in the portal within 7 days".into(),
+        _ => "  unpaid invoice: on free's limits until it's paid (roll billing portal)".into(),
     };
     if v["internal"].is_string() {
         println!("{}  {} · free (roll's own: {}): never charged, no plan limits", s(&v["account"]), s(&v["plan_name"]), s(&v["internal"]));
@@ -103,6 +102,9 @@ fn print_summary(v: &Value) {
         c => format!("cap {}{}", usd(c), if v["cap_default"].as_bool() == Some(true) { " (default)" } else { "" }),
     };
     println!("{}: {} used of {} included, overage {}, {cap}", s(&v["period"]), usd(&v["usage_usd"]), usd(&v["included_usd"]), usd(&v["overage_usd"]));
+    if v["elsewhere_usd"].as_str().and_then(|e| e.parse::<f64>().ok()).is_some_and(|e| e > 0.0) {
+        println!("{} more of it used by accounts that share it: one person and the free organisations they made", usd(&v["elsewhere_usd"]));
+    }
     if let Some(gb) = v["asleep_free_gb"].as_u64().filter(|gb| *gb > 0) {
         println!("sleeping machines are free up to {gb} GB of disk");
     }

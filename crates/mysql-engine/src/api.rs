@@ -2,6 +2,7 @@
 //! statement and hands its answers to a [`Sink`], as the protocol sends them.
 
 use async_trait::async_trait;
+use budget::cores::For;
 use mysql_types::{Error, Result, Type, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -432,7 +433,15 @@ impl Killer {
         }
         *self.0.waits_for.lock().unwrap() = Some(what);
         let _waits = Waits(self);
-        self.guard(f).await
+        let of_its_own = match what {
+            crate::MEMORY => Some(For::Memory),
+            crate::TURN => Some(For::Place),
+            _ => None,
+        };
+        match self.runs().zip(of_its_own) {
+            Some((runs, what)) => runs.waits_for(what, self.guard(f)).await,
+            None => self.guard(f).await,
+        }
     }
 
     /// `f`, or 1317 as soon as the statement is killed: for waits (locks, storage, the client).
@@ -491,6 +500,8 @@ pub enum Awake {
     TemporaryTable,
     UserLock,
     LockTables,
+    /// A prepared statement takes a user variable as what it was at PREPARE, and it's of another type now: what sleeps doesn't say so.
+    VariableType,
 }
 
 /// A session with its database unloaded: everything the connection must find again. Small (what a
@@ -539,6 +550,8 @@ pub(crate) enum StoredVariable {
         bytes: Vec<u8>,
         collation: u16,
     },
+    /// NULL in a variable that had a value like this one: it has its type still. (Version 2.)
+    NullOf(Box<StoredVariable>),
 }
 
 /// Bytes in JSON, at most twice as long there: text as it is behind a `t`, anything else as base64
@@ -602,6 +615,7 @@ impl Asleep {
                 k.len() + 64 + match v {
                     StoredVariable::Text { bytes, .. } => bytes.len(),
                     StoredVariable::Decimal(s) => s.len(),
+                    StoredVariable::NullOf(_) => size_of::<StoredVariable>(),
                     _ => 0,
                 }
             }).sum::<usize>()

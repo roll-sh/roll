@@ -702,7 +702,7 @@ pub fn is_shared(rel: u32) -> bool {
 
 /// The current time as a timestamptz.
 pub fn now() -> i64 {
-    crate::types::datetime::Clock::system().now
+    crate::types::datetime::Clock::system().now()
 }
 
 use super::ExecCtx;
@@ -823,6 +823,11 @@ pub fn with_shared<T>(ctx: &ExecCtx, f: impl FnOnce(&mut Fixed) -> T) -> T {
 /// Database `db`'s own entry, with its idle backends' counts flushed.
 pub fn db_entry(db: &crate::txn::Database) -> DbEntry {
     shared(db).db.clone()
+}
+
+/// When a relation of `db` was last scanned, as pg_stat_all_tables and pg_stat_all_indexes say (last_seq_scan, last_idx_scan).
+pub fn last_scans(db: &crate::txn::Database) -> HashMap<u32, i64> {
+    shared(db).tables.iter().filter_map(|(r, e)| Some((*r, e.lastscan?))).collect()
 }
 
 /// The cluster's fixed statistics database `db` counts into.
@@ -1077,17 +1082,8 @@ pub fn count_truncate(ctx: &ExecCtx, rel: u32) {
 /// A function call ended (pgstat_end_function_usage), under track_functions: PL
 /// functions unless it's `none`, SQL and C ones only with `all`.
 pub fn count_function(ctx: &ExecCtx, func: u32, language: &str, ms: f64) {
-    let track = ctx
-        .sess
-        .settings
-        .borrow()
-        .get_raw("track_functions")
-        .unwrap_or_else(|| "none".into());
-    let tracked = match track.as_str() {
-        "all" => true,
-        "pl" => !matches!(language, "sql" | "c" | "internal"),
-        _ => false,
-    };
+    let calls = ctx.sess.settings.borrow().calls();
+    let tracked = calls.track_all || calls.track_pl && !matches!(language, "sql" | "c" | "internal");
     if !tracked {
         return;
     }

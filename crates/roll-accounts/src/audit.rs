@@ -300,10 +300,11 @@ pub(crate) async fn layer(State(a): State<Arc<Accounts>>, mut req: Request, next
         if let Some(m) = &made {
             detail.insert("made".into(), json!(m));
         }
+        let method = roll_net::said::method_name(method.as_str());
         a.record(AccountEvent {
             actor,
             action: format!("{method} {route}"),
-            method: method.to_string(),
+            method: method.into(),
             target: target.or(made),
             ok: status.is_success() || status.is_redirection(),
             status: status.as_u16(),

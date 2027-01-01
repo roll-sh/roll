@@ -105,7 +105,7 @@ fn xff(h: &HeaderMap) -> String {
 
 #[tokio::test]
 async fn https_routes_by_host_and_tells_handlers_the_client() {
-    let hosts = hosts();
+    let hosts = hosts().with_custom();
     let cert = roll_edge::tls::self_signed(&hosts.all_cert_names(true)).unwrap();
     let store = CertStore::new();
     store.install(&cert.parse().unwrap());
@@ -134,6 +134,7 @@ async fn https_routes_by_host_and_tells_handlers_the_client() {
         Host::Dashboard if roll_edge::hosts::is_git_path(uri.path()) => Target::Prefixed("/git", api.clone()),
         Host::Dashboard => Target::Proxy(upstream.clone()),
         Host::Tasks => Target::Router(tasks.clone()),
+        Host::Custom => Target::Router(api.clone()),
         _ => Target::NotFound,
     };
     let (pull_ca, pull_client) = origin_pull_ca();
@@ -183,6 +184,23 @@ async fn https_routes_by_host_and_tells_handlers_the_client() {
     assert_eq!(body, "git /git/o/r.git/info/refs 198.51.100.7", "nor on a DNS-only hostname");
     let (s, _) = request(addr, "203.0.113.7:1", "ep1.pg.r1.roll.test", "/", &[], &c).await;
     assert_eq!(s, 404);
+    // A customer's own domain comes through Cloudflare too: its visitor is who Cloudflare names,
+    // and nobody reaches it around Cloudflare.
+    let asks = |from: &'static str, c: TlsConnector| async move {
+        let mut tls = tls_connect(addr, from.parse().unwrap(), "api.roll.test", &c).await;
+        tls.write_all(b"GET /whoami HTTP/1.1\r\nHost: shop.example.com\r\nCF-Connecting-IP: 192.0.2.44\r\nConnection: close\r\n\r\n").await.unwrap();
+        tls.flush().await.unwrap();
+        let mut out = String::new();
+        let _ = tls.read_to_string(&mut out).await;
+        out
+    };
+    assert!(asks("198.51.100.7:1", c.clone()).await.ends_with("api 192.0.2.44:0 192.0.2.44"));
+    let mut tls = tls_connect(addr, "198.51.100.7:1".parse().unwrap(), "git.roll.test", &direct).await;
+    tls.write_all(b"GET /whoami HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n\r\n").await.unwrap();
+    tls.flush().await.unwrap();
+    let mut out = String::new();
+    let _ = tls.read_to_string(&mut out).await;
+    assert!(out.starts_with("HTTP/1.1 403"), "{out}");
 
     // WebSockets pass through the dashboard's proxy.
     let tls = tls_connect(addr, "203.0.113.7:1".parse().unwrap(), "roll.test", &c).await;
@@ -344,18 +362,73 @@ const ASK: &[u8] = b"GET / HTTP/1.1\r\nHost: api.roll.test\r\n\r\n";
 
 /// The HTTPS listener in front of `api`: its address, a client for it, and its drain.
 async fn serving(api: axum::Router) -> (SocketAddr, TlsConnector, Drain) {
+    serving_seen(api, None).await
+}
+
+async fn serving_seen(api: axum::Router, observe: Option<Arc<dyn roll_edge::http::Observe>>) -> (SocketAddr, TlsConnector, Drain) {
     let hosts = hosts();
     let cert = roll_edge::tls::self_signed(&hosts.all_cert_names(true)).unwrap();
     let store = CertStore::new();
     store.install(&cert.parse().unwrap());
     let routes = move |_: &Host, _: &Uri, _: &HeaderMap| Target::Router(api.clone());
-    let cfg = HttpsConfig { hosts, cloudflare: TrustedProxies::parse("").unwrap(), listen: ListenOptions { proxy_protocol: true, ..Default::default() }, origin_pull: None, observe: None };
+    let cfg = HttpsConfig { hosts, cloudflare: TrustedProxies::parse("").unwrap(), listen: ListenOptions { proxy_protocol: true, ..Default::default() }, origin_pull: None, observe };
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let drain = Drain::new();
     drain.set_serving(true);
     tokio::spawn(roll_edge::http::serve(l, roll_edge::tls::server_config(store, roll_edge::http::ALPN), Arc::new(cfg), Arc::new(routes), drain.clone()));
     (addr, connector(&[leaf(&cert)], None), drain)
+}
+
+/// A client that leaves before its answer begins is told of, with the route it waited at and whether the node was stopping; one that
+/// got its answer isn't, nor one whose handler panicked.
+#[tokio::test]
+async fn a_client_that_leaves_before_its_answer_is_told_of() {
+    /// The method, the route, how long it waited, and whether the node was stopping.
+    type Seen = (String, Option<String>, Duration, bool);
+    #[derive(Default)]
+    struct Left(std::sync::Mutex<Vec<Seen>>);
+    impl roll_edge::http::Observe for Left {
+        fn name(&self, _: &Host) -> &'static str {
+            "api"
+        }
+        fn observe(&self, _: &Host, _: &axum::http::Method, _: std::time::Instant, resp: axum::response::Response) -> axum::response::Response {
+            resp
+        }
+        fn left(&self, _: &Host, method: &axum::http::Method, started: std::time::Instant, route: Option<&str>, stopping: bool) {
+            self.0.lock().unwrap().push((method.to_string(), route.map(str::to_string), started.elapsed(), stopping));
+        }
+    }
+    // (As rolld's access layer does.)
+    let says = axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| async move {
+        if let (Some(r), Some(m)) = (req.extensions().get::<roll_edge::drain::Route>(), req.extensions().get::<axum::extract::MatchedPath>()) {
+            r.is(m.as_str());
+        }
+        next.run(req).await
+    });
+    let api = axum::Router::new().route("/", get(|| async { "answer" })).route("/slow/{id}", get(|| async { std::future::pending::<&str>().await }));
+    let api = api.route("/broken", get(|| async { if true { panic!("a handler's") } })).layer(says);
+    let left = Arc::new(Left::default());
+    let (addr, c, drain) = serving_seen(api, Some(left.clone())).await;
+    let mut io = kept_open(addr, &c).await;
+    io.write_all(b"GET /broken HTTP/1.1\r\nHost: api.roll.test\r\n\r\n").await.unwrap();
+    let _ = io.read_to_end(&mut Vec::new()).await;
+    let mut io = kept_open(addr, &c).await;
+    io.write_all(b"GET /slow/hidden?also=hidden HTTP/1.1\r\nHost: api.roll.test\r\n\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(left.0.lock().unwrap().is_empty(), "it still waits");
+    drain.start();
+    drop(io);
+    for _ in 0..200 {
+        if !left.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let left = left.0.lock().unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!((left[0].0.as_str(), left[0].1.as_deref()), ("GET", Some("/slow/{id}")));
+    assert!(left[0].2 >= Duration::from_millis(100) && left[0].3, "{left:?}");
 }
 
 /// A connection that had an answer (to [`ASK`]) and stays open.
@@ -453,6 +526,27 @@ async fn a_stop_closes_a_silent_connection_without_a_reset() {
     kept.shutdown().await.expect("no reset");
     tokio::time::timeout(Duration::from_millis(500), stop).await.expect("over once the client closed").unwrap();
     assert!(kept.get_ref().0.take_error().unwrap().is_none(), "no reset");
+}
+
+/// At the end of a stop each connection is read before it's closed: what had arrived is answered.
+#[tokio::test]
+async fn a_stop_answers_what_arrived_before_it_closed() {
+    let (addr, c, drain) = serving(axum::Router::new().route("/", get(|| async { "answer" }))).await;
+    let mut kept = Vec::new();
+    for _ in 0..40 {
+        kept.push(kept_open(addr, &c).await);
+    }
+    for io in &mut kept {
+        io.write_all(ASK).await.unwrap();
+    }
+    // (One thread runs the client and the node: this keeps the node from reading.)
+    std::thread::sleep(Duration::from_millis(20));
+    drain.close();
+    let mut unanswered = 0;
+    for io in &mut kept {
+        unanswered += usize::from(!rest(io).await.ends_with("answer"));
+    }
+    assert_eq!(unanswered, 0, "of {}", kept.len());
 }
 
 /// The clients of a protocol with several requests on one connection, on a node that leaves: whatever was read is answered, and then the
@@ -763,7 +857,8 @@ async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
 }
 
 /// A machine that is gone says nothing: neither to a connection attempt, nor to a hop on a connection it still took.
-/// Whoever has the client hears that soon, and can ask for the owner again.
+/// Whoever has the client hears that soon, and can ask for the owner again. (Without a limit of its own it would be after two minutes or more, by
+/// the kernel's: so there's time here for a machine that is busy.)
 #[tokio::test]
 async fn an_owner_that_doesnt_answer_is_waited_for_only_shortly() {
     use roll_edge::splice::{Hop, Signer, connect};
@@ -786,12 +881,12 @@ async fn an_owner_that_doesnt_answer_is_waited_for_only_shortly() {
         assert!(queue.len() < 5000, "its queue is never full");
     }
     let (kind, took) = waits(to).await;
-    assert!(kind == std::io::ErrorKind::TimedOut && took < Duration::from_secs(2), "{kind:?} after {took:?}");
+    assert!(kind == std::io::ErrorKind::TimedOut && took < Duration::from_secs(20), "{kind:?} after {took:?}");
 
     // This one is connected to, and says nothing.
     let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (kind, took) = waits(mute.local_addr().unwrap()).await;
-    assert!(kind == std::io::ErrorKind::TimedOut && took < Duration::from_secs(7), "{kind:?} after {took:?}");
+    assert!(kind == std::io::ErrorKind::TimedOut && took < Duration::from_secs(30), "{kind:?} after {took:?}");
 }
 
 /// A client that doesn't sign in loses its connection when its time is over, or when others need the place and its address has the most

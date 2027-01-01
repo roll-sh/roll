@@ -144,7 +144,7 @@ export interface Whose {
  * isn't in too, for a project they were invited to), themselves while they're in an org, or
  * another person. `null` for the context's own, which needs no saying.
  */
-export function whoseProject(p: Pick<WorkspaceProject, "owner" | "org">, s: { orgs: readonly Org[]; scope: Scope | null }, me: { id: string; handle: string } | null): Whose | null {
+export function whoseProject(p: Pick<WorkspaceProject, "owner" | "org" | "shared_with">, s: { orgs: readonly Org[]; scope: Scope | null }, me: { id: string; handle: string } | null): Whose | null {
   const owner = p.owner ?? "";
   if (owner.startsWith("org_")) {
     if (owner === s.scope) return null;
@@ -153,7 +153,10 @@ export function whoseProject(p: Pick<WorkspaceProject, "owner" | "org">, s: { or
   }
   // The operator's are everyone's who sees them.
   if (!owner || !me) return null;
-  if (owner !== me.id) return { kind: "person", name: null, label: "Shared with you" };
+  if (owner !== me.id) {
+    const by = (p.shared_with?.find((x) => x.id === s.scope) ?? p.shared_with?.[0])?.by;
+    return { kind: "person", name: by ?? null, label: by ? `Shared by ${by}` : "Shared with you" };
+  }
   return s.scope === "personal" ? null : { kind: "me", name: me.handle, label: me.handle };
 }
 

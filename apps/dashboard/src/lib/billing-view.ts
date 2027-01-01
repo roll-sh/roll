@@ -5,7 +5,7 @@
  * BigInt, never floats, and only rounded to the cent for reading (`formatUsd`).
  */
 
-import { formatUsd, type BillingSummary, type Plan, type Quotas, type Statement, type StatementLine, type Usd } from "./billing-api";
+import { formatUsd, type BilledOrg, type BillingSummary, type Plan, type Quotas, type Statement, type StatementLine, type Usd } from "./billing-api";
 
 /** $1 in nano-dollars. */
 const NANOS = 1_000_000_000n;
@@ -73,11 +73,12 @@ export interface MonthView {
   ends: number;
 }
 
-export function monthView(s: Pick<BillingSummary, "period" | "usage_usd" | "included_usd" | "overage_usd" | "cap_usd">, now: number): MonthView {
+export function monthView(s: Pick<BillingSummary, "period" | "usage_usd" | "included_usd" | "overage_usd" | "cap_usd" | "elsewhere_usd">, now: number): MonthView {
   const { start, end } = monthBounds(s.period);
   const span = end - start;
   const gone = Math.min(span, Math.max(1, now - start));
-  const usage = nanos(s.usage_usd);
+  // The free month is shared: it ends for all of them when it's used up.
+  const usage = nanos(s.usage_usd) + nanos(s.elsewhere_usd ?? "0");
   const included = nanos(s.included_usd);
   const cap = s.cap_usd == null ? null : nanos(s.cap_usd);
   const limit = cap == null ? null : included + cap;
@@ -106,6 +107,9 @@ export function monthView(s: Pick<BillingSummary, "period" | "usage_usd" | "incl
   };
 }
 
+/** An org on a bill, as a person reads it: one they may not know of has no name. */
+export const orgSaid = (o: Pick<BilledOrg, "account" | "name" | "display_name">) => o.display_name || o.name || (o.account ? "An organisation that's gone" : "Others");
+
 /** roll's own account (plan `internal`): free, its usage shown and none of it charged. */
 export const isInternal = (s: Pick<BillingSummary, "internal">) => s.internal != null;
 
@@ -119,19 +123,6 @@ export const INTERNAL_WHY: Record<NonNullable<BillingSummary["internal"]>, strin
   operator: "an organisation roll's operator made",
   marked: "marked roll's own by its operator",
 };
-
-/** The 7 days a past-due account keeps its plan (docs/billing.md, "Past due"). */
-export const PAST_DUE_GRACE_MS = 7 * 24 * 3_600_000;
-
-/** How long a past-due account has before it falls to free's limits: "4 days", "11 hours", or null once over. */
-export function graceLeft(pastDueSince: number | null, now: number): string | null {
-  if (pastDueSince == null) return null;
-  const left = pastDueSince + PAST_DUE_GRACE_MS - now;
-  if (left <= 0) return null;
-  const hours = Math.ceil(left / 3_600_000);
-  if (hours >= 48) return `${Math.floor(hours / 24)} days`;
-  return hours === 1 ? "1 hour" : `${hours} hours`;
-}
 
 export interface SpendRow {
   key: string;
@@ -199,14 +190,18 @@ const csvCell = (v: string | number) => {
  * totals rows, so the file adds up the way the page does.
  */
 export function statementCsv(s: Statement): string {
-  const rows: (string | number)[][] = [["period", "product", "resource", "description", "quantity", "unit", "amount_usd"]];
-  for (const l of s.lines) rows.push([s.period, l.product, l.resource, l.description, l.quantity, l.unit, l.amount_usd]);
-  const total = (what: string, amount: Usd | null) => rows.push([s.period, "", "", what, "", "", amount ?? ""]);
+  const rows: (string | number)[][] = [["period", "organisation", "product", "resource", "description", "quantity", "unit", "amount_usd"]];
+  const names = new Map((s.orgs ?? []).map((o) => [o.account, o.name ?? o.account ?? ""]));
+  const of = (l: StatementLine) => (l.org ? (names.get(l.org) ?? l.org) : "");
+  // What another org paid for is in none of the totals: its lines are left out.
+  for (const l of s.lines) if (!l.paid) rows.push([s.period, of(l), l.product, l.resource, l.description, l.quantity, l.unit, l.amount_usd]);
+  const total = (what: string, amount: Usd | null) => rows.push([s.period, "", "", "", what, "", "", amount ?? ""]);
   total("usage", s.usage_usd);
   total(`plan (${s.plan})`, s.price_usd);
   total("included usage applied", s.included_applied_usd);
   total("overage", s.overage_usd);
   total("overage due (whole cents)", s.overage_due_usd);
+  total("overage charged so far", s.charged_usd);
   total("total due", s.total_due_usd);
   return rows.map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }

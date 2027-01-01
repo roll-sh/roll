@@ -202,6 +202,96 @@ impl Leases for ClusterLeases {
     }
 }
 
+/// A disk that fails a log this soon after its node started fails the next one too: ending wouldn't help.
+const SETTLED: Duration = Duration::from_secs(30 * 60);
+/// How far back the most nodes in service are looked for. Longer than a node is missing while it's
+/// replaced; a release has one more than usual for a while, and that mustn't count for ever.
+const LATELY: Duration = Duration::from_secs(15 * 60);
+
+/// What [`ends`] needs of the nodes it's one of.
+pub trait Fleet {
+    /// How many are in service, this one included, as last seen.
+    fn nodes(&self) -> usize;
+    /// How long it takes until a node that leaves is seen to.
+    fn seen_within(&self) -> Duration;
+    /// Takes the turn to end, which one node has at a time.
+    fn take_turn(&self) -> impl Future<Output = bool> + Send;
+    fn give_turn_back(&self);
+}
+
+/// Resolves when a node whose search log failed should end, for another process to take its place: it
+/// refuses every write meanwhile, and only another process opens the log anew. Never if its disk failed
+/// it soon after the start; not while fewer nodes are in service than lately, nor for the only one; one
+/// node at a time. Until then it says every minute what's wrong.
+pub async fn ends(failed: impl Future<Output = search_store::wal::Failed>, fleet: impl Fleet) {
+    let started = tokio::time::Instant::now();
+    let mut failed = std::pin::pin!(failed);
+    let mut seen = std::collections::VecDeque::new();
+    let mut most = || {
+        let now = tokio::time::Instant::now();
+        seen.push_back((now, fleet.nodes()));
+        while seen.front().is_some_and(|(at, _)| now.duration_since(*at) > LATELY) {
+            seen.pop_front();
+        }
+        seen.iter().map(|(_, n)| *n).max().unwrap_or(0)
+    };
+    let failed = loop {
+        most();
+        // (A turn that came by itself, as leases do when their holder leaves, is somebody else's.)
+        fleet.give_turn_back();
+        tokio::select! {
+            f = &mut failed => break f,
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+        }
+    };
+    let helps = failed.taken || started.elapsed() >= SETTLED;
+    let mut told: Option<tokio::time::Instant> = None;
+    loop {
+        let all = |most: usize| most > 1 && fleet.nodes() == most;
+        if helps && all(most()) && fleet.take_turn().await {
+            // Whoever had it before may be leaving just now: that's seen by then. (Where the lease
+            // belongs on another node it may be moved there meanwhile. Then it's tried again.)
+            tokio::time::sleep(fleet.seen_within()).await;
+            if all(most()) && fleet.take_turn().await {
+                tracing::error!(error = %failed.why, "search can't write its log any more; this node hands over and ends");
+                return;
+            }
+        }
+        fleet.give_turn_back();
+        if told.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+            told = Some(tokio::time::Instant::now());
+            tracing::error!(error = %failed.why, helps, nodes = fleet.nodes(), of = most(), "search can't write its log any more; this node stays and refuses search's writes");
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
+/// The nodes of a cluster, and the lease that is the turn.
+pub struct Nodes(pub Arc<Cluster>);
+
+impl Nodes {
+    const TURN: &str = "search:ends";
+}
+
+impl Fleet for Nodes {
+    fn nodes(&self) -> usize {
+        self.0.nodes().len()
+    }
+
+    fn seen_within(&self) -> Duration {
+        self.0.config().node_ttl + self.0.config().heartbeat * 2
+    }
+
+    async fn take_turn(&self) -> bool {
+        let c = self.0.clone();
+        tokio::task::spawn_blocking(move || c.acquire(Self::TURN)).await.is_ok_and(|r| matches!(r, Ok(Some(_))))
+    }
+
+    fn give_turn_back(&self) {
+        self.0.retire(Self::TURN);
+    }
+}
+
 /// Gives up the leases of clusters that aren't loaded and had no request for a while: API
 /// calls about a sleeping cluster take its lease (they run on its owner) without loading it.
 pub(crate) async fn release_idle(control: Weak<crate::Control>) {
@@ -243,10 +333,7 @@ where
     }
     cluster
         .dispatch_waiting_with(&key(name), req, |req, guard| async move {
-            let mut r = run(req).await;
-            // Whatever it answers, the call ran, and isn't sent again: that another node had no owner
-            // for it isn't a handler's to pass on.
-            r.headers_mut().remove(roll_cluster::sign::UNAVAILABLE_HEADER);
+            let r = roll_cluster::ran(run(req).await);
             // (A node that stops stays in the cluster until the answer is sent: another may be passing it on.)
             guard.let_go().until_sent(r)
         })
@@ -655,6 +742,116 @@ use axum::response::IntoResponse;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nodes in service, and who of them has the turn.
+    #[derive(Default)]
+    struct Few {
+        nodes: std::sync::atomic::AtomicUsize,
+        turn: Mutex<Option<usize>>,
+    }
+
+    struct One(Arc<Few>, usize);
+
+    impl super::Fleet for One {
+        fn nodes(&self) -> usize {
+            self.0.nodes.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn seen_within(&self) -> Duration {
+            Duration::from_secs(15)
+        }
+        async fn take_turn(&self) -> bool {
+            *self.0.turn.lock().get_or_insert(self.1) == self.1
+        }
+        fn give_turn_back(&self) {
+            self.0.turn.lock().take_if(|by| *by == self.1);
+        }
+    }
+
+    const MIN: Duration = Duration::from_secs(60);
+
+    /// Node `n` of `few`, whose log fails after `t`.
+    fn node(few: &Arc<Few>, n: usize, t: Duration, taken: bool) -> tokio::task::JoinHandle<()> {
+        let one = One(few.clone(), n);
+        tokio::spawn(super::ends(
+            async move {
+                tokio::time::sleep(t).await;
+                search_store::wal::Failed { why: "it's broken".into(), taken }
+            },
+            one,
+        ))
+    }
+
+    /// A node with a failed log ends if that can help: not when its disk failed right after its start, when
+    /// another node is missing, or when it's the only one.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_with_a_failed_log_ends_when_it_may() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let few = Arc::new(Few::default());
+        few.nodes.store(3, SeqCst);
+        // Right after its start: the disk, never; a number that was taken, at once.
+        let (disk, taken) = (node(&few, 0, MIN * 5, false), node(&few, 1, MIN * 5, true));
+        tokio::time::sleep(MIN * 7).await;
+        assert!(taken.is_finished());
+        few.turn.lock().take();
+        tokio::time::sleep(MIN * 600).await;
+        assert!(!disk.is_finished());
+        disk.abort();
+        // A release: one more for a while, hours before the log fails.
+        let after = node(&few, 2, MIN * 300, false);
+        tokio::time::sleep(MIN * 100).await;
+        few.nodes.store(4, SeqCst);
+        tokio::time::sleep(MIN * 5).await;
+        few.nodes.store(3, SeqCst);
+        tokio::time::sleep(MIN * 197).await;
+        assert!(after.is_finished(), "the release is long over");
+        few.turn.lock().take();
+        // While another one is missing it waits, and ends when that's back.
+        let waits = node(&few, 3, MIN * 60, false);
+        tokio::time::sleep(MIN * 58).await;
+        few.nodes.store(2, SeqCst);
+        tokio::time::sleep(MIN * 10).await;
+        assert!(!waits.is_finished());
+        few.nodes.store(3, SeqCst);
+        tokio::time::sleep(MIN * 2).await;
+        assert!(waits.is_finished());
+        few.turn.lock().take();
+        few.nodes.store(1, SeqCst);
+        let only = node(&few, 4, MIN * 60, false);
+        tokio::time::sleep(MIN * 600).await;
+        assert!(!only.is_finished(), "nobody would be left");
+    }
+
+    /// Logs that fail at the same moment: one node ends, the next one once that is replaced, and so on.
+    /// The turn goes to whoever is left when a node leaves, as leases do, and blocks nobody.
+    #[tokio::test(start_paused = true)]
+    async fn nodes_with_failed_logs_end_one_after_the_other() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let few = Arc::new(Few::default());
+        few.nodes.store(3, SeqCst);
+        // (The last one's log is fine.)
+        let mut left = vec![node(&few, 0, MIN * 60, false), node(&few, 1, MIN * 60, false), node(&few, 2, MIN * 60, false)];
+        let fine = node(&few, 9, MIN * 10_000, false);
+        tokio::time::sleep(MIN * 60).await;
+        while !left.is_empty() {
+            // The one that ends lets go of its leases at once, and is seen to leave up to ten seconds later.
+            let gone = loop {
+                if let Some(i) = left.iter().position(|n| n.is_finished()) {
+                    break i;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            };
+            left.remove(gone);
+            few.turn.lock().take();
+            let before = left.len();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            few.nodes.store(2, SeqCst);
+            few.turn.lock().get_or_insert(9);
+            tokio::time::sleep(MIN * 3).await;
+            assert_eq!(left.iter().filter(|n| !n.is_finished()).count(), before, "nobody ends while one is away");
+            few.nodes.store(3, SeqCst);
+        }
+        assert!(!fine.is_finished());
+    }
 
     /// A cluster that a node knows is never waited for, also while the catalog doesn't answer, and it's forgotten once that says so.
     /// Whoever else asks waits only for so long, and few questions are asked at a time.

@@ -123,23 +123,25 @@ pub(crate) async fn import_history(code: &Code, side: &dyn Side, r: &RepoRow, pr
     Ok((refs, total))
 }
 
-/// Fetched objects into the store: trees, blobs and tags first, then commits parents first, a
-/// chunk at a time. The changesets the commits made.
+/// Fetched objects into the store: trees and blobs first, then commits parents first, a chunk at a
+/// time, and tags last: one that's there isn't fetched again, nor what it names. The changesets the commits made.
 async fn store_objects(code: &Code, r: &RepoRow, objects: Vec<code_git::Object>) -> Result<Vec<String>> {
     let mut commits: Vec<(ObjectId, Bytes)> = Vec::new();
-    let mut rest = Vec::new();
+    let (mut rest, mut tags) = (Vec::new(), Vec::new());
     for o in objects {
         match o.kind {
             code_git::Kind::Commit => commits.push((o.id, o.data)),
+            code_git::Kind::Tag => tags.push((Kind::Tag, o.data)),
             k => rest.push((kind(k), o.data)),
         }
     }
-    code.store.import_git(&r.id, rest).await?;
+    crate::git::import(&code.store, &r.id, rest, Default::default(), None).await?;
     let mut made = Vec::new();
     for chunk in topo_order(commits).chunks(IMPORT_CHUNK) {
-        let report = code.store.import_git(&r.id, chunk.iter().map(|d| (Kind::Commit, d.clone())).collect()).await?;
+        let report = crate::git::import(&code.store, &r.id, chunk.iter().map(|d| (Kind::Commit, d.clone())).collect(), Default::default(), None).await?;
         made.extend(report.commits.iter().map(|(_, cs)| cs_id(cs)));
     }
+    crate::git::import(&code.store, &r.id, tags, Default::default(), None).await?;
     Ok(made)
 }
 

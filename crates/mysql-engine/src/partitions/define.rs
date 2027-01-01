@@ -450,7 +450,9 @@ impl Session {
         let mut change = engine.catalog.change()?;
         if !moved.is_empty() {
             self.engine.has_room(&old.name)?;
-            self.place_again(&change, old, &new, &rules, &moved).await?;
+            change.tx.grows(true);
+            self.place_again(&change, old, &new, &rules, &moved).await.map_err(crate::error::full_of(&old.name))?;
+            change.tx.grows(false);
         }
         for id in gone.into_iter().chain(moved) {
             change.drop_partition(old, id)?;

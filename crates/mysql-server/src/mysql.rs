@@ -2,6 +2,7 @@
 //! terms.
 
 use crate::engine::{self, Database, Field, Interrupt, Sent, Settings, SqlError, Start};
+use crate::io::{MUCH_TO_COPY, with};
 use crate::peers::Connections;
 use crate::results::{Gone, Results};
 use futures::future::BoxFuture;
@@ -125,6 +126,9 @@ impl Room for Owners {
     }
 }
 
+/// A session of so much takes some 10 ms to write down, or to read.
+const MUCH_OF_A_SESSION: usize = 4 << 20;
+
 /// A session's state: what the process list shows of it, with its length in front, and the rest, which
 /// may be large and is read only to wake it.
 pub(crate) fn state(asleep: &Asleep) -> serde_json::Result<Vec<u8>> {
@@ -181,11 +185,15 @@ impl Database for Served {
     }
 
     async fn wake(&self, start: Start<'_>, state: &[u8]) -> Result<Session, SqlError> {
-        let asleep = asleep(state).map_err(|e| {
+        let asleep = with(state.len(), MUCH_OF_A_SESSION, || asleep(state)).map_err(|e| {
             tracing::error!(error = place(&e), "mysql: a sleeping session can't be read");
             internal("the session couldn't be woken")
         })?;
         Ok(Session::of(self.0.wake(asleep, access(&start)).await?, &start))
+    }
+
+    fn unwritten(&self) -> usize {
+        self.0.unwritten()
     }
 
     async fn close(&self) -> anyhow::Result<()> {
@@ -310,7 +318,7 @@ impl engine::Session for Session {
     async fn sleep(self) -> Result<Vec<u8>, Self> {
         let asleep = self.0.sleep().map_err(|back| Session(back.1))?;
         // Strings, numbers and lists of them: there is nothing JSON can't hold.
-        Ok(state(&asleep).unwrap_or_default())
+        Ok(with(asleep.size(), MUCH_OF_A_SESSION, || state(&asleep)).unwrap_or_default())
     }
 
     async fn end(self) {
@@ -465,11 +473,15 @@ fn gone(_: Gone) -> Error {
 impl ToClient<'_, '_> {
     /// `sure`: before any of them goes, it is.
     async fn send(&mut self, rows: &[Vec<Value>], sure: Option<Sure<'_>>) -> mysql_types::Result<()> {
-        self.out.given(rows.iter().flatten().map(Value::heap_size).sum());
+        let heap = |row: &[Value]| row.iter().map(Value::heap_size).sum::<usize>();
+        let all: usize = rows.iter().map(|r| heap(r)).sum();
+        self.out.given(all);
         for row in rows {
             // A TIMESTAMP comes as a date and time in the session's zone.
             let (columns, zone, as_binary) = (&self.columns, &Zone::utc(), self.out.binary());
-            self.out.row(|o| {
+            // (Looked at only where there may be such a row.)
+            let size = if all < MUCH_TO_COPY { 0 } else { heap(row) };
+            with(size, MUCH_TO_COPY, || self.out.row(|o| {
                 let mut fits = row.len() == columns.len();
                 if as_binary {
                     let mut w = value::Row::new(o, columns.len());
@@ -478,7 +490,7 @@ impl ToClient<'_, '_> {
                     row.iter().zip(columns).for_each(|(v, t)| text(o, v, t, zone));
                 }
                 if fits { Ok(()) } else { Err(Error::new(1105, "Unknown error: a row doesn't fit its columns")) }
-            })?;
+            }))?;
             if let Some(sure) = &sure && self.out.goes() && !sure.is() {
                 if self.out.keeps().map_err(gone)? {
                     continue;

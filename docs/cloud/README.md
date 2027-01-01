@@ -92,6 +92,13 @@ session and at least one for SQL. The fleet uses DynamoDB for membership. Postgr
 reserves another session per process for leases and placement, so with queues it needs eight
 per supervised node. Health and the ready file use no SQL. Synchronous pool waits yield the
 Tokio worker so the health route can still run.
+A pool that needs a connection while the process has all it may have gets the one that has been idle for longest, whichever product's it
+was (`code_sql::limit_connections`): set up as its own in one round trip, for up to 20 minutes after it was opened. Only between pools with the
+same URL and `ROLL_CODE_DB_CA`: the others close it and log in anew. Who waits
+for one stands in line. After 100 ms the next connection that comes back is the first one's, even if its own pool is asked without a break.
+With `ROLL_SYSTEM_DB_SESSION_SECONDS` each is closed once nobody uses it and it's about so old (between three quarters of that and five:
+not all at once). One that the server ends while nobody uses it is only counted: the line `system database` has both, `closed_old` and
+`ended_idle`.
 
 **When it doesn't answer** (`code_sql::Patience`): a call that has waited a second, with no answer to any other either, has one asked
 whether the database is there: on a connection of its own, outside the cap, which has two seconds to log in and answer `SELECT 1`. After
@@ -725,13 +732,14 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_ADVERTISE_URL` | `http://<private ip>:7070` (a supervised rolld: its slot's port, 7071 to 7073) | where other nodes reach this one |
 | `ROLL_SWAP_SOURCE` (both containers) | `s3://roll-cloud-data-<account>` | runs the container under `rolld supervise`, which swaps builds without replacing the task (deploy/cloud/README.md, "Swaps"): `fleet/release.json` and `releases/<sha>/` there |
 | `ROLL_SWAP_SHARE` | rolld: `ROLL_API=0.0.0.0:7070` and the nine edge listeners; the dashboard: `127.0.0.1:3000` | the listeners the supervisor holds and every build it runs shares (`ROLL_LISTEN_FDS` to the child) |
-| `ROLL_SWAP_MIN_MEMORY_MB` | rolld `1024`, the dashboard `256` | the memory a second process needs free (and at least what the serving one holds), under the container's limit or on the instance; less, and the deploy replaces tasks. A rollback isn't held to it |
+| `ROLL_SWAP_MIN_MEMORY_MB` | rolld `1024`, the dashboard `256` | the memory a second process needs free (and at least what the serving one holds without its program's file, and 64 MB more), under the container's limit or on the instance; less, and the deploy replaces tasks. A rollback isn't held to it |
 | `ROLL_REQUEST_ROOM_MB` | a quarter of the memory | the room that requests' bodies take from ("What requests take of a node"); at least 512 |
 | `ROLL_SWAP_RESTART_AFTER` | `600` | a process that dies after serving this many seconds is started again by its supervisor; sooner, its task stops and ECS replaces it. Longer than `WATCH_SECONDS`, so a deploy of a build that crashes is rolled back |
 | `ROLL_CLUSTER_LISTEN` | set by the supervisor | a supervised rolld's own API port, what its `ROLL_ADVERTISE_URL` names |
 | `ROLL_API` | `0.0.0.0:7070` | internal HTTP: node-to-node hops and `GET /healthz`; never public |
 | `ROLL_SYSTEM_DATABASE` | the system database's URL | catalogs and accounts for every product; roll code's data unless `ROLL_CODE_DATABASE` is set; roll streams' catalog (schema `streams`) |
 | `ROLL_SYSTEM_DB_CONNECTIONS` | 7 (the stack's `SystemDbConnections`) | node-wide cap including both processes during a swap (see "Shared state"). Unset leaves each product's default in effect |
+| `ROLL_SYSTEM_DB_SESSION_SECONDS` | 0 (the stack's `SystemDbSessionSeconds`) | about how old one of those gets before it's closed, once nobody uses it (see "Shared state"); 0: never |
 | `ROLL_STREAM_ACK_LINGER_MS` | `50` | how long a stream's owner gathers appends before writing its write-ahead log object: `acks=all` latency against S3 PUTs (at most one per busy stream per round) |
 | `ROLL_PRODUCTS` | `postgres,redis,streams,tasks,storage,nosql,queues,code,search` | the products the node runs (see "Products") |
 | `ROLL_S3_BUCKET`, `AWS_REGION` | `roll-cloud-data-<account>`, `us-east-1` | all product data, under per-product prefixes |
@@ -746,6 +754,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_PG_ENGINE` | `s3://<DataBucket>` | roll's own engine for Postgres' computes: a built `roll-engine`'s path, or `s3://<data bucket>` for the build this rolld names ("Postgres on the fleet"). Unset: PostgreSQL in Docker, on a node of its own only |
 | `ROLL_PG_TRIAL` | `1` | Postgres answers anyone but roll's admins as a product that's off |
 | `ROLL_SQLITE_TRIAL`, `ROLL_MYSQL_TRIAL` | unset (the first `1` with `Sqlite=true`, until `SqliteTrial=false`) | the same for roll sqlite and roll mysql, everywhere a product shows (docs/databases/switching-on.md, "A trial first") |
+| `ROLL_DATABASES_PLAN` | `free` | without billing, the plan whose limits every account but roll's own has in roll sqlite and roll mysql. Unset: no limits (docs/databases/README.md, "What an account may have") |
 | `ROLL_APPS_TRIAL` | unset (`1` with the stack's `Apps=true`, until `AppsTrial=false`) | the same for roll apps |
 | `ROLL_MEM_PER_CU` | `256` | a Postgres compute's memory per CU, in MB: one that takes more than its largest size allows is ended |
 | `ROLL_POSTGRES_TENANT_SUPERUSER` | unset (off behind the edge) | whether tenants may hold a Postgres project's superuser; off here: SQL runs as the branch's own role and the proxy refuses the superuser's logins (docs/permissions.md, "Postgres SQL") |
@@ -754,7 +763,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_EDGE_DOMAIN`, `ROLL_EDGE_SITE_DOMAIN`, `ROLL_EDGE_REGION` | `roll.sh`, `roll.site`, `us-east-1` | hostnames are built from these |
 | `ROLL_EDGE_PROXY_PROTOCOL` | `1` | expect PROXY protocol v2 from the NLB |
 | `ROLL_ACME_DIRECTORY`, `ROLL_ACME_EMAIL` | Let's Encrypt production, ops address | |
-| `ROLL_CLOUDFLARE_API_TOKEN` | from Secrets Manager | DNS edit on both zones, for DNS-01 only |
+| `ROLL_CLOUDFLARE_API_TOKEN` | from Secrets Manager | DNS edit on both zones, for DNS-01; with `ROLL_APPS_TLS=cloudflare` SSL and Certificates edit on the site zone too |
 | `ROLL_DASHBOARD_UPSTREAM` | `http://127.0.0.1:3000` | the dashboard container in the same task |
 | `ROLL_DASHBOARD_ASSETS_BUCKET` (the dashboard container) | `ROLL_S3_BUCKET` | where a local miss under `/assets/` is looked up, at `dashboard/assets/<name>` (`ROLL_DASHBOARD_ASSETS_PREFIX`): another build's chunks during a roll. Unset: a miss is a 404 |
 | `ROLL_EDGE_DRAIN_DELAY` | `40` | seconds the public listeners keep serving after `/healthz` starts failing |
@@ -843,6 +852,7 @@ response body ends:
 | `duration_ms` | until the response body ended |
 | `ttfb_ms` | until the response head was sent |
 | `bytes` | response body bytes |
+| `held_ms` | only where it's more than 100: for so long the request, or its body, had a thread of rolld's without a break, and nothing else ran there. Waiting isn't in it, nor what it did aside (`steps::aside`, calls to the system database too) or by tasks of its own. Of what the edge only passes on (`dashboard`, `queues`) it's the answer's body alone |
 | `forwarded` | `true` when another node forwarded the request here (it logged it too) |
 | `indexing` | `true` on a search's 503 that says its repo's index is still being built |
 
@@ -858,20 +868,25 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `Latency` | Milliseconds | `product`; `service` = `rolld` | `ttfb_ms` of each request (p50/p99 are CloudWatch statistics) |
 | `Requests` | Count | `product`; `service` | 1 per request |
 | `Http5xx` | Count | `product`; `service` | 1 per 5xx answer, except those with `indexing` |
+| `Held` | Milliseconds | `route`; `service` | `held_ms` of each request that has one, also of those another node forwarded |
 | `Handoffs` | Count | `service` | leases this node handed to another (per minute, and after a drain) |
-| `HandoffFailures` | Count | `service` | handoffs that timed out with requests in flight, whose release didn't reach the backend, or that a drain left behind |
+| `HandoffFailures` | Count | `service` | handoffs that timed out with requests in flight, whose release didn't reach the backend, or that a drain left behind. For the first, the line `handoff timed out waiting for requests in flight` has `requests`: the five that had been there longest, each with its method and route, or for roll's own work the place in the code that began it, and for how long |
 | `LeaseTakeovers` | Count | `service` | leases taken from a holder that never released them (it died or was cut off) |
 | `LeasesFenced` | Count | `service` | leases this node stopped using because it couldn't renew them in time |
 | `RuntimeLate` | Milliseconds | `service` | the most that rolld's runtime was late while a process stopped, for every product on it: one line at the end of a stop, which also says how often it was more than 50 ms (`late_over_50_ms`) and how long the stop took (`stop_ms`). Hundreds of milliseconds mean that something held all of its workers, or that the machine had too much to do. A low number doesn't rule out that one worker was held |
 | `SystemDatabaseAway` | Milliseconds | `service` | of the last minute, how long the system database answered nobody on this node ("Shared state"), once a minute |
 | `SystemDatabaseRefused` | Count | `service` | calls of the last minute that were refused or let go for it, or because too many waited |
-| `SystemDatabaseOpened` | Count | `service` | connections to it that this process' pools opened in the last minute, and in the first line all since it began. The line also has them by pool (`opened_by`), and how many were opened once another idle one had been closed for them (`opened_in_place`). Not in it: what roll queues' metadata store opens for itself, and the connections for LISTEN and for asking whether the database is there |
+| `SystemDatabaseOpened` | Count | `service` | connections to it that this process' pools opened in the last minute, and in the first line all since it began. The line also has them by pool (`opened_by`), and how many were opened once another idle one had been closed for them (`opened_in_place`), how often a pool got another one's idle connection instead of opening one (`handed_over`), and how often, how long together and how long at most somebody waited for a connection as their pool had none idle (`waits`, `waited_ms`, `longest_wait_ms`). Not in it: what roll queues' metadata store opens for itself, and the connections for LISTEN and for asking whether the database is there |
 | `SystemDatabaseOpening` | Milliseconds | `service` | how long those took to log in, all together, without the wait for a place among `ROLL_SYSTEM_DB_CONNECTIONS` |
 | `StoreWait` | Milliseconds | `service` | how long the oldest write of roll sqlite or roll mysql on this node has been waiting for object storage, once a minute (docs/databases/README.md, "What to watch") |
 | `GarbageStoppedHours` | Count | `service` | for how long some of their garbage hasn't been collected; 0 when all is well (docs/databases/garbage.md) |
 | `MysqlNoPlace`, `MysqlNoMemory`, `MysqlFailed` | Count | `service` | how often roll mysql's clients on this node were told 1040, 1041, and 1105 or 1030 in the last minute, without what they raised themselves (docs/databases/README.md, "What to watch"); only where it's on, like the next |
 | `MysqlMemory`, `MysqlUnflushed` | Percent | `service` | how much is taken of what its clients may hold of this node's memory, and of what commits may take until they are in tables, once a minute |
 | `MysqlOpen` | Count | `service` | its databases that are loaded on this node |
+| `MysqlWrong`, `MysqlOldPassword` | Count | `service` | logins of the last minute with a wrong password (or a user that doesn't exist), and apart from those the ones with a password that was right until lately |
+| `MysqlBraked` | Count | `service` | logins that waited or were refused after too many wrong passwords (docs/mysql/README.md, "Wrong passwords") |
+| `MysqlGuessedFrom` | Count | `service` | from how many networks wrong passwords of one user came within a day, where it's most |
+| `MysqlHeld`, `MysqlReady` | Milliseconds | `service` | of its commands of the last minute, the longest that one had a thread without a break, and that one could have gone on and had none |
 | `PreviewConverges`, `PreviewConvergeFailures` | Count | `service` | roll previews' converges on this node, and those that failed (retried with backoff) |
 | `McpUpstreamCalls`, `McpUpstreamToolErrors`, `McpUpstreamUnreachable`, `McpUpstreamLimited` | Count | `upstream` (its id, `mcpu_…`); `product` = `mcp` | the MCP gateway's calls of each upstream's tools on this node, and how they failed (docs/mcp.md, "Limits and health"); an upstream nothing called writes no line |
 | `GateBodiesTooLarge`, `GateBodiesBusy` | Count | `service` | requests whose body the gate didn't read (docs/permissions.md, "What the gate reads of a body"): too long, or while as much was being read already. A minute without one has no line |
@@ -879,7 +894,7 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `PreviewScreenshots`, `PreviewScreenshotFailures` | Count | `service` | previews' screenshot runs kept, and those that failed (`roll_previews::Engine::stats`) |
 | `DashboardErrors`, `DashboardStaleErrors` | Count | none | broken dashboard pages browsers reported (a metric filter on the dashboard server's `dashboard_client_error` lines), and those that were a replaced build's chunk failing after the tab's reload (`stale`) |
 
-Forwarded requests carry no metrics: the node that received them counted them. The lease
+Forwarded requests carry no metrics but `Held`: the node that received them counted them. The lease
 counters come from `roll_cluster::Cluster::stats` (roll-cluster has no AWS code).
 
 Alarms (`deploy/cloud/README.md`, "Alarms"): `errors` on `Http5xx`; `latency` on the slowest
@@ -905,7 +920,8 @@ is in the table below. It is a quarter of what the process has: the container's 
 | --- | --- |
 | the gate, and `/v1/mcp`'s messages | 64 MiB |
 | what git hosts deliver to roll code | 256 MiB for one address |
-| `/v1/code/mcp`'s messages | 128 MiB; without a valid token as in the next row, counted apart |
+| roll code's long files and folder lists (`product` = `code-files`), until they're sent | 256 MiB, a file counting twice while it's read; without a sign-in 200 MiB for one address and seven sixteenths of the room for all of them together, of which long ones have half |
+| `/v1/code/mcp`'s messages, and the answers to them | 128 MiB; without a valid token as in the next row, counted apart (`product` = `code-mcp-unknown`) |
 | whoever nobody knows yet, on a public route: a sign-in, a token's request, a webhook | 8 MiB for one address (or IPv6 /48), and a thirty-second of the room for all of them together, at least 16 MiB |
 
 ## Redis on the fleet
@@ -1055,6 +1071,8 @@ against it, then removes everything it created (all named `roll-cloud-e2e-*`).
   in about 2 ms, but need dynamic quorum membership and re-replication as nodes come and go
   (docs/queues/storage.md, "On roll cloud"). Pipelining the object log's appends would bring S3
   towards one PUT per confirm. Not yet measured against real S3.
+- **A node that gives up one product's leases alone** (an idea for later): placement knows only whole
+  nodes, so a node whose search log failed ends instead (docs/search/architecture.md).
 - **Single active consumer across nodes.** Stream protocol single-active-consumer groups are
   coordinated by each node's stream server. Behind the edge a group's consumers reach whichever
   nodes the NLB picks, and consumers of one group on different nodes are each active. It needs

@@ -29,7 +29,7 @@ impl RollClouds {
     }
 
     fn wait<T>(f: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
-        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
+        steps::aside(|| tokio::runtime::Handle::current().block_on(f))
     }
 }
 

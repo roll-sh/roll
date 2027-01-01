@@ -13,7 +13,6 @@ use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::Ordering::Relaxed;
 
 /// The most files and folders a checkout has, and the most its files hold together.
 const MAX_CHECKOUT_ENTRIES: usize = 1_000_000;
@@ -58,6 +57,25 @@ pub struct FileContent {
     pub mode: Mode,
     pub oid: Oid,
     pub data: Bytes,
+}
+
+/// A file that may be so long at most ([`Store::read_file_within`]).
+#[derive(Clone, Debug)]
+pub enum Within {
+    File(FileContent),
+    /// It's longer: it has so many bytes, and none was read.
+    Longer(u64),
+    None,
+}
+
+impl Within {
+    /// The file, where one that's too long is as good as none.
+    pub fn file(self) -> Option<FileContent> {
+        match self {
+            Within::File(f) => Some(f),
+            Within::Longer(_) | Within::None => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -388,10 +406,30 @@ impl Store {
         Ok((!names.is_empty()).then(|| names.join("/")))
     }
 
+    /// How long the record of the folder at `path` is, without reading it. (Those it's in are read.)
+    pub fn folder_bytes(&self, repo: &str, cs: &ChangesetId, path: &str) -> anyhow::Result<Option<usize>> {
+        let root = self.root_tree(repo, cs)?;
+        let path = path.trim_matches('/');
+        let oid = if path.is_empty() { Some(root) } else { self.lookup_str(repo, root, path, &Overlay::default())?.filter(|e| e.is_tree()).map(|e| e.oid) };
+        let Some(oid) = oid else { return Ok(None) };
+        Ok(self.db.query_row("SELECT length(data) FROM trees WHERE repo = ? AND oid = ?", params![repo, &oid.0[..]], |r| r.get::<_, i64>(0)).optional()?.map(|n| n as usize))
+    }
+
     /// The entry at `path` (a file, symlink, submodule or directory).
     pub fn entry(&self, repo: &str, cs: &ChangesetId, path: &str) -> anyhow::Result<Option<TreeEntry>> {
         let root = self.root_tree(repo, cs)?;
         self.lookup_str(repo, root, path.trim_matches('/'), &Overlay::default())
+    }
+
+    /// [`Self::read_file`] of one of `max` bytes at most: its size is asked before any of it is read.
+    pub async fn read_file_within(&self, repo: &str, cs: &ChangesetId, path: &str, max: u64) -> anyhow::Result<Within> {
+        let Some(e) = self.entry(repo, cs, path)? else { return Ok(Within::None) };
+        if e.file_mode().is_some_and(|m| m != Mode::Gitlink)
+            && let Some(size) = self.blob_size(repo, &e.oid)?.filter(|n| *n > max)
+        {
+            return Ok(Within::Longer(size));
+        }
+        Ok(self.read_file(repo, cs, path).await?.map_or(Within::None, Within::File))
     }
 
     pub async fn read_file(&self, repo: &str, cs: &ChangesetId, path: &str) -> anyhow::Result<Option<FileContent>> {
@@ -835,7 +873,7 @@ impl Store {
     /// not reachable from any have (a generation-ordered walk), plus, for each, the trees and
     /// blobs its tree adds over its first parent's. Unknown haves are ignored. Commits come
     /// first, newest first.
-    pub async fn objects_for_fetch(&self, repo: &str, wants: &[Oid], haves: &[Oid]) -> anyhow::Result<Vec<(Oid, Kind)>> {
+    pub async fn objects_for_fetch(&self, repo: &str, wants: &[Oid], haves: &[Oid], watch: &dyn crate::Watch) -> anyhow::Result<Vec<(Oid, Kind)>> {
         let mut out = Vec::new();
         let mut want_cs = Vec::new();
         for w in wants {
@@ -864,22 +902,19 @@ impl Store {
         // Paint down in generation order. A node's color is final when it's popped (all its
         // descendants were popped before it). WANT-only nodes are sent; the walk stops once no
         // WANT-only node is queued.
+        // (And about what a commit takes in all of the walk's lists, in bytes.)
+        const WALKED: usize = 192;
         const WANT: u8 = 1;
         const HAVE: u8 = 2;
         let mut color: HashMap<ChangesetId, u8> = HashMap::new();
         let mut heap: BinaryHeap<(u64, ChangesetId)> = BinaryHeap::new();
         let mut want_only = 0usize;
-        // Read at once: more the longer it walks, for as long as they're new to it. (0: one for each that's named.)
-        let ahead = std::sync::atomic::AtomicUsize::new(0);
+        let ahead = parking_lot::Mutex::new(crate::fetch::Ahead::default());
         let paint = |id: ChangesetId, c: u8, heap: &mut BinaryHeap<(u64, ChangesetId)>, color: &mut HashMap<ChangesetId, u8>, want_only: &mut usize| -> anyhow::Result<()> {
             match color.get(&id).copied() {
                 None => {
                     color.insert(id, c);
-                    let most = ahead.load(Relaxed);
-                    if most > 0 && !self.has_meta(repo, &id) {
-                        let (read, new) = self.read_line(repo, &id, most)?;
-                        ahead.store(if new * 2 > read { (most * 2).min(256) } else { (most / 2).max(1) }, Relaxed);
-                    }
+                    self.read_ahead(repo, &id, &mut ahead.lock())?;
                     heap.push((self.meta_or_404(repo, &id)?.generation, id));
                     if c == WANT {
                         *want_only += 1;
@@ -902,15 +937,13 @@ impl Store {
             paint(*id, WANT, &mut heap, &mut color, &mut want_only)?;
         }
         let mut send: Vec<ChangesetId> = Vec::new();
-        ahead.store(8, Relaxed);
         for looked in 1u64.. {
             if want_only == 0 {
                 break;
             }
             let Some((_, id)) = heap.pop() else { break };
             if looked % 64 == 0 {
-                // Whoever waits for it may have gone: then it ends here.
-                tokio::task::yield_now().await;
+                watch.step(64, color.capacity() * WALKED).await?;
             }
             let c = color[&id];
             if c == WANT {
@@ -922,8 +955,8 @@ impl Store {
                 paint(*p, c, &mut heap, &mut color, &mut want_only)?;
             }
         }
-        let mut seen = HashSet::new();
-        let mut objects = Vec::new();
+        let mut seen: HashSet<Oid> = HashSet::new();
+        let mut objects: Vec<(Oid, Kind)> = Vec::new();
         let mut trees = Vec::with_capacity(send.len());
         for id in &send {
             let (commit, tree) = self.derive_git(repo, id)?;
@@ -939,8 +972,9 @@ impl Store {
                 Some(p) => Some(self.derive_git(repo, p)?.1),
                 None => None,
             };
+            let before = objects.len();
             self.new_objects(repo, parent_tree, tree, &mut seen, &mut objects)?;
-            tokio::task::yield_now().await;
+            watch.step(1 + objects.len() - before, color.capacity() * WALKED + crate::fetch::set(&seen) + objects.capacity() * size_of::<(Oid, Kind)>()).await?;
         }
         out.extend(objects);
         Ok(out)

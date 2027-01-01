@@ -11,6 +11,7 @@ use bytes::Bytes;
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
+use mysql_types::compare::As;
 use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Text, Value, cast};
 
 /// What one takes to bind, in steps of some nanoseconds.
@@ -68,8 +69,38 @@ impl Binder<'_> {
             A::Column(name) => self.column(name)?,
             A::UserVar(name) => {
                 let name = name.name.to_lowercase();
+                let now = self.settings.user_vars.get(&name);
+                // It is read as what it was when the statement was prepared, or begins, whatever it is given meanwhile.
+                let known = match self.settings.prepared_vars.and_then(|v| v.get(&name)) {
+                    Some(ty) => ty.clone(),
+                    None => now.map(|(_, ty)| ty.clone()),
+                };
+                self.vars.insert(name.clone(), known.clone());
                 // Of the lengths the server says of one.
-                let mut ty = self.settings.user_vars.get(&name).map_or(Type::varchar(65_532, Collation::BINARY), |(_, t)| t.clone());
+                let mut ty = match known {
+                    // (A NULL says nothing of what it will be given.)
+                    Some(ty) if ty.kind == Kind::Null => Type::string(Kind::MediumText, 16_777_215, Collation::BINARY),
+                    Some(ty) => ty,
+                    // One that never had a value is a NULL once it is given one further to the left, and has the type that a
+                    // parameter would have there until then.
+                    None if let Some(c) = self.given_vars.get(&name) => Type::varchar(16_383, *c),
+                    None if self.opened => match wanted {
+                        Some(ty) if matches!(ty.kind, Kind::BigInt | Kind::Decimal | Kind::Double) => {
+                            self.varying += 1;
+                            let its = typing::of(ExprKind::UserVar(name), Type::varchar(65_532, self.types.env.collation), true);
+                            return Ok(typing::of(ExprKind::Cast(Box::new(its)), ty, true));
+                        }
+                        // (Nobody said one: what is returned below.)
+                        Some(ty) if ty.length == 65_532 => ty,
+                        Some(_) => Type::varchar(16_383, self.types.env.collation),
+                        None if self.settings.given => return Err(Fail::Open(Box::new(Type::varchar(65_532, Collation::BINARY)))),
+                        None => return Err(Fail::Open(Box::new(Type::varchar(16_383, self.types.env.collation)))),
+                    },
+                    None => {
+                        self.opens = true;
+                        Type::varchar(65_532, Collation::BINARY)
+                    }
+                };
                 match ty.kind {
                     Kind::BigInt => ty.length = 21,
                     Kind::Decimal => ty = Type::decimal(65, 30),
@@ -77,22 +108,39 @@ impl Binder<'_> {
                     Kind::LongText => ty.length = 50_331_645,
                     _ => {}
                 }
-                let kind = match self.settings.given {
+                match (self.settings.given, now) {
                     // What it is now, all through the statement: an index can be asked for it.
-                    true => ExprKind::Const(self.settings.user_vars.get(&name).map_or(Value::Null, |(v, _)| v.clone())),
-                    false => {
+                    (true, None) => typing::of(ExprKind::Const(Value::Null), ty, true),
+                    (true, Some((v, its))) if v.is_null() || its.kind == ty.kind && its.unsigned == ty.unsigned => typing::of(ExprKind::Const(v.clone()), ty, true),
+                    _ => {
                         self.varying += 1;
-                        ExprKind::UserVar(name)
+                        typing::variable(name, ty)
                     }
-                };
-                typing::of(kind, ty, true)
+                }
             }
             A::AssignUserVar { name, value } => {
-                let v = self.expr(value)?;
-                let v = self.types.text(v)?;
-                self.varying += 1;
                 self.assigns = true;
-                Expr { ty: v.ty.clone(), nullable: v.nullable, strength: v.strength, kind: ExprKind::AssignUserVar(name.name.to_lowercase(), Box::new(v)) }
+                let v = self.expr(value)?;
+                let mut v = self.types.text(v)?;
+                // (A date or a time is its text in a variable.)
+                if v.ty.is_temporal() {
+                    let ty = Type::varchar(cast::text_width(&v.ty), self.types.env.collation);
+                    v = self.types.cast(v, ty)?;
+                }
+                let collation = if v.ty.is_string() { v.ty.collation } else { self.types.env.collation };
+                self.given_vars.insert(name.name.to_lowercase(), collation);
+                self.varying += 1;
+                // (A FLOAT is a DOUBLE in a variable, and so it's shown.)
+                let ty = match v.ty.kind {
+                    _ if v.ty.is_real() => Type { length: 23, ..Type::double() }.calculated(),
+                    // (Bits and a year are numbers there too.)
+                    Kind::Bit | Kind::Year => Type { length: v.ty.length, ..params::whole(true) },
+                    _ if v.ty.is_integer() => Type { length: v.ty.length, ..Type::int(Kind::BigInt, v.ty.unsigned) },
+                    _ => v.ty.clone(),
+                };
+                // (It has the digits that the number has, whatever its type shows.)
+                typing::with_its_digits(&mut v);
+                Expr { ty, nullable: v.nullable, strength: v.strength, kind: ExprKind::AssignUserVar(name.name.to_lowercase(), Box::new(v)) }
             }
             A::SystemVar { scope, base, name } => {
                 let full = base.as_ref().map_or(name.name.clone(), |b| format!("{}.{}", b.name, name.name));
@@ -110,12 +158,12 @@ impl Binder<'_> {
             }
 
             A::And(list) => logic(ExprKind::And, list.iter().map(|e| {
-                self.stands = if stands == Stands::Itself { stands } else { Stands::Within };
+                self.stands = if stands == Stands::Not { Stands::Turned } else { stands };
                 self.truth(e)
             }).collect::<Bound<_>>()?),
             // (`NOT (a OR b)` is `NOT a AND NOT b`.)
             A::Or(list) => logic(or, list.iter().map(|e| {
-                self.stands = if stands == Stands::Not { stands } else { Stands::Within };
+                self.stands = if stands == Stands::Itself { Stands::Part } else { stands };
                 self.truth(e)
             }).collect::<Bound<_>>()?),
             A::Not(a) => {
@@ -165,12 +213,18 @@ impl Binder<'_> {
             }
             A::IsNull { expr, not } => {
                 let a = self.expr(expr)?;
-                negate(sure(ExprKind::IsNull(Box::new(a))), *not)
+                // (What is never NULL isn't worked out for this, and gives no variable its value.)
+                let known = !a.nullable && plan::assign(std::slice::from_ref(&a));
+                negate(sure(if known { ExprKind::Const(Value::Int(0)) } else { ExprKind::IsNull(Box::new(a)) }), *not)
             }
             A::IsTruth { expr, value, not } => {
-                if *value == Some(true) && !*not && stands == Stands::Itself {
-                    self.stands = stands;
-                }
+                self.stands = match value {
+                    Some(true) if stands == Stands::Itself && !*not => stands,
+                    Some(true) => Stands::Part,
+                    // (`a IS NOT FALSE` is `(NOT a) IS NOT TRUE`.)
+                    Some(false) if *not => Stands::Turned,
+                    _ => Stands::Within,
+                };
                 let a = Box::new(self.truth(expr)?);
                 negate(sure(match value {
                     Some(true) => ExprKind::IsTrue(a),
@@ -181,7 +235,7 @@ impl Binder<'_> {
             A::Between { expr, low, high, not } => {
                 let text = Type::varchar(0, self.types.env.collation);
                 self.sits = Sits::Several;
-                let Ok([mut a, mut l, mut h]) = <[Expr; 3]>::try_from(self.operands(&[expr, low, high], text, By::First)?) else { unreachable!("three") };
+                let Ok([mut a, mut l, mut h]) = <[Expr; 3]>::try_from(self.operands(&[expr, low, high], text, if matches!(expr.kind, A::UserVar(_)) { By::Together } else { By::First })?) else { unreachable!("three") };
                 self.literals((expr, &mut a), (low, &mut l), Beside::Between)?;
                 self.literals((expr, &mut a), (high, &mut h), Beside::Between)?;
                 self.numbers_fit((expr, &a), &[(low, &l), (high, &h)])?;
@@ -261,10 +315,10 @@ impl Binder<'_> {
                 if columns.len() != 1 {
                     return Err(one_column().into());
                 }
-                self.types.text(Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true) })?
+                self.types.text(Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone().calculated(), true) })?
             }
             A::Exists(q) => {
-                self.exists = if self.asks_anew() { Stands::Within } else { stands };
+                self.exists = if self.asks_anew() || matches!(stands, Stands::Part | Stands::Turned) { Stands::Within } else { stands };
                 self.which = true;
                 let found = self.subquery(q);
                 self.exists = Stands::Within;
@@ -290,9 +344,13 @@ impl Binder<'_> {
 
             A::Cast { array: true, .. } => return Err(Error::unsupported("CAST-ing data to array of values").into()),
             A::Cast { at_zone: Some(_), .. } => return Err(Error::unsupported("AT TIME ZONE").into()),
-            A::Cast { expr, ty, .. } => {
-                let mut a = self.cast_operand(expr, ty)?;
-                let mut ty = self.types.cast_type(ty)?;
+            A::Cast { expr, ty: written, .. } => {
+                let mut a = self.cast_operand(expr, written)?;
+                let mut ty = self.types.cast_type(written)?;
+                // (The DOUBLE that a variable is given here is cut.)
+                if matches!(expr.kind, A::AssignUserVar { .. }) && a.ty.is_real() && ty.is_integer() {
+                    a = self.types.call("truncate", vec![a, typing::constant(Value::Int(0), Type::int(Kind::BigInt, false))])?;
+                }
                 // (A new table's column is as wide as what is cast, if no length is said.)
                 if self.makes_columns && ty.length == u32::MAX && !a.ty.is_blob() && a.ty.kind != Kind::Json {
                     let bytes = if ty.is_binary() && (a.ty.is_string() || matches!(a.ty.kind, Kind::Enum | Kind::Set)) { a.ty.charset().max_len() } else { 1 };
@@ -303,6 +361,10 @@ impl Binder<'_> {
                 // (Also to the type it has: a quotient has no more digits than that says then.)
                 if a.ty == ty {
                     self.cut(&mut a);
+                }
+                // (`BINARY(n)` fills up with zero bytes, as a column of that type does, and is a VARBINARY then.)
+                if let ast::CastType::Binary(Some(_)) = written {
+                    a = self.types.cast(a, Type { kind: Kind::Char, ..ty.clone() })?;
                 }
                 self.types.cast(a, ty)?
             }
@@ -476,7 +538,7 @@ impl Binder<'_> {
             Some(DefaultValue::Text { .. }) => crate::dml::text_default(c, &ty, &mut env)?,
             Some(DefaultValue::Expr(_)) => return Err(Error::new(3773, "DEFAULT function cannot be used with default value expressions").into()),
             Some(DefaultValue::Null | DefaultValue::Now(_)) => Value::Null,
-            None if c.nullable => Value::Null,
+            None if c.generated.is_some() && c.nullable => Value::Null,
             None => return Err(Error::new(1364, format!("Field '{}' doesn't have a default value", c.name)).into()),
         };
         Ok(typing::of(ExprKind::Const(value), ty, true))
@@ -492,6 +554,8 @@ impl Binder<'_> {
             return Ok((of, made, otherwise.map(|o| self.expr(o)).transpose()?));
         }
         let text = Type::varchar(0, self.types.env.collation);
+        // (Before a variable that has no type yet is given a value in one of the answers.)
+        let first = if self.opened { Some(self.asked(operand, whens, text.clone())?) } else { None };
         let answers: Vec<&ast::Expr> = whens.iter().map(|(_, b)| b).chain(otherwise).collect();
         self.sits = self.judged(Sits::Among);
         let mut answers = self.open_operands(&answers, wanted, text.clone(), By::Choice)?;
@@ -500,16 +564,22 @@ impl Binder<'_> {
         }
         self.hands_out = false;
         let last = if otherwise.is_some() { answers.pop() } else { None };
-        let (of, asked) = match operand {
-            None => (None, whens.iter().map(|(a, _)| self.keeping(false, |s| s.truth(a))).collect::<Bound<Vec<_>>>()?),
-            Some(o) => {
-                self.sits = self.judged(Sits::Among);
-                let list: Vec<_> = std::iter::once(o).chain(whens.iter().map(|(a, _)| a)).collect();
-                let mut all = self.keeping(false, |s| s.operands(&list, text, By::First))?;
-                (Some(all.remove(0)), all)
-            }
+        let (of, asked) = match first {
+            Some(all) => all,
+            None => self.asked(operand, whens, text)?,
         };
         Ok((of, asked.into_iter().zip(answers).collect(), last))
+    }
+
+    /// What a CASE asks.
+    fn asked(&mut self, operand: Option<&ast::Expr>, whens: &[(ast::Expr, ast::Expr)], text: Type) -> Bound<(Option<Expr>, Vec<Expr>)> {
+        let Some(o) = operand else {
+            return Ok((None, whens.iter().map(|(a, _)| self.keeping(false, |s| s.truth(a))).collect::<Bound<Vec<_>>>()?));
+        };
+        self.sits = self.judged(Sits::Among);
+        let list: Vec<_> = std::iter::once(o).chain(whens.iter().map(|(a, _)| a)).collect();
+        let mut all = self.keeping(false, |s| s.operands(&list, text, By::First))?;
+        Ok((Some(all.remove(0)), all))
     }
 
     /// NOT, and what the server makes of it: the comparison turned round has the same NULLs.
@@ -775,6 +845,7 @@ impl Binder<'_> {
     /// makes a key of it (0, if it says none), and compares it with the rows that have it. It has one where the column has an
     /// index, and always for `NOT IN`.
     fn quantified(&mut self, op: Compare, all: bool, left: &ast::Expr, query: &ast::Query, not: bool, stands: Stands) -> Bound<Expr> {
+        let takes_away = super::query::takes_away(&query.body);
         // One value: any of it and all of it are the same.
         if let (Some(one), false) = (alone(query), matches!(left.kind, ast::ExprKind::Row(_))) {
             return self.compare(op, left, one);
@@ -856,15 +927,16 @@ impl Binder<'_> {
             true => left.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?,
             false => left,
         };
-        // `(g, 1 / 3) IN (SELECT g, n / 3 …)`: all digits count beside a constant, as MySQL answers it (it finds 1 / 3, and not 0.3333).
+        // `(g, 1 / 3) IN (SELECT g, n / 3 …)`: all digits count beside a constant, as MySQL answers it (it finds 1 / 3, and not 0.3333). So they do
+        // for each pair where false and unknown aren't the same: in NOT IN, in the select list, in CASE.
         let is_constant = |e: &Expr| e.ty.kind == Kind::Decimal && e.slots().is_empty() && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..)));
-        let by_constant = is_found && !is_union && left.len() > 1 && left.iter().any(is_constant);
-        if by_constant && calculated {
+        let by_all = is_found && !is_union && left.len() > 1 && (left.iter().any(is_constant) || matches!(stands, Stands::Within | Stands::Not | Stands::Turned));
+        if by_all && calculated {
             let its = &mut self.block().subqueries[query];
             its.shown = false;
             crate::digits::with_all(Arc::make_mut(&mut its.query), false);
         }
-        if (both || hashed) && !by_constant {
+        if (both || hashed) && !by_all {
             for (e, c) in left.iter_mut().zip(&columns) {
                 self.shows_of_derived(e);
                 crate::digits::as_shown_beside(e, &c.ty);
@@ -885,7 +957,18 @@ impl Binder<'_> {
             _ if is_member => plan::Words::Never,
             _ => plan::Words::Compared,
         };
-        Ok(self.types.quantified(op, all, left, &right, (query, indexed), words)?)
+        let found = self.types.quantified(op, all, left, &right, (query, indexed), words)?;
+        // MySQL looks for a text in each branch by a collation of its own there, and here the set is made first, by its columns'. Where those
+        // are two, rows would be changed or stored that MySQL leaves (docs/mysql/README.md, "A text looked for by its bytes"): a set that takes
+        // rows away by another than the comparison's, or branches of two of which the value has the other one.
+        if is_found && is_union && (self.changes.is_some() || self.makes_columns) && let ExprKind::Quantified { left, .. } = &found.kind {
+            let mixed = self.block().subqueries[query].query.mixed;
+            let is_other = |k, e: &Expr, c: &plan::Output| takes_away && k != c.ty.collation || mixed && e.ty.is_string() && k != e.ty.collation;
+            if left.iter().zip(&columns).any(|((e, by), c)| matches!(by.0.by, As::Str(k) if is_other(k, e, c))) {
+                return Err(Error::unsupported("a change of rows by texts that are looked for in a UNION, EXCEPT or INTERSECT by another collation: write the same COLLATE in each of its branches").into());
+            }
+        }
+        Ok(found)
     }
 
     /// A condition of WHERE that is bound now asks its subquery anew for each row of the change.
@@ -946,7 +1029,10 @@ impl Binder<'_> {
         let strict = self.settings.only_full_group_by;
         self.settings.only_full_group_by = strict && !any;
         let builtin = if name.schema.is_none() { name.name.name.to_ascii_lowercase() } else { String::new() };
-        let args = self.arguments(&builtin, written, wanted);
+        // (A stored function takes a number with its digits, as a column does.)
+        let stored = name.schema.is_some() || !typing::Typing::is_builtin(&builtin);
+        let kept = self.types.kept || stored;
+        let args = self.keeping(kept, |b| b.arguments(&builtin, written, wanted));
         self.settings.only_full_group_by = strict;
         let mut args = args?;
         // Its two are compared, and refused as they would be beside each other.
@@ -986,7 +1072,7 @@ impl Binder<'_> {
     }
 
     /// A stored function.
-    fn stored(&mut self, name: &ast::ObjectName, args: Vec<Expr>, written: &[ast::Expr]) -> Bound<Expr> {
+    fn stored(&mut self, name: &ast::ObjectName, mut args: Vec<Expr>, written: &[ast::Expr]) -> Bound<Expr> {
         let n = self.name(name)?;
         if self.naming != Naming::Free {
             self.settings.reader.rights.routine(true, &n, Privileges::EXECUTE)?;
@@ -1005,6 +1091,7 @@ impl Binder<'_> {
             return Err(wrong_arguments(&routine, args.len()).into());
         }
         let ty = routine.returns.as_ref().ok_or_else(|| Error::new(1033, "Incorrect information in the catalog: a function"))?.to_type()?;
+        args.iter_mut().for_each(typing::with_its_digits);
         self.varying += 1;
         let list: Vec<String> = written.iter().map(|a| print::expr(a, Style::default())).collect();
         let schema = name.schema.as_ref().map_or(String::new(), |s| format!("{}.", s.name));

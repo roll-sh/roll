@@ -100,6 +100,8 @@ pub struct MasterInfo {
     pub up_since: i64,
     /// Why this server doesn't take the primary's data, if that's its own decision.
     pub refused: Option<String>,
+    /// It waits for its turn to copy the primary's data: others do now.
+    pub waits: bool,
 }
 
 // ---- latency histograms (HdrHistogram, 1ns..1s at 2 significant digits) ----
@@ -800,6 +802,9 @@ fn generate(eng: &mut Engine, want: &Want, now: i64, port: u16) -> String {
             );
             if !m.link_up {
                 let _ = write!(s, "master_link_down_since_seconds:{}\r\n", if m.down_since > 0 { unix - m.down_since } else { -1 });
+                if m.waits {
+                    s.push_str("master_sync_waits:others take their copies on this server now, its turn comes\r\n");
+                }
                 if let Some(why) = &m.refused {
                     let _ = write!(s, "master_sync_refused:{}\r\n", why.replace(['\r', '\n'], " "));
                 }

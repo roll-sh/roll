@@ -1,0 +1,148 @@
+/* llms.txt: fields on the left, and the file as the card an assistant picks up. */
+.tl-llms {
+  display: grid;
+  gap: 2.5rem 4rem;
+  align-items: start;
+  padding-top: 1.5rem;
+  padding-bottom: 4rem;
+}
+@media (min-width: 62rem) {
+  .tl-llms {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  }
+}
+.tl-llms-section {
+  padding-top: 1.1rem;
+  border-top: 1px solid var(--line);
+}
+.tl-llms-link {
+  display: grid;
+  grid-template-columns: 1fr 1.25fr 1.5fr 1.75rem;
+  margin-top: 0.6rem;
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.tl-llms-link input {
+  min-width: 0;
+  height: 2.4rem;
+  padding: 0 0.7rem;
+  border-right: 1px solid var(--bg);
+  border-radius: 8px;
+  background: none;
+  font-size: 13.5px;
+  outline: none;
+}
+.tl-llms-link input:focus {
+  box-shadow: inset 0 0 0 1px var(--tl);
+}
+.tl-llms-link input::placeholder {
+  color: var(--subtle);
+}
+@media (max-width: 40rem) {
+  .tl-llms-link {
+    grid-template-columns: 1fr 2rem;
+  }
+  .tl-llms-link input {
+    grid-column: 1;
+    border-right: 0;
+    border-bottom: 1px solid var(--bg);
+  }
+  .tl-llms-link button {
+    grid-row: 1;
+    grid-column: 2;
+  }
+}
+@media (pointer: coarse) {
+  .tl-llms-link input {
+    font-size: 16px !important;
+  }
+}
+/* An index card with its tab sticking up. */
+.tl-card {
+  min-width: 0;
+  padding-top: 3rem;
+  position: relative;
+}
+.tl-card-tab {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 3rem;
+}
+.tl-card-tab > span {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  padding: 0 1.4rem;
+  border-radius: 14px 14px 0 0;
+  background: color-mix(in oklab, var(--tl) 16%, var(--panel));
+  color: var(--tl-ink);
+  font: 500 14px var(--font-mono);
+}
+.tl-card-text,
+.tl-card .tl-editor {
+  min-height: 27rem;
+  border: 0;
+  border-radius: 0 14px 14px 14px;
+  background:
+    repeating-linear-gradient(transparent 0 calc(1.9em - 1px), color-mix(in oklab, var(--tl) 15%, transparent) calc(1.9em - 1px) 1.9em) 0 1rem,
+    color-mix(in oklab, var(--tl) 7%, var(--panel));
+  line-height: 1.9;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  outline: none;
+}
+.tl-card .tl-sheet > pre > span {
+  min-height: 1.9em;
+}
+.tl-llms-mark {
+  color: var(--tl-ink);
+}
+.tl-llms-found {
+  margin-top: 1.25rem;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.tl-llms-found li {
+  display: grid;
+  grid-template-columns: 2rem 1fr;
+  gap: 0.85rem;
+  padding: 0.6rem 0;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+}
+.tl-llms-found b {
+  display: grid;
+  place-items: center;
+  height: 1.55rem;
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--tl) 18%, transparent);
+  color: var(--tl-ink);
+  font: 500 12.5px var(--font-mono);
+}
+.tl-llms-found [data-level="bad"] b {
+  background: color-mix(in oklab, var(--danger) 18%, transparent);
+  color: color-mix(in oklab, var(--danger) 80%, var(--fg));
+}
+.tl-card .tl-gutter {
+  background: color-mix(in oklab, var(--tl) 11%, var(--panel));
+}
+.tl-card .tl-gutter + .tl-sheet > * {
+  padding-left: 0.9rem;
+}
+.tl-card .tl-sheet > * {
+  white-space: pre;
+}
+.tl-card [data-mark="bad"] {
+  --mark: var(--danger);
+}
+.tl-card .tl-sheet > pre > span {
+  height: 1.9em;
+}
+.tl-card .tl-sheet > pre > span[data-mark="bad"] {
+  background: color-mix(in oklab, var(--danger) 13%, transparent);
+}

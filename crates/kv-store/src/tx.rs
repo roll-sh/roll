@@ -58,6 +58,8 @@ struct TxState {
     /// Just before it was taken.
     snapshot_at: Option<Instant>,
     writes: Writes,
+    /// They are committed.
+    in_tree: bool,
     /// The memory `writes` takes.
     counted: Counted,
 }
@@ -87,6 +89,8 @@ pub(crate) struct TxInner {
     writes_began: AtomicBool,
     /// Its commit goes on by itself, also if nobody waits for it.
     commits: AtomicBool,
+    /// [`Tx::grows`].
+    grows: AtomicBool,
     /// What it said when this began.
     began: Used,
     /// Tables whose counters go with it, unless that was undone.
@@ -174,6 +178,7 @@ impl TxInner {
             reads: o.reads.map_or_else(OnceLock::new, OnceLock::from),
             writes_began: AtomicBool::new(false),
             commits: AtomicBool::new(false),
+            grows: AtomicBool::new(false),
             db,
             counters: Mutex::default(),
         })
@@ -443,6 +448,17 @@ impl TxInner {
         if saw > self.db.visible() { self.db.stored(saw).await } else { Ok(()) }
     }
 
+    /// What the database gets larger by once this commits: nothing any more if it has.
+    pub fn changed_bytes(&self) -> u64 {
+        let st = self.state.lock();
+        if st.in_tree { 0 } else { st.writes.row_bytes() }
+    }
+
+    /// Its changes count as the database's from here on, though it has them for a moment yet.
+    pub fn is_in_tree(&self) {
+        self.state.lock().in_tree = true;
+    }
+
     pub fn spilled(&self) -> u64 {
         self.state.lock().writes.disk_bytes()
     }
@@ -574,6 +590,7 @@ impl TxInner {
     async fn write(self: &Arc<Self>, key: Bytes, value: Value) -> Result<()> {
         self.tally.written.fetch_add(1, Relaxed);
         let options = &self.db.store.options;
+        let more = (key.len() + value.size()) as u64 + writes::beside(&value);
         let bytes = {
             let mut st = self.state.lock();
             st.writes.put(key, value);
@@ -585,11 +602,12 @@ impl TxInner {
                 Err(_) if may(AT_ONCE) => true,
                 Err(full) => return Err(Error::NoMemory(full)),
             };
-            if bytes <= options.tx_memory && !spills {
-                return Ok(());
-            }
-            bytes as u64
+            (bytes > options.tx_memory || spills).then_some(bytes as u64)
         };
+        if !self.db.has_room(more, self.grows.load(Relaxed)) {
+            return Err(Error::Full);
+        }
+        let Some(bytes) = bytes else { return Ok(()) };
         if options.spill_dir.is_none() {
             return Err(Error::TooLarge(options.tx_memory as u64));
         }
@@ -751,6 +769,12 @@ impl Tx {
         Savepoint(self.0.state.lock().writes.savepoint())
     }
 
+    /// Whether what it changes from now on is held to what the database may be ([`crate::Db::may_grow`]); it isn't until this is said.
+    /// Returns what was said before.
+    pub fn grows(&self, yes: bool) -> bool {
+        self.0.grows.swap(yes, Relaxed)
+    }
+
     /// Undo every change made since. As in InnoDB, locks stay.
     pub fn rollback_to(&self, to: Savepoint) -> Result<()> {
         let _call = self.0.call()?;
@@ -901,6 +925,8 @@ impl Tx {
             0 => (256, 8),
             n => (n.min(256), n.div_ceil(256).min(8)),
         };
+        // (Rarely any: a dropped table isn't read.)
+        let drops: Vec<_> = tree.drops.iter().filter(|d| d.from < range.to && range.from < d.to).cloned().collect();
         let mut heads = Vec::new();
         if range.from < range.to {
             heads = tree.heads(&range.from, &range.to, backward, rows, window);
@@ -915,7 +941,7 @@ impl Tx {
             tx.own_heads(&range.from, &range.to, backward, rows, window, &mut heads);
         }
         let own = (heads.len() > committed).then_some(Own { first: committed, moves, range, backward });
-        Ok(Cursor { tx: tx.clone(), _snapshot: snapshot, at, drops: tree.drops.clone(), merge: Merge::new(heads, backward), own, keys_only: options.keys_only, next: options.limit_hint })
+        Ok(Cursor { tx: tx.clone(), _snapshot: snapshot, at, drops, merge: Merge::new(heads, backward), own, keys_only: options.keys_only, next: options.limit_hint })
     }
 
     /// A locking read. Nothing is locked until the cursor is moved.
@@ -1123,7 +1149,7 @@ impl Tx {
                     let rows = from.copied(Copied::for_the_log()).1.into_iter();
                     let rows = rows.filter(|(k, n, _)| !writes::dropped(&drops, k, *n)).map(|(k, _, v)| (k, v)).collect();
                     let commit = Commit { rows, drops: ranges, tables: Vec::new() };
-                    from.db.append(&commit.pieces()?, commit.rows, commit.drops, &counters, room)
+                    from.db.append(&commit.pieces()?, commit.rows, commit.drops, &counters, room, &from)
                 };
                 let lsn = all.aside(append).await.expect("a commit broke off")?;
                 let counted = std::mem::take(&mut all.state.lock().counted);
@@ -1143,7 +1169,7 @@ impl Tx {
                 };
                 let (bytes, largest) = all.state.lock().writes.table_bytes();
                 let tables = all.db.write_unversioned(heads, bytes, largest, &drops).await?;
-                Ok((all.db.commit_tables(tables, ranges, &counters).await?, Counted::default()))
+                Ok((all.db.commit_tables(tables, ranges, &counters, &all).await?, Counted::default()))
             })
             .await;
         };
@@ -1151,7 +1177,7 @@ impl Tx {
             // Its encoding goes before the wait for storage.
             let commit = Commit { rows, drops: ranges, tables: Vec::new() };
             let body = commit.pieces()?;
-            db.append(&body, commit.rows, commit.drops, &counters, room.expect("its rows are in memory"))?
+            db.append(&body, commit.rows, commit.drops, &counters, room.expect("its rows are in memory"), &tx)?
         };
         // The log has them in memory until they are stored.
         let _counted = std::mem::take(&mut tx.state.lock().counted);
@@ -1193,7 +1219,7 @@ pub struct Cursor {
     tx: Arc<TxInner>,
     _snapshot: Option<Arc<Snapshot>>,
     at: u64,
-    drops: Arc<Vec<crate::merge::Dropped>>,
+    drops: Vec<crate::merge::Dropped>,
     merge: Merge,
     own: Option<Own>,
     keys_only: bool,

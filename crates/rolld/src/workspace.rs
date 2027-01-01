@@ -16,7 +16,7 @@ pub fn open(args: &crate::Args, home: &Path) -> anyhow::Result<Arc<roll_workspac
     };
     let pg = code_sql::PgOptions { max_connections: args.db_budget()?.workspace, ca: args.code.code_db_ca.clone(), ..Default::default() };
     // Opening blocks on the database.
-    Ok(Arc::new(tokio::task::block_in_place(|| roll_workspace::Workspace::open(&target, pg))?))
+    Ok(Arc::new(steps::aside(|| roll_workspace::Workspace::open(&target, pg))?))
 }
 
 /// The kinds of the products that aren't released and are off here ([`roll_workspace::Workspace::not_yet`]).
@@ -91,6 +91,74 @@ impl roll_workspace::OrgOwners for OrgOwners {
     fn delete(&self, code_owner: &str) -> Result<(), roll_workspace::Refusal> {
         self.code.as_ref().map_or(Ok(()), |c| c.delete_owner(code_owner).map_err(refusal))
     }
+}
+
+/// What's in an org, for its name (docs/orgs.md, "Names"), and where its owners hear of it.
+pub struct OrgUse {
+    pub code: Option<Arc<code_control::Code>>,
+    pub packages: crate::access::PackagesSlot,
+    /// Without billing roll is somebody's own: names there are the operator's to free.
+    pub billing: Arc<roll_billing::Billing>,
+    pub notify: Arc<roll_notify::Notify>,
+}
+
+impl roll_workspace::unused::OrgUse for OrgUse {
+    fn in_use(&self, id: &str, code_owner: Option<&str>) -> Result<bool, String> {
+        let payer = self.billing.payer(id).map_err(|e| e.to_string())?;
+        if self.billing.unlimited(&payer).map_err(|e| e.to_string())? || self.billing.bars_paying_for(&payer).map_err(|e| e.to_string())?.is_some() {
+            return Ok(true);
+        }
+        let Some(owner) = code_owner else { return Ok(false) };
+        if let Some(p) = self.packages.0.get()
+            && p.count_of_owner(owner).map_err(|e| e.to_string())? > 0
+        {
+            return Ok(true);
+        }
+        self.code.as_ref().map_or(Ok(false), |c| c.owner_in_use(owner).map_err(|e| e.to_string()))
+    }
+
+    fn tell(&self, id: &str, name: &str, news: roll_workspace::unused::NameNews) -> Result<(), String> {
+        use roll_workspace::unused::NameNews;
+        let source = format!("org-name:{id}:");
+        let wrong = match news {
+            NameNews::Free => return self.notify.forget(id, &source).map_err(|e| e.to_string()),
+            NameNews::Kept => Vec::new(),
+            NameNews::FreeAt(at) => {
+                let day = chrono::DateTime::from_timestamp_millis(at).map(|d| d.format("%-d %B").to_string()).unwrap_or_default();
+                vec![roll_notify::Notice {
+                    topic: &roll_notify::ORG_NAME_UNUSED,
+                    key: format!("{source}{name}"),
+                    title: format!("The name {name} comes free on {day}"),
+                    text: "Nothing is in the organisation, so somebody else can take its name from then. Put something in it and it keeps the name: a repository with code, an app, a database. Otherwise the organisation stays, under another name.".into(),
+                    detail: None,
+                    // Where something can be put in it.
+                    path: format!("/{name}?tab=repositories"),
+                    people: Vec::new(),
+                    admins: true,
+                    wait_ms: 0,
+                }]
+            }
+        };
+        self.notify.sync(id, &source, &wrong).map_err(|e| e.to_string())
+    }
+}
+
+/// Free the names of orgs with nothing in them, every ten minutes on the node that leads; the
+/// first time once everything that could be in one has started.
+pub fn sweep_unused_orgs(workspace: Arc<roll_workspace::Workspace>, cluster: Arc<roll_cluster::Cluster>) {
+    tokio::spawn(async move {
+        code_sql::started().await;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            let (ws, cluster) = (workspace.clone(), cluster.clone());
+            let now = chrono::Utc::now().timestamp_millis();
+            match tokio::task::spawn_blocking(move || if cluster.singleton("workspace:names") { ws.sweep_unused_orgs(now) } else { Ok(0) }).await {
+                Ok(Err(e)) => tracing::warn!(error = %e, "workspace: looking for orgs with nothing in them failed; tried again"),
+                Err(e) => tracing::warn!(error = %e, "workspace: looking for orgs with nothing in them stopped; tried again"),
+                Ok(Ok(_)) => {}
+            }
+        }
+    });
 }
 
 /// What a signed-in person reaches of their orgs' roll code owners, for roll code on every request
@@ -170,6 +238,25 @@ impl code_control::OrgReach for OrgReach {
             }
         }
         Ok(code_control::OrgPeople { count, members })
+    }
+
+    fn affiliations(&self, code_owner: &str, viewer: Option<&str>) -> Result<code_control::Affiliations, String> {
+        let viewer = match viewer {
+            Some(v) => self.accounts.user_of_code_owner(v).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        let (parent, orgs) = self.workspace.shown_affiliations(code_owner, viewer.as_deref()).map_err(|e| e.to_string())?;
+        let shown = |a: roll_workspace::ShownAffiliation| code_control::AffiliatedOrg { code_owner: a.code_owner, members: a.members, public: a.public };
+        Ok(code_control::Affiliations { parent: parent.map(shown), orgs: orgs.into_iter().map(shown).collect() })
+    }
+
+    fn name_kept(&self, name: &str, viewer: Option<&str>) -> Result<Option<code_control::NameKept>, String> {
+        let viewer = match viewer {
+            Some(v) => self.accounts.user_of_code_owner(v).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        let kept = self.workspace.name_kept(name, viewer.as_deref()).map_err(|e| e.to_string())?;
+        Ok(kept.map(|k| code_control::NameKept { message: k.message, domain: k.domain.map(str::to_string) }))
     }
 
     fn member_machines(&self, code_owner: &str) -> Result<Option<bool>, String> {

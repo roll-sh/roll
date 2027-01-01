@@ -170,7 +170,11 @@ impl DomainTls for SaasTls {
     async fn ensure(&self, host: &str) -> anyhow::Result<Option<(TlsStatus, Option<String>)>> {
         use roll_edge::saas::HostnameCert;
         Ok(Some(match self.0.ensure(host).await? {
-            HostnameCert::Pending(why) => (TlsStatus::Pending, why),
+            // Only an apex needs the record: any other name has its CNAME.
+            HostnameCert::Pending(p) => match p.proof.filter(|_| apps_control::model::is_apex(host)) {
+                Some((name, value)) if p.why.is_none() => (TlsStatus::Pending, Some(apps_control::model::proof_missing(&name, &value, host))),
+                _ => (TlsStatus::Pending, p.why),
+            },
             HostnameCert::Issued => (TlsStatus::Issued, None),
             HostnameCert::Failed(why) => (TlsStatus::Failed, Some(why)),
         }))
@@ -419,9 +423,9 @@ impl Sources for CodeSources {
             Ok((r, cs))
         })
         .await?;
-        let f = self.0.store.read_file(&r.id, &cs, path).await?;
         // A symlink or a submodule isn't a file here, and a big one isn't config.
-        Ok(f.filter(|f| f.mode.is_file() && f.data.len() <= 64 << 10).map(|f| f.data.to_vec()))
+        let f = self.0.store.read_file_within(&r.id, &cs, path, 64 << 10).await?.file();
+        Ok(f.filter(|f| f.mode.is_file()).map(|f| f.data.to_vec()))
     }
 
     fn any_path_matches(&self, patterns: &[String], paths: &[String]) -> bool {
@@ -1738,10 +1742,10 @@ pub async fn start(
         code_sql::Target::Sqlite(p) => code_sql::Db::open_sqlite(p, code_sql::SqliteOptions { readers: 4, cache_kib: 4 << 10 })?,
         code_sql::Target::Postgres { url, schema } => {
             let pg = code_sql::PgOptions { max_connections: args.db_budget()?.apps, ca: args.code.code_db_ca.clone(), ..Default::default() };
-            tokio::task::block_in_place(|| code_sql::Db::connect(url, schema, pg))?
+            steps::aside(|| code_sql::Db::connect(url, schema, pg))?
         }
     };
-    let store = tokio::task::block_in_place(|| Store::new(db, sealer(home, args.deployment_key())?).map_err(|e| anyhow::anyhow!("{e}")))?;
+    let store = steps::aside(|| Store::new(db, sealer(home, args.deployment_key())?).map_err(|e| anyhow::anyhow!("{e}")))?;
     let mut cfg = AppsConfig::new(home.to_path_buf());
     cfg.build_timeout = std::time::Duration::from_secs(a.build_timeout_min.clamp(1, 24 * 60) * 60);
     // What uploads have in memory on their way to storage: an eighth of it for all at once, half of that for one project's.
@@ -1850,7 +1854,7 @@ pub async fn start(
     let objects = match storage {
         // A local directory is this node's alone: logs stay with it.
         pg_storage::StorageConfig::Local(_) if !single => None,
-        s => Some(pg_storage::Objects::new(s)?),
+        s => Some(pg_storage::Objects::new_durable(s)?),
     };
     // On the fleet (`ROLL_APPS_RUNTIME=fargate`): instances as Fargate tasks and builds in
     // CodeBuild, so no customer code runs on this node. Otherwise Docker on this host.
@@ -1947,13 +1951,71 @@ pub async fn start(
 }
 
 /// Who pays for a project's services: who owns the project, but for roll's own accounts
-/// (docs/billing.md), which nothing limits.
+/// (docs/billing.md), which nothing limits. With billing on, what an account with a plan uses is on
+/// its bill.
 pub struct Payers {
     pub workspace: Arc<roll_workspace::Workspace>,
     pub orgs: Arc<crate::billing::Orgs>,
+    pub billing: Option<Arc<roll_billing::Billing>>,
 }
 
+/// What a project used on a day so far, as a line of its bill for each thing there's a price for.
+fn metered(d: &apps_control::integrations::UsedDay, p: &apps_control::metrics::Prices, now: i64) -> Vec<roll_billing::Metered> {
+    use apps_control::store::UsageAdd;
+    let u = &d.used;
+    [
+        ("cpu", "CPU", u.cpu_seconds / 3600.0, "vCPU-hours", UsageAdd { cpu_seconds: u.cpu_seconds, ..UsageAdd::default() }),
+        ("memory", "memory", u.gb_seconds / 3600.0, "GB-hours", UsageAdd { gb_seconds: u.gb_seconds, ..UsageAdd::default() }),
+        ("egress", "network", u.egress_bytes as f64 / 1e9, "GB", UsageAdd { egress_bytes: u.egress_bytes, ..UsageAdd::default() }),
+        ("build", "builds", u.build_seconds / 60.0, "minutes", UsageAdd { build_seconds: u.build_seconds, ..UsageAdd::default() }),
+        ("stored", "kept logs and build caches", u.stored_gb_hours, "GB-hours", UsageAdd { stored_gb_hours: u.stored_gb_hours, ..UsageAdd::default() }),
+    ]
+    .into_iter()
+    .filter(|(_, _, quantity, ..)| *quantity > 0.0)
+    .map(|(kind, what, quantity, unit, of)| roll_billing::Metered {
+        billed: d.billed,
+        usage: roll_billing::Usage {
+            key: format!("apps:{}:{kind}:{}", d.project, d.day),
+            account: d.account.clone(),
+            product: "apps".into(),
+            resource: d.project.clone(),
+            description: format!("{}: {what}", d.name),
+            quantity,
+            unit: unit.into(),
+            amount_nanos: (p.cost(&of) * roll_billing::money::NANOS_PER_USD as f64).round() as i64,
+            asleep_gb_ms: 0,
+            at_ms: now.min((d.day + 1) * 86_400_000 - 1),
+            floor: None,
+        },
+    })
+    .collect()
+}
+
+#[async_trait::async_trait]
 impl apps_control::integrations::Payers for Payers {
+    fn bills(&self) -> bool {
+        self.billing.is_some()
+    }
+
+    fn billed(&self, account: &str) -> Result<Option<bool>, String> {
+        let Some(b) = &self.billing else { return Ok(None) };
+        if !b.bills(account).map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        match b.check_spend(account) {
+            Ok(()) => Ok(Some(true)),
+            Err(roll_billing::Error::SpendCap(_)) => Ok(Some(false)),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    async fn used(&self, days: Vec<apps_control::integrations::UsedDay>, prices: apps_control::metrics::Prices) -> Result<(), String> {
+        let Some(b) = &self.billing else { return Ok(()) };
+        let now = b.now();
+        let meters: Vec<_> = days.iter().flat_map(|d| metered(d, &prices, now)).collect();
+        b.meter("apps", &meters).await.map_err(|e| e.to_string())
+    }
+
     fn payer(&self, project: &str) -> Result<apps_control::integrations::Payer, String> {
         use apps_control::integrations::Payer;
         use roll_billing::Directory;
@@ -1964,7 +2026,16 @@ impl apps_control::integrations::Payers for Payers {
             Err(roll_workspace::Error::NotFound(_)) => return Ok(Payer::Gone),
             Err(e) => return Err(e.to_string()),
         };
-        Ok(if self.orgs.internal(&account)?.is_some() { Payer::Roll } else { Payer::Account(account) })
+        if self.orgs.internal(&account)?.is_some() {
+            return Ok(Payer::Roll);
+        }
+        let billed = self.billing.as_ref().map_or(Ok(false), |b| b.bills(&account)).map_err(|e: roll_billing::Error| e.to_string())?;
+        if billed {
+            return Ok(Payer::Account(account));
+        }
+        // The allowance is the person's, shared by the orgs they made: another org is no second one.
+        // (Not the person's own account: theirs may have a plan, which pays for none of it.)
+        Ok(Payer::Account(format!("free:{}", self.orgs.maker(&account)?.unwrap_or(account))))
     }
 }
 
@@ -2413,6 +2484,27 @@ struct PgResult {
 mod tests {
     use super::*;
     use axum::routing::{delete, get, post};
+
+    /// The apps allowance is a person's: the orgs they made without a plan share it, so making
+    /// another org is no second one. Somebody else's is another.
+    #[test]
+    fn a_person_and_the_orgs_they_made_share_one_apps_allowance() {
+        use apps_control::integrations::{Payer, Payers as _};
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+        let workspace = Arc::new(roll_workspace::Workspace::new(db).unwrap());
+        let project = |owner: &str, name: &str| workspace.create(owner, name, "", None).unwrap().id;
+        let org = |maker: &str, name: &str| workspace.create_org(&roll_workspace::Actor { id: maker.into(), user: Some(maker.into()), ..Default::default() }, Some(maker), name, None).unwrap().id;
+        let (one, two) = (org("usr_ada", "ada-one"), org("usr_ada", "ada-two"));
+        let hers = [project("usr_ada", "own"), project(&one, "a"), project(&two, "b")];
+        let his = project("usr_bob", "own");
+        let payers = Payers { workspace: workspace.clone(), orgs: Arc::new(crate::billing::Orgs::new(workspace.clone())), billing: None };
+        for p in &hers {
+            assert!(matches!(payers.payer(p).unwrap(), Payer::Account(a) if a == "free:usr_ada"), "{p}");
+        }
+        assert!(matches!(payers.payer(&his).unwrap(), Payer::Account(a) if a == "free:usr_bob"));
+        assert_eq!(payers.billed("free:usr_ada").unwrap(), None);
+    }
 
     /// A data copy's tools are never a tag that moves: the image roll apps falls back to is the
     /// one roll Postgres' newest computes are pinned to, by digest, and every version's is.

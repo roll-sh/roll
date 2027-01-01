@@ -341,6 +341,21 @@ impl Code {
         Ok(json!({ "count": people.count, "items": items.into_iter().map(|(_, o)| o).collect::<Vec<_>>() }))
     }
 
+    /// The orgs an org is affiliated with, for its page: `{parent, orgs}`, each as on a person's
+    /// profile, with whether everyone sees it there.
+    fn affiliated(&self, caller: &Caller, o: &Owner) -> Result<Value> {
+        let Some(reach) = self.org_reach.get() else { return Ok(json!({ "parent": null, "orgs": [] })) };
+        let found = reach.affiliations(&o.id, self.viewer(caller).as_deref()).map_err(|e| Error::Unavailable(format!("reading orgs: {e}")))?;
+        let shown = |a: crate::AffiliatedOrg| -> Result<Option<Value>> {
+            let Some(owner) = self.db.owner_by_id(&a.code_owner)? else { return Ok(None) };
+            let owner = self.owner_seen(caller, owner)?;
+            Ok(Some(json!({ "name": owner.name, "display_name": owner.display_name, "bio": owner.bio, "repos_count": owner.repos_count, "members_count": a.members, "public": a.public })))
+        };
+        let parent = found.parent.map(shown).transpose()?.flatten();
+        let orgs = found.orgs.into_iter().filter_map(|a| shown(a).transpose()).collect::<Result<Vec<_>>>()?;
+        Ok(json!({ "parent": parent, "orgs": orgs }))
+    }
+
     /// `GET /owners/{owner}/profile?year=&day=`.
     async fn profile(&self, caller: &Caller, owner: &str, q: &ProfileQuery) -> Result<Value> {
         let o = self.owner_or_404(owner)?;
@@ -442,6 +457,7 @@ impl Code {
         }
         if o.kind == OwnerKind::Org {
             out["people"] = self.people(caller, &o)?;
+            out["affiliated"] = self.affiliated(caller, &o)?;
         }
         Ok(out)
     }

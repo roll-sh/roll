@@ -36,6 +36,7 @@ const plain: Record<string, string | ((d: Record<string, unknown>) => string)> =
   "exec.session": "Used a shell in it",
   "console.opened": "Opened a shell in it",
   "tunnel.opened": "Connected to it from their computer",
+  "access.ended": (d) => `Their access ended while they had ${({ shell: "a shell", command: "a command", tunnel: "a connection", terminal: "a shell" })[String(d.what)] ?? "something"} open`,
   "files.read": "Opened its files",
   "files.written": "Changed its files",
   "fetch.sent": "Sent it a request",
@@ -113,9 +114,9 @@ export function said(d: Did, names: Map<string, string>, cards?: ReadonlyMap<str
   const { kind, data } = d.event;
   switch (kind) {
     case "resource.placed":
-      return { line: data.moved ? "Moved here from another project" : "Added to the canvas" };
+      return { line: data.shared ? "Another project shared it" : data.moved ? "Moved here from another project" : "Added to the canvas" };
     case "resource.removed":
-      return { line: data.reason === "deleted" ? "Deleted" : data.reason === "moved" ? "Moved to another project" : data.reason === "renamed" ? "Renamed to one that was here already" : "Taken off the canvas" };
+      return { line: data.reason === "deleted" ? "Deleted" : data.reason === "moved" ? "Moved to another project" : data.reason === "unshared" ? "Not shared with this project any more" : data.reason === "renamed" ? "Renamed to one that was here already" : "Taken off the canvas" };
     case "resource.renamed":
       return { line: data.ref === data.to ? "Belongs to this project's owner again" : `Renamed to ${text(data.to)}` };
     case "resource.owner_changed":

@@ -125,7 +125,30 @@ impl Value {
 /// A DOUBLE as MySQL writes it: the shortest digits that read back, with an exponent below 1e-15
 /// and from 1e15 on.
 pub fn real_text(v: f64) -> String {
-    text_of(v, format!("{v:e}"))
+    text_of(v, shortest(v))
+}
+
+/// `1.5e-7`: the shortest digits that read back. Of two such texts that are equally near, MySQL has the one whose last digit is even.
+pub(crate) fn shortest(v: f64) -> String {
+    let text = format!("{v:e}");
+    let Some((at, exp)) = text.split_once('e').and_then(|(m, e)| Some((m.len(), e.parse::<i32>().ok()?))) else { return text };
+    let last = text.as_bytes()[at - 1];
+    if v == 0.0 || last % 2 == 0 {
+        return text;
+    }
+    // v is `odd * 2^by`. In the middle it is an odd number of halves of the last digit's place, 10^place. (Only a fraction can be: beside
+    // a whole number that large the next doubles are nearer than such a text.)
+    let place = exp + 1 - text[..at].bytes().filter(u8::is_ascii_digit).count() as i32;
+    let bits = v.to_bits();
+    let (field, fraction) = ((bits >> 52 & 0x7ff) as i32, bits & ((1 << 52) - 1));
+    let whole = if field == 0 { fraction } else { fraction | 1 << 52 };
+    let by = field.max(1) - 1075 + whole.trailing_zeros() as i32;
+    if by != place - 1 {
+        return text;
+    }
+    // (Below a power of two only half as much reads back as it.)
+    let even = format!("{}{}{}", &text[..at - 1], (last - 1) as char, &text[at..]);
+    if even.parse() == Ok(v) { even } else { text }
 }
 
 /// The same where it becomes a text that has room for so many characters. If the plain form is longer it's written with an exponent, or
@@ -140,7 +163,7 @@ pub fn real_text_within(v: f64, width: usize) -> String {
 fn fitted(v: f64, width: usize) -> Option<String> {
     let sign = if v < 0.0 { "-" } else { "" };
     let room = width.checked_sub(sign.len())? as i32;
-    let (digits, exp) = digits_of(&format!("{:e}", v.abs()));
+    let (digits, exp) = digits_of(&shortest(v.abs()));
     let all = digits.len() as i32;
     let with_exponent = room - format!("e{exp}").len() as i32 - (all > 1) as i32;
     let plainly = match exp {
@@ -186,13 +209,20 @@ pub fn float_text(v: f32) -> String {
     text_of(v as f64, format!("{v:.5e}"))
 }
 
-/// A double with so many digits after the point: its shortest digits, rounded or filled up.
+/// A double with so many digits after the point: its shortest digits, filled up, or rounded as what it is exactly, a half to the even
+/// digit. Without any, one that is rounded to nothing is `0.`, or `-0.`.
 pub fn fixed_text(r: f64, digits: u8) -> String {
-    if let Some(Ok(d)) = Decimal::from_f64(r).map(|d| d.round(digits)) {
-        return d.to_string();
+    if let Some(d) = Decimal::from_f64(r) {
+        if d.scale() > digits {
+            let out = format!("{r:.0$}", digits as usize);
+            return if matches!(&*out, "0" | "-0") { out + "." } else { out };
+        }
+        if let Ok(d) = d.round(digits) {
+            return d.to_string();
+        }
     }
     // Too large for a decimal.
-    let sci = format!("{r:e}");
+    let sci = shortest(r);
     let (m, e) = sci.split_once('e').unwrap_or((&sci, "0"));
     let (sign, m) = m.strip_prefix('-').map_or(("", m), |m| ("-", m));
     let whole = m.replace('.', "");
@@ -227,6 +257,9 @@ pub fn text(v: &Value, ty: &Type, zone: &crate::zone::Zone) -> Option<Text> {
             _ => n.to_string(),
         },
         Value::Int(n) => n.to_string(),
+        // (In a variable that was a text, or had no value yet, when its statement began.)
+        Value::Real(r) if ty.is_string() => real_text_within(*r, 22),
+        Value::Decimal(d) if ty.is_string() => d.to_string(),
         Value::Real(r) if ty.scale != NOT_FIXED => fixed_text(*r, ty.scale),
         Value::Real(r) if ty.kind == Kind::Float => float_text(*r as f32),
         Value::Real(r) => real_text(*r),
@@ -285,6 +318,13 @@ mod tests {
     #[test]
     fn reals_are_written_as_the_server_does() {
         for (v, s) in [(0.0, "0"), (1.0, "1"), (0.1, "0.1"), (-1.5, "-1.5"), (1e14, "100000000000000"), (1e15, "1e15"), (1.5e20, "1.5e20"), (1e-15, "0.000000000000001"), (1e-16, "1e-16"), (123456.789, "123456.789")] {
+            assert_eq!(real_text(v), s);
+        }
+        // In the middle of two: the even one, up or down.
+        for (v, s) in [
+            (4208670871.0 + 0.23828125, "4208670871.2382812"), (-4210173645.0 - 0.23828125, "-4210173645.2382812"),
+            (2248906765.0 + 0.58984375, "2248906765.5898438"), (2221831358595051.0 + 0.75, "2221831358595051.8"), (1227114214673988.0 + 0.25, "1227114214673988.2"),
+        ] {
             assert_eq!(real_text(v), s);
         }
         assert_eq!(float_text(0.1), "0.1");

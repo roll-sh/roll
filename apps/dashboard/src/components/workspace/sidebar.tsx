@@ -7,7 +7,7 @@ import { requestSignIn } from "@/lib/code-token";
 import { SPACE, viewFromPath } from "@/lib/agents-surface";
 import { ownOn, rowAt, rowsOf, useSpaceUnread } from "@/lib/on-space";
 import { dropOn, pageFor, useDeskAway } from "@/lib/desk-switch";
-import { NEW, scopeOfProject, useDesk, useDesks, useSpace, type DeskPage } from "@/lib/desks";
+import { NEW, scopesOfProject, useDesk, useDesks, useSpace, type DeskPage } from "@/lib/desks";
 import { liveFeed, loadWorkspace, useWorkspace } from "@/lib/workspace-store";
 import { useOrgs } from "@/lib/org-scope";
 import { NOTHING, useNeedsYou } from "@/lib/home-waiting";
@@ -93,9 +93,11 @@ export function Sidebar({ inside = null, slim = false }: { /** What's opened, wh
       )}
       <DeskMarks />
 
-      <BillingTrouble />
-      <ElevationOfferNote />
-      <ActiveElevations />
+      <div data-wide className="shrink-0">
+        <BillingTrouble />
+        <ElevationOfferNote />
+        <ActiveElevations />
+      </div>
       <AccountMenu />
     </div>
   );
@@ -288,7 +290,7 @@ function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
   const orgs = useOrgs();
   const reorder = useReorder((ids) => arrange(list, ids), (id, to) => {
     const p = ws.projects.find((x) => x.id === id);
-    if (p) dropOn(to, "projects", id, scopeOfProject(p, orgs), p.name);
+    if (p) dropOn(to, "projects", id, scopesOfProject(p, orgs), p.name);
   });
 
   if (!open && !shown.length) return null;
@@ -321,6 +323,7 @@ function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
         {open && ws.status === "ready" && !rows.length && (desk.id === NEW || ws.projects.length > 0) && <p className="px-2 py-1 text-[12px] text-subtle">{desk.id === NEW ? "None picked yet" : "None in this space"}</p>}
         {open && ws.status === "ready" && !ws.projects.length && desk.id !== NEW && (
           <button
+            data-wide
             onClick={openNewProject}
             className="rounded-lg border border-dashed border-line-2 px-2 py-2 text-left text-[12px] text-muted transition-colors hover:border-line-3 hover:text-fg"
           >

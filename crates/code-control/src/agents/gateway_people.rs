@@ -167,6 +167,7 @@ pub(crate) async fn apply_member_limits(code: &Code, owner_id: &str, host: &Mach
     }
     // The bots' keys too: the members' models, and a member's day for the turns they ask.
     crate::bots::gateway::sync_limits(code, owner_id, host).await;
+    super::gateway_share::sync_limits(code, owner_id, host, &p).await;
     let wanted = p.member_limits.for_member();
     let clients = host.info.as_ref().and_then(|i| i.settings.as_ref()).and_then(|s| s.gateway.as_deref()).map(|g| g.clients.clone()).unwrap_or_default();
     // A guest of a demoted manager is paused. Applying the members' defaults could erase
@@ -268,6 +269,8 @@ impl Code {
     /// nothing here (their keys take the members' limits as the host next connects). An error is
     /// for the event to be tried again.
     pub fn gateway_person_left(self: &Arc<Self>, org: &str, person: &str) -> Result<()> {
+        // Their own gateway, used in the org, stops with them.
+        super::gateway_share::person_left(self, org, person)?;
         if role_now(self, org, person)?.is_some() || plan(self.db.sql(), org)?.is_none() {
             return Ok(());
         }

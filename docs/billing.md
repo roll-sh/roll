@@ -44,6 +44,18 @@ An account's row is made on first use (`Billing::ensure_account`, a usage item, 
 `free`. One without a row is on `free`. roll's own accounts are on `internal` whatever their row
 says ([below](#rolls-own-accounts)).
 
+### Affiliated organisations
+
+An org can pay for the orgs affiliated with it (docs/orgs.md, "Affiliated organisations"). Each keeps its
+own account, and roll's machines go on billing it; `Billing::payer` says who pays for an account now, and
+that one's plan, quotas, free CI and spend cap are the ones that count, for all of them together. An item is
+charged to whoever paid when it was used (`Directory::payers`, never cached), so late usage goes where it
+belongs; `billing_usage.org` names the org that used it. At the cap, or 7 days past due, the machines of
+every org it pays for sleep too.
+
+The payer's summary and statement say what each org used. The org that's paid for reads its own usage and
+whose plan it's on, never the payer's bill, and has no cap, Checkout or portal of its own (409).
+
 ### Plans
 
 | plan | price / month | included usage | free while asleep | spend cap by default | bought |
@@ -57,6 +69,13 @@ says ([below](#rolls-own-accounts)).
 
 Included usage is spent at list price on any product. It doesn't roll over, and nothing is refunded
 for what's left.
+
+**A free month is a person's**, not each account's: a person's own account and the orgs they made
+(`Directory::maker`) that have no plan share `free`'s included usage, its sleeping disk and its CI
+minutes, or making another org would be another free month. Once they're used up, all of them stop.
+The account's row keeps whose it is (`person`), so an org that was deleted still counts. An account
+that paid for a plan this month, owes, or has an included amount of the operator's is out of it, as are
+roll's own. The summary's `elsewhere_usd` is what the others used.
 
 **Free while asleep** (`asleep_free_gb`) is the disk that asleep and stopped machines keep for free.
 It comes off before included usage is spent, so on free, sleep never uses up the 20 awake hours.
@@ -171,10 +190,25 @@ with up to nine.
 
 A month is a calendar month in UTC (`YYYY-MM`). For an account and month:
 
+- **included** = what was **paid** for plans in the month, and never less than free's: $20 for a
+  whole month of Pro, $3.23 for Team's last day. The plan's other free amounts (sleeping disk, CI
+  minutes) come in the same share. A month nothing was paid for is free's, whatever the
+  subscription says. The operator's own terms (a plan without a subscription) aren't held to this
 - **usage** = the sum of its line items (and minimums still owed)
 - **included applied** = min(usage, included)
 - **overage** = usage − included applied, never more than the cap
-- **due** = the plan's price + the overage in cents (free is never charged)
+- **due** = what was paid for the plan + the overage in cents (free is never charged)
+
+**Nobody runs up usage that isn't paid for.** Plans are paid before the month they're for. Overage is
+charged **while the month goes on**, each time it adds up to the plan's price or $100
+(`Config::charge_at_most`), whichever is less, and the rest when the month ends. A charge that fails
+puts the account on free's limits [at once](#unpaid). So what an account can leave unpaid is one such
+step, and what it uses in the minutes until roll hears of it: machines feed a running machine's usage
+every 10 minutes (and everyone's when the UTC day turns), and billing reads the feed every minute.
+
+As a month begins, Stripe makes the plan's invoice and takes the payment about an hour later. Until
+then a plan that was paid the month before goes on, with no more than one step of usage. If nothing
+is heard for two days it's free's.
 
 Usage reported after its month is settled goes on the open month, marked "(late)".
 
@@ -192,14 +226,21 @@ When usage reaches included + cap:
 - every other paid usage answers **402 `spend_cap_reached`** (`Billing::check_spend`);
 - what ran between reaching the cap and the suspension isn't charged (overage stops at the cap).
 
+An account is held the same way when three steps of overage wait for a Stripe that can't be reached.
+
 Raising the cap above usage, or a new month, **resumes** the account at once.
 
-### Past due
+### Unpaid
 
-`invoice.payment_failed` (or a subscription going `past_due`/`unpaid`) marks the account past due.
-It keeps its plan for **7 days**. Then it falls to **free's limits**: free's quotas are pushed, its
-machines are put to sleep (suspended and resumed once, so the free limits hold), and nothing is
-deleted. Its plan's included usage and cap still apply to what it used. `invoice.paid` ends it.
+An invoice that fails (`invoice.payment_failed`, a plan's or overage's) or a payment taken back
+through a bank (a dispute) puts the account on **free's limits at once**: free's quotas are pushed,
+and with more used this month than free includes, its machines sleep and nothing new starts (reason
+`past_due`). Nothing is deleted. Stripe tries the payment again by itself, and the account's people
+can pay it in the portal. When every such invoice is paid (or voided, or the dispute won), the plan
+is back at once. Until then the account can't buy another plan (409), also after its subscription
+ended. A first payment that fails buys nothing, so nothing is owed.
+
+The operator lets an account off with `PATCH /v1/billing/accounts/{account}` `{"unpaid": false}`.
 
 ## The usage interface
 
@@ -256,8 +297,8 @@ millisecond at list ([Machine prices](#machine-prices)). Billing calls, for each
 
 | call | when |
 | --- | --- |
-| `PUT /v1/accounts/{account}/quotas` | a plan change, an operator change, big VMs earned, past due over, and at boot (every account) |
-| `POST /v1/accounts/{account}/suspend` `{"reason":"spend_cap"\|"past_due"}` | the cap reached; past due over |
+| `PUT /v1/accounts/{account}/quotas` | a plan change, an operator change, big VMs earned, an unpaid invoice, and at boot (every account) |
+| `POST /v1/accounts/{account}/suspend` `{"reason":"spend_cap"\|"past_due"}` | the cap reached; an unpaid invoice |
 | `POST /v1/accounts/{account}/resume` | under the cap again, or a new month |
 
 Without `ROLL_MACHINES_API_KEY` there's no feed, and quotas and suspensions aren't pushed.
@@ -336,6 +377,19 @@ account is the owner's (`org_…` or `usr_…`); an owner the operator made for 
 and nothing is recorded. `check_spend` comes before each new upload session or cross-repository
 mount (`403 DENIED`, `spend_cap_reached`); pulls are never refused for spend.
 
+### roll apps
+
+What an account with a plan uses of roll apps is on its bill at roll apps' prices (docs/apps/README.md,
+"Prices"): CPU, memory, network, builds, and kept logs and build caches, a line for each and project.
+The node that checks spending (`apps:spend`) says every 30 s what each project used on each of the last
+three days so far, and `Billing::meter` bills what that grew by: once however often it's said, and to
+whoever had the project then. Its services stop when `check_spend` says its plan covers no more, and
+are back within a minute of it covering them again.
+
+An account on `free` isn't billed for apps: it has `ROLL_APPS_ACCOUNT_USD` a month of them
+(docs/apps/README.md, "An account's allowance"), a person's shared with the orgs they made too, apart from `free`'s included usage. An account that owes is
+held to `free`'s included usage in apps too, not to the allowance.
+
 ### roll sqlite and roll mysql (proposed)
 
 Neither reports to billing yet, and neither is on roll.sh. What they'd charge is proposed:
@@ -355,7 +409,7 @@ times a second, about $260 a month. Usage counts commits and wake-ups by databas
 ### Products that plug in next
 
 Each reports `Usage` at its own list prices, through a `Feed` or `record`, and calls `check_spend`
-before paid work: storage (GB-months, requests, egress), apps (instance time, like machines),
+before paid work: storage (GB-months, requests, egress),
 Postgres (compute time and storage), search, streams and queues, roll sqlite and roll mysql (storage, rows read, rows
 written: prices proposed, docs/databases/README.md "What it costs, and proposed prices"), roll code's
 reviews (the model's tokens at list). roll code's per-owner billing (`/v1/code/owners/{owner}/billing`) moves onto the
@@ -368,26 +422,40 @@ roll's, never a tenant's.
 
 - **Customers**: one per account, made on first Checkout or portal, with
   `metadata.roll_account` (idempotency key `roll-customer-<account>`).
-- **Checkout** (`mode=subscription`) for pro, team or scale, with `ROLL_STRIPE_PRICE_<PLAN>`. Its
+- **Checkout** (`mode=subscription`) for pro, team or scale, with `ROLL_STRIPE_PRICE_<PLAN>`. Paid
+  plans are for businesses, so it asks for the business's name, its address and (if it has one) its
+  VAT number, and for a yes to the terms. Its
   return pages are `<web>/dashboard/orgs/<org>/billing` (an org) or `<web>/dashboard/settings/billing` (a
-  person's own). An account with a subscription changes plan in the portal.
+  person's own). An account with a subscription changes plan in the portal. **Plans run with the
+  calendar month**, as usage does (`billing_cycle_anchor`): the first payment is for the days left
+  of this one. With less than $0.60 of it left the plan starts, and is first paid, on the 1st
+  (`starts`), and in a month's last half hour there's nothing to buy (409).
 - **The billing portal**: payment methods, invoices, plan changes and cancelling.
 - **The webhook** (`POST /v1/billing/stripe/webhook`): `Stripe-Signature` checked (HMAC-SHA256 of
   `<t>.<body>`, 5 minutes' tolerance either way), each event applied once by its id:
 
   | event | effect |
   | --- | --- |
-  | `customer.subscription.created` / `.updated` | active or trialing: the plan by its price; `past_due`/`unpaid`: past due; `canceled`: free |
-  | `customer.subscription.deleted` | free |
-  | `invoice.paid` | past due ends; an amount paid earns big VMs |
-  | `invoice.payment_failed` | past due |
+  | `customer.subscription.created` / `.updated` | which plan, by its price, and what it's paid with; whether it's paid for is its invoices' |
+  | `customer.subscription.deleted` | no subscription; its month stays what was paid for |
+  | `invoice.paid` | what the month comes with, for a plan's; an amount paid earns big VMs |
+  | `invoice.payment_failed` | [unpaid](#unpaid) |
+  | `invoice.voided` | not owed |
+  | `charge.dispute.created` | unpaid, unless it's only a question (`warning_…`) |
+  | `charge.dispute.closed` | won: not owed |
 
-  The account is the event's `metadata.roll_account`, else its customer's.
-- **Overage**: an hour after a month ends, billing **settles** it: the plan, price, included usage,
-  cap and overage are frozen in `billing_settled`, and the overage in cents goes to Stripe as **one
-  invoice item** (idempotency key `roll-overage-<account>-<period>`), equal to the statement's
-  `overage_due_usd`. It lands on the subscription's next invoice. An account without a Stripe
-  customer (the operator's enterprise accounts) is settled `manual`.
+  The account is the event's `metadata.roll_account` (an invoice's subscription's too), else its customer's (a dispute's is its
+  charge's). Events come in any order: one of a subscription that already ended changes nothing, an
+  invoice that was paid or voided stays so, and the end of a second subscription doesn't take the
+  plan of the first.
+- **Overage** is charged by roll, not by the subscription: each charge is a row of `billing_charges`
+  first, then **an invoice of its own**, paid at once with what the plan is paid with (idempotency key
+  `roll-usage-<account>-<period>-<n>`). An hour after a month ends, billing **settles** it: the plan,
+  what was paid, the included usage, cap and overage are frozen in `billing_settled`, and what the
+  month's charges didn't cover is the last one. Together they're the statement's `overage_due_usd`. An
+  account without a Stripe customer (the operator's enterprise accounts) is settled `manual`.
+- **A plan that ends** leaves its month what was paid for, to the month's end. What's used past that
+  is charged to what the subscription was paid with.
 
 ### Configuration
 
@@ -395,6 +463,7 @@ roll's, never a tenant's.
 | --- | --- |
 | `ROLL_STRIPE_SECRET_KEY`, `ROLL_STRIPE_WEBHOOK_SECRET` | both or neither; without them every billing route answers **503 `billing_off`** |
 | `ROLL_STRIPE_PRICE_PRO`, `_TEAM`, `_SCALE` | Stripe price ids; a plan without one can't be bought (409) |
+| `ROLL_STRIPE_PORTAL` | the billing portal's configuration (`bpc_…`); without it, the Stripe account's default |
 | `ROLL_STRIPE_API_URL` (default `https://api.stripe.com`) | Stripe's API; a local stand-in in development ([Local development](#local-development)) |
 | `ROLL_MACHINES_URL` (default `https://machines.roll.sh`), `ROLL_MACHINES_API_KEY` | machines' account API and usage feed |
 | `ROLL_BILLING_PLANS` | a JSON file of plans replacing the defaults |
@@ -402,6 +471,28 @@ roll's, never a tenant's.
 Secrets are never logged, returned, or put in an error: the configs' `Debug` leaves them out, and
 HTTP errors are stripped of their URL. Every call to Stripe and machines has timeouts, follows no
 redirects, and reads a bounded body.
+
+### Turning it on
+
+`scripts/stripe-setup.mjs` makes what roll needs in a Stripe account: the three plans with their
+monthly prices, the ways to pay that work for them (cards, Apple Pay, Google Pay, Link, Amazon Pay,
+and PayPal once it's connected in the Stripe account; not US bank accounts, whose payments take days
+and can bounce), the billing portal (a smaller plan or a cancelled one takes effect at the end of the
+paid month, a bigger one is charged at once), and the webhook with the events above. It can be run
+again: it finds what it made by its `roll_plan`/`roll` metadata and changes only what differs. Try it on a sandbox's key first.
+
+```sh
+STRIPE_KEY_FILE=<a 0600 file with the key> node scripts/stripe-setup.mjs \
+  --api https://api.roll.sh --web https://roll.sh --webhook-secret-to <a new file>
+```
+
+It prints the price ids and the portal's, and writes the webhook's signing secret to the file, which
+Stripe shows only once. In the Stripe account itself: the terms' address under Public details
+(Checkout refuses to open without it), and one subscription per customer under Checkout settings.
+
+rolld's own key is a **restricted** one: write on Customers, Checkout Sessions, Customer portal and
+Invoices, and nothing else. Accounts that used more than free includes before billing was on are held
+to free's limits from the first pass: look at machines' usage by account first, and tell them.
 
 Data: `billing.db` under `--home` on a node of its own, or the system database's `billing` schema
 (shared by every node), through code_sql.
@@ -443,18 +534,31 @@ owed (a big VM's 10 minutes) is the month's, not a day's.
 
 ```json
 {
-  "account": "org_…", "kind": "org", "plan": "pro", "plan_name": "Pro",
+  "account": "org_…", "kind": "org", "paid_for": false, "paid_by": null, "orgs": [], "plan": "pro", "plan_name": "Pro",
   "price_usd": "20.000000000", "included_usd": "20.000000000", "asleep_free_gb": 40, "period": "2026-12",
   "usage_usd": "23.100000000", "included_applied_usd": "20.000000000", "overage_usd": "3.100000000",
   "cap_usd": "40.000000000", "cap_default": true, "capped": false, "subscribed": true,
-  "past_due_since": null, "on_free_limits": false, "big_vms": false, "custom": false,
+  "elsewhere_usd": "0.000000000", "charged_usd": "0.000000000", "charged_every_usd": "20.000000000",
+  "past_due_since": null, "on_free_limits": false, "starts": null, "big_vms": false, "custom": false,
   "internal": null, "internal_mark": null,
   "ci": { "free_minutes": 4000, "used_minutes": 1240.4, "vcpus": null }
 }
 ```
 
+`price_usd` is the plan's for a whole month, `included_usd` what this month comes with (what was paid
+for it). `charged_usd` is the overage charged so far, and `charged_every_usd` how much adds up before
+it is (`null` without a subscription). `past_due_since` is since when an invoice isn't paid, and
+`starts` the month a plan begins that was bought too late to be charged for this one; with either,
+`on_free_limits` is true.
+
 `ci` is the plan's free CI minutes a month, the minutes used so far (of a 2 vCPU check, the free ones
 first) and how many vCPUs may work at once (`null`: no limit).
+
+`paid_for` says another org pays: then `plan` is that one's, price, included and overage are 0, `cap_usd` is
+`null`, and `usage_usd` is what this one used. `paid_by` is that org (`{account, name, display_name}`, `null`
+for somebody who may not know of it). `orgs` is what each org on this account's bill used, its own first
+(`{account, name, display_name, usage_usd}`; those the reader may not know of are one entry of `null`s), and
+empty when it pays for nobody.
 
 `internal` is why the account is roll's own (`roll`, `admin`, `operator`, `marked`) or `null`;
 then `plan` is `internal` (`"Internal"`), price, overage and due are 0, `cap_usd` is `null` and
@@ -462,10 +566,13 @@ then `plan` is `internal` (`"Internal"`), price, overage and due are 0, `cap_usd
 list (`GET /v1/billing/accounts`) has `internal` too.
 
 **Statement**: `account, period, plan, state` (`open` | `settled`), `lines` (`product, resource,
-description, quantity, unit, amount_usd, free_usd`: `free_usd` is already off `amount_usd`),
+description, quantity, unit, amount_usd, free_usd, org, paid`: `free_usd` is already off `amount_usd`; `org`
+is whose it is when this account pays for another's; `paid` lines are this org's that another paid for, in no
+total but `paid_usd`), `orgs` (as the summary's), `paid_usd`,
 `asleep_free_gb, asleep_free_usd` (the plan's free sleeping disk, and the lines' `free_usd` added up), `usage_usd, price_usd, included_usd,
-included_applied_usd, overage_usd, cap_usd, capped, overage_due_usd, total_due_usd`, and `invoice`
-(`{state: "pending" | "sent" | "manual", stripe_item}` or `null`).
+included_applied_usd, overage_usd, cap_usd, capped, overage_due_usd, total_due_usd, charged_usd` (the
+overage charged so far), and `invoice` (`{state: "charged" | "manual"}` once settled with something
+due, else `null`).
 
 The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `plan PLAN`, `portal`,
 `plans`; `--org ORG`, else the person's own; the operator's `accounts` and `terms ACCOUNT`, with
@@ -489,9 +596,11 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
 - **Where it went**: each product, dearest first, and under it what it was spent on, by name (a
   computer's, a repository's). What's no longer in the account's lists is one line with its sum,
   never an id.
+- **By organisation**: what each org on its bill used, its own first. An org that's paid for shows its usage and
+  who pays, with no plan, cap or upgrade.
 - **Statements**: past months, each opening to its lines and totals as the API gives them (shown to
   the cent, exact in the title), and a CSV of the same.
-- **States**: past due with what's left of its 7 days, held at the cap, and billing not set up (503
+- **States**: a payment that failed, a plan that starts next month, held at the cap, and billing not set up (503
   `billing_off`: "billing isn't set up on this server").
 - Members read the plan and this month; owners and admins (and a person for their own) also see
   spend by resource and the statements, and change the plan and the cap. The API decides either way.
@@ -506,23 +615,26 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
 - **Upgrade**: an owner picks pro on `/dashboard/orgs/acme/billing` → Checkout → Stripe sends
   `customer.subscription.created` → the plan is pro, its quotas pushed to machines.
 - **A month**: machines report usage → billing prices it per account → the summary shows usage
-  against included and the cap → an hour after the month ends it's settled and its overage invoiced
-  once.
+  against included and the cap → overage is charged each time it adds up to a step → an hour after
+  the month ends it's settled and the rest charged.
 - **The cap**: usage reaches included + cap → machines suspended, other products answer 402 → an
   admin raises the cap (or the month turns) → resumed.
-- **A failed payment**: past due → 7 days on the plan → free's limits, machines asleep → paid in the
+- **A failed payment**: free's limits at once, machines asleep → paid in the
   portal → `invoice.paid` → the plan's limits again.
 
 ## Tables
 
 | table | |
 | --- | --- |
-| `billing_accounts` | id, plan, the operator's price / included / quotas, cap, big VMs, CI vCPUs at once, Stripe customer and subscription, past due since, fell back, suspended, what was last pushed, the operator's `internal` mark |
-| `billing_usage` | line items by key: account, period, product, resource, description, quantity, unit, amount, sleeping GB-milliseconds |
+| `billing_accounts` | id, plan, the operator's price / included / quotas, cap, big VMs, CI vCPUs at once, Stripe customer and subscription, the subscription that ended last, what it's paid with, unpaid since, fell back, suspended, what was last pushed, the operator's `internal` mark, whose free month it's on (`person`) |
+| `billing_usage` | line items by key: account, period, product, resource, description, quantity, unit, amount, sleeping GB-milliseconds, the org that used it when another pays |
 | `billing_floors` | minimums by key (a big VM's run): quantity so far, the minimum, the rate |
 | `billing_cursors` | each feed's cursor |
+| `billing_meters` | what a product's meter said last, by key: what it grows by is billed |
 | `billing_stripe_events` | webhook events applied, by id |
-| `billing_settled` | a month frozen per account: terms (the free sleeping disk too), overage, cents due, invoice state and item |
+| `billing_settled` | a month frozen per account: terms (the free sleeping disk too), overage, cents due, how it's charged |
+| `billing_invoices` | Stripe's invoices (and disputes) by id: account, month, the plan and how much of it was paid, `paid`, `failed` or `void` |
+| `billing_charges` | overage charged, by account, month and number: cents, what it's paid with, its invoice once Stripe has it |
 
 Every read-then-write is one code_sql write; a write closure only touches the database, and calls to
 machines and Stripe happen after it returns.
@@ -532,8 +644,11 @@ machines and Stripe happen after it returns.
 `crates/roll-billing/tests/billing.rs` (a fake Stripe, a fake machines server, no outside call):
 list prices to the nano-dollar, sleeping disk free up to the plan's, included usage then overage, a big VM's 10 minutes per start counted
 by run, the spend cap suspending and resuming, quotas pushed on change and at boot, Checkout and the
-portal, the webhook refused unsigned and applied once, past due falling to free's limits after 7
-days, overage invoiced once and equal to the statement, and roll's own accounts free and held to
+portal, the webhook refused unsigned and applied once, an unpaid invoice putting the account on
+free's limits at once and paying it bringing the plan back, a month coming with what was paid for it,
+overage charged as it adds up and together equal to the statement, a refused charge (and a Stripe
+that's down) stopping the account, a disputed payment owed again, a plan that ends charged for its
+last month, and roll's own accounts free and held to
 nothing (roll's org, an admin, the operator's mark on and off). The gate's auth matrix is
 `crates/rolld/tests/auth.rs` (`an_orgs_billing_is_read_by_its_members_and_run_by_its_admins`,
 which also has rolld's answer of who is roll's own: an admin made one, and the operator's org
@@ -568,8 +683,8 @@ variables (`ROLL_STRIPE_WEBHOOK_SECRET`, `ROLL_MACHINES_API_KEY`, the price ids)
 (rolld, default `http://127.0.0.1:7070`).
 
 Usage for an account goes in as machines' intervals; billing's next pass (every 30 seconds) prices
-it, and a past month with usage is settled an hour after it ends, its overage sent to the stand-in
-as an invoice item:
+it, and a past month with usage is settled an hour after it ends, its overage paid at the stand-in
+on an invoice of its own:
 
 ```sh
 curl -s -X POST http://127.0.0.1:12112/fake/usage -H 'content-type: application/json' -d '{"intervals": [
@@ -581,10 +696,8 @@ curl -s -X POST http://127.0.0.1:12112/fake/usage -H 'content-type: application/
 
 - **Deleting free accounts' unused disks**: free keeps every sleeping disk for good, even when its
   owner never comes back. Planned: deleted after 30 days without use, emails first.
-- **Other products' usage and 402s**: storage, apps, Postgres, search, streams, queues and code
+- **Other products' usage and 402s**: storage, Postgres, search, streams, queues and code
   reviews report `Usage` and call `check_spend` ([Products that plug in next](#products-that-plug-in-next)).
-- **Plan changes mid-month** take effect at once with the new plan's included usage for the whole
-  month; Stripe prorates the subscription itself. No proration of included usage.
 - **Per-account work in the tick**: every account is synced on each pass; at scale this becomes a
   queue of changed accounts.
 - **Enterprise** (the seams are in place: plan `enterprise`, the operator's `PATCH` of price,

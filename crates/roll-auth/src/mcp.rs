@@ -410,6 +410,61 @@ pub fn check(h: &HeaderMap, msg: &Value, legacy: &[&str]) -> Result<(), (StatusC
     Ok(())
 }
 
+/// The answers to one request's messages, which are all kept until the last is there: a batch goes on until they take so much
+/// together. What comes after that doesn't run, and says so ([`Answers::not_run`]).
+pub struct Answers {
+    most: usize,
+    has: usize,
+}
+
+impl Answers {
+    pub fn new(most: usize) -> Answers {
+        Answers { most, has: 0 }
+    }
+
+    /// So much is left for those that come.
+    pub fn left(&self) -> usize {
+        self.most.saturating_sub(self.has)
+    }
+
+    /// So much was read for one that was too long to be given.
+    pub fn spent(&mut self, n: usize) {
+        self.has = self.has.saturating_add(n);
+    }
+
+    /// One more. About how much memory it takes.
+    pub fn add(&mut self, answer: &Value) -> usize {
+        let takes = weighs(answer);
+        self.has += takes;
+        takes
+    }
+
+    /// The answer to `msg`, if there is no room for its own any more. (A notification gets none, and does nothing.)
+    pub fn not_run(&self, msg: &Value) -> Option<Value> {
+        if self.has < self.most || msg.get("method").is_none() {
+            return None;
+        }
+        let why = format!(
+            "this didn't run: the answers to what comes before it in the batch take {} MiB together, the most for one request. Everything before the first message with this error ran. Send this one again in another request, with whatever else has this error",
+            self.most >> 20
+        );
+        Some(json!({ "jsonrpc": "2.0", "id": msg.get("id")?, "error": { "code": -32000, "message": why, "data": { "code": "batch_full", "ran": false } } }))
+    }
+}
+
+/// How much memory `v` takes, about.
+fn weighs(v: &Value) -> usize {
+    const VALUE: usize = size_of::<Value>();
+    /// An object keeps its fields in nodes that have room for eleven, and are half full or more.
+    const NODE: usize = 600;
+    match v {
+        Value::String(s) => VALUE + s.len(),
+        Value::Array(a) => VALUE + a.iter().map(weighs).sum::<usize>(),
+        Value::Object(o) => VALUE + NODE * o.len().div_ceil(6) + o.iter().map(|(k, v)| k.len() + weighs(v)).sum::<usize>(),
+        _ => VALUE,
+    }
+}
+
 /// A modern answer: every result says it's complete (unless it already says otherwise) and names
 /// the server (`server`: its `name`, `title`, `version`, and on discovery its icons); a list says
 /// how long it may be kept, for this caller only (a caller's tools are its own).

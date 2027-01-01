@@ -60,7 +60,7 @@ impl Shared {
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(self.dir.path().join("objects"))).unwrap();
         let objects = outage::Outage::over(&objects, &self.storage);
         let store = Store::start(Log::start(name, objects, self.log.clone()).await.unwrap(), StoreConfig::default()).unwrap();
-        Node { sqlite: Sqlite::new(catalog, store, worker, idle, "local", address).unwrap() }
+        Node { sqlite: Sqlite::new(catalog, store, worker, idle, "local", address, sqlite_worker::Share { node: 1000, owner: 1000, database: 1000 }).unwrap() }
     }
 }
 

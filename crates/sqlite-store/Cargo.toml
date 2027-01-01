@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+budget = { path = "../budget" }
 bytes.workspace = true
 crc32c.workspace = true
 futures.workspace = true

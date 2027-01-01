@@ -53,6 +53,7 @@ pub(crate) fn routes() -> Router<Arc<Code>> {
         .route("/v1/code/owners/{owner}/bots/{handle}/activity", get(public_activity))
         .merge(super::goals::routes())
         .merge(super::memory::routes())
+        .merge(super::copy::routes())
         .merge(super::pool::routes())
         .merge(super::profile::routes())
         .merge(super::github::routes())
@@ -1268,6 +1269,14 @@ pub(crate) fn make_approved(code: &Code, caller: &Caller, o: &Owner, b: Value) -
 /// Make a bot of `o` from a `BotCreate`, every unsaid choice defaulted; with `check_only`, only
 /// whether it could be made now (`None`).
 fn make(code: &Code, caller: &Caller, o: &Owner, acting: Option<&super::manage::Acting>, b: Value, check_only: bool) -> Result<Option<BotRow>> {
+    make_with(code, caller, o, acting, b, check_only, &|_, _| Ok(()))
+}
+
+/// What a bot is made with beside its `BotCreate`, in the same write, by the new bot's id.
+pub(super) type Along<'a> = &'a dyn Fn(&code_sql::Conn<'_>, &str) -> Result<()>;
+
+/// [`make`], with what goes `along`.
+pub(super) fn make_with(code: &Code, caller: &Caller, o: &Owner, acting: Option<&super::manage::Acting>, b: Value, check_only: bool, along: Along<'_>) -> Result<Option<BotRow>> {
     let b = fill_defaults(code, o, b)?;
     let handle = b["handle"].as_str().unwrap_or_default().trim().to_string();
     check_handle(code, o, &handle)?;
@@ -1330,6 +1339,7 @@ fn make(code: &Code, caller: &Caller, o: &Owner, acting: Option<&super::manage::
             AccessInput::Selected(rows) => json!({ "handle": handle, "mode": "selected", "repos": rows.len() }),
         };
         audit(c, &o.id, Some(&id), &actor, "created", &detail)?;
+        along(c, &id)?;
         Ok::<_, Error>(())
     })?;
     Ok(super::bot_by_id(code.db.sql(), &id)?)
@@ -1535,8 +1545,8 @@ pub(crate) async fn edit(State(code): S, caller: Caller, Path((owner, handle)): 
         code.wake_held(&o.id)?;
         // Its gateway keys' daily tokens follow its monthly budget.
         if let Some(r) = super::gateway::running(&code, &o.id) {
-            let (code, owner_id) = (code.clone(), o.id.clone());
-            tokio::spawn(async move { super::gateway::sync_limits(&code, &owner_id, &r.host).await });
+            let code = code.clone();
+            tokio::spawn(async move { super::gateway::sync_limits(&code, &r.owner_id, &r.host).await });
         }
     }
     let bot = super::bot_by_id(code.db.sql(), &b.id)?.ok_or_else(|| Error::NotFound(format!("bot {}", b.id)))?;

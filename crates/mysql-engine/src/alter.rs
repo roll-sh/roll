@@ -62,7 +62,17 @@ pub fn alter(old: &Table, a: &ast::AlterTable, schema: &str, cx: &mut Context) -
             A::SetDefault { column, default } => {
                 let at = x.place(&column.name)?;
                 let c = &mut x.table.columns[at];
-                c.default = Some(ddl::default(default, &c.ty.to_type()?, &c.name, c.nullable, cx)?);
+                if c.generated.is_some() {
+                    return Err(Error::new(1221, "Incorrect usage of DEFAULT and generated column"));
+                }
+                let ty = c.ty.to_type()?;
+                // (A literal is one in parentheses too, and only here: `a INT DEFAULT (1)` is an expression. BINARY's stays one, as what fills it up
+                // isn't text.)
+                let plain = match default {
+                    ast::ColumnDefault::Expr(e) if matches!(e.kind, ast::ExprKind::Literal(_)) && !(ty.kind == Kind::Char && ty.is_binary()) => Some(ast::ColumnDefault::Value(e.clone())),
+                    _ => None,
+                };
+                c.default = Some(ddl::default(plain.as_ref().unwrap_or(default), &ty, &c.name, c.nullable, cx)?);
             }
             A::DropDefault(name) => {
                 let at = x.place(&name.name)?;
@@ -234,6 +244,8 @@ fn add_column(x: &mut Altered, d: &ast::ColumnDef, position: Option<&ColumnPosit
         _ if c.auto_increment || c.generated.is_some() || matches!(c.default, Some(DefaultValue::Expr(_))) => x.copy = true,
         Some(DefaultValue::Null) => {}
         None if c.nullable => {}
+        // The zero date that the rows get may be refused, if there are any.
+        None if matches!(ty.kind, Kind::Date | Kind::DateTime) && cx.env.mode.no_zero_date => x.copy = true,
         _ => {
             let v = ddl::first_value(&c, &ty, cx.env)?;
             let mut bytes = Vec::new();
@@ -323,8 +335,9 @@ fn drop_column(x: &mut Altered, name: &str) -> Result<()> {
         return Err(Error::new(1828, format!("Cannot drop column '{name}': needed in a foreign key constraint '{}'", f.name)));
     }
     // It leaves its indexes, and an index of nothing goes. The rows' own index is another matter.
-    let clustered = t.indexes[0].id;
-    let hit = t.indexes[0].parts.iter().any(|p| p.column == c.id);
+    // (There may be none: the same ALTER has dropped the primary key.)
+    let clustered = t.indexes.first().map(|i| i.id);
+    let hit = t.indexes.first().is_some_and(|i| i.parts.iter().any(|p| p.column == c.id));
     let mut changed = Vec::new();
     for i in &mut t.indexes {
         let before = i.parts.len();
@@ -339,7 +352,7 @@ fn drop_column(x: &mut Altered, name: &str) -> Result<()> {
         i.id = t.next_index;
         t.next_index += 1;
     }
-    x.copy |= hit || changed.contains(&clustered);
+    x.copy |= hit || clustered.is_some_and(|i| changed.contains(&i));
     t.dropped.push((c.id, c.ty));
     Ok(())
 }

@@ -32,6 +32,9 @@ pub enum Error {
     /// is to be rolled back; the transaction can go on.
     #[error("Out of memory: {0}")]
     NoMemory(budget::Full),
+    /// The database may not get any larger ([`crate::Db::may_grow`]). The statement is to be rolled back; the transaction can go on.
+    #[error("the database is full")]
+    Full,
     /// 1041 of a commit: this node, the owner's databases, or this one have too much in memory that isn't in tables yet, and it
     /// didn't become less in time. Nothing was committed, and the transaction is rolled back.
     #[error("Out of memory: {0}. The transaction was rolled back")]
@@ -81,7 +84,7 @@ pub struct StoreOptions {
     /// Pieces of objects on local disk, for all databases together. `None`: no disk cache. What was read is written there
     /// afterwards; when 16 MB wait for the disk, the next isn't.
     pub disk_cache: Option<(PathBuf, u64)>,
-    /// A database writes its memory out once it holds this much.
+    /// A database writes its memory out once it holds this much, or up to a quarter less: each has its own bound.
     pub memtable_bytes: usize,
     /// All databases' unflushed memory: over it, the largest is written out. There is never more than twice as much
     /// (`unflushed.rs`): a commit takes its room before it is made, and waits for it. One owner's databases have at most
@@ -96,6 +99,11 @@ pub struct StoreOptions {
     /// Databases whose tables are merged at the same time. (One that takes longer than half a minute
     /// doesn't count any more, up to four times as many.)
     pub merges: usize,
+    /// What one account's full databases on the node have written anew at most, together and at once, to make room of what was deleted in
+    /// them; and as much more in an hour (`freeing.rs`).
+    pub freeing_bytes: u64,
+    /// So long deletions in a full database are gathered before that.
+    pub freeing_after: Duration,
     /// A transaction's changes in memory; more spill to `spill_dir`.
     pub tx_memory: usize,
     /// Where large transactions spill. `None`: a transaction is refused at `tx_memory`.
@@ -131,6 +139,8 @@ impl Default for StoreOptions {
             memtables_bytes: 256 << 20,
             work_bytes: 512 << 20,
             merges: 2,
+            freeing_bytes: 1 << 30,
+            freeing_after: Duration::from_secs(1),
             tx_memory: 8 << 20,
             spill_dir: None,
             spill_bytes: 16 << 30,

@@ -130,6 +130,10 @@ every queue and its logs are local.
   server, against the system roots plus `ROLL_QUEUES_DATABASE_CA` (the image ships the RDS CA
   bundle). A metadata database from before (tables in `public`, with `mq_node` and `mq_owner`
   rows) is moved into the schema once and those rows are dropped: roll-cluster has them now.
+- **On one machine alone** the metadata is a SQLite file (`queues/meta.db`). A queue, exchange, binding, user, permission, policy
+  or vhost is on the disk before the client hears that it's there, as a confirmed message is. That costs each of them one sync of the disk.
+  Consumer offsets and publishers' numbers of streams and the answers kept for `Idempotency-Key` aren't waited for: a power
+  cut can take the last ones.
 - **Definitions owned by other crates** (webhooks) follow the same change feed. The broker
   emits `MetaChanged` for kinds it doesn't own, and their owner reconciles. A webhook created
   or changed on one node starts or restarts on every node.
@@ -186,6 +190,10 @@ message is never lost, and throughput rises with load instead of falling.
   starts with this version, or from whoever comes across one without. A deletion marks the row first and deletes it last. Until then nobody
   else deletes, changes or makes a vhost of that name; if whoever deletes it is gone, another node ends it after five minutes. Rows that
   a client still writes meanwhile are deleted when the next vhost of that name is made: they're older than its row.
+  roll's API, rules and tokens, canvases, links, scaling and a bucket's notifications take the id as well as the name
+  (`Broker::find_vhost`). What was kept under a name is meant for the vhost that has it now only if the operator made that one, or if it's
+  from before others could make any (`Broker::kept_vhost`): else a stranger's vhost would get what the last one of that name had. The row
+  `vhost_ids/opened` says since when others can, and it's written before the first of them does. Without it every name is good.
 - **A durable delayed exchange has one owner** (`delayed.rs`), found and moved like a queue's: the holder of
   the lease `mq:<vhost>//<exchange>`. Other nodes pass on what's published there. What a publish brings
   along is the version of the metadata its node goes by, and the owner sends the message on once it has

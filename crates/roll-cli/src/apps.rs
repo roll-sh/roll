@@ -2621,6 +2621,8 @@ pub(crate) async fn carry(req: tokio_tungstenite::tungstenite::handshake::client
                     from_service = false;
                 }
                 Some(Ok(Message::Binary(b))) => wr.write_all(&b).await?,
+                // It says why where there's something to say.
+                Some(Ok(Message::Close(Some(end)))) if !end.reason.is_empty() => bail!("{}", end.reason),
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
@@ -3184,6 +3186,8 @@ async fn follow_as(api: &Api, path: &str, grep: Option<&str>, service: Option<&s
         bail!("{}: {}", res.status(), res.text().await.unwrap_or_default());
     }
     let mut buf = Vec::new();
+    // Roll's own last word that `grep` leaves out: why it ended, when it does with it.
+    let mut left_out = None;
     while let Some(chunk) = res.chunk().await? {
         buf.extend_from_slice(&chunk);
         while let Some(i) = buf.iter().position(|b| *b == b'\n') {
@@ -3191,14 +3195,21 @@ async fn follow_as(api: &Api, path: &str, grep: Option<&str>, service: Option<&s
             let line = String::from_utf8_lossy(&line);
             if let Some(data) = line.trim_end().strip_prefix("data:")
                 && let Ok(v) = serde_json::from_str::<Value>(data.trim())
-                && grep.as_ref().is_none_or(|g| s(&v["text"]).to_lowercase().contains(g))
             {
+                left_out = None;
+                if grep.as_ref().is_some_and(|g| !s(&v["text"]).to_lowercase().contains(g)) {
+                    left_out = (v["stream"] == "system").then(|| s(&v["text"]));
+                    continue;
+                }
                 match service {
                     Some(name) => print_line_of(&v, name),
                     None => print_line(&v),
                 }
             }
         }
+    }
+    if let Some(why) = left_out {
+        eprintln!("{why}");
     }
     Ok(())
 }
@@ -4268,6 +4279,19 @@ pub async fn logs(api: &Api, json_out: bool, l: Logs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The TXT record (name, value) an apex's certificate needs beside roll's own, out of its
+/// `tls_error` (`proof_missing` in apps-control's model.rs).
+fn provider_record(tls_error: &str) -> Option<(&str, &str)> {
+    let (name, rest) = tls_error.strip_prefix("no TXT ")?.split_once(" with ")?;
+    Some((name, rest.split_once(" seen yet")?.0))
+}
+
+fn print_provider_record(domain: &Value) {
+    if let Some((name, value)) = domain["tls_error"].as_str().and_then(provider_record) {
+        println!("  TXT    {name}  \"{value}\"  (for its certificate; not needed where its DNS is on Cloudflare)");
+    }
+}
+
 pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()> {
     let out = match d {
         Domains::List { target } => {
@@ -4296,6 +4320,7 @@ pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()
                     println!("Added {p}, redirecting to {}: point it at roll too:", s(&v["hostname"]));
                     println!("  CNAME  {p}  →  {}", s(&w["target"]));
                     println!("  TXT    _roll-challenge.{p}  \"{}\"", s(&w["token"]));
+                    print_provider_record(&w);
                 }
             }
             if !json_out {
@@ -4309,6 +4334,7 @@ pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()
                 }
                 let h = s(&v["hostname"]);
                 println!("  TXT    _roll-challenge.{}  \"{}\"", h.strip_prefix("*.").unwrap_or(&h), s(&v["token"]));
+                print_provider_record(&v);
                 println!("roll checks every minute; `roll domains verify {}` checks now.", s(&v["hostname"]));
                 return Ok(());
             }
@@ -7886,6 +7912,9 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 // What the project's account may use over all its projects, where there's such a limit.
                 if let (Some(used), Some(most)) = (v["account"]["month_usd"].as_f64(), v["account"]["limit_usd"].as_f64()) {
                     println!("account     ${used:.2} of ${most:.2} a month over all its projects{}", if v["account"]["capped"] == true { "  (paused until next month)" } else { "" });
+                }
+                if v["account"]["billed"] == true && v["account"]["capped"] == true {
+                    println!("account     its plan covers no more this month: its spend cap, or an unpaid invoice (roll billing)");
                 }
                 return Ok(());
             }

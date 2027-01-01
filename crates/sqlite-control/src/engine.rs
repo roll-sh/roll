@@ -9,13 +9,13 @@ use parking_lot::Mutex;
 use roll_cluster::{Cluster, Route};
 use sqlite_server::{Caller, Databases, Refused, Server};
 use sqlite_store::Store;
-use sqlite_worker::{Awake, Db, PAGE, Pool, Who};
+use sqlite_worker::{Awake, Db, PAGE, Pool, Share, Who};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tenant_control::{Catalog, Closed, Control, Database, Error, Fut, Payer, Result, Room, SizeNow, Usage, Used, count};
+use tenant_control::{Catalog, Closed, Control, Database, Entry, Error, Fut, Payer, Result, Room, RoomNow, SizeNow, Usage, Used, count};
 use tenant_log::At;
 use tokio::sync::Notify;
 
@@ -82,10 +82,10 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(store: Arc<Store>, worker: sqlite_worker::Config, usage: Arc<Usage>, catalog: Catalog, idle: Duration) -> Result<Arc<Self>> {
+    pub fn start(store: Arc<Store>, worker: sqlite_worker::Config, usage: Arc<Usage>, catalog: Catalog, idle: Duration, sockets: Share) -> Result<Arc<Self>> {
         let tokens = Tokens::open(catalog)?;
         let pool = Pool::new(worker);
-        let mut cfg = sqlite_server::Config::default();
+        let mut cfg = sqlite_server::Config { sockets, ..Default::default() };
         // (What a node of this size has room for.)
         cfg.answer_bytes = cfg.answer_bytes.min(pool.limits().answer_bytes as usize);
         Ok(Arc::new_cyclic(|me| Self { me: me.clone(), store, pool, usage, tokens, open: Mutex::default(), idle, cfg, control: OnceLock::new() }))
@@ -115,6 +115,7 @@ impl Engine {
                     self.look(id, |o| {
                         o.payer = new.clone();
                         o.db.counts_for(who(id, &new));
+                        o.db.store().counts_for(who(id, &new));
                         Some(())
                     });
                     new
@@ -247,8 +248,8 @@ impl Engine {
                 }
             },
         };
-        let d = match self.tokens.catalog().live(id) {
-            Ok(d) => d,
+        let Entry { database: d, .. } = match self.tokens.catalog().entry(id).await {
+            Ok(e) => e,
             Err(e) => {
                 drop(place);
                 self.tidy(id, slot);
@@ -257,6 +258,7 @@ impl Engine {
         };
         let lease = guard.as_ref().map_or(0, |g| g.tenure() as i64);
         if let Some(o) = place.as_ref().filter(|o| o.lease == lease && o.tenant == d.tenant) {
+            o.db.store().keeps(d.keeps());
             return Ok((o.ask()?, lease, d.tenant));
         }
         if let Some(old) = place.take() {
@@ -265,12 +267,42 @@ impl Engine {
         let opening = async {
             // (The place is held here, so this looks it up.)
             let payer = self.payer(id);
-            let store = self.store.open_claiming(&d.tenant, guard.as_ref().is_some_and(|g| !g.unheld())).await.map_err(|e| unopened(id, e))?;
-            if let Some(g) = &guard {
-                g.settle();
-            }
+            let room = async {
+                match self.control.get().and_then(Weak::upgrade) {
+                    Some(c) => c.room_soon(&payer.account, std::future::ready(payer.account.clone())).await,
+                    None => RoomNow { room: Room::default(), later: None },
+                }
+            };
+            let store = async {
+                let store = self.store.open_claiming(&d.tenant, guard.as_ref().is_some_and(|g| !g.unheld())).await.map_err(|e| unopened(id, e))?;
+                if let Some(g) = &guard {
+                    g.settle();
+                }
+                Ok::<_, Error>(store)
+            };
+            // (Both wait: one for storage, the other for the catalog. One that can't be opened waits for nobody.)
+            let (store, now) = tokio::try_join!(store, async { Ok(room.await) })?;
+            store.keeps(d.keeps());
+            store.counts_for(who(id, &payer));
             let was = size_of(&store).unwrap_or_default();
-            let db = self.over(id, &payer, store)?;
+            let (room, control) = (now.room.after(was - d.size_bytes), self.control.get().cloned());
+            let db = self.over(id, &payer, store, room)?;
+            if let Some(c) = control.as_ref().and_then(Weak::upgrade) {
+                c.told(id, room);
+            }
+            if let Some(later) = now.later {
+                // (Once its process has gone and come back it has asked again.)
+                let (db, counted, id) = (Arc::downgrade(&db), d.size_bytes, id.to_string());
+                tokio::spawn(async move {
+                    if let Ok(room) = later.await && let Some(db) = db.upgrade() {
+                        let room = room.after(size_of(db.store()).unwrap_or(counted) - counted);
+                        tell(&db, room);
+                        if let Some(c) = control.and_then(|c| c.upgrade()) {
+                            c.told(&id, room);
+                        }
+                    }
+                });
+            }
             Ok(Open { was, db, asked: Arc::default(), tenant: d.tenant, payer, payer_until: Instant::now() + PAYERS, lease })
         };
         let opened: Result<Open> = opening.await;
@@ -292,17 +324,15 @@ impl Engine {
         Ok((asked?, lease, tenant))
     }
 
-    /// SQL for database `id` over its open `store`. Its process starts with the first request.
-    fn over(&self, id: &str, payer: &Payer, store: sqlite_store::Db) -> Result<Arc<Db>> {
+    /// SQL for database `id` over its open `store`, which may do what `room` says. Its process starts with the first request.
+    fn over(&self, id: &str, payer: &Payer, store: sqlite_store::Db, room: Room) -> Result<Arc<Db>> {
         let who = who(id, payer);
         let (usage, id) = (self.usage.clone(), id.to_string());
         let meter = move |u: sqlite_worker::Used| {
             usage.add(&id, Used { queries: count(u.queries), rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), work_us: count(u.work_us), ..Default::default() });
         };
         let db = Db::open_of(&self.pool, who, store, meter).map_err(|e| Error::Busy(e.to_string()))?;
-        if let Some(c) = self.control.get().and_then(Weak::upgrade) {
-            tell(&db, c.room(&payer.account));
-        }
+        tell(&db, room);
         Ok(db)
     }
 
@@ -326,7 +356,12 @@ impl Engine {
                 // It is used again.
                 continue;
             }
-            let next = if lost { None } else { self.over(&id, &o.payer, db.store().clone()).ok() };
+            let room = || {
+                let control = self.control.get().and_then(Weak::upgrade)?;
+                let grown = || Some(size_of(db.store())? - control.catalog.live(&id).ok()?.size_bytes);
+                Some(control.room(&o.payer.account).after(grown().unwrap_or(0)))
+            };
+            let next = if lost { None } else { self.over(&id, &o.payer, db.store().clone(), room().unwrap_or_default()).ok() };
             if let Some(next) = next {
                 (o.db, o.asked) = (next.clone(), Arc::default());
                 let asked = o.asked.clone();
@@ -365,9 +400,6 @@ impl Engine {
         o.db.close();
         let size_bytes = size_of(o.db.store());
         let store = o.db.store();
-        if let Ok(Some(d)) = self.tokens.catalog().find(id) {
-            store.keeps(d.keeps());
-        }
         if let Err(e) = if soon { store.close_soon().await } else { store.close().await } {
             tracing::debug!(id, error = %e, "a database was closed without storing its last state: the next open replays its log");
             // (Its last write may still be on its way.)
@@ -378,12 +410,15 @@ impl Engine {
         }
         let stored_bytes = store.stored_bytes().map(|(own, _)| own as i64);
         self.usage.add(id, Used { closed: vec![Closed { tenant: o.tenant, size_bytes, stored_bytes }], ..Default::default() });
+        if let Some(c) = self.control.get().and_then(Weak::upgrade) {
+            c.closed(id);
+        }
     }
 }
 
 /// What a database may do from now on.
 fn tell(db: &Db, room: Room) {
-    db.may_grow(room.grows);
+    db.may_grow(room.left);
     db.may_write(room.writes);
 }
 
@@ -454,6 +489,10 @@ impl tenant_control::Engine for Engine {
             tell(&o.db, room);
             Some(())
         });
+    }
+
+    fn keeps(&self, id: &str, tenant: &str, keeps: Duration) {
+        self.look(id, |o| (o.tenant == tenant).then(|| o.db.store().keeps(keeps)));
     }
 
     fn size_now(&self, id: &str, tenant: &str, keeps: Duration) -> Option<SizeNow> {
@@ -565,6 +604,8 @@ mod tests {
     use crate::tokens::NewTokenBody;
     use tenant_control::Settings;
 
+    const SOCKETS: Share = Share { node: 1000, owner: 1000, database: 1000 };
+
     /// Whoever asks for a database that can't be opened may ask again, whatever is wrong with it: nothing was done.
     #[test]
     fn an_opening_that_failed_did_nothing() {
@@ -584,7 +625,7 @@ mod tests {
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
         let store = Store::start(tenant_log::Log::start("test", objects, Default::default()).await.unwrap(), Default::default()).unwrap();
         let worker = sqlite_worker::Config::new(sqlite_worker::Program::this().unwrap());
-        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Domain("sqlite.eu.example".into())).unwrap();
+        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Domain("sqlite.eu.example".into()), SOCKETS).unwrap();
         let mut made = Vec::new();
         for name in ["a", "b"] {
             let d = s.control.create(Settings { name: Some(name.into()), ..Default::default() }).await.unwrap();
@@ -607,7 +648,7 @@ mod tests {
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
         let store = Store::start(tenant_log::Log::start("test", objects, Default::default()).await.unwrap(), Default::default()).unwrap();
         let worker = sqlite_worker::Config::new(sqlite_worker::Program::this().unwrap());
-        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Shared("http://127.0.0.1:1".into())).unwrap();
+        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Shared("http://127.0.0.1:1".into()), SOCKETS).unwrap();
         // What the account's plan gives it; 0: nobody knows just now. And how often that was asked.
         let plan = Arc::new((AtomicI64::new(50), AtomicI64::new(0)));
         let said = plan.clone();
@@ -644,7 +685,7 @@ mod tests {
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
         let store = Store::start(tenant_log::Log::start("test", objects, Default::default()).await.unwrap(), Default::default()).unwrap();
         let worker = sqlite_worker::Config::new(sqlite_worker::Program::this().unwrap());
-        let s = crate::Sqlite::new(catalog, store, worker, Duration::ZERO, "eu", Address::Shared("http://127.0.0.1:1".into())).unwrap();
+        let s = crate::Sqlite::new(catalog, store, worker, Duration::ZERO, "eu", Address::Shared("http://127.0.0.1:1".into()), SOCKETS).unwrap();
         let d = s.control.create(Settings { name: Some("a".into()), ..Default::default() }).await.unwrap();
         let found = s.engine.db(&d.id).await.unwrap();
         // (Whoever read where its data was before a restore hears where it is.)

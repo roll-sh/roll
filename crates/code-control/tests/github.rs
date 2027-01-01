@@ -692,8 +692,9 @@ async fn github_mock() -> GitHub {
     GitHub { base, mock, gh }
 }
 
-/// Time enough for a delivery to be done before it's answered, on a slow machine too.
-const PATIENT: Duration = Duration::from_secs(30);
+/// Time enough for a delivery to be done before it's answered, on a slow machine too: the largest here, a push of 1,100 commits, takes
+/// 8 to 20 seconds on four processors, and over 30 beside other tests.
+const PATIENT: Duration = Duration::from_secs(120);
 
 /// One App key for every test in the file (generating an RSA-2048 key per test was slow).
 fn test_key() -> String {
@@ -2259,9 +2260,9 @@ async fn push_webhooks_for_branches_tags_and_echoes() {
 
 /// roll secrets for acme/app (until the flag says it's on no project): STRIPE_KEY in production
 /// holds [`PUSHED`]. Records each push it was asked about and what it found (as roll secrets
-/// reports a leak).
+/// reports a leak). It doesn't answer for the ref in the last.
 #[derive(Default)]
-struct PushSecrets(Mutex<Vec<Asked>>, std::sync::atomic::AtomicBool);
+struct PushSecrets(Mutex<Vec<Asked>>, std::sync::atomic::AtomicBool, Mutex<Option<String>>);
 
 /// (repo, installation, pusher, ref, keys found).
 type Asked = (String, String, Option<String>, String, Vec<String>);
@@ -2283,6 +2284,7 @@ impl code_control::SecretEnv for PushSecrets {
         Ok(repo == "acme/app" && !self.1.load(std::sync::atomic::Ordering::SeqCst))
     }
     async fn scan_push(&self, repo: &str, push: &code_control::PushScan, candidates: Vec<String>) -> anyhow::Result<Vec<code_control::FoundLeak>> {
+        anyhow::ensure!(self.2.lock().as_deref() != Some(push.r#ref.as_str()), "roll secrets doesn't answer");
         let found: Vec<code_control::FoundLeak> = candidates
             .iter()
             .enumerate()
@@ -2292,6 +2294,46 @@ impl code_control::SecretEnv for PushSecrets {
         self.0.lock().push((repo.to_string(), push.principal.clone(), push.pusher.clone(), push.r#ref.clone(), found.iter().map(|l| l.key.clone()).collect()));
         Ok(found)
     }
+}
+
+/// One commit pushed to a branch and to the default branch: each push is read by itself (the branch's adds nothing that the default
+/// branch hasn't by then), and the commit's one check fails if either does, whichever is read last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_on_two_branches_has_the_check_of_both() {
+    let g = github_mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let w = seed(home, &format!("{}/git/acme/app.git", g.base));
+    let a = common::app_with(|c| c.review_app_retry_ms = 50);
+    let secrets = Arc::new(PushSecrets::default());
+    a.code.set_secret_env(secrets.clone());
+    enable(&a, &g, quiet_mirror());
+    connect(&a).await;
+    write(&w, "vendor.js", &format!("const stripe = \"{PUSHED}\";\n"));
+    git(home, &w, &["add", "-A"]);
+    git(home, &w, &["commit", "-qm", "vendor"]);
+    git(home, &w, &["push", "-q", "origin", "main", "main:both", "main:later"]);
+    let (before, at) = (rev(home, &w, "main~1"), rev(home, &w, "main"));
+    let push = |to: &str, before: &str| {
+        json!({
+            "ref": format!("refs/heads/{to}"), "before": before, "after": at, "created": before == ZERO,
+            "repository": repo_json(&g.mock), "sender": { "login": "human", "id": 5 }, "installation": { "id": INSTALLATION },
+        })
+    };
+    // What the commit's check was said to be, each time.
+    let said = || -> Vec<String> { g.mock.calls.lock().iter().filter(|(_, p, b)| p.contains("/check-runs") && b["output"]["title"].as_str().is_some_and(|t| t.starts_with("Adds "))).map(|(_, _, b)| b["conclusion"].as_str().unwrap().to_string()).collect() };
+    *secrets.2.lock() = Some("refs/heads/main".into());
+    assert_eq!(hook(&a, "push", "b-main", &push("main", &before), SECRET).await, StatusCode::OK);
+    until("roll's main moved", || async { a.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"] == at.as_str() }).await;
+    assert_eq!(hook(&a, "push", "b-both", &push("both", ZERO), SECRET).await, StatusCode::OK);
+    until("the branch's check", || async { !said().is_empty() }).await;
+    assert_eq!(said(), ["success"]);
+    *secrets.2.lock() = None;
+    until("the default branch's check", || async { said().len() == 2 }).await;
+    assert_eq!(said(), ["success", "failure"]);
+    assert_eq!(hook(&a, "push", "b-later", &push("later", ZERO), SECRET).await, StatusCode::OK);
+    until("another branch's check", || async { said().len() == 3 }).await;
+    assert_eq!(said(), ["success", "failure", "failure"]);
 }
 
 /// GitHub.com runs no pre-receive hook: a push that adds a production value is scanned after it
@@ -2377,6 +2419,71 @@ async fn a_push_to_github_that_adds_a_value_fails_its_check_and_reports_the_leak
     until("the merge's check run", || async { check(merged.clone()).await.is_some() }).await;
     let run = check(merged.clone()).await.unwrap();
     assert_eq!((run["conclusion"].as_str(), run["output"]["title"].as_str()), (Some("success"), Some("Adds no value of roll secrets")), "{run}");
+
+    // A branch whose work came to the default branch squashed keeps its own commits: what those have as the default branch has it
+    // isn't this push's. And one file may hold more than roll secrets is asked about at a time.
+    let old_push = |before: &str, after: &str| {
+        let mut p = push(before, after);
+        p["ref"] = json!("refs/heads/old");
+        p
+    };
+    git(home, &w, &["checkout", "-qb", "old", &main_before]);
+    write(&w, "vendor.js", &format!("// work in progress\nconst stripe = \"{PUSHED}\";\n"));
+    git(home, &w, &["add", "-A"]);
+    git(home, &w, &["commit", "-qm", "vendor, first"]);
+    write(&w, "vendor.js", &format!("const stripe = \"{PUSHED}\";\n"));
+    git(home, &w, &["commit", "-qam", "vendor, as it was squashed"]);
+    git(home, &w, &["merge", "-q", "--no-edit", "main"]);
+    git(home, &w, &["push", "-q", "origin", "old"]);
+    let old = rev(home, &w, "old");
+    assert_eq!(hook(&a, "push", "s-old", &old_push(ZERO, &old), SECRET).await, StatusCode::OK);
+    until("the squashed branch's check run", || async { check(old.clone()).await.is_some() }).await;
+    let run = check(old.clone()).await.unwrap();
+    assert_eq!((run["conclusion"].as_str(), run["output"]["title"].as_str()), (Some("success"), Some("Adds no value of roll secrets")), "{run}");
+    assert!(run["output"]["summary"].as_str().unwrap().contains("3 new commits"), "{run}");
+    let many: String = (1..=25_000u128).map(|n| format!("{:032x}\n", n.wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835))).collect();
+    write(&w, "many.txt", &format!("{many}{PUSHED}\n"));
+    git(home, &w, &["add", "-A"]);
+    git(home, &w, &["commit", "-qm", "many"]);
+    git(home, &w, &["push", "-q", "origin", "old"]);
+    let filled = rev(home, &w, "old");
+    assert_eq!(hook(&a, "push", "s-many", &old_push(&old, &filled), SECRET).await, StatusCode::OK);
+    until("the long file's check run", || async { check(filled.clone()).await.is_some() }).await;
+    let run = check(filled.clone()).await.unwrap();
+    assert_eq!((run["conclusion"].as_str(), run["output"]["title"].as_str()), (Some("failure"), Some("Adds the value of STRIPE_KEY")), "{run}");
+    assert!(run["output"]["summary"].as_str().unwrap().contains("- `many.txt:25001` STRIPE_KEY (production)"), "{run}");
+    // Past what a push's check reads, its title says that it isn't whole.
+    let more: String = (1..=120_000u128).map(|n| format!("{:032x}\n", n.wrapping_mul(0xd1b5_4a32_d192_ed03_9e37_79b9_7f4a_7c15))).collect();
+    write(&w, "many.txt", &more);
+    git(home, &w, &["commit", "-qam", "more"]);
+    git(home, &w, &["push", "-q", "origin", "old"]);
+    let more = rev(home, &w, "old");
+    assert_eq!(hook(&a, "push", "s-more", &old_push(&filled, &more), SECRET).await, StatusCode::OK);
+    until("the longest file's check run", || async { check(more.clone()).await.is_some() }).await;
+    let run = check(more.clone()).await.unwrap();
+    assert!(run["conclusion"] == "failure" && run["output"]["title"].as_str().unwrap().starts_with("Incomplete: "), "{run}");
+    assert!(run["output"]["summary"].as_str().unwrap().contains("past 100000 candidates"), "{run}");
+
+    // One of more commits than a delivery reads by itself is read apart, all of it, and its check comes when that's over: the
+    // value is in the oldest of them only.
+    let mut stream = String::new();
+    for n in 0..1100 {
+        let text = if n == 0 { format!("const stripe = \"{PUSHED}\";\n") } else { format!("// {n}\n") };
+        let from = if n == 0 { format!("from {main_after}\n") } else { String::new() };
+        stream.push_str(&format!("commit refs/heads/long\ncommitter ada <ada@example.com> {} +0000\ndata 1\nx\n{from}M 100644 inline long.js\ndata {}\n{text}\n", 1_790_000_000 + n, text.len()));
+    }
+    let mut import = std::process::Command::new("git").current_dir(&w).args(["fast-import", "--quiet"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    std::io::Write::write_all(import.stdin.as_mut().unwrap(), stream.as_bytes()).unwrap();
+    assert!(import.wait().unwrap().success());
+    git(home, &w, &["push", "-q", "origin", "long"]);
+    let long = rev(home, &w, "long");
+    let mut long_push = push(ZERO, &long);
+    long_push["ref"] = json!("refs/heads/long");
+    assert_eq!(hook(&a, "push", "s-long", &long_push, SECRET).await, StatusCode::OK);
+    until("the large push's check run", || async { check(long.clone()).await.is_some() }).await;
+    let run = check(long.clone()).await.unwrap();
+    assert_eq!((run["conclusion"].as_str(), run["output"]["title"].as_str()), (Some("failure"), Some("Adds the value of STRIPE_KEY")), "{run}");
+    assert!(run["output"]["summary"].as_str().unwrap().contains("- `long.js:1` STRIPE_KEY (production) in "), "{run}");
 
     // An orphan branch shares no history with the default branch: there's no "since", so all its
     // tree holds is its own. A clean one passes, saying so; once it holds a value, a later clean

@@ -669,6 +669,9 @@ pub(crate) fn change_events_in(c: &code_sql::Conn<'_>, change_id: &str, events: 
 const COLUMNS: &[(&str, &str, &str)] = &[
     // Gateway keys from before a person's own keys (docs/code/gateway.md, "Your model access").
     ("agent_gateway_keys", "created_by", "TEXT"),
+    // Gateway keys from before a person's gateway could be used in an org they run.
+    ("agent_gateway_keys", "org_id", "TEXT"),
+    ("bot_gateway_clients", "gateway_id", "TEXT"),
     // CI records from before a log said why it stops short, and a run why it was free as a kind.
     ("ci_runs", "log_short_why", "TEXT"),
     ("ci_runs", "free_kind", "TEXT"),
@@ -803,6 +806,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("agent_sandboxes", "disk_max_gb", "INTEGER"),
     ("agent_sandboxes", "public_ports", "TEXT"),
     ("agent_sandboxes", "idle_minutes", "INTEGER"),
+    ("agent_sandboxes", "being_made_until", "INTEGER"),
     ("agent_sandbox_usage", "stopped_ms", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_sandbox_usage", "cost_nanos", "INTEGER"),
     ("agent_sandbox_usage", "price_nanos", "INTEGER NOT NULL DEFAULT 0"),
@@ -932,6 +936,7 @@ impl Db {
             crate::agents::endpoint_refs::SCHEMA,
             crate::agents::gateway::SCHEMA,
             crate::agents::gateway_links::SCHEMA,
+            crate::agents::gateway_share::SCHEMA,
             crate::agents::gateway_people::SCHEMA,
             crate::agents::automations::SCHEMA,
             crate::agents::linear::SCHEMA,
@@ -1209,6 +1214,7 @@ impl Db {
                 return Ok(NameClaim::Held(held));
             }
             c.execute("UPDATE repos SET owner_id = ?, updated_at = ? WHERE id = ?", params![to, now(), r.id])?;
+            crate::collaborators::moved_to(c, &r.id, to)?;
             // The old owner's CI runners: nothing of theirs counts, is offered or shows here now.
             crate::ci_runners::store::forget_repo(c, &r.id)?;
             crate::ci_runners::hosted::store::forget_repo(c, &r.id)?;

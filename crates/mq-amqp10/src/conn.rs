@@ -694,6 +694,7 @@ impl Conn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frames::{Attach, Begin, DeliveryState, Source, Target, TargetKind, Transfer};
 
     #[tokio::test]
     async fn open_carries_the_properties_rabbitmq_clients_read() {
@@ -704,5 +705,88 @@ mod tests {
             assert!(matches!(get(k), Some(Value::String(_))), "{k} missing");
         }
         assert_eq!(get("node"), Some(Value::str(broker.config.node_name.clone())));
+    }
+
+    /// Messages of which only a part is here: a connection has so much of them. The link that goes past it ends, the others go on.
+    #[tokio::test]
+    async fn half_messages_have_a_bound() {
+        const MIB: usize = 1 << 20;
+        let bc = mq_core::BrokerConfig { max_message_size: MIB as u64, ..Default::default() };
+        let broker = Broker::start(bc, mq_core::meta::MemMeta::new(), mq_core::log::MemStore::new()).await.unwrap();
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let at: SocketAddr = "127.0.0.1:5672".parse().unwrap();
+        let config = Config { anonymous_user: Some("guest".into()), ..Config::default() };
+        let b = broker.clone();
+        tokio::spawn(async move { serve_connection(b, server, AMQP_HEADER, at, at, false, config).await });
+        let (rd, mut wr) = tokio::io::split(client);
+        let mut rd = FrameReader { rd, buf: BytesMut::new(), max: 1 << 20 };
+        assert!(matches!(rd.header().await, Ok(h) if h == AMQP_HEADER));
+        let mut next = async || {
+            loop {
+                let f = tokio::time::timeout(Duration::from_secs(10), rd.next()).await.expect("no answer");
+                let mut body = parse_frame(f.unwrap_or_else(|_| panic!("the connection ended"))).unwrap().body;
+                if !body.is_empty() {
+                    return Performative::decode(performative(&mut body).unwrap()).unwrap();
+                }
+            }
+        };
+        let open = Open { container_id: "c".into(), hostname: Some("vhost:/".into()), max_frame_size: 1 << 20, channel_max: 1, ..Default::default() };
+        send(&mut wr, &amqp_frame(&Performative::Open(open))).await.unwrap();
+        assert!(matches!(next().await, Performative::Open(_)));
+        let begin = Begin { incoming_window: 1000, outgoing_window: 1000, handle_max: 100, ..Default::default() };
+        send(&mut wr, &amqp_frame(&Performative::Begin(begin))).await.unwrap();
+        let attach = |handle: u32| {
+            let target = Target { address: Some("/queues/q".into()), ..Default::default() };
+            let (source, target) = (Some(Source::default()), Some(TargetKind::Target(target)));
+            Performative::Attach(Box::new(Attach { name: format!("l{handle}"), handle, source, target, initial_delivery_count: Some(0), ..Default::default() }))
+        };
+        broker.vhost("/").unwrap().declare_queue(mq_core::vhost::DeclareQueue { name: "q".into(), durable: false, exclusive_owner: None, auto_delete: false, args: Default::default(), passive: false }).await.unwrap();
+        // The head of a message: one section of plain data, as long as it gets.
+        let data = |n: usize| [&[0x00, 0x53, 0x75, 0xb0][..], &(n as u32).to_be_bytes(), &vec![7; n]].concat();
+        let part = |handle: u32, more: bool, bytes: &[u8]| {
+            let mut out = BytesMut::new();
+            for (n, piece) in bytes.chunks(60_000).enumerate() {
+                let last = (n + 1) * 60_000 >= bytes.len();
+                let t = Transfer { handle, delivery_id: Some(handle), delivery_tag: Some(Bytes::from(vec![handle as u8])), settled: Some(false), more: more || !last, ..Default::default() };
+                write_frame(&mut out, FRAME_AMQP, 0, Some(&Performative::Transfer(t).to_value()), piece);
+            }
+            out
+        };
+        let message = data(1_000_000);
+        for handle in 0..12 {
+            send(&mut wr, &amqp_frame(&attach(handle))).await.unwrap();
+            send(&mut wr, &part(handle, true, &message[..960_000])).await.unwrap();
+        }
+        let mut gone = Vec::new();
+        while gone.is_empty() {
+            if let Performative::Detach(d) = next().await {
+                assert_eq!(d.error.unwrap().condition, "amqp:resource-limit-exceeded");
+                gone.push(d.handle);
+            }
+        }
+        assert_eq!(gone, [10]);
+        // What was on its way for that link is let go, and the others get to their end.
+        send(&mut wr, &part(10, false, &message[960_000..])).await.unwrap();
+        send(&mut wr, &part(0, false, &message[960_000..])).await.unwrap();
+        loop {
+            match next().await {
+                Performative::Disposition(d) => {
+                    assert_eq!((d.first, d.state), (0, Some(DeliveryState::Accepted)));
+                    break;
+                }
+                Performative::Detach(_) | Performative::Flow(_) | Performative::Attach(_) => {}
+                p => panic!("{p:?}"),
+            }
+        }
+        assert!(broker.inflow.held() > 0);
+        drop((wr, next));
+        drop(rd);
+        for _ in 0..100 {
+            if broker.inflow.held() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{} still held", broker.inflow.held());
     }
 }

@@ -15,7 +15,7 @@ import { CARD_H, CARD_W, KIND_LABEL, KIND_PRODUCT, missing, monthOf, resourceKey
 import { loadSpend, refreshInventory, type WorkspaceState } from "@/lib/workspace-store";
 import { formatUsd, type BillingSummary } from "@/lib/billing-api";
 import type { ContextBilling } from "@/lib/billing-summary";
-import { isInternal, monthView, planLabel } from "@/lib/billing-view";
+import { isInternal, monthView, orgSaid, planLabel } from "@/lib/billing-view";
 import { UsageMeter } from "../billing/billing-month";
 import { cardHref, openHref } from "../resource/address";
 import { AllOf } from "../resource/all-of";
@@ -315,6 +315,16 @@ function Plan({ summary: s, href, spent, late, lost, personal }: { summary: Bill
     (late || lost || Math.abs(mine - used) > Math.max(1, mine / 100)) && `${whose} plan has counted ${amount(used)} so far.`,
     internal ? "It's never charged." : over > 0 ? `${spent?.whose ? "Yours is" : "That's"} ${amount(over)} past the ${formatUsd(s.included_usd)} included.` : `${formatUsd(s.included_usd)} a month is included.`,
   ].filter(Boolean);
+  // Another org pays: the plan, its meter and its cap are that one's.
+  if (s.paid_for)
+    return (
+      <div className="mt-6 border-t border-line pt-3.5 text-[13px]">
+        <Link href={href} className="group flex items-center gap-1 font-medium">
+          {s.paid_by ? `${orgSaid(s.paid_by)} pays` : "Paid for"} <ArrowUpRight className="size-3.5 text-subtle transition-colors duration-150 group-hover:text-fg" />
+        </Link>
+        <p className="mt-2.5 leading-relaxed text-muted">{s.capped ? "The spend cap is reached, so machines are asleep. Nothing is deleted. They wake once whoever pays raises it." : `This is on ${s.paid_by ? "its" : "another organisation's"} ${s.plan_name} plan, with nothing due here.`}</p>
+      </div>
+    );
   return (
     <div className="mt-6 border-t border-line pt-3.5 text-[13px]">
       <Link href={href} className="group flex items-center gap-1 font-medium">
@@ -329,7 +339,7 @@ function Plan({ summary: s, href, spent, late, lost, personal }: { summary: Bill
             : "The spend cap is reached, so machines are asleep. Nothing is deleted. They wake once the cap is raised."}
         </p>
       )}
-      {s.past_due_since != null && <p className="mt-2.5 leading-relaxed text-danger">The last payment failed. The billing page says how long the plan holds.</p>}
+      {s.past_due_since != null && <p className="mt-2.5 leading-relaxed text-danger">A payment failed, so this account is on Free&apos;s limits until it&apos;s paid.</p>}
     </div>
   );
 }

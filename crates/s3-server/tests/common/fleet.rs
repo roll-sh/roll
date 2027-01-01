@@ -237,6 +237,7 @@ impl Fleet {
         store.fence_check = Duration::from_millis(200);
         let mut ncfg = NodeConfig::new(store);
         ncfg.follow_every = Duration::from_millis(50);
+        ncfg.follow_most = Duration::from_millis(800);
         ncfg.check_every = Duration::from_millis(500);
         ncfg.open_wait = open_wait;
         // Two of the largest bodies that are kept.

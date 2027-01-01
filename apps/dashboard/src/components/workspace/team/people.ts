@@ -5,8 +5,8 @@ import type { Org, OrgMember } from "@/lib/orgs-api";
 import { ApiError, call } from "@/lib/roll-api";
 import { ROLES, type GroupRole, type Member, type Role, type WorkspaceProject } from "@/lib/workspace-api";
 
-/** One way somebody is in a project. A role a group or the organisation gives is changed there, not here. */
-export type Way = { from: "direct" | "group" | "org"; /** The group's or the organisation's name. */ name?: string; /** The group. */ group?: string; role: Role; environments: string[] | null };
+/** One way somebody is in a project. A role a group or an organisation gives (its own, or one it's shared with) is changed there, not here. */
+export type Way = { from: "direct" | "group" | "org"; /** The group's or the organisation's name. */ name?: string; /** The group, or the organisation it's shared with as one. */ group?: string; role: Role; environments: string[] | null };
 export type Person = {
   user: string;
   handle: string;
@@ -27,6 +27,11 @@ export type Sources = {
 
 const rank = (r: Role) => ROLES.indexOf(r);
 
+/** The organisation a project is shared with, where a group's role is that (docs/orgs.md, "Sharing a project"). */
+export const orgOf = (g: Pick<GroupRole, "source">): string | undefined => (g.source?.startsWith("org:") ? g.source.slice(4) : undefined);
+/** A group as a sentence has it; an organisation goes by its name. */
+export const groupCalled = (g: Pick<GroupRole, "source" | "name">) => (orgOf(g) ? g.name : `the group ${g.name}`);
+
 /** Everybody who's in a project, however they got in, as rolld adds their roles up (docs/members.md, docs/orgs.md). */
 export function peopleOf({ members, groups, org }: Sources): Person[] {
   const all = new Map<string, Omit<Person, "ways"> & { ways: Way[] }>();
@@ -41,7 +46,7 @@ export function peopleOf({ members, groups, org }: Sources): Person[] {
     add(m, { from: "direct", role: m.role, environments: m.environments });
     all.get(m.user)!.direct = m;
   }
-  for (const { group, people } of groups) for (const p of people) add(p, { from: "group", name: group.name, group: group.group, role: group.role, environments: group.environments });
+  for (const { group, people } of groups) for (const p of people) add(p, { from: orgOf(group) ? "org" : "group", name: group.name, group: group.group, role: group.role, environments: group.environments });
   for (const p of org?.people ?? []) {
     const role = p.role === "member" ? org!.base : p.role;
     if (role !== "none") add(p, { from: "org", name: org!.name, role, environments: null });
@@ -102,7 +107,7 @@ export function useProjectPeople(project: WorkspaceProject) {
     /** Where somebody could be in through that this person can't look into. While it's still being asked, nothing is said. */
     const unseen = [
       ...(groups.error && !groups.value ? ["its groups"] : []),
-      ...heard.filter((g) => (inGroups.value ? !g.people || g.people.length >= PAGE : inGroups.error)).map((g) => `the group ${g.group.name}`),
+      ...heard.filter((g) => (inGroups.value ? !g.people || g.people.length >= PAGE : inGroups.error)).map((g) => groupCalled(g.group)),
       ...(project.org && ((org.error && !org.value) || (inOrg.error && !inOrg.value)) ? [project.org.display_name || project.org.name] : []),
     ];
     return {

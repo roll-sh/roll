@@ -42,7 +42,7 @@ import { appsOf, makes, promotes } from "./environments";
 import { asksSettings, closeSettings, openSettings } from "./settings/open";
 import { Sections as Settings, SettingsOver } from "./settings/over";
 import { useUnset } from "./unset";
-import { askThenGo, askToMove, branchesOf, CardStayed, goesTo, handOver, letsIn, moveCard, usersSaid, whyNot, type Mover, type Yes } from "./moving";
+import { askThenGo, askToMove, branchesOf, CardStayed, goesTo, handOver, letsIn, moveCard, sharedSaid, sharesOut, usersSaid, whyNot, type Mover, type Yes } from "./moving";
 import { useApart } from "./apart";
 import { few } from "./settings/words";
 import { ChangesLine, InviteButton, ProjectActions, ProjectCrumb, ProjectMenu, ProjectNews } from "./project-header";
@@ -71,6 +71,7 @@ import { isViewerAdmin, useViewer } from "@/lib/viewer";
 const Add = onDemand(() => import("./add").then((m) => m.Add));
 const DeployChanges = onDemand(() => import("./deploy-changes").then((m) => m.DeployChanges));
 const NewEnvironment = onDemand(() => import("./new-environment").then((m) => m.NewEnvironment));
+const ShareThing = onDemand(() => import("./share-thing").then((m) => m.ShareThing));
 const Promote = onDemand(() => import("./promote").then((m) => m.Promote));
 const PreviewsOverlay = onDemand(() => import("./previews-overlay").then((m) => m.PreviewsOverlay));
 /** What stands where no project is: whoever opens one doesn't load it. */
@@ -79,7 +80,7 @@ const MissingProject = onDemand(() => import("./missing-project").then((m) => m.
 const AccessOf = onDemand(() => import("../resource/link-access").then((m) => m.AccessOf));
 /** The page a card opens, over the canvas: drawn ahead once it's here. */
 const ResourcePages = onDemand(() => import("../resource/pages").then((m) => m.ResourcePages));
-const ON_DEMAND = [Add, AccessOf, ResourcePages, MakePopup, NewServiceSheet, NewRepoSheet, NewMcpServerSheet, CiSheet, DeployChanges, NewEnvironment, Promote, Settings, ResourceMenu, ProjectMenu, CardMenuAt, PreviewsOverlay];
+const ON_DEMAND = [Add, AccessOf, ResourcePages, MakePopup, NewServiceSheet, NewRepoSheet, NewMcpServerSheet, CiSheet, DeployChanges, NewEnvironment, Promote, ShareThing, Settings, ResourceMenu, ProjectMenu, CardMenuAt, PreviewsOverlay];
 
 export type ProjectTab = "canvas" | "previews" | "logs" | "metrics" | "members";
 
@@ -271,6 +272,8 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
   const coming = ws.coming ?? (ready ? undefined : EVERY_KIND);
   /** Nothing is known of this card but that it's here: what needs more isn't offered on it. */
   const silent = (key: string) => !!coming?.has(kindOf(key) as ResourceKind) && !ws.inventory.has(key);
+  /** Another project shares it with this one: whose it is stays there. */
+  const borrowed = (key: string) => project.resources.find((r) => resourceKey(r) === key)?.shared_from;
   /** The one of them that's asked for. The router hears of that a while later, so this asks the page's own address. */
   const asksSilent = () => project.resources.map(resourceKey).find((key) => key === address.card() && silent(key));
   const unsaid = useSyncExternalStore(address.subscribe, asksSilent, asksSilent);
@@ -301,7 +304,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
       ...placed.map((r, i): Card => {
         const key = resourceKey(r);
         // Still being made, or its making failed: said on the card over what its product says.
-        return { type: "placed", key, x: at[i].x, y: at[i].y, view: withProvisioning(withLook(heard(r), looks), r) ?? missing(r, { ...ws, coming }, called.current.get(key), admin), addedAt: r.added_at };
+        return { type: "placed", key, x: at[i].x, y: at[i].y, view: withProvisioning(withLook(heard(r), looks), r) ?? missing(r, { ...ws, coming }, called.current.get(key), admin), addedAt: r.added_at, from: r.shared_from && sharedSaid(r.shared_from) };
       }),
       ...waits.map((s, i): Card => ({ type: "staged", key: s.id, ...aside[i], staged: s })),
     ];
@@ -536,6 +539,12 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
       return;
     }
     const key = resourceKey(v);
+    const from = borrowed(key);
+    if (from) {
+      const who = from.by ?? "whoever shared it";
+      if (await confirmAction(`Take ${v.name} off the canvas for everybody? It's shared with ${project.name}, so nobody here can open it after that, and only ${who} can share it again. It isn't deleted.`, { action: "Take it off", danger: false })) await workspace.unplace(project.id, v.kind, v.ref).catch(fail(`${v.name} is still on the canvas`));
+      return;
+    }
     const users = edges.flatMap(([a, b]) => (b === key && !a.startsWith("ci:") ? (viewOf(a)?.name ?? []) : []));
     const said = users.length > 3 ? `${users.slice(0, 3).join(", ")} and ${users.length - 3} more` : users.join(users.length === 2 ? " and " : ", ");
     if (users.length && !(await confirmAction(`Take ${v.name} off the canvas? ${said} ${users.length === 1 ? "uses" : "use"} it and will go on doing so. It isn't deleted: it runs on, costs what it does now, and is under Add.`, { action: "Take off", danger: false, startsOnYes: "Undo puts it back, and it runs on" }))) return;
@@ -547,6 +556,9 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
       fail(`${v.name} is still on the canvas`)(e);
     }
   };
+  /** The thing being shared with another project. */
+  const [sharing, setSharing] = useState<{ key: string; open: boolean }>();
+  const shared = sharing && project.resources.find((r) => resourceKey(r) === sharing.key);
   const taking = useRef(takeOff);
   taking.current = takeOff;
   const products = useKnown<RoleRules>(admin ? "/v1/workspace/roles" : null).value?.products;
@@ -929,7 +941,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
               connects={(key) => {
                 const v = viewOf(key);
                 // Everything here is connected to an app, or deployed as one.
-                if (!ready || !v || silent(key) || !connects(v) || !ws.kinds.has("service")) return false;
+                if (!ready || !v || silent(key) || borrowed(key) || !connects(v) || !ws.kinds.has("service")) return false;
                 if (v.kind === "service") return may.on(key, "write");
                 if (may.makes("service")) return v.kind === "repo" || may.lends(key);
                 return v.kind !== "repo" && may.lends(key) && project.resources.some((r) => r.kind === "service" && may.on(resourceKey(r), "write"));
@@ -949,7 +961,7 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
                 setAdding(null);
               }}
               move={moveCards}
-              joins={(a, b) => !!pairOf(a, b)}
+              joins={(a, b) => !borrowed(a) && !borrowed(b) && !!pairOf(a, b)}
               link={join}
               unlink={async (a, b) => {
                 const [from, to] = [viewOf(a), viewOf(b)];
@@ -980,6 +992,10 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
                   return r && !silent(key) ? goesTo(project, r, ws.projects, { said: may.said, admin }) : [];
                 },
                 move: (key, to) => void moveAway(key, to),
+                share: (key) => {
+                  const r = project.resources.find((o) => resourceKey(o) === key);
+                  return r && !silent(key) && sharesOut(project, r, { said: may.said }) ? { with: r.shared_to?.length ?? 0, run: () => setSharing({ key, open: true }) } : undefined;
+                },
                 letIn: (key) => {
                   const r = project.resources.find((o) => resourceKey(o) === key);
                   return r && !silent(key) && letsIn(project, r, { said: may.said, admin, products }) ? () => void letIn(key) : undefined;
@@ -1147,6 +1163,11 @@ function Project({ ws, project, address, tab, children }: { ws: WorkspaceState; 
               secrets: (into, from) => address.open(SECRETS, { place: "compare", from, into }),
             }}
           />
+        </Suspense>
+      )}
+      {sharing && shared && (
+        <Suspense fallback={null}>
+          <ShareThing project={project} of={shared} name={viewOf(sharing.key)?.name ?? "it"} projects={ws.projects} open={sharing.open} onClose={() => setSharing({ ...sharing, open: false })} whole={() => openTeam({ what: "people" })} />
         </Suspense>
       )}
       {asksPromote && live.services && (

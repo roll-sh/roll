@@ -81,12 +81,27 @@ can't be had from it. There are two reasons to keep it secret:
   nothing against the 170 random bits of roll's own passwords, and enough for one a person thought of.
 - With it and one login seen on the wire, `SHA256(password)` follows, and with that anybody can log in.
 
+**The password before this one** is kept beside it in the same way (`old_verifier`), so that an application that goes on with it isn't taken for
+somebody who guesses (docs/mysql/README.md, "Wrong passwords"). It lets nobody in: a login with it hears the same 1045, after the same work. It's never
+shown or logged either, no branch has it, and it isn't a second password as MySQL's `RETAIN CURRENT PASSWORD` makes one.
+
+- Only the last one before this, whichever way it was replaced. It's gone a week after somebody tried it last (`old_ms`, written every six hours at most), and
+  deleted within the hour after that. It goes at once with its user, and when the user's password is taken away.
+  Whoever wants it forgotten at once changes the password a second time.
+- Somebody who guesses and hits it can notice that, as it costs no try. They need as many tries for it as for any other, and don't get in.
+- One that leaked isn't kept, neither as the one that was replaced nor where it was somebody's old one.
+
 So a password given in SQL has to be worth trying: `access/password.rs` refuses, with MySQL's 1819,
 
 - fewer than 12 characters, or more than 256;
 - fewer than 20 of only one or two kinds (lower case, upper case, digits, others);
 - one with fewer than six different characters, with the user's name in it, or that is a word guessers
-  begin with (`Password-2026`).
+  begin with (`Password-2026`);
+- under 20 characters, one word with digits and signs around it (`Summer-2026!`, and `B3rl1n-2026!!`, as `3` is read as `e`
+  there). The word is small, in capitals or with a capital first, and two small ones written together are one too. A second word
+  apart from the first is enough: `summer-budapest-26`. Of random passwords this refuses 1 in 2,000 to 1 in 300 with 12 characters, the more signs the more, and 1 in 4,000 or fewer with 16.
+
+This is asked when a password is set in SQL. Those the API makes, and those that users have, aren't looked at.
 
 `IDENTIFIED WITH … AS 'hash'`, `RANDOM PASSWORD`, a second password (`RETAIN CURRENT PASSWORD`), more than
 one factor and other plugins are refused by name. A user made without a password exists, for a definer

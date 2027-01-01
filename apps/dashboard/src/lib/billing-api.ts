@@ -110,14 +110,28 @@ export interface PlansAndPrices {
  */
 export type InternalWhy = "roll" | "admin" | "operator" | "marked";
 
+/** An org beside another's on a bill (docs/orgs.md, "Affiliated organisations"); nulls: ones the reader may not know of, together. */
+export interface BilledOrg {
+  account: string | null;
+  name: string | null;
+  display_name: string | null;
+}
+
 /** Where an account stands this month: what an org's members read. */
 export interface BillingSummary {
   /** `org_…`, or `usr_…` for a person's own. */
   account: string;
   kind: "org" | "person" | "other";
+  /** Another org pays for it: the plan is that one's, and only this one's usage is here. */
+  paid_for: boolean;
+  /** That one, when the reader may know of it. */
+  paid_by: BilledOrg | null;
+  /** What each org on its bill used: its own first. Empty when it pays for no other. */
+  orgs: (BilledOrg & { usage_usd: Usd })[];
   plan: PlanId;
   plan_name: string;
   price_usd: Usd;
+  /** What was paid for this month: a plan bought or changed during it comes with its share. */
   included_usd: Usd;
   /** Its plan's free sleeping disk, in GB kept all month. */
   asleep_free_gb: number;
@@ -132,11 +146,19 @@ export interface BillingSummary {
   cap_default: boolean;
   /** At the cap: machines suspended, other paid usage answers 402 `spend_cap_reached`. */
   capped: boolean;
+  /** On free: what the same person's other accounts without a plan used of the month they share. */
+  elsewhere_usd?: Usd;
+  /** Overage charged so far this month, and how much of it adds up before it is (`null`: no subscription). */
+  charged_usd: Usd;
+  charged_every_usd: Usd | null;
   /** A Stripe subscription: change plan in the portal, not Checkout. */
   subscribed: boolean;
+  /** Since when an invoice isn't paid. */
   past_due_since: number | null;
-  /** Past due for over 7 days: held to free's limits until paid. */
+  /** Held to free's limits: an invoice isn't paid, or the plan only starts next month (`starts`). */
   on_free_limits: boolean;
+  /** Bought too late in a month to be charged for it: the month (`YYYY-MM`) the plan starts. */
+  starts: string | null;
   /** VMs of 64 GB and up allowed (a paid invoice, or the operator's approval). */
   big_vms: boolean;
   /** The operator set its price, included usage or quotas. */
@@ -167,6 +189,10 @@ export interface StatementLine {
   amount_usd: Usd;
   /** What was free of it (sleeping disk within the plan's), already off `amount_usd`. */
   free_usd: Usd;
+  /** Whose it is, when this account pays for another org's. */
+  org?: string | null;
+  /** Another org paid for it: in none of this account's totals. */
+  paid?: boolean;
 }
 
 /** A month's statement, exact to the nano-dollar. */
@@ -174,9 +200,13 @@ export interface Statement {
   account: string;
   period: string;
   plan: PlanId;
-  /** `settled`: frozen an hour after the month ended, its overage invoiced. */
+  /** `settled`: frozen an hour after the month ended, the rest of its overage charged. */
   state: "open" | "settled";
   lines: StatementLine[];
+  /** What each org on it used, as in the summary. */
+  orgs?: (BilledOrg & { usage_usd: Usd })[];
+  /** What others paid for, in no other total. */
+  paid_usd?: Usd;
   /** The plan's free sleeping disk that month, and what it took off the lines. */
   asleep_free_gb: number;
   asleep_free_usd: Usd;
@@ -190,7 +220,10 @@ export interface Statement {
   /** The overage charged, in whole cents (free: never). */
   overage_due_usd: Usd;
   total_due_usd: Usd;
-  invoice: { state: "pending" | "sent" | "manual"; stripe_item: string | null } | null;
+  /** The overage charged so far: as it adds up, and the rest when the month is settled. */
+  charged_usd: Usd;
+  /** Once settled, with something due: charged to the payment method, or `manual` without one. */
+  invoice: { state: "charged" | "manual" } | null;
 }
 
 /** An account in the operator's list. */
@@ -216,6 +249,8 @@ export interface AccountTerms {
   ci_vcpus?: number | null;
   /** roll's own: on, off, or `null` back to who the account is. */
   internal?: boolean | null;
+  /** Lets it off the invoices it hasn't paid. */
+  unpaid?: false;
 }
 
 /** Whose billing: an org (name or `org_…`), or the signed-in person's own (`"me"`). */
@@ -238,7 +273,8 @@ export const billingApi = {
   setCap: (o: BillingOwner, cap_usd: Usd | number | null) => call<BillingSummary>("PUT", `${base(o)}/cap`, { cap_usd }),
   /**
    * Stripe Checkout for a paid plan: go to `url`. A signed-in session's only; 409 when the account
-   * already has a subscription (change it in the portal) or the plan has no Stripe price here.
+   * already has a subscription (change it in the portal), owes an invoice, or the plan has no
+   * Stripe price here.
    */
   checkout: (o: BillingOwner, plan: CheckoutPlan) => call<{ url: string }>("POST", `${base(o)}/checkout`, { plan }),
   /** Stripe's billing portal: payment methods, invoices, plan changes. A signed-in session's only. */

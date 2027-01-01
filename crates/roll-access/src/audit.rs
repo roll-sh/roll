@@ -21,6 +21,7 @@ use axum::http::{Method, header};
 use axum::middleware::Next;
 use axum::response::Response;
 use roll_auth::{Actor, EventOutcome, ProductEvent, SignedIn};
+use roll_net::said::method_name;
 use serde_json::{Map, Value, json};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -33,7 +34,7 @@ use std::time::Instant;
 pub(crate) fn write(access: &Arc<Access>, e: AuditEvent) {
     if let Some(e) = access.store.queue_audit(e) {
         match tokio::runtime::Handle::try_current() {
-            Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(|| access.store.audit(&e)),
+            Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => steps::aside(|| access.store.audit(&e)),
             Ok(rt) => {
                 let access = access.clone();
                 drop(rt.spawn_blocking(move || access.store.audit(&e)));
@@ -108,7 +109,7 @@ impl SessionRow<'_> {
             grant_name: self.by.handle.clone(),
             source: "session".into(),
             tool: None,
-            method: self.method.to_string(),
+            method: method_name(self.method).into(),
             route: self.route.to_string(),
             product: self.product.map(str::to_string),
             action: self.action.map(str::to_string),
@@ -241,7 +242,7 @@ impl roll_auth::AuditLog for Products {
             grant_name: by.grant.as_ref().map(|g| g.1.to_string()).or_else(|| by.handle.clone()),
             source: "product".into(),
             tool: None,
-            method: by.method.as_ref().map_or_else(|| "-".to_string(), |m| m.as_str().to_string()),
+            method: by.method.as_ref().map_or_else(|| "-".to_string(), |m| method_name(m.as_str()).to_string()),
             route: e.route.or_else(|| by.route.clone()).unwrap_or_default(),
             product: Some(e.product.to_string()),
             action: Some(e.action),

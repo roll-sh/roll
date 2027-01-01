@@ -19,6 +19,7 @@ mod window;
 pub mod work;
 
 use crate::api::Killer;
+use budget::computed::Computes;
 use crate::engine::Engine;
 use crate::fulltext::{Found, Search};
 use crate::kept::UserVars;
@@ -43,7 +44,7 @@ use scan::ScanCursor;
 pub use scan::{Place, place};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Sort in one piece, and let others have the thread meanwhile. (Rows of ORDER BY go to a thread of their own.)
 fn sort_by<T>(all: &mut [T], work: &mut mysql_types::Work, mut compare: impl FnMut(&T, &T) -> std::cmp::Ordering) -> Result<()> {
@@ -81,8 +82,8 @@ pub struct Cx<'a> {
     pub budget: Arc<Budget>,
     /// The database's, of long calls.
     turns: Arc<turns::Turns>,
-    /// Since when it has its thread.
-    since: Instant,
+    /// Since it has its thread.
+    since: Computes,
     /// `cte_max_recursion_depth`
     pub max_recursion: u64,
     /// The rows of the enclosing blocks, the next one out last.
@@ -98,7 +99,7 @@ pub struct Cx<'a> {
 impl<'a> Cx<'a> {
     pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut UserVars, killer: &'a Killer, engine: &Engine) -> Cx<'a> {
         Cx {
-            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::of(engine, killer), turns: engine.turns.clone(), since: Instant::now(), max_recursion: 1000,
+            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::of(engine, killer), turns: engine.turns.clone(), since: Computes::begins(), max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), searches: HashMap::new(), working: HashMap::new(),
         }
     }
@@ -108,9 +109,9 @@ impl<'a> Cx<'a> {
     pub async fn step(&mut self) -> Result<()> {
         self.killer.check()?;
         self.killer.lets_go().await;
-        if self.since.elapsed() >= SLICE {
+        if self.since.had(SLICE) {
             tokio::task::yield_now().await;
-            self.since = Instant::now();
+            self.since = Computes::begins();
             self.env.work.rested();
         }
         Ok(())
@@ -329,13 +330,28 @@ impl Block {
     async fn values(&mut self, cx: &mut Cx<'_>, exprs: &[plan::Expr], row: &[Value]) -> Result<Row> {
         let mut out = Vec::with_capacity(exprs.len());
         for e in exprs {
-            out.push(self.ask(cx, Ask::Value(e), row).await?);
+            out.push(match as_it_is(e, row) {
+                Some(v) => v.clone(),
+                None => self.ask(cx, Ask::Value(e), row).await?,
+            });
         }
         Ok(out)
     }
 
     pub async fn value(&mut self, cx: &mut Cx<'_>, e: &plan::Expr, row: &[Value]) -> Result<Value> {
-        self.ask(cx, Ask::Value(e), row).await
+        match as_it_is(e, row) {
+            Some(v) => Ok(v.clone()),
+            None => self.ask(cx, Ask::Value(e), row).await,
+        }
+    }
+}
+
+/// A column of the row or a constant: nothing is computed for it, and nothing can stop it or be noted.
+fn as_it_is<'a>(e: &'a plan::Expr, row: &'a [Value]) -> Option<&'a Value> {
+    match &e.kind {
+        plan::ExprKind::Slot(n) => Some(&row[*n]),
+        plan::ExprKind::Const(v) => Some(v),
+        _ => None,
     }
 }
 
@@ -370,10 +386,12 @@ enum State {
     Ready(std::vec::IntoIter<Row>, #[allow(dead_code)] Option<Charge>),
     /// Rows of another query, each to be put in the base row from a slot on.
     Placed(Reader, usize),
+    /// Rows that have all slots already.
+    Whole(Reader),
     Sorted(Sorted),
     Groups(Box<Grouping>),
-    /// One input whose rows go through.
-    Over(Box<Cursor>),
+    /// One input whose rows go through, and those of its batch that weren't looked at yet.
+    Over(Box<Cursor>, std::vec::IntoIter<Row>),
     /// With the rows of the input's batch that are still to be made into others.
     Made(Box<Cursor>, std::vec::IntoIter<Row>),
     Loop(Box<Loop>),
@@ -473,7 +491,7 @@ impl Cursor {
                     None => State::Done,
                 })
             }
-            Op::Filter { input, .. } => Ok(State::Over(self.input(input))),
+            Op::Filter { input, .. } => Ok(State::Over(self.input(input), Vec::new().into_iter())),
             Op::Project { input, .. } => {
                 let mut input = self.input(input);
                 input.enough = self.enough;
@@ -486,10 +504,25 @@ impl Cursor {
             }
             Op::Aggregate { input, keys, aggregates, rollup, shown } => {
                 let mut groups = Grouping::new(keys, aggregates, *rollup, &cx.budget);
+                let scan = if let Op::Scan(s) = &input.op { Some(s) } else { None };
                 let mut input = self.input(input);
+                if let Some(s) = scan && keys.is_empty() && aggregates.iter().all(aggregate::counts) {
+                    let mut scan = ScanCursor::open(s.clone(), &self.base, cx, block).await?;
+                    if scan.is_counted(cx) {
+                        groups.add_rows(scan.count(cx).await?);
+                        return Ok(State::Groups(Box::new(groups)));
+                    }
+                    input.state = State::Scan(Box::new(scan));
+                }
                 while let Some(rows) = input.next(cx, block).await? {
                     cx.killer.check()?;
                     for r in rows {
+                        if !*shown {
+                            cx.turn().await?;
+                            if groups.add_from(&r, aggregates, cx.env)? {
+                                continue;
+                            }
+                        }
                         let mut key = block.values(cx, keys, &r).await?;
                         if *shown {
                             key.iter_mut().zip(keys).for_each(|(v, k)| stored(v, &k.ty));
@@ -507,6 +540,8 @@ impl Cursor {
                             }
                             args.push(its);
                         }
+                        // (A long text may be sorted in it, and plain columns were taken without a turn.)
+                        cx.turn().await?;
                         groups.add(key, args, aggregates, cx.env).await?;
                     }
                 }
@@ -514,14 +549,7 @@ impl Cursor {
             }
             Op::Window { input, windows } => {
                 let mut input = self.input(input);
-                let mut rows = List::new(&cx.budget);
-                while let Some(batch) = input.next(cx, block).await? {
-                    for r in batch {
-                        rows.push(r).await?;
-                    }
-                }
-                let rows = window::run(windows, rows.finish().await?, cx, block).await?;
-                Ok(State::Placed(Reader::new(rows), 0))
+                Ok(State::Whole(window::run(windows, &mut input, cx, block).await?))
             }
             Op::Distinct { input, .. } => Ok(State::Distinct(Some(self.input(input)), Box::new(Dedup::new(&cx.budget)))),
             Op::Sort { input, by, top } => {
@@ -629,22 +657,28 @@ impl Cursor {
                 let Some(rows) = rows.batch().await? else { return Ok(None) };
                 Ok(Some(self.placed(first, &rows)))
             }
+            (State::Whole(rows), _) => rows.batch().await,
             (State::Sorted(rows), Op::Sort { by, .. }) => rows.batch(by).await,
             (State::Groups(g), Op::Aggregate { aggregates, .. }) => {
                 g.batch(aggregates, cx).await
             }
             (State::Scan(s), _) => {
-                s.enough = usize::try_from(self.enough).unwrap_or(usize::MAX);
+                s.enough = if s.is_single() { 1 } else { usize::try_from(self.enough).unwrap_or(usize::MAX) };
                 s.next(cx, block).await
             }
-            (State::Over(input), Op::Filter { on, .. }) => {
-                while let Some(rows) = input.next(cx, block).await? {
+            (State::Over(input, rest), Op::Filter { on, single, .. }) => {
+                let enough = if *single { 1 } else { self.enough };
+                loop {
+                    if rest.len() == 0 {
+                        let Some(rows) = input.next(cx, block).await? else { return Ok(None) };
+                        *rest = rows.into_iter();
+                    }
                     cx.killer.check()?;
-                    let mut out = Vec::with_capacity(rows.len());
-                    for r in rows {
+                    let mut out = Vec::with_capacity(rest.len().min(usize::try_from(enough).unwrap_or(usize::MAX)));
+                    for r in rest.by_ref() {
                         if block.all_hold(cx, on, &r).await? {
                             out.push(r);
-                            if out.len() as u64 >= self.enough {
+                            if out.len() as u64 >= enough {
                                 break;
                             }
                         }
@@ -653,7 +687,6 @@ impl Cursor {
                         return Ok(Some(out));
                     }
                 }
-                Ok(None)
             }
             (State::Made(input, rest), Op::Project { exprs, .. }) => {
                 if rest.len() == 0 {
@@ -669,7 +702,7 @@ impl Cursor {
                     bytes += exprs.len() * size_of::<Value>();
                     let mut its = work::Together::default();
                     for e in exprs {
-                        let v = block.ask(cx, Ask::Value(e), &r).await?;
+                        let v = block.value(cx, e, &r).await?;
                         let size = its.passes(&v);
                         if size > 0 {
                             charge.add(size)?;

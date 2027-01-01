@@ -37,7 +37,8 @@ impl Meeting {
 
 impl Store {
     /// Where `b` left `a`: their best common ancestor, walking both histories down by generation
-    /// until everything left to read is history they share. Each commit is read once.
+    /// until everything left to read is history they share. Each commit is read once, many of a line
+    /// in one question.
     pub fn meet(&self, repo: &str, a: &ChangesetId, b: &ChangesetId, own_limit: usize, visit_limit: usize) -> anyhow::Result<Meeting> {
         let mut reached: HashMap<ChangesetId, u8> = HashMap::new();
         let mut done: HashMap<ChangesetId, u8> = HashMap::new();
@@ -45,6 +46,7 @@ impl Store {
         let mut queue: BinaryHeap<(u64, Reverse<ChangesetId>, u8)> = BinaryHeap::new();
         // Queued entries that aren't shared history: the walk ends when none are left.
         let mut live = 0usize;
+        let mut ahead = crate::Ahead::default();
         for (id, f) in [(*a, A), (*b, B)] {
             let g = self.meta_or_404(repo, &id)?.generation;
             let now = reached.entry(id).or_default();
@@ -81,6 +83,7 @@ impl Store {
                 let now = was | f;
                 if now != was {
                     reached.insert(*p, now);
+                    self.read_ahead(repo, p, &mut ahead)?;
                     queue.push((self.meta_or_404(repo, p)?.generation, Reverse(*p), now));
                     live += usize::from(now != BOTH);
                 }

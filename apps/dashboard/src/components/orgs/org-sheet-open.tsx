@@ -3,7 +3,8 @@ import { onDemand, useWarm } from "../on-demand";
 
 // Whether an organisation is being made or looked after, from anywhere (the switcher's +, All spaces, a space's
 // menu, the account menu). Apart from the dialog, whose code loads when it first opens or once the page is idle.
-export type OrgSheetAt = { org: string | null };
+/** `under`: a new one affiliated with that org. */
+export type OrgSheetAt = { org: string | null; under?: string };
 let open: OrgSheetAt | null = null;
 const listeners = new Set<() => void>();
 export const setOrgSheet = (v: OrgSheetAt | null) => {
@@ -11,6 +12,7 @@ export const setOrgSheet = (v: OrgSheetAt | null) => {
   for (const l of listeners) l();
 };
 export const openNewOrg = () => setOrgSheet({ org: null });
+export const openNewAffiliated = (under: string) => setOrgSheet({ org: null, under });
 /** Its people, by the org's id. */
 export const openOrg = (org: string) => setOrgSheet({ org });
 export const useOrgSheet = () =>

@@ -1,9 +1,11 @@
 //! What the git server needs from storage. code-control implements this over code-store; the
 //! tests implement it in memory.
 
+use crate::cost::Cost;
 use crate::object::{CommitInfo, Kind, Object, ObjectId, parse_commit};
 use async_trait::async_trait;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// Credentials from HTTP auth. `Authorization: Basic` gives a username and password;
 /// `Authorization: Bearer <token>` gives an empty username and the token as password.
@@ -61,7 +63,7 @@ impl RefList {
 }
 
 /// Partial-clone filters (`git clone --filter=…`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Filter {
     /// `blob:none`
     BlobNone,
@@ -99,7 +101,7 @@ impl Filter {
 }
 
 /// What a client asked for.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FetchRequest {
     /// Objects the client wants: usually commits, but any object (lazy fetches of a partial
     /// clone want blobs directly).
@@ -145,6 +147,22 @@ impl RefUpdate {
     }
 }
 
+/// What a push's objects are counted in of the server's memory, for as long as somebody has this.
+#[derive(Clone, Default)]
+pub struct Counted(#[allow(dead_code)] Option<Arc<Mutex<Box<dyn crate::pack::Meter>>>>);
+
+impl Counted {
+    pub(crate) fn by(meter: Box<dyn crate::pack::Meter>) -> Counted {
+        Counted(Some(Arc::new(Mutex::new(meter))))
+    }
+}
+
+impl std::fmt::Debug for Counted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Counted")
+    }
+}
+
 /// A push.
 #[derive(Clone, Debug)]
 pub struct ReceiveRequest {
@@ -153,6 +171,8 @@ pub struct ReceiveRequest {
     /// backend checks connectivity: that each new tip's history is complete with what it
     /// already has.
     pub objects: Vec<Object>,
+    /// Kept with the objects, wherever they go.
+    pub counted: Counted,
     /// All updates succeed or none do (`git push --atomic`).
     pub atomic: bool,
     /// `git push -o <option>`.
@@ -231,6 +251,20 @@ pub trait GitBackend: Send + Sync {
         Ok(vec![(*id, headers(id, &o.data)?)])
     }
 
+    /// Those of `oids` that are folders of the repo's, as long as all of them together have no more than `most` bytes. A store answers many
+    /// in one lookup.
+    async fn trees(&self, repo: &str, oids: &[ObjectId], most: u64) -> GitResult<HashMap<ObjectId, bytes::Bytes>> {
+        let (mut trees, mut left) = (HashMap::new(), most);
+        for oid in oids {
+            if let Some(o) = self.read_object(repo, oid).await?.filter(|o| o.kind == Kind::Tree) {
+                let Some(l) = left.checked_sub(o.data.len() as u64) else { break };
+                left = l;
+                trees.insert(*oid, o.data);
+            }
+        }
+        Ok(trees)
+    }
+
     /// What those of `oids` are that the repo has. A store answers many in one lookup.
     async fn kinds(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashMap<ObjectId, Kind>> {
         let mut kinds = HashMap::new();
@@ -256,8 +290,8 @@ pub trait GitBackend: Send + Sync {
     /// Which objects a fetch sends. The default walks commits and trees through `read_object`
     /// ([`crate::walk::plan_fetch`]); a store with generation numbers and per-changeset file
     /// lists can answer without reading trees.
-    async fn plan_fetch(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {
-        crate::walk::plan_fetch(self, repo, req).await
+    async fn plan_fetch(&self, repo: &str, req: &FetchRequest, cost: &Cost) -> GitResult<FetchPlan> {
+        crate::walk::plan_fetch(self, repo, req, cost).await
     }
 
     /// After planning, remove only ids supplied by a self-contained stream of

@@ -28,11 +28,12 @@ mod homes;
 mod isolation;
 mod last_flush;
 mod listen;
+#[cfg(test)]
+mod local_storage;
 mod cache;
 mod logs;
 mod nosql;
 mod notify;
-mod nul;
 mod intercept;
 mod previews;
 mod packages;
@@ -54,6 +55,7 @@ mod secrets;
 mod served_names;
 mod stay;
 mod workspace;
+mod zero_bytes;
 
 use products::{Product, Products};
 
@@ -169,10 +171,10 @@ struct Args {
     /// sorts and temporary results too, and all its cursors half of it. One of them may take half.
     #[arg(long, env = "ROLL_MYSQL_SCRATCH_MB", default_value_t = 4_096)]
     mysql_scratch_mb: u64,
-    /// Start roll sqlite and roll mysql on a node with less than 8 GB of memory, which rolld refuses
-    /// otherwise: for trying them out.
-    #[arg(long, env = "ROLL_DATABASES_ON_SMALL_NODES", default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
-    databases_on_small_nodes: bool,
+    /// Where there's no billing: the plan whose limits every account has in roll sqlite and roll mysql, `free` for one, but roll's own.
+    /// Without it nothing is limited there. With billing each account has its own plan's.
+    #[arg(long, env = "ROLL_DATABASES_PLAN", value_parser = databases::a_plan)]
+    databases_plan: Option<String>,
     /// roll sqlite is being tried out: to anyone but roll's admins it's a product that's off.
     #[arg(long, env = "ROLL_SQLITE_TRIAL", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
     sqlite_trial: bool,
@@ -476,11 +478,6 @@ impl Args {
     }
 
     fn products(&self) -> anyhow::Result<Products> {
-        self.products_on(databases::small(self.databases_on_small_nodes))
-    }
-
-    /// `small`: a node that is too small for some of them.
-    fn products_on(&self, small: bool) -> anyhow::Result<Products> {
         Products::resolve(products::Switches {
             products: self.products.clone(),
             no_storage: self.no_storage,
@@ -492,7 +489,6 @@ impl Args {
             nosql_only: self.nosql.nosql_only,
             search_only: self.search.search_only,
             eval: self.eval.is_some(),
-            small,
         })
     }
 
@@ -588,6 +584,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     // Port-0 listeners get their ports before anything reads the flags (the edge's Kafka move too).
     listen::reserve(&mut args)?;
+    if listen::supervised() {
+        supervise::own_oom_score(if listen::held() { supervise::OOM_STAGED } else { supervise::OOM_SERVING });
+    }
     // `--eval DIR`'s home, key and token, before anything reads them.
     if let Some(dir) = args.eval.clone() {
         eval::open(&mut args, &dir)?;
@@ -610,7 +609,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Regions (docs/secrets/multi-region.md): off unless ROLL_REGION is set.
     let regions = region::Settings::resolve(&args.region)?;
     let on = match &regions {
-        Some(r) if !r.is_home() => region::read_region_products(args.products.is_some() || args.products()? != Products::released(databases::small(args.databases_on_small_nodes)))?,
+        Some(r) if !r.is_home() => region::read_region_products(args.products.is_some() || args.products()? != Products::released())?,
         _ => args.products()?,
     };
     // A read region's system database is its replica: every product's pool on it is read-only,
@@ -634,11 +633,6 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     anyhow::ensure!(!on.on(Product::Packages) || on.on(Product::Code), "ROLL_PRODUCTS names packages without code: roll packages' owners are roll code's; add code, or take packages out");
     let trial = on.both(args.trial());
     info!(products = %on, %trial, "starting");
-    // What a larger node would run without being told.
-    let left_out = args.products_on(false)?.without(args.products()?);
-    if left_out != Products::default() {
-        tracing::warn!(products = %left_out, "left out: they need a node with 8 GB of memory. ROLL_DATABASES_ON_SMALL_NODES=true starts them here, for trying them out");
-    }
     cluster::cap_system_db(&args.code, on)?;
     let home = std::path::absolute(&args.home)?;
     // The deployment key is wrapped by one KMS at a time (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`).
@@ -727,7 +721,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let database_metrics = databases.as_ref().map(|d| logs::DatabaseMetrics::start(cluster.node_id().to_string(), d.signals()));
     // roll nosql: same object storage; in a cluster its databases follow their leases.
     let nosql = match on.on(Product::Nosql) {
-        true => Some(nosql::Nosql::start(&home, args.nosql.clone(), &args.public_host, &args.node, &storage, Some(&cluster), args.code.cluster.system_database.as_deref(), args.db_budget()?.nosql, edge::Public::of(&args).as_ref()).await?),
+        true => Some(nosql::Nosql::start(&home, args.nosql.clone(), &args.public_host, &args.node, &storage, Some(&cluster), args.code.cluster.system_database.as_deref(), args.db_budget()?.nosql, args.code.code_db_ca.as_deref(), edge::Public::of(&args).as_ref()).await?),
         false => None,
     };
     // roll queues on the node's cluster: each queue runs on its lease's holder.
@@ -750,7 +744,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
 
     // roll search: same object storage; the Elasticsearch REST listener and `/v1/search`.
     let search = match on.on(Product::Search) {
-        true => Some(search::Search::start(&home, &args.search, &storage, &args.public_host, &args.node, &cluster, args.code.cluster.system_database.as_deref(), args.db_budget()?.search, edge::Public::of(&args).as_ref(), args.deployment_key(), !auth.enforcing(), &served_names::fleet_names(&args)).await?),
+        true => Some(search::Search::start(&home, &args.search, &storage, &args.public_host, &args.node, &cluster, args.code.cluster.system_database.as_deref(), args.db_budget()?.search, args.code.code_db_ca.as_deref(), edge::Public::of(&args).as_ref(), args.deployment_key(), !auth.enforcing(), &served_names::fleet_names(&args)).await?),
         false => None,
     };
 
@@ -762,6 +756,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some(r) = &redis {
         let follow = databases::branch_follows(workspace.clone(), roll_workspace::Kind::Redis);
         r.control.on_branch(Box::new(move |parent, branch| follow(&parent.id, &branch.id)));
+        r.control.copies.halve(listen::held());
+        r.control.copies.accounts(databases::accounts(workspace.clone(), roll_workspace::Kind::Redis));
     }
     if let Some(d) = &databases {
         d.at_home_in(&workspace);
@@ -849,8 +845,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let billing_orgs = billing.orgs;
     let billing = billing.billing;
     if let Some(d) = &databases {
-        d.paid_by(&workspace, billing.clone());
-        d.limited_by(&workspace, billing.clone());
+        let plan = args.databases_plan.as_deref().filter(|p| !p.is_empty());
+        d.paid_by(&workspace, billing.clone(), plan);
+        d.limited_by(&workspace, billing.clone(), &billing_orgs, plan);
     }
     // roll previews: an environment per change of a project's repos (needs roll code).
     let mut previews_engine: Option<std::sync::Arc<roll_previews::Engine>> = None;
@@ -888,9 +885,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     auth.sessions(sessions.clone(), &accounts.config().api_url);
     // Billing asks whether an account is an admin's (roll's own, billed nothing).
     billing_orgs.set_accounts(accounts.clone());
+    billing::Started::run(&billing);
     // (Once it's known who is roll's own.)
     if let Some(a) = &apps {
-        a.apps.set_payers(std::sync::Arc::new(apps::Payers { workspace: workspace.clone(), orgs: billing_orgs.clone() }));
+        a.apps.set_payers(std::sync::Arc::new(apps::Payers { workspace: workspace.clone(), orgs: billing_orgs.clone(), billing: billing.clone() }));
     }
     // Notifications (docs/notifications.md): what's wrong, told where a person or an org chose.
     let notify = notify::start(&args, &home, workspace.clone(), accounts.clone(), cluster.clone())?;
@@ -971,6 +969,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             nosql: nosql.as_ref().map(|n| n.control.clone()),
             databases: databases.as_ref(),
             streams: streams.as_ref().map(|s| s.broker.clone()),
+            queues: queues.as_ref().map(|q| q.broker.clone()),
             code: code.as_ref().map(|c| &c.code),
             secrets: secrets_envs.clone(),
             search: search.as_ref().map(|s| s.control.clone()),
@@ -1142,11 +1141,34 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     apps_secrets.set_people(accounts.clone(), access.clone());
     // roll code bots' turns act as their people (crate::platform).
     let platform_accounts = accounts.clone();
-    let people = secrets::People { accounts, code: code.as_ref().map(|c| c.code.clone()), search: search.as_ref().map(|s| s.control.clone()), workspace: std::sync::Arc::downgrade(&workspace) };
+    let people = secrets::People { accounts, code: code.as_ref().map(|c| c.code.clone()), search: search.as_ref().map(|s| s.control.clone()), queues: queues.as_ref().map(|q| q.broker.clone()), workspace: std::sync::Arc::downgrade(&workspace), apps: apps.as_ref().map(|a| std::sync::Arc::downgrade(&a.apps)) };
     workspace.set_owners(std::sync::Arc::new(people.clone()));
     // Orgs (docs/orgs.md): each has a roll code owner of its name, and roll code reads what a
     // person reaches of their orgs on every request.
+    let accounts = people.accounts.clone();
+    workspace.set_txt_lookup(std::sync::Arc::new(move |host| {
+        let accounts = accounts.clone();
+        Box::pin(async move { accounts.txt(&host).await })
+    }));
     workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone(), packages: packages_slot.clone() }));
+    if let Some(b) = &billing {
+        workspace.set_org_use(std::sync::Arc::new(workspace::OrgUse { code: code.as_ref().map(|c| c.code.clone()), packages: packages_slot.clone(), billing: b.clone(), notify: notify.clone() }));
+        // (A read region's replica writes nothing.)
+        if !region::read_region(&args.region) {
+            workspace::sweep_unused_orgs(workspace.clone(), cluster.clone());
+        }
+        workspace.set_affiliate_rules(std::sync::Arc::new(billing::AffiliateRules(b.clone())));
+        // Who pays for an org changed: its machines are held to that one's plan and spend cap now,
+        // not at billing's next pass.
+        let (b, on) = (b.clone(), tokio::runtime::Handle::current());
+        workspace.on_event(Box::new(move |e| {
+            if e.action.starts_with("org.affiliate") && e.detail["as"] == "parent" {
+                let (b, org) = (b.clone(), e.project.clone());
+                on.spawn(async move { b.sync_account(&org, false).await });
+            }
+            Ok(())
+        }));
+    }
     if let Some(c) = &code {
         c.code.set_org_reach(std::sync::Arc::new(workspace::OrgReach { workspace: workspace.clone(), accounts: people.accounts.clone() }));
         // A repo's import shows on every canvas it's on as it goes (docs/workspace.md,
@@ -1164,10 +1186,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 }
             };
             // The workspace's database is blocking: off the runtime's worker where there is one.
-            match tokio::runtime::Handle::try_current() {
-                Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(go),
-                _ => go(),
-            }
+            steps::aside(go);
         }));
         // A repo left `creating` (its tell lost) is asked about by the workspace's sweep.
         let code_weak = std::sync::Arc::downgrade(&c.code);
@@ -1190,13 +1209,16 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             }
             // Someone out of an org (removed, gone, or the org deleted): its model gateway stops
             // taking their keys and pauses the accounts they connected (docs/code/gateway.md,
-            // "Leaving"). roll code asks whether they're still in it, so a demotion does nothing.
+            // "Leaving"), and their own repos aren't shared with it any more
+            // (docs/code/collaborators.md). roll code asks whether they're still in it, so a
+            // demotion does nothing.
             if let ("org.lost" | "org.remove" | "org.leave", Some(user)) = (e.action.as_str(), &e.subject)
                 && let Ok(org) = ws.org(roll_workspace::Scope::All, &e.project)
                 && let Some(org_owner) = org.code_owner
                 && let Some(person) = accounts.code_owner_id(user).map_err(|e| e.to_string())?
             {
                 code.gateway_person_left(&org_owner, &person).map_err(|e| e.to_string())?;
+                code.repo_shares_follow(&person).map_err(|e| e.to_string())?;
             }
             Ok(())
         }));
@@ -1538,6 +1560,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // A press on one of roll apps' cards in chat is a request through the gate as that person.
     if let Some(a) = &apps {
         a.apps.set_gated(gated.clone());
+        door.set_apps(a.apps.clone());
         // A rollback with its data asks roll-access whether its caller may rewind each database.
         let _ = a.access.set(access.clone());
         // What it loaded before it had roll-access and roll previews is read again now.
@@ -1559,7 +1582,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         .merge(on.off_routes())
         .merge(auth.counted(roll_access::oauth::public_router(access.clone())))
         .merge(auth.gate("api", router))
-        .layer(axum::middleware::from_fn(nul::front));
+        .layer(axum::middleware::from_fn(zero_bytes::front));
     // The home of several regions: each write's answer, roll secrets' and those of the products a
     // read region's reads rest on (a new token, a session, a member), carries the beacon `seq` of
     // the beat after it, so the caller's reads in a read region wait for it
@@ -1802,14 +1825,18 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 d.set_held(false);
             }
             let _ = ready_tx.send(true);
+            supervise::own_oom_score(supervise::OOM_SERVING);
             write("ROLL_READY_FILE", b"ready\n")?;
             write("ROLL_SERVING_FILE", b"serving\n")?;
             info!("taking connections on the shared listeners");
             // The process before this one is gone by then, or is ended.
-            let room = room.clone();
+            let (room, copies) = (room.clone(), redis.as_ref().map(|r| r.control.copies.clone()));
             tokio::spawn(async move {
                 tokio::time::sleep(supervise::retire_deadline()).await;
                 room.halve(false);
+                if let Some(c) = copies {
+                    c.halve(false);
+                }
             });
         } else {
             code_sql::starting(false);
@@ -2051,6 +2078,7 @@ async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, database
     logs::stop_begins(cluster.node_id());
     if handover {
         info!("handing over to the next process on this node");
+        supervise::own_oom_score(supervise::OOM_RETIRING);
         room.hands_over();
         let _ = hand.send(true);
         // Let the shared API's accept loop close before the edge's health check starts failing.
@@ -2142,7 +2170,7 @@ where
             let (waited_s, unanswered) = (began.elapsed().as_secs(), asked.count());
             match unanswered {
                 0 => info!(waited_s, "only streams and reads are left; closing them"),
-                _ => tracing::warn!(waited_s, unanswered, "requests still in flight after the grace period; closing them"),
+                _ => tracing::warn!(waited_s, unanswered, requests = asked.longest(), "requests still in flight after the grace period; closing them"),
             }
             Ok(())
         }
@@ -2375,10 +2403,11 @@ async fn serve_api(listener: tokio::net::TcpListener, router: axum::Router, aske
     let drain = roll_edge::Drain::new();
     let listener = axum::serve::ListenerExt::tap_io(listen::Api::new(listener, drain.clone()), |_| {});
     let stopping = drain.clone();
-    let router = router.layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+    let router = router.layer(axum::middleware::from_fn(move |mut req: axum::extract::Request, next: axum::middleware::Next| {
         let (stopping, asked) = (stopping.clone(), asked.clone());
         async move {
             let held = asked.request(req.method());
+            req.extensions_mut().insert(held.route());
             let mut resp = next.run(req).await;
             roll_edge::http::close_with_answer(&stopping, &mut resp);
             let held = asked.answer(held, resp.status(), resp.headers());

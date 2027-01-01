@@ -1,0 +1,375 @@
+>>> 3ddfce44 s1 CREATE TABLE n (id INT PRIMARY KEY, g FLOAT, f DOUBLE, i INT, x DECIMAL(6,2), z FLOAT)
+  ok 0
+>>> f08e3a87 s1 INSERT INTO n VALUES (1, 19.99, -1.2345678901234567e-100, 7, 1.25, NULL), (2, 1234567, 0.1, NULL, NU
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ada19c06 s1 SELECT CONCAT(IFNULL(g, 1)), CONCAT(IFNULL(g, g)), CONCAT(IFNULL(g, 1.5)), CONCAT(IFNULL(g, 1e0)), C
+# CONCAT(IFNULL(g, 1)) var_string(92,31) charset 255
+# CONCAT(IFNULL(g, g)) var_string(92,31) charset 255
+# CONCAT(IFNULL(g, 1.5)) var_string(88,31) charset 255
+# CONCAT(IFNULL(g, 1e0)) var_string(88,31) charset 255
+# CONCAT(IFNULL(g, f)) var_string(88,31) charset 255
+# CONCAT(IFNULL(g, x)) var_string(88,31) charset 255
+# CONCAT(IFNULL(z, g)) var_string(92,31) charset 255
+# CONCAT(IFNULL(z, i)) var_string(88,31) charset 255
+  = CONCAT(IFNULL(g, 1)) | CONCAT(IFNULL(g, g)) | CONCAT(IFNULL(g, 1.5)) | CONCAT(IFNULL(g, 1e0)) | CONCAT(IFNULL(g, f)) | CONCAT(IFNULL(g, x)) | CONCAT(IFNULL(z, g)) | CONCAT(IFNULL(z, i))
+  19.989999771118164 | 19.989999771118164 | 19.989999771118164 | 19.989999771118164 | 19.989999771118164 | 19.989999771118164 | 19.989999771118164 | 7
+  1234567 | 1234567 | 1234567 | 1234567 | 1234567 | 1234567 | 0.10000000149011612 | 0.10000000149011612
+  rows 2
+>>> 4755c613 s1 SELECT CONCAT(COALESCE(g)), CONCAT(COALESCE(g, 1)), CONCAT(COALESCE(g, g)), CONCAT(COALESCE(NULL, g)
+# CONCAT(COALESCE(g)) var_string(92,31) charset 255
+# CONCAT(COALESCE(g, 1)) var_string(92,31) charset 255
+# CONCAT(COALESCE(g, g)) var_string(92,31) charset 255
+# CONCAT(COALESCE(NULL, g)) var_string(92,31) charset 255
+# CONCAT(COALESCE(z, g, 1)) var_string(92,31) charset 255
+# CONCAT(COALESCE(g, f)) var_string(88,31) charset 255
+# CONCAT(COALESCE(i, g)) var_string(88,31) charset 255
+  = CONCAT(COALESCE(g)) | CONCAT(COALESCE(g, 1)) | CONCAT(COALESCE(g, g)) | CONCAT(COALESCE(NULL, g)) | CONCAT(COALESCE(z, g, 1)) | CONCAT(COALESCE(g, f)) | CONCAT(COALESCE(i, g))
+  19.989999771118164 | 19.989999771118164 | 19.989999771118164 | 19.989999771118164 | 19.989999771118164 | 19.989999771118164 | 7
+  1234567 | 1234567 | 1234567 | 1234567 | 0.10000000149011612 | 1234567 | 1234567
+  rows 2
+>>> 42b5940e s1 SELECT CONCAT(IF(1, g, 1)), CONCAT(IF(1, g, g)), CONCAT(IF(id, g, NULL)), CONCAT(IF(id > 0, g, f)), 
+# CONCAT(IF(1, g, 1)) var_string(92,31) charset 255
+# CONCAT(IF(1, g, g)) var_string(92,31) charset 255
+# CONCAT(IF(id, g, NULL)) var_string(92,31) charset 255
+# CONCAT(IF(id > 0, g, f)) var_string(88,31) charset 255
+# CONCAT(IF(id > 5, 1, g)) var_string(88,31) charset 255
+# CONCAT(IF(id > 5, 1.5, g)) var_string(88,31) charset 255
+  = CONCAT(IF(1, g, 1)) | CONCAT(IF(1, g, g)) | CONCAT(IF(id, g, NULL)) | CONCAT(IF(id > 0, g, f)) | CONCAT(IF(id > 5, 1, g)) | CONCAT(IF(id > 5, 1.5, g))
+  19.99 | 19.99 | 19.99 | 19.99 | 19.99 | 19.99
+  1234570 | 1234570 | 1234570 | 1234570 | 1234570 | 1234570
+  rows 2
+>>> 356c5647 s1 SELECT CONCAT(CASE WHEN 1 THEN g END), CONCAT(CASE WHEN 1 THEN g ELSE g END), CONCAT(CASE WHEN 1 THE
+# CONCAT(CASE WHEN 1 THEN g END) var_string(92,31) charset 255
+# CONCAT(CASE WHEN 1 THEN g ELSE g END) var_string(92,31) charset 255
+# CONCAT(CASE WHEN 1 THEN g ELSE f END) var_string(88,31) charset 255
+# CONCAT(CASE WHEN 1 THEN g ELSE 1 END) var_string(92,31) charset 255
+# CONCAT(CASE id WHEN 1 THEN g ELSE z END) var_string(92,31) charset 255
+# CONCAT(CASE WHEN id > 5 THEN f ELSE g END) var_string(88,31) charset 255
+  = CONCAT(CASE WHEN 1 THEN g END) | CONCAT(CASE WHEN 1 THEN g ELSE g END) | CONCAT(CASE WHEN 1 THEN g ELSE f END) | CONCAT(CASE WHEN 1 THEN g ELSE 1 END) | CONCAT(CASE id WHEN 1 THEN g ELSE z END) | CONCAT(CASE WHEN id > 5 THEN f ELSE g END)
+  19.99 | 19.99 | 19.99 | 19.99 | 19.99 | 19.99
+  1234570 | 1234570 | 1234570 | 1234570 | 0.1 | 1234570
+  rows 2
+>>> 4bfa2f99 s1 SELECT CONCAT(NULLIF(g, 1)), CONCAT(NULLIF(g, 'x')), CONCAT(GREATEST(g, g)), CONCAT(GREATEST(g, 1)),
+# CONCAT(NULLIF(g, 1)) var_string(48,31) charset 255
+# CONCAT(NULLIF(g, 'x')) var_string(48,31) charset 255
+# CONCAT(GREATEST(g, g)) var_string(92,31) charset 255
+# CONCAT(GREATEST(g, 1)) var_string(92,31) charset 255
+# CONCAT(LEAST(g, f)) var_string(88,31) charset 255
+# CONCAT(ANY_VALUE(g)) var_string(92,31) charset 255
+# CONCAT(-g) var_string(88,31) charset 255
+# CONCAT(ABS(g)) var_string(88,31) charset 255
+# CONCAT(g + 0) var_string(88,31) charset 255
+  = CONCAT(NULLIF(g, 1)) | CONCAT(NULLIF(g, 'x')) | CONCAT(GREATEST(g, g)) | CONCAT(GREATEST(g, 1)) | CONCAT(LEAST(g, f)) | CONCAT(ANY_VALUE(g)) | CONCAT(-g) | CONCAT(ABS(g)) | CONCAT(g + 0)
+  19.99 | 19.99 | 19.989999771118164 | 19.989999771118164 | -1.23456789012346e-100 | 19.989999771118164 | -19.989999771118164 | 19.989999771118164 | 19.989999771118164
+  1234570 | 1234570 | 1234567 | 1234567 | 0.1 | 1234567 | -1234567 | 1234567 | 1234567
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 0215d29d s1 SELECT CONCAT(IFNULL(CAST(1.1 AS FLOAT), 1)), CONCAT(CAST(1.1 AS FLOAT)), CONCAT(COALESCE(CAST(1.1 A
+# CONCAT(IFNULL(CAST(1.1 AS FLOAT), 1)) var_string(92,31) charset 255
+# CONCAT(CAST(1.1 AS FLOAT)) var_string(92,31) charset 255
+# CONCAT(COALESCE(CAST(1.1 AS FLOAT))) var_string(92,31) charset 255
+  = CONCAT(IFNULL(CAST(1.1 AS FLOAT), 1)) | CONCAT(CAST(1.1 AS FLOAT)) | CONCAT(COALESCE(CAST(1.1 AS FLOAT)))
+  1.100000023841858 | 1.1 | 1.100000023841858
+  rows 1
+>>> 6bf8c434 s1 SELECT CONCAT(IFNULL(f, 1)), CONCAT(COALESCE(f, 1)), CONCAT(COALESCE(f)), CONCAT(IF(1, f, 0)), CONCA
+# CONCAT(IFNULL(f, 1)) var_string(88,31) charset 255
+# CONCAT(COALESCE(f, 1)) var_string(88,31) charset 255
+# CONCAT(COALESCE(f)) var_string(88,31) charset 255
+# CONCAT(IF(1, f, 0)) var_string(88,31) charset 255
+# CONCAT(IF(1, f, f)) var_string(88,31) charset 255
+# CONCAT(NULLIF(f, 9)) var_string(88,31) charset 255
+# CONCAT(CASE WHEN 1 THEN f END) var_string(88,31) charset 255
+# CONCAT(CASE WHEN 1 THEN f ELSE 0 END) var_string(88,31) charset 255
+  = CONCAT(IFNULL(f, 1)) | CONCAT(COALESCE(f, 1)) | CONCAT(COALESCE(f)) | CONCAT(IF(1, f, 0)) | CONCAT(IF(1, f, f)) | CONCAT(NULLIF(f, 9)) | CONCAT(CASE WHEN 1 THEN f END) | CONCAT(CASE WHEN 1 THEN f ELSE 0 END)
+  -1.23456789012346e-100 | -1.23456789012346e-100 | -1.23456789012346e-100 | -1.2345678901234567e-100 | -1.2345678901234567e-100 | -1.2345678901234567e-100 | -1.2345678901234567e-100 | -1.2345678901234567e-100
+  0.1 | 0.1 | 0.1 | 0.1 | 0.1 | 0.1 | 0.1 | 0.1
+  rows 2
+>>> 125ff8a0 s1 SELECT CONCAT(ANY_VALUE(f)), CONCAT(GREATEST(f, f)), CONCAT(LEAST(f, 1)), CONCAT(-f), CONCAT(ABS(f))
+# CONCAT(ANY_VALUE(f)) var_string(88,31) charset 255
+# CONCAT(GREATEST(f, f)) var_string(88,31) charset 255
+# CONCAT(LEAST(f, 1)) var_string(88,31) charset 255
+# CONCAT(-f) var_string(88,31) charset 255
+# CONCAT(ABS(f)) var_string(88,31) charset 255
+# CONCAT(f + 0) var_string(88,31) charset 255
+# CONCAT(f) var_string(88,31) charset 255
+  = CONCAT(ANY_VALUE(f)) | CONCAT(GREATEST(f, f)) | CONCAT(LEAST(f, 1)) | CONCAT(-f) | CONCAT(ABS(f)) | CONCAT(f + 0) | CONCAT(f)
+  -1.23456789012346e-100 | -1.23456789012346e-100 | -1.23456789012346e-100 | 1.234567890123457e-100 | 1.234567890123457e-100 | -1.23456789012346e-100 | -1.2345678901234567e-100
+  0.1 | 0.1 | 0.1 | -0.1 | 0.1 | 0.1 | 0.1
+  rows 2
+>>> 02aa5e43 s1 SELECT CAST(IFNULL(g, 1) AS CHAR), LENGTH(COALESCE(g, 1)), UPPER(IFNULL(g, 1)), LEFT(COALESCE(g), 30
+# CAST(IFNULL(g, 1) AS CHAR) var_string(92,31) charset 255
+# LENGTH(COALESCE(g, 1)) longlong(10) charset 63 not_null binary
+# UPPER(IFNULL(g, 1)) var_string(92,31) charset 255
+# LEFT(COALESCE(g), 30) var_string(92,31) charset 255
+# REPLACE(IF(1, g, 1), 'x', '') var_string(92,31) charset 255
+# HEX(CONCAT(CASE WHEN 1 THEN g END)) var_string(736,31) charset 255
+# JSON_ARRAY(IFNULL(g, 1)) json(4294967292,31) charset 255 binary
+# CAST(IFNULL(g, 1) AS DECIMAL(30, 15)) newdecimal(32,15) charset 63 not_null binary
+  = CAST(IFNULL(g, 1) AS CHAR) | LENGTH(COALESCE(g, 1)) | UPPER(IFNULL(g, 1)) | LEFT(COALESCE(g), 30) | REPLACE(IF(1, g, 1), 'x', '') | HEX(CONCAT(CASE WHEN 1 THEN g END)) | JSON_ARRAY(IFNULL(g, 1)) | CAST(IFNULL(g, 1) AS DECIMAL(30, 15))
+  19.989999771118164 | 18 | 19.989999771118164 | 19.989999771118164 | 19.99 | 31392E3939 | [19.989999771118164] | 19.989999771118164
+  1234567 | 7 | 1234567 | 1234567 | 1234570 | 31323334353730 | [1234567.0] | 1234567.000000000000000
+  rows 2
+>>> befc5ae6 s1 SELECT IFNULL(g, 1), COALESCE(g, g), IF(1, g, 1), CASE WHEN 1 THEN g ELSE f END, NULLIF(g, 1), ANY_V
+# IFNULL(g, 1) float(23,31) charset 63 not_null binary
+# COALESCE(g, g) float(23,31) charset 63 binary
+# IF(1, g, 1) float(23,31) charset 63 binary
+# CASE WHEN 1 THEN g ELSE f END double(23,31) charset 63 binary
+# NULLIF(g, 1) float(12,31) charset 63 binary
+# ANY_VALUE(g) float(23,31) charset 63 binary
+# GREATEST(g, g) float(23,31) charset 63 binary
+  = IFNULL(g, 1) | COALESCE(g, g) | IF(1, g, 1) | CASE WHEN 1 THEN g ELSE f END | NULLIF(g, 1) | ANY_VALUE(g) | GREATEST(g, g)
+  19.99 | 19.99 | 19.99 | 19.989999771118164 | 19.99 | 19.99 | 19.99
+  1234570 | 1234570 | 1234570 | 1234567 | 1234570 | 1234570 | 1234570
+  rows 2
+>>> 11077ad5 s1 SELECT GROUP_CONCAT(IFNULL(g, 1) ORDER BY id), GROUP_CONCAT(COALESCE(g) ORDER BY id), CONCAT(MAX(g))
+# GROUP_CONCAT(IFNULL(g, 1) ORDER BY id) long_blob(65536,31) charset 255
+# GROUP_CONCAT(COALESCE(g) ORDER BY id) long_blob(65536,31) charset 255
+# CONCAT(MAX(g)) var_string(48,31) charset 255
+# CONCAT(IFNULL(MAX(g), 1)) var_string(92,31) charset 255
+# CONCAT(MIN(IFNULL(g, 1))) var_string(92,31) charset 255
+# CONCAT(SUM(g)) var_string(88,31) charset 255
+  = GROUP_CONCAT(IFNULL(g, 1) ORDER BY id) | GROUP_CONCAT(COALESCE(g) ORDER BY id) | CONCAT(MAX(g)) | CONCAT(IFNULL(MAX(g), 1)) | CONCAT(MIN(IFNULL(g, 1))) | CONCAT(SUM(g))
+  19.99,1234570 | 19.99,1234570 | 1234567 | 1234567 | 19.989999771118164 | 1234586.9899997711
+  rows 1
+>>> c464e7f9 s1 SELECT CONCAT(y.a), CONCAT(y.b), CONCAT(y.c), CONCAT(y.d) FROM (SELECT DISTINCT IFNULL(g, 1) a, COAL
+# CONCAT(y.a) var_string(92,31) charset 255
+# CONCAT(y.b) var_string(92,31) charset 255
+# CONCAT(y.c) var_string(88,31) charset 255
+# CONCAT(y.d) var_string(48,31) charset 255
+  = CONCAT(y.a) | CONCAT(y.b) | CONCAT(y.c) | CONCAT(y.d)
+  19.99 | 19.99 | -1.2345678901234567e-100 | 19.99
+  1234570 | 1234570 | 0.1 | 1234570
+  rows 2
+>>> 430af334 s1 CREATE TABLE k (id INT PRIMARY KEY, g FLOAT, f DOUBLE, a VARCHAR(60) AS (CONCAT(IFNULL(g, 1))) STORE
+  ok 0
+>>> bd5a281b s1 INSERT INTO k (id, g, f) SELECT id, g, f FROM n
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8ff68c63 s1 SELECT id, a, b, c, d, e FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# a var_string(240) charset 255 from test.k
+# b var_string(240) charset 255 from test.k
+# c var_string(240) charset 255 from test.k
+# d var_string(240) charset 255 from test.k
+# e var_string(240) charset 255 from test.k
+  = id | a | b | c | d | e
+  1 | 19.989999771118164 | 19.989999771118164 | 19.989999771118164 | -1.2345678901234567e-100 | 19.99
+  2 | 1234567 | 1234567 | 1234567 | 0.1 | 1234570
+  rows 2
+>>> bee2833c s1 SELECT id FROM k FORCE INDEX (q) WHERE CONCAT(IFNULL(g, 1)) = '19.989999771118164'
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  rows 1
+>>> 129c7431 s1 SELECT id FROM k FORCE INDEX (r) WHERE CONCAT(CASE WHEN 1 THEN g END) = '19.99'
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  rows 1
+>>> ae35f1a1 s1 CREATE TABLE t (v VARCHAR(60))
+  ok 0
+>>> d9a59a8a s1 INSERT INTO t SELECT IFNULL(g, 1) FROM n
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fd309a57 s1 INSERT INTO t SELECT COALESCE(g, g) FROM n
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 87738f57 s1 INSERT INTO t SELECT CASE WHEN 1 THEN g END FROM n
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a6ada384 s1 INSERT INTO t SELECT g FROM n
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> db1b2155 s1 SELECT v FROM t ORDER BY v
+# v var_string(240) charset 255 from test.t
+  = v
+  1234567
+  1234567
+  1234567
+  1234567
+  19.989999771118164
+  19.989999771118164
+  19.989999771118164
+  19.989999771118164
+  rows 8
+>>> bc894161 s1 SELECT CONCAT((SELECT g FROM n WHERE id = 1)), CONCAT((SELECT f FROM n WHERE id = 1)), CONCAT((SELEC
+# CONCAT((SELECT g FROM n WHERE id = 1)) var_string(48,31) charset 255
+# CONCAT((SELECT f FROM n WHERE id = 1)) var_string(88,31) charset 255
+# CONCAT((SELECT IFNULL(g, 1) FROM n WHERE id = 1)) var_string(92,31) charset 255
+# CONCAT((SELECT MAX(g) FROM n)) var_string(48,31) charset 255
+# IFNULL((SELECT g FROM n WHERE id = 1), 'x') var_string(48,31) charset 255 not_null
+  = CONCAT((SELECT g FROM n WHERE id = 1)) | CONCAT((SELECT f FROM n WHERE id = 1)) | CONCAT((SELECT IFNULL(g, 1) FROM n WHERE id = 1)) | CONCAT((SELECT MAX(g) FROM n)) | IFNULL((SELECT g FROM n WHERE id = 1), 'x')
+  19.989999771118164 | -1.23456789012346e-100 | 19.989999771118164 | 1234567 | 19.989999771118164
+  rows 1
+>>> e4b6311d s1 SELECT CONCAT(MAX(f)), CONCAT(MIN(f)), CONCAT(MIN(g)), GROUP_CONCAT(IF(1, f, 0) ORDER BY id), CONCAT
+# CONCAT(MAX(f)) var_string(88,31) charset 255
+# CONCAT(MIN(f)) var_string(88,31) charset 255
+# CONCAT(MIN(g)) var_string(48,31) charset 255
+# GROUP_CONCAT(IF(1, f, 0) ORDER BY id) long_blob(65536,31) charset 255
+# CONCAT(AVG(g)) var_string(88,31) charset 255
+# MAX(g) float(12,31) charset 63 binary
+# MIN(f) double(22,31) charset 63 binary
+  = CONCAT(MAX(f)) | CONCAT(MIN(f)) | CONCAT(MIN(g)) | GROUP_CONCAT(IF(1, f, 0) ORDER BY id) | CONCAT(AVG(g)) | MAX(g) | MIN(f)
+  0.1 | -1.23456789012346e-100 | 19.989999771118164 | -1.2345678901234567e-100,0.1 | 617293.4949998856 | 1234570 | -1.2345678901234567e-100
+  rows 1
+>>> 84d4a083 s1 SELECT CONCAT(IF(1, f + 0, 0)), CONCAT(NULLIF(f + 0, 9)), CONCAT(IF(1, IFNULL(g, 1), 0)), CONCAT(CAS
+# CONCAT(IF(1, f + 0, 0)) var_string(88,31) charset 255
+# CONCAT(NULLIF(f + 0, 9)) var_string(88,31) charset 255
+# CONCAT(IF(1, IFNULL(g, 1), 0)) var_string(92,31) charset 255
+# CONCAT(CASE WHEN id THEN f END) var_string(88,31) charset 255
+# CONCAT(CASE WHEN id THEN IFNULL(g, 1) ELSE 2 END) var_string(92,31) charset 255
+# CONCAT(IFNULL(IF(1, g, 1), 2)) var_string(92,31) charset 255
+# CONCAT(NULLIF(COALESCE(g), 1)) var_string(92,31) charset 255
+  = CONCAT(IF(1, f + 0, 0)) | CONCAT(NULLIF(f + 0, 9)) | CONCAT(IF(1, IFNULL(g, 1), 0)) | CONCAT(CASE WHEN id THEN f END) | CONCAT(CASE WHEN id THEN IFNULL(g, 1) ELSE 2 END) | CONCAT(IFNULL(IF(1, g, 1), 2)) | CONCAT(NULLIF(COALESCE(g), 1))
+  -1.23456789012346e-100 | -1.23456789012346e-100 | 19.989999771118164 | -1.2345678901234567e-100 | 19.989999771118164 | 19.989999771118164 | 19.989999771118164
+  0.1 | 0.1 | 1234567 | 0.1 | 1234567 | 1234567 | 1234567
+  rows 2
+>>> 67767e51 s1 SELECT id FROM n WHERE CONCAT(IFNULL(g, 1)) = '19.989999771118164' OR IFNULL(g, 1) LIKE '1234567' OR
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+  = id
+  1
+  2
+  rows 2
+>>> 16ac77e7 s1 SELECT id, IFNULL(g, 1) = 19.99, IFNULL(g, 1) = g, COALESCE(g, 1) + 0, IFNULL(g, 'x'), COALESCE(NULL
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
+# IFNULL(g, 1) = 19.99 longlong(1) charset 63 not_null binary
+# IFNULL(g, 1) = g longlong(1) charset 63 binary
+# COALESCE(g, 1) + 0 double(23,31) charset 63 not_null binary
+# IFNULL(g, 'x') var_string(48,31) charset 255 not_null
+# COALESCE(NULL, g, 'x') var_string(48,31) charset 255 not_null
+  = id | IFNULL(g, 1) = 19.99 | IFNULL(g, 1) = g | COALESCE(g, 1) + 0 | IFNULL(g, 'x') | COALESCE(NULL, g, 'x')
+  1 | 0 | 1 | 19.989999771118164 | 19.99 | 19.99
+  2 | 0 | 1 | 1234567 | 1234570 | 1234570
+  rows 2
+>>> d179315b s1 SELECT CONCAT(IFNULL(g, 1)) FROM n UNION SELECT CONCAT(g) FROM n ORDER BY 1
+# CONCAT(IFNULL(g, 1)) var_string(92) charset 255
+  = CONCAT(IFNULL(g, 1))
+  1234567
+  1234570
+  19.989999771118164
+  19.99
+  rows 4
+>>> ca8664bf s1 SELECT IFNULL(g, 1) FROM n UNION ALL SELECT 'x' FROM n ORDER BY 1
+# IFNULL(g, 1) var_string(92) charset 255 not_null
+  = IFNULL(g, 1)
+  1234567
+  19.989999771118164
+  x
+  x
+  rows 4
+>>> c394b72f s1 CREATE TABLE c AS SELECT IFNULL(g, 1) a, COALESCE(g) b, IF(1, f, 0) c, NULLIF(g, 1) d, MAX(g) e, CON
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2b409062 s1 SHOW CREATE TABLE c
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  c | CREATE TABLE `c` (\n  `a` float NOT NULL DEFAULT '0',\n  `b` float DEFAULT NULL,\n  `c` double DEFAULT NULL,\n  `d` float DEFAULT NULL,\n  `e` float DEFAULT NULL,\n  `h` varchar(23) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> dcc62001 s1 SELECT a, b, d, CONCAT(a), CONCAT(b), CONCAT(c), h FROM c ORDER BY c
+# a float(23,31) charset 63 not_null from test.c
+# b float(23,31) charset 63 from test.c
+# d float(12,31) charset 63 from test.c
+# CONCAT(a) var_string(92,31) charset 255
+# CONCAT(b) var_string(92,31) charset 255
+# CONCAT(c) var_string(88,31) charset 255
+# h var_string(92) charset 255 from test.c
+  = a | b | d | CONCAT(a) | CONCAT(b) | CONCAT(c) | h
+  19.99 | 19.99 | 19.99 | 19.99 | 19.99 | -1.2345678901234567e-100 | 19.989999771118164
+  1234570 | 1234570 | 1234570 | 1234570 | 1234570 | 0.1 | 1234567
+  rows 2
+>>> 712ab433 s1 SELECT id, CONCAT(MAX(g) OVER ()), CONCAT(MAX(f) OVER (ORDER BY id)), CONCAT(LAG(IFNULL(g, 1)) OVER 
+# id long(11) charset 63 not_null no_default_value from test.n
+# CONCAT(MAX(g) OVER ()) var_string(48) charset 255
+# CONCAT(MAX(f) OVER (ORDER BY id)) var_string(88) charset 255
+# CONCAT(LAG(IFNULL(g, 1)) OVER (ORDER BY id)) var_string(92) charset 255
+# CONCAT(FIRST_VALUE(IFNULL(g, 1)) OVER (ORDER BY id)) var_string(92) charset 255
+# CONCAT(FIRST_VALUE(g) OVER (ORDER BY id)) var_string(48) charset 255
+# CONCAT(SUM(g) OVER (ORDER BY id)) var_string(88) charset 255
+  = id | CONCAT(MAX(g) OVER ()) | CONCAT(MAX(f) OVER (ORDER BY id)) | CONCAT(LAG(IFNULL(g, 1)) OVER (ORDER BY id)) | CONCAT(FIRST_VALUE(IFNULL(g, 1)) OVER (ORDER BY id)) | CONCAT(FIRST_VALUE(g) OVER (ORDER BY id)) | CONCAT(SUM(g) OVER (ORDER BY id))
+  1 | 1234570 | -1.2345678901234567e-1 | \N | 19.99 | 19.99 | 19.989999771118164
+  2 | 1234570 | 0.1 | 19.99 | 19.99 | 19.99 | 1234586.9899997711
+  rows 2
+>>> 858a2114 s1 SELECT CONCAT(MAX(IF(id > 0, f, 1))), CONCAT(MIN(IF(id > 0, f, 1))), CONCAT(MIN(IF(id > 0, g, 1))), 
+# CONCAT(MAX(IF(id > 0, f, 1))) var_string(88,31) charset 255
+# CONCAT(MIN(IF(id > 0, f, 1))) var_string(88,31) charset 255
+# CONCAT(MIN(IF(id > 0, g, 1))) var_string(92,31) charset 255
+# CONCAT(MIN(CASE WHEN id > 0 THEN f END)) var_string(88,31) charset 255
+# CONCAT(IFNULL(IF(id > 5, 1, f), 1)) var_string(88,31) charset 255
+# MIN(IF(id > 0, f, 1)) double(23,31) charset 63 binary
+  = CONCAT(MAX(IF(id > 0, f, 1))) | CONCAT(MIN(IF(id > 0, f, 1))) | CONCAT(MIN(IF(id > 0, g, 1))) | CONCAT(MIN(CASE WHEN id > 0 THEN f END)) | CONCAT(IFNULL(IF(id > 5, 1, f), 1)) | MIN(IF(id > 0, f, 1))
+  -1.23456789012346e-100 | -1.23456789012346e-100 | 19.989999771118164 | -1.23456789012346e-100 | -1.23456789012346e-100 | -1.2345678901234567e-100
+  0.1 | 0.1 | 1234567 | 0.1 | 0.1 | 0.1
+  rows 2
+>>> 3020526a s1 SELECT @u := IF(id > 0, f, 1), CONCAT(@u) FROM n WHERE id = 1
+# @u := IF(id > 0, f, 1) double(23,31) charset 63 binary
+# CONCAT(@u) long_blob(67108864,31) charset 255
+  = @u := IF(id > 0, f, 1) | CONCAT(@u)
+  -1.2345678901234567e-100 | -1.23456789012346e-100
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 17c2f7d9 s1 SELECT CONCAT(@u), @u
+# CONCAT(@u) var_string(88,31) charset 255
+# @u double(23,31) charset 63 binary
+  = CONCAT(@u) | @u
+  -1.23456789012346e-100 | -1.2345678901234567e-100
+  rows 1
+>>> b52b3db9 s1 SELECT @w := g, CONCAT(@w) FROM n WHERE id = 1
+# @w := g double(23,31) charset 63 binary
+# CONCAT(@w) long_blob(67108864,31) charset 255
+  = @w := g | CONCAT(@w)
+  19.989999771118164 | 19.989999771118164
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 1d39d68e s1 SELECT @p := 19.99e0, CONCAT(@p), @p + 1, LENGTH(@p), @p LIKE '19.9%', IFNULL(@p, 'x'), @q := 2.50, 
+# @p := 19.99e0 double(23,31) charset 63 not_null binary
+# CONCAT(@p) long_blob(67108864,31) charset 255
+# @p + 1 double(23,31) charset 63 binary
+# LENGTH(@p) longlong(10) charset 63 binary
+# @p LIKE '19.9%' longlong(1) charset 63 binary
+# IFNULL(@p, 'x') long_blob(268435440,31) charset 255 not_null
+# @q := 2.50 newdecimal(5,2) charset 63 not_null binary
+# CONCAT(@q) long_blob(67108864,31) charset 255
+# @r := 7 longlong(2) charset 63 not_null binary
+# CONCAT(@r) long_blob(67108864,31) charset 255
+  = @p := 19.99e0 | CONCAT(@p) | @p + 1 | LENGTH(@p) | @p LIKE '19.9%' | IFNULL(@p, 'x') | @q := 2.50 | CONCAT(@q) | @r := 7 | CONCAT(@r)
+  19.99 | 19.99 | 20.99 | 5 | 1 | 19.99 | 2.50 | 2.50 | 7 | 7
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> cf92231b s1 SELECT @s := 'x', CONCAT(@s), @s := f, CONCAT(@s), @s = f, CONCAT(@w := f) FROM n ORDER BY id
+# @s := 'x' var_string(4,31) charset 255 not_null
+# CONCAT(@s) long_blob(67108864,31) charset 255
+# @s := f double(23,31) charset 63 binary
+# CONCAT(@s) long_blob(67108864,31) charset 255
+# @s = f longlong(1) charset 63 binary
+# CONCAT(@w := f) var_string(88,31) charset 255
+  = @s := 'x' | CONCAT(@s) | @s := f | CONCAT(@s) | @s = f | CONCAT(@w := f)
+  x | x | -1.2345678901234567e-100 | -1.23456789012346e-100 | 1 | -1.23456789012346e-100
+  x | x | 0.1 | 0.1 | 1 | 0.1
+  rows 2
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> fb9b8a19 s1 SELECT CONCAT(@w), @w
+# CONCAT(@w) var_string(88,31) charset 255
+# @w double(23,31) charset 63 binary
+  = CONCAT(@w) | @w
+  0.1 | 0.1
+  rows 1
+>>> f9b63a84 s1 SELECT @x := IFNULL(g, 1) FROM n WHERE id = 1
+# @x := IFNULL(g, 1) double(23,31) charset 63 not_null binary
+  = @x := IFNULL(g, 1)
+  19.989999771118164
+  rows 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> 06b4bb47 s1 SELECT CONCAT(@x)
+# CONCAT(@x) var_string(88,31) charset 255
+  = CONCAT(@x)
+  19.989999771118164
+  rows 1
+>>> d75cbc9e s1 SET @y = (SELECT g FROM n WHERE id = 1)
+  ok 0
+>>> 8b491c91 s1 SELECT CONCAT(@y), @y
+# CONCAT(@y) var_string(88,31) charset 255
+# @y double(23,31) charset 63 binary
+  = CONCAT(@y) | @y
+  19.989999771118164 | 19.989999771118164
+  rows 1
+>>> b1e2e0b9 s1 DROP TABLE n, k, t, c
+  ok 0

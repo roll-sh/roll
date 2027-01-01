@@ -111,7 +111,7 @@ async fn a_databases_connections_are_limited() {
 async fn an_owner_finds_a_place_when_others_have_taken_theirs() {
     let s = server(quick(), None).await;
     *s.users.max_connections.lock() = Some(100);
-    let ann = LoginRecord { id: 9, user: "ann".into(), host: "%".into(), verifier: Verifier::Is(auth::verifier(PASSWORD)), locked: false, require_tls: false, max_connections: 0, owners: false };
+    let ann = LoginRecord { id: 9, user: "ann".into(), host: "%".into(), verifier: Verifier::Is(auth::verifier(PASSWORD)), locked: false, require_tls: false, max_connections: 0, owners: false, before: None };
     s.users.local.directory("my-1").put(ann).await.unwrap();
     let mut hers = Vec::new();
     for _ in 0..99 {
@@ -143,6 +143,66 @@ async fn who_wakes_behind_a_lookup_that_hangs_isnt_kept() {
     });
     assert_eq!(error(&behind).0, 1105);
     assert!(deleted < Duration::from_millis(600) && began.elapsed() < Duration::from_secs(5), "{deleted:?}");
+}
+
+/// A login from another address of this machine.
+async fn log_in_from(from: &str, to: SocketAddr, password: &str) -> Result<Client, Vec<u8>> {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::new(from.parse().unwrap(), 0)).unwrap();
+    Client::with_password(socket.connect(to).await.unwrap(), CAPS, "app.my-1", None, password).await
+}
+
+/// After too many wrong passwords everybody at that address waits, and nobody else. Neither the database nor the catalog hears of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn who_guesses_is_slowed_and_nobody_elsewhere() {
+    let s = server(quick(), None).await;
+    let logs_in = async |password: &str| {
+        let began = Instant::now();
+        let code = Client::log_in(s.addr, "app.my-1", password).await.map_or_else(|e| error(&e).0, |_| 0);
+        (code, began.elapsed())
+    };
+    // (All at once: more are never compared than there are.)
+    let all = futures::future::join_all((0..40).map(|_| logs_in("wrong"))).await;
+    let codes = |code| all.iter().filter(|a| a.0 == code).count();
+    assert!((20..=32).contains(&codes(1045)) && codes(1045) + codes(1040) == 40, "{all:?}");
+    assert_eq!((s.counts.opened.load(SeqCst), s.node.guessed_from()), (0, 1));
+    let (looked, began) = (s.users.lookups.load(SeqCst), Instant::now());
+    let (right, elsewhere) = tokio::join!(logs_in(PASSWORD), log_in_from("127.0.0.2", s.addr, PASSWORD));
+    assert!(elsewhere.is_ok() && right.0 == 0 && right.1 > Duration::from_millis(300), "{right:?}");
+    let opened = s.counts.opened.load(SeqCst);
+    // Who is refused is so at once, and nobody is asked about the user.
+    let many = futures::future::join_all((0..30).map(|_| logs_in("wrong"))).await;
+    let refused: Vec<_> = many.iter().filter(|a| a.0 == 1040).collect();
+    assert!(refused.len() >= 20 && refused.iter().all(|a| a.1 < Duration::from_secs(1)), "{many:?}");
+    assert!(s.users.lookups.load(SeqCst) - looked <= 20, "in {:?}", began.elapsed());
+    assert_eq!(s.counts.opened.load(SeqCst), opened, "no wrong password wakes it");
+}
+
+/// A password is changed, and one old worker goes on with the one before, beside good ones at the same address.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_worker_doesnt_slow_those_with_the_new_password() {
+    let s = server(quick(), None).await;
+    let before = mysql_server::told_so_far();
+    let (old, new) = ("rlmy_second", "rlmy_third");
+    (*s.users.password.lock(), *s.users.before.lock()) = (Some(new.into()), Some(old.into()));
+    let began = Instant::now();
+    // (The node has never seen anybody log in there, as after a restart.)
+    for _ in 0..2 {
+        for _ in 0..40 {
+            assert_eq!(error(&Client::log_in(s.addr, "app.my-1", old).await.err().unwrap()).0, 1045);
+        }
+        drop(Client::log_in(s.addr, "app.my-1", new).await.unwrap());
+    }
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+    assert!(mysql_server::told_so_far().old - before.old >= 80);
+    until("the catalog hears of each", || s.users.tried_old.load(SeqCst) == 80).await;
+    // The one before that is as wrong as any other.
+    for _ in 0..20 {
+        assert_eq!(error(&Client::log_in(s.addr, "app.my-1", PASSWORD).await.err().unwrap()).0, 1045);
+    }
+    let began = Instant::now();
+    drop(Client::log_in(s.addr, "app.my-1", "rlmy_third").await.unwrap());
+    assert!(began.elapsed() > Duration::from_millis(300));
 }
 
 #[tokio::test]
@@ -328,9 +388,59 @@ async fn a_statement_whose_client_leaves_while_it_stands_in_line_doesnt_run() {
     c.command(b"\x03rows 1 1").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(c);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // (While the first still waits.)
+    until("the second is closed", || s.node.connections("my-1") == 0).await;
     *s.users.silent.lock() = None;
     before.recv().await.unwrap();
-    until("the second is closed", || s.node.connections("my-1") == 0).await;
     assert_eq!((s.counts.rows.load(SeqCst), s.users.lookups.load(SeqCst)), (0, looked + 1));
+}
+
+/// Whoever asks once a user is gone isn't told what a question found that began before.
+#[tokio::test]
+async fn who_asks_after_a_user_is_deleted_hears_so() {
+    let s = server(quick(), None).await;
+    let (mut before, mut after) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    until("they sleep", || s.node.loaded() == 0).await;
+    *s.users.silent.lock() = Some("my-1".into());
+    let looked = s.users.lookups.load(SeqCst);
+    before.command(b"\x03get").await;
+    until("the first is looked up", || s.users.lookups.load(SeqCst) == looked + 1).await;
+    s.users.gone.lock().push("app".into());
+    after.command(b"\x03rows 1 1").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    *s.users.silent.lock() = None;
+    assert_eq!(error(&after.recv().await.unwrap()).0, 1045);
+    assert_eq!(s.counts.rows.load(SeqCst), 0);
+}
+
+/// Many of one database's clients log in at once, as when a node has stopped: who pays for it is one question for all of them.
+#[tokio::test]
+async fn who_pays_is_asked_together_for_all_who_log_in() {
+    let s = server(quick(), None).await;
+    s.users.owner.lock().replace("payer".into());
+    s.users.says_nothing.store(true, SeqCst);
+    let addr = s.addr;
+    let all: Vec<_> = (0..20).map(|_| tokio::spawn(async move { Client::connect(addr, "app.my-1").await })).collect();
+    until("the first asks", || s.users.payers.load(SeqCst) > 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.users.says_nothing.store(false, SeqCst);
+    let mut kept = Vec::new();
+    for c in all {
+        kept.push(c.await.unwrap());
+    }
+    assert!((1..=3).contains(&s.users.payers.load(SeqCst)), "{}", s.users.payers.load(SeqCst));
+    kept.last_mut().unwrap().query("get").await.unwrap();
+}
+
+/// All clients of one address connect again at once, as those behind a customer's NAT do when a node has stopped, and a look at the
+/// users takes long: they are in one question with each other, not one after the other.
+#[tokio::test]
+async fn many_clients_of_one_address_log_in_together() {
+    let s = server(quick(), None).await;
+    s.users.takes.store(200, SeqCst);
+    let (addr, began) = (s.addr, Instant::now());
+    let all = futures::future::join_all((0..60).map(|_| tokio::spawn(async move { Client::connect(addr, "app.my-1").await }))).await;
+    // (One by one it would be 12 s.)
+    println!("60 clients of one address were in after {:.1?}", began.elapsed());
+    assert!(all.into_iter().all(|c| c.is_ok()) && began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
 }
