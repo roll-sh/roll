@@ -174,6 +174,11 @@ pub fn exists(name: &str) -> bool {
     REGISTRY.contains_key(name.as_str()) || ELSEWHERE.split_whitespace().any(|n| n == name)
 }
 
+/// Whether it is about dates and times: it reads a number as one, and not as its text.
+pub fn takes_days(name: &str) -> bool {
+    date::DEFS.iter().any(|d| d.name == name)
+}
+
 /// Every function and operator, with the fewest and the most arguments it takes.
 pub fn all() -> impl Iterator<Item = (&'static str, usize, usize)> {
     REGISTRY.values().map(|d| (d.name, d.min, d.max))
@@ -271,6 +276,12 @@ impl Call {
     #[inline]
     fn eval_here(&self, args: &[Value], env: &mut Env) -> Result<Value> {
         if self.def.null_in && args.iter().any(Value::is_null) {
+            // (A text that is no number ends a strict change beside a NULL too.)
+            if env.writing && env.mode.strict && matches!(self.def.name, "+" | "-" | "*" | "/" | "%" | "mod") {
+                for (n, v) in args.iter().enumerate().filter(|(_, v)| matches!(v, Value::Bytes(_))) {
+                    crate::cast::to_f64(v, self.arg(n), env)?;
+                }
+            }
             return Ok(Value::Null);
         }
         // A long text is gone through in one piece: whether the statement is to end is asked before each.

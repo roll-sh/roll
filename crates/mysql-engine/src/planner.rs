@@ -1039,6 +1039,7 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
                 reverse: c.reverse,
                 filter,
                 lock: *lock,
+                single: false,
             };
             Node { op: Op::Scan(Arc::new(scan)), rows: c.rows, cost: c.cost }
         }
@@ -1435,7 +1436,7 @@ pub fn filter(input: Node, on: Vec<Expr>) -> Node {
         return input;
     }
     let (rows, cost) = (input.rows * 0.33, input.cost + input.rows * 0.1);
-    Node { op: Op::Filter { input: Arc::new(input), on }, rows, cost }
+    Node { op: Op::Filter { input: Arc::new(input), on, single: false }, rows, cost }
 }
 
 pub fn project(input: Node, exprs: Vec<Expr>) -> Node {

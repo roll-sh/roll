@@ -186,6 +186,14 @@ impl Directory for Orgs {
         })
     }
 
+    /// Cy made `org_cy1`, `org_cy2` and `org_cy3`.
+    fn maker(&self, account: &str) -> Result<Option<String>, String> {
+        Ok(match account {
+            a if a.starts_with("org_cy") => Some("usr_cy".into()),
+            a => a.starts_with("usr_").then(|| a.to_string()),
+        })
+    }
+
     /// `org_rocket` is affiliated with acme, which has paid for it since the fifth.
     fn payers(&self, account: &str) -> Result<Vec<roll_billing::Paid>, String> {
         Ok(if account == "org_rocket" { vec![roll_billing::Paid { payer: "org_acme".into(), since: at("2026-12", 4 * 86_400_000), until: None }] } else { vec![] })
@@ -599,6 +607,42 @@ async fn sleeping_disk_is_free_up_to_the_plans() {
     let charged = [vec!["0.096000000"; 29], vec!["0.000000000"]].concat();
     assert_eq!(days("org_acme"), charged);
     assert_eq!(days("usr_ada"), ["0.000000000"; 30]);
+}
+
+/// A free month is a person's: making another org is no second one. An org with a plan is out of it.
+#[tokio::test]
+async fn a_persons_orgs_share_one_free_month() {
+    let w = world().await;
+    let dec = at("2026-12", 0);
+    let awake = |cursor, account: &str, hours| iv(cursor, account, &format!("m{cursor}"), "shared", 2, 4, 8, "running", false, 1, dec, hours * HOUR);
+    // Free has 20 such hours: 9 on cy's own, 9 in one org, and an org that has used nothing.
+    w.feed(vec![awake(1, "usr_cy", 9), awake(2, "org_cy1", 9), awake(3, "usr_dee", 9)]);
+    w.b.ensure_account("org_cy2").await.unwrap();
+    w.b.tick().await.unwrap();
+    for account in ["usr_cy", "org_cy1", "org_cy2"] {
+        w.b.check_spend(account).unwrap();
+    }
+    assert_eq!(w.b.summary("org_cy2").unwrap()["usage_usd"], "0.000000000");
+    assert_eq!(w.b.summary("org_cy2").unwrap()["elsewhere_usd"], "0.118800000");
+    assert_eq!(w.b.summary("usr_dee").unwrap()["elsewhere_usd"], "0.000000000", "another person's is another");
+    // Two hours more anywhere, and it's used up everywhere, in an org billing never heard of too.
+    w.feed(vec![awake(4, "org_cy2", 2)]);
+    w.b.tick().await.unwrap();
+    for account in ["usr_cy", "org_cy1", "org_cy2", "org_cy3"] {
+        assert!(matches!(w.b.check_spend(account), Err(roll_billing::Error::SpendCap(_))), "{account}");
+        assert_eq!(w.b.summary(account).unwrap()["capped"], true);
+    }
+    w.b.check_spend("usr_dee").unwrap();
+    // One that buys a plan has its own, and what it used is no part of theirs any more.
+    w.set_plan("org_cy1", "pro").await;
+    for account in ["org_cy1", "usr_cy", "org_cy2"] {
+        w.b.check_spend(account).unwrap();
+    }
+    // Free CI minutes are shared the same way.
+    w.b.record(&[ci("org_cy2", "toy", 0, 1_999)]).await.unwrap();
+    w.b.check_ci("usr_cy", 0).unwrap();
+    w.b.record(&[ci("usr_cy", "toy", 1, 1)]).await.unwrap();
+    assert!(matches!(w.b.check_ci("org_cy3", 0), Err(roll_billing::Error::CiMinutes(_))));
 }
 
 #[tokio::test]

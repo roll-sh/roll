@@ -134,6 +134,8 @@ async fn run(seed: u64, steps: usize) {
             spill_bytes: 20 * PAGE,
             flush_bytes: rng.gen_range(10_000..300_000),
             flush_commits: rng.gen_range(2..40),
+            // (Never so little that what is read of databases that were closed or taken over, up to 64 KB each, fills it.)
+            unflushed_bytes: if rng.gen_bool(0.3) { 1 << 20 } else { 64 << 20 },
             merges: 1,
         };
         nodes.push(node(&s3, &bucket, cfg).await);

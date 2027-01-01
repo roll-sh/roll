@@ -70,6 +70,13 @@ whose plan it's on, never the payer's bill, and has no cap, Checkout or portal o
 Included usage is spent at list price on any product. It doesn't roll over, and nothing is refunded
 for what's left.
 
+**A free month is a person's**, not each account's: a person's own account and the orgs they made
+(`Directory::maker`) that have no plan share `free`'s included usage, its sleeping disk and its CI
+minutes, or making another org would be another free month. Once they're used up, all of them stop.
+The account's row keeps whose it is (`person`), so an org that was deleted still counts. An account
+that paid for a plan this month, owes, or has an included amount of the operator's is out of it, as are
+roll's own. The summary's `elsewhere_usd` is what the others used.
+
 **Free while asleep** (`asleep_free_gb`) is the disk that asleep and stopped machines keep for free.
 It comes off before included usage is spent, so on free, sleep never uses up the 20 awake hours.
 
@@ -380,7 +387,7 @@ whoever had the project then. Its services stop when `check_spend` says its plan
 are back within a minute of it covering them again.
 
 An account on `free` isn't billed for apps: it has `ROLL_APPS_ACCOUNT_USD` a month of them
-(docs/apps/README.md, "An account's allowance"), apart from `free`'s included usage. An account that owes is
+(docs/apps/README.md, "An account's allowance"), a person's shared with the orgs they made too, apart from `free`'s included usage. An account that owes is
 held to `free`'s included usage in apps too, not to the allowance.
 
 ### roll sqlite and roll mysql (proposed)
@@ -531,7 +538,7 @@ owed (a big VM's 10 minutes) is the month's, not a day's.
   "price_usd": "20.000000000", "included_usd": "20.000000000", "asleep_free_gb": 40, "period": "2026-12",
   "usage_usd": "23.100000000", "included_applied_usd": "20.000000000", "overage_usd": "3.100000000",
   "cap_usd": "40.000000000", "cap_default": true, "capped": false, "subscribed": true,
-  "charged_usd": "0.000000000", "charged_every_usd": "20.000000000",
+  "elsewhere_usd": "0.000000000", "charged_usd": "0.000000000", "charged_every_usd": "20.000000000",
   "past_due_since": null, "on_free_limits": false, "starts": null, "big_vms": false, "custom": false,
   "internal": null, "internal_mark": null,
   "ci": { "free_minutes": 4000, "used_minutes": 1240.4, "vcpus": null }
@@ -619,7 +626,7 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
 
 | table | |
 | --- | --- |
-| `billing_accounts` | id, plan, the operator's price / included / quotas, cap, big VMs, CI vCPUs at once, Stripe customer and subscription, the subscription that ended last, what it's paid with, unpaid since, fell back, suspended, what was last pushed, the operator's `internal` mark |
+| `billing_accounts` | id, plan, the operator's price / included / quotas, cap, big VMs, CI vCPUs at once, Stripe customer and subscription, the subscription that ended last, what it's paid with, unpaid since, fell back, suspended, what was last pushed, the operator's `internal` mark, whose free month it's on (`person`) |
 | `billing_usage` | line items by key: account, period, product, resource, description, quantity, unit, amount, sleeping GB-milliseconds, the org that used it when another pays |
 | `billing_floors` | minimums by key (a big VM's run): quantity so far, the minimum, the rate |
 | `billing_cursors` | each feed's cursor |

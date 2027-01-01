@@ -26,6 +26,7 @@ use pg_query::NodeEnum;
 use pg_query::protobuf::Node;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use smallvec::SmallVec;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -367,7 +368,9 @@ pub(crate) struct Routine {
     text: Arc<Text>,
     options: CompileOptions,
     /// As CONTEXT lines show it.
-    sig: String,
+    sig: Arc<str>,
+    /// The types of its declarations, as they were last worked out (`Interp::declared_type`).
+    types: RefCell<DeclaredTypes>,
     used: Cell<bool>,
 }
 
@@ -376,6 +379,16 @@ impl Routine {
     fn is_of(&self, ctx: &ExecCtx, f: &Function) -> bool {
         self.body == f.body && self.row.holds(ctx, f.oid)
     }
+}
+
+/// What the types a routine declares were, by their places in its text, under the catalog, role and search path they were resolved with.
+/// (In PostgreSQL the compile resolves them, and a composite one's columns are looked up again once they are others.) All three are
+/// needed: a version belongs to one catalog in the whole process, also after a rollback (`Catalog::bump`), and two paths are equal
+/// whoever's they are, so the role says who may use their schemas.
+#[derive(Default)]
+struct DeclaredTypes {
+    under: Option<(u64, u32, crate::catalog::names::SearchPath)>,
+    of: HashMap<usize, Declared>,
 }
 
 /// The routines a session keeps, by their functions' oids.
@@ -434,7 +447,8 @@ fn compiled(ctx: &ExecCtx, f: &Function) -> Result<Rc<Routine>> {
     let r = Rc::new(Routine {
         row: ProcRow::now(ctx, f.oid),
         options: validated.unwrap_or_else(|| options_now(ctx, &text)),
-        sig: pl_signature(ctx, f),
+        sig: pl_signature(ctx, f).into(),
+        types: Default::default(),
         body: f.body.clone(),
         text,
         used: Cell::new(true),
@@ -875,6 +889,7 @@ pub fn run_do(ctx: &ExecCtx, body: &str, atomic: bool) -> Result<()> {
         row: ProcRow::now(ctx, 0),
         options: options_now(ctx, &text),
         sig: "inline_code_block".into(),
+        types: Default::default(),
         body,
         text,
         used: Cell::new(true),
@@ -885,7 +900,7 @@ pub fn run_do(ctx: &ExecCtx, body: &str, atomic: bool) -> Result<()> {
             at: PlAt::Function,
         },
         |frame| {
-            let mut it = Interp::new(ctx, &routine, "inline_code_block", DataType::Void, false);
+            let mut it = Interp::new(ctx, &routine, "inline_code_block", DataType::Void, false, 0);
             it.frame = frame;
             it.atomic = atomic;
             it.found = it.push_var("found", DataType::Bool, Value::Bool(false));
@@ -1912,13 +1927,13 @@ fn run_routine(
     routine: &Rc<Routine>,
     frame: usize,
 ) -> Result<Vec<Row>> {
-    let mut it = Interp::new(ctx, routine, &f.name, f.ret.clone(), f.returns_set);
+    let mut it = Interp::new(ctx, routine, &f.name, f.ret.clone(), f.returns_set, f.args.len() + f.out_cols.len());
     it.fn_coll = coll.map(str::to_string);
     it.frame = frame;
     it.fn_oid = f.oid;
     it.atomic = atomic;
     it.read_only = f.volatility != 'v';
-    it.labels.push((f.name.clone(), 0, 0));
+    it.labels.push((f.name.as_str().into(), 0, 0));
     // Parameters of a domain type keep checking what is assigned to them.
     let domain = |d: Option<u32>| -> Result<_> {
         match d {
@@ -1934,7 +1949,7 @@ fn run_routine(
         }
         Binder::new(ctx, Vec::new()).composite_coerce(ty)
     };
-    let mut in_slots = Vec::new();
+    let mut in_slots = SmallVec::<[usize; 6]>::new();
     for (i, ((name, ty), v)) in f.args.iter().zip(args).enumerate() {
         let slot = it.push_var(name.as_deref().unwrap_or(""), ty.clone(), v);
         it.vars[slot].domain = match domain(f.arg_domain(i))? {
@@ -1950,7 +1965,13 @@ fn run_routine(
             .position(|(n, _)| n.as_deref() == Some(name.as_str()))
         {
             Some(i) => i,
-            None => it.push_var(name, ty.clone(), empty_value(ty)),
+            None => {
+                let v = empty_value(ty);
+                if let Value::Record(r) = &v {
+                    it.unset.insert(it.vars.len(), r.clone());
+                }
+                it.push_var(name.as_str(), ty.clone(), v)
+            }
         };
         if it.vars[slot].domain.is_none() {
             it.vars[slot].domain = match domain(f.out_domains.get(i).copied().flatten())? {
@@ -1962,7 +1983,7 @@ fn run_routine(
     }
     // `$n`: the n-th parameter, IN or OUT.
     if f.modes.is_empty() {
-        it.dollar = in_slots.clone();
+        it.dollar = in_slots;
     } else {
         let (mut ins, mut outs) = (in_slots.iter(), it.out_slots.clone().into_iter().enumerate());
         for m in &f.modes {
@@ -2242,11 +2263,11 @@ fn run_trigger(
     routine: &Rc<Routine>,
     frame: usize,
 ) -> Result<Option<Row>> {
-    let mut it = Interp::new(ctx, routine, &f.name, DataType::Trigger, false);
+    let mut it = Interp::new(ctx, routine, &f.name, DataType::Trigger, false, 12);
     it.frame = frame;
     it.fn_oid = f.oid;
     it.read_only = f.volatility != 'v';
-    it.labels.push((f.name.clone(), 0, 0));
+    it.labels.push((f.name.as_str().into(), 0, 0));
     // NEW and OLD are of the table's own row type, which has no column that was dropped: a stored row
     // has a place for it, which goes here and comes back when the trigger has returned.
     let live: Vec<usize> = t.table.live_columns().map(|(i, _)| i).collect();
@@ -2271,6 +2292,7 @@ fn run_trigger(
     it.push_var("tg_when", DataType::Text, text(t.when));
     it.push_var("tg_level", DataType::Text, text(t.level));
     it.push_var("tg_op", DataType::Text, text(t.op));
+    it.fired_on = t.table.oid;
     it.push_var("tg_relid", DataType::Oid, Value::Oid(t.table.oid));
     it.push_var("tg_relname", DataType::Name, text(&t.table.name));
     it.push_var("tg_table_name", DataType::Name, text(&t.table.name));
@@ -2402,11 +2424,11 @@ pub fn call_event_trigger(ctx: &ExecCtx, f: &Function, event: &str, tag: &str) -
                 at: PlAt::Function,
             },
             |frame| {
-                let mut it = Interp::new(ctx, &routine, &f.name, f.ret.clone(), false);
+                let mut it = Interp::new(ctx, &routine, &f.name, f.ret.clone(), false, 2);
                 it.frame = frame;
                 it.fn_oid = f.oid;
                 it.read_only = f.volatility != 'v';
-                it.labels.push((f.name.clone(), 0, 0));
+                it.labels.push((f.name.as_str().into(), 0, 0));
                 it.push_var("tg_event", DataType::Text, text(event));
                 it.push_var("tg_tag", DataType::Text, text(tag));
                 it.found = it.push_var("found", DataType::Bool, Value::Bool(false));
@@ -2484,8 +2506,11 @@ enum Flow {
     Return,
 }
 
-struct Var {
-    name: String,
+/// A variable's name, a label: the routine's text's or the function's own, as a rule.
+type Name<'c> = std::borrow::Cow<'c, str>;
+
+struct Var<'c> {
+    name: Name<'c>,
     ty: DataType,
     value: Value,
     constant: bool,
@@ -2498,7 +2523,7 @@ struct Var {
     coll: Option<String>,
 }
 
-impl Var {
+impl Var<'_> {
     fn declared_domain(&self) -> Option<u32> {
         self.domain.as_ref().filter(|d| d.fields.is_empty()).map(|d| d.oid)
     }
@@ -2565,31 +2590,30 @@ struct Interp<'c, 'a> {
     /// planned under (`plan_fingerprint`): a loop's statements look theirs up here, not by
     /// formatting `compile_generic`'s key each time.
     memo: RefCell<HashMap<usize, (u64, Rc<Compiled>)>>,
-    /// A DO block's plans with a literal read by the clock or a setting, by `PLANS`' key: the next block reads it for itself, if its
-    /// text is the same too.
-    of_this_run: RefCell<HashMap<String, Rc<Compiled>>>,
-    fn_name: String,
+    fn_name: &'c str,
     /// The routine's OID (PG_ROUTINE_OID); 0 for a DO block.
     fn_oid: u32,
+    /// Of a trigger's run, the table: each has the function compiled for itself.
+    fired_on: u32,
     /// The call's input collation (`fn_input_collation`): the collation of the collatable
     /// variables declared without one.
     fn_coll: Option<String>,
     /// Its frame in the session's frame stack (where it is, for CONTEXT lines).
     frame: usize,
-    vars: Vec<Var>,
+    vars: Vec<Var<'c>>,
     /// Visible variables, innermost last: (name, slot).
-    scope: Vec<(String, usize)>,
+    scope: Vec<(Name<'c>, usize)>,
     /// Block labels (and the function's name, for its parameters): (label, scope length when
     /// opened, index in `blocks` of the first block inside it). A label names the variables
     /// declared directly in it.
-    labels: Vec<(String, usize, usize)>,
+    labels: SmallVec<[(Name<'c>, usize, usize); 2]>,
     /// Scope lengths where the blocks being run were opened, outermost first.
-    blocks: Vec<usize>,
+    blocks: SmallVec<[usize; 4]>,
     found: usize,
     row_count: u64,
-    out_slots: Vec<usize>,
+    out_slots: SmallVec<[usize; 4]>,
     /// The parameters' slots in declaration order (`$n` as an assignment target).
-    dollar: Vec<usize>,
+    dollar: SmallVec<[usize; 6]>,
     ret: DataType,
     /// The domain the function returns, checked on each RETURN NEXT.
     ret_domain: Option<u32>,
@@ -2701,10 +2725,13 @@ impl<'c, 'a> Interp<'c, 'a> {
     fn new(
         ctx: &'c ExecCtx<'a>,
         routine: &Rc<Routine>,
-        fn_name: &str,
+        fn_name: &'c str,
         ret: DataType,
         returns_set: bool,
+        // (Its parameters and the like, for room.)
+        params: usize,
     ) -> Self {
+        let vars = params + 1 + routine.text.block.decls.len();
         let extra = ctx.sess.settings.borrow().calls().extra;
         Interp {
             ctx,
@@ -2713,19 +2740,19 @@ impl<'c, 'a> Interp<'c, 'a> {
             routine: routine.clone(),
             do_plans: RefCell::new(HashMap::new()),
             memo: RefCell::new(HashMap::new()),
-            of_this_run: RefCell::new(HashMap::new()),
-            fn_name: fn_name.to_string(),
+            fn_name,
             fn_oid: 0,
+            fired_on: 0,
             fn_coll: None,
             frame: usize::MAX,
-            vars: Vec::new(),
-            scope: Vec::new(),
-            labels: Vec::new(),
-            blocks: Vec::new(),
+            vars: Vec::with_capacity(vars),
+            scope: Vec::with_capacity(vars),
+            labels: SmallVec::new(),
+            blocks: SmallVec::new(),
             found: 0,
             row_count: 0,
-            out_slots: Vec::new(),
-            dollar: Vec::new(),
+            out_slots: SmallVec::new(),
+            dollar: SmallVec::new(),
             ret,
             ret_domain: None,
             ret_check: None,
@@ -2753,12 +2780,13 @@ impl<'c, 'a> Interp<'c, 'a> {
         }
     }
 
-    fn push_var(&mut self, name: &str, ty: DataType, value: Value) -> usize {
+    fn push_var(&mut self, name: impl Into<Name<'c>>, ty: DataType, value: Value) -> usize {
+        let name = name.into();
         let slot = self.vars.len();
         let dynamic = ty == DataType::Record;
         let coll = self.fn_coll.clone().filter(|_| ty.collatable());
         self.vars.push(Var {
-            name: name.to_string(),
+            name: name.clone(),
             ty,
             value,
             constant: false,
@@ -2767,7 +2795,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             domain: None,
             coll,
         });
-        self.scope.push((name.to_string(), slot));
+        self.scope.push((name, slot));
         slot
     }
 
@@ -2784,7 +2812,7 @@ impl<'c, 'a> Interp<'c, 'a> {
     }
 
     /// The scope entries a label names.
-    fn labeled(&self, start: usize, inner: usize) -> &[(String, usize)] {
+    fn labeled(&self, start: usize, inner: usize) -> &[(Name<'c>, usize)] {
         let end = self.blocks.get(inner).copied().unwrap_or(self.scope.len());
         &self.scope[start..end.max(start)]
     }
@@ -2811,11 +2839,11 @@ impl<'c, 'a> Interp<'c, 'a> {
         let mut aliases = Vec::new();
         let mut seen = HashSet::new();
         for (name, slot) in self.scope.iter().rev() {
-            if !name.is_empty() && seen.insert(name.as_str()) {
+            if !name.is_empty() && seen.insert(&**name) {
                 if sig[*slot].0.is_none() {
-                    sig[*slot].0 = Some(name.clone());
+                    sig[*slot].0 = Some(name.to_string());
                 } else {
-                    aliases.push((name.clone(), *slot));
+                    aliases.push((name.to_string(), *slot));
                 }
             }
         }
@@ -2833,7 +2861,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     .iter()
                     .any(|(l, n, _): &(String, String, usize)| l == label && n == name)
                 {
-                    quals.push((label.clone(), name.clone(), *slot));
+                    quals.push((label.to_string(), name.to_string(), *slot));
                 }
             }
         }
@@ -2846,7 +2874,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let lvl = &mut b.levels[0];
         lvl.fn_args = Some(sig);
         lvl.pl_vars = self.vars.iter().map(|v| (v.coll.clone(), v.declared_domain())).collect();
-        lvl.fn_name = self.fn_name.clone();
+        lvl.fn_name = self.fn_name.to_string();
         lvl.fn_quals = quals;
         lvl.fn_aliases = aliases;
         lvl.barrier = true;
@@ -2930,7 +2958,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             #[cfg(debug_assertions)]
             if self.with_plans(e.id, |p| p.custom) == 1 {
                 let text = self.lexed(e.id, &e.text)?;
-                if let Compiled::Query { plan: own, .. } = self.bind_text_as(&text, targets, true, true)? {
+                if let Compiled::Query { plan: own, .. } = self.bind_text_as(e.id, &text, targets, true, true)? {
                     assert!(self.same_as_generic(&own, plan), "custom plan of {:?}", e.text);
                 }
             }
@@ -2943,7 +2971,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             format!("SELECT {}", e.text)
         };
         let text = self.lexed(e.id, &text)?;
-        let custom = self.bind_text_as(&text, targets, true, true)?;
+        let custom = self.bind_text_as(e.id, &text, targets, true, true)?;
         let mut before = None;
         if let Compiled::Query { plan: own, .. } = &custom {
             before = Some(count(self.plan_cost(own, true)));
@@ -3052,7 +3080,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let body = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            self.routine.text.key.hash(&mut h);
+            (&self.routine.text.key, self.fired_on).hash(&mut h);
             h.finish()
         };
         let key = (self.fn_oid, body, id);
@@ -3130,7 +3158,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         // (A function that replaced itself runs on beside the new one. And one compiled again may be under another setting.)
         (&self.routine.text.key, self.conflict).hash(&mut h);
         self.cx().search_path.hash(&mut h);
-        (id, stmt, targets).hash(&mut h);
+        (id, stmt, targets, self.fired_on).hash(&mut h);
         for v in &self.vars {
             (&v.ty, &v.coll, v.declared_domain()).hash(&mut h);
             if let DataType::Row(row) = &v.ty {
@@ -3190,9 +3218,6 @@ impl<'c, 'a> Interp<'c, 'a> {
         if keep && let Some(c) = PLANS.with(|p| p.borrow().get(&key).filter(|c| c.reusable()).cloned()) {
             return Ok(c);
         }
-        if keep && let Some(c) = self.of_this_run.borrow().get(&key).filter(|c| c.reusable()) {
-            return Ok(c.clone());
-        }
         let text = if stmt {
             e.text.clone()
         } else {
@@ -3200,12 +3225,13 @@ impl<'c, 'a> Interp<'c, 'a> {
         };
         let text = self.lexed(e.id, &text)?;
         let by_session = crate::types::datetime::read_by_session();
-        let c = Rc::new(self.bind_text(&text, targets, true)?);
+        let c = Rc::new(self.bind_text(e.id, &text, targets, true)?);
         if !keep {
             return Ok(c);
         }
-        if self.fn_name == "inline_code_block" && crate::types::datetime::read_by_session() != by_session {
-            self.of_this_run.borrow_mut().insert(key, c.clone());
+        // (With a literal read by the clock or a setting it is this function's, or this run's of a DO block (`PlPlans::literals`), not
+        // another's with the same text.)
+        if crate::types::datetime::read_by_session() != by_session {
             return Ok(c);
         }
         PLANS.with(|p| {
@@ -3251,17 +3277,19 @@ impl<'c, 'a> Interp<'c, 'a> {
     /// Bind `text` (standard literals: see `lexed`).
     fn bind_text(
         &self,
+        id: usize,
         text: &str,
         targets: Option<&[DataType]>,
         with_vars: bool,
     ) -> Result<Compiled> {
-        self.bind_text_as(text, targets, with_vars, false)
+        self.bind_text_as(id, text, targets, with_vars, false)
     }
 
-    /// `bind_text`; `consts`: the variables are their current values, as constants (a
+    /// `bind_text` of expression or statement `id`; `consts`: the variables are their current values, as constants (a
     /// custom plan).
     fn bind_text_as(
         &self,
+        id: usize,
         text: &str,
         targets: Option<&[DataType]>,
         with_vars: bool,
@@ -3286,7 +3314,23 @@ impl<'c, 'a> Interp<'c, 'a> {
             lvl.params = self.values_as_constants();
             lvl.inline_args = true;
         }
-        bind_node(&mut b, *node, targets)
+        // (Analyzed anew, as RevalidateCachedQuery does, over another catalog or path: its literals too.)
+        let analyzed = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            cx.catalog().version.hash(&mut h);
+            cx.search_path.hash(&mut h);
+            h.finish()
+        };
+        let literals = self.with_plans(id, |p| p.literals.clone()).filter(|(a, _)| *a == analyzed).map(|(_, f)| f);
+        b.read_literals_as(literals.as_deref());
+        let by_session = crate::types::datetime::read_by_session();
+        let c = bind_node(&mut b, *node, targets)?;
+        if literals.is_none() && crate::types::datetime::read_by_session() != by_session {
+            let fmt = crate::types::text::FormatCtx { names: None, ..cx.fmt().clone() };
+            self.with_plans(id, |p| p.literals = Some((analyzed, Arc::new(fmt))));
+        }
+        Ok(c)
     }
 
     /// Run a bound query with the current variable values.
@@ -3567,6 +3611,35 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     // ── declarations ──
 
+    /// `resolve_type` of a declaration of the routine, worked out once for the catalog, role and search path there are. (`ty` is
+    /// the routine's text's, which its place tells from every other; one that goes by a variable isn't kept.)
+    fn declared_type(&self, ty: &'c TypeSpec) -> Result<Declared> {
+        let base = |mut t: &'c TypeSpec| {
+            while let TypeSpec::ArrayOf(inner) = t {
+                t = inner;
+            }
+            matches!(t, TypeSpec::Named(_) | TypeSpec::RowType(_))
+        };
+        if !base(ty) {
+            return self.resolve_type(ty);
+        }
+        let at = std::ptr::from_ref(ty) as usize;
+        let cat = self.ctx.catalog();
+        let (version, role) = (cat.version, self.ctx.sess.current_role(&cat));
+        let mut kept = self.routine.types.borrow_mut();
+        let now = matches!(&kept.under, Some((v, r, p)) if *v == version && *r == role && *p == self.ctx.search_path);
+        if !now {
+            kept.of.clear();
+            kept.under = Some((version, role, self.ctx.search_path.clone()));
+        }
+        if let Some(t) = kept.of.get(&at) {
+            return Ok(t.clone());
+        }
+        let t = self.resolve_type(ty)?;
+        kept.of.insert(at, t.clone());
+        Ok(t)
+    }
+
     fn resolve_type(&self, t: &TypeSpec) -> Result<Declared> {
         let like = |s: usize| (self.vars[s].ty.clone(), self.vars[s].declared_domain(), Some(self.vars[s].coll.clone()));
         if let TypeSpec::ArrayOf(inner) = t {
@@ -3598,7 +3671,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         resolve_spec(&self.ctx.catalog(), &self.ctx.search_path, t)
     }
 
-    fn declare(&mut self, d: &Decl) -> Result<()> {
+    fn declare(&mut self, d: &'c Decl) -> Result<()> {
         match &d.kind {
             DeclKind::Var {
                 ty,
@@ -3607,7 +3680,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 default,
                 collate,
             } => {
-                let (ty, domain, coll) = self.resolve_type(ty)?;
+                let (ty, domain, coll) = self.declared_type(ty)?;
                 let domain = match domain {
                     Some(d) => Binder::new(&self.cx(), Vec::new()).domain_coerce(d)?,
                     // (A composite whose fields are of domains: what is assigned to the
@@ -3656,7 +3729,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         ),
                     ));
                 }
-                let slot = self.push_var(&d.name, ty, value);
+                let slot = self.push_var(d.name.as_str(), ty, value);
                 if let Some(coll) = coll {
                     self.vars[slot].coll = coll;
                 }
@@ -3684,7 +3757,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                         format!("variable \"{target}\" does not exist"),
                     ));
                 };
-                self.scope.push((d.name.clone(), slot));
+                self.scope.push((d.name.as_str().into(), slot));
             }
             DeclKind::Cursor {
                 query,
@@ -3693,7 +3766,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             } => {
                 // A bound cursor's portal is named after its variable unless reassigned.
                 // Null until OPEN names the portal (PostgreSQL 16+).
-                let slot = self.push_var(&d.name, DataType::Refcursor, Value::Null);
+                let slot = self.push_var(d.name.as_str(), DataType::Refcursor, Value::Null);
                 self.cursor_defs
                     .insert(slot, (query.clone(), args.clone(), *scroll));
             }
@@ -3907,9 +3980,9 @@ impl<'c, 'a> Interp<'c, 'a> {
         Ok(())
     }
 
-    /// A variable's value as a statement or an expression gets it: in a trigger, one that was never set is NULL.
+    /// A variable's value as a statement or an expression gets it: a composite one that was never set is NULL (a record not instantiated).
     fn passed(&self, v: &Value) -> Value {
-        if self.ret == DataType::Trigger && self.never_set(v) { Value::Null } else { v.clone() }
+        if self.never_set(v) { Value::Null } else { v.clone() }
     }
 
     fn never_set(&self, v: &Value) -> bool {
@@ -3920,7 +3993,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         if v.is_null() || from == to || *to == DataType::Record {
             return Ok(v);
         }
-        if self.ret == DataType::Trigger && self.never_set(&v) {
+        if self.never_set(&v) {
             return Ok(Value::Null);
         }
         if let (DataType::Row(fields), Value::Record(items)) = (to, &v) {
@@ -3986,6 +4059,11 @@ impl<'c, 'a> Interp<'c, 'a> {
             let n = targets.len();
             self.multi_assign_check(n.saturating_sub(cols.len()), cols.len() > n)?;
         }
+        self.assign_each(targets, &row, cols)
+    }
+
+    /// Assign `row`'s values to `targets`, one to each (exec_move_row into a row of variables).
+    fn assign_each(&mut self, targets: &[Target], row: &[Value], cols: &[OutCol]) -> Result<()> {
         for (i, t) in targets.iter().enumerate() {
             let p = self.place(t)?;
             let v = row.get(i).cloned().unwrap_or(Value::Null);
@@ -4002,11 +4080,11 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     // ── statements ──
 
-    fn block(&mut self, b: &Block) -> Result<Flow> {
+    fn block(&mut self, b: &'c Block) -> Result<Flow> {
         let (nv, ns, nl) = (self.vars.len(), self.scope.len(), self.labels.len());
         self.blocks.push(ns);
         if let Some(l) = &b.label {
-            self.labels.push((l.clone(), ns, self.blocks.len()));
+            self.labels.push((l.as_str().into(), ns, self.blocks.len()));
         }
         let r = self.block_inner(b);
         self.vars.truncate(nv);
@@ -4019,7 +4097,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         }
     }
 
-    fn block_inner(&mut self, b: &Block) -> Result<Flow> {
+    fn block_inner(&mut self, b: &'c Block) -> Result<Flow> {
         if !b.decls.is_empty() {
             let prev = self.cx().sess.frame_at(self.frame);
             for d in &b.decls {
@@ -4096,7 +4174,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         r
     }
 
-    fn stmts(&mut self, list: &[Stmt]) -> Result<Flow> {
+    fn stmts(&mut self, list: &'c [Stmt]) -> Result<Flow> {
         for s in list {
             match self.stmt(s)? {
                 Flow::Normal => {}
@@ -4119,7 +4197,7 @@ impl<'c, 'a> Interp<'c, 'a> {
     }
 
     /// Run a statement; while it runs, errors and notices say it is where they come from.
-    fn stmt(&mut self, s: &Stmt) -> Result<Flow> {
+    fn stmt(&mut self, s: &'c Stmt) -> Result<Flow> {
         self.resync();
         let prev = self.cx().sess.frame_at(self.frame);
         self.cx()
@@ -4134,7 +4212,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         r
     }
 
-    fn stmt_inner(&mut self, s: &Stmt) -> Result<Flow> {
+    fn stmt_inner(&mut self, s: &'c Stmt) -> Result<Flow> {
         self.cx().check()?;
         match &s.kind {
             StmtKind::Assign {
@@ -4176,7 +4254,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 let ns = (self.vars.len(), self.scope.len());
                 if let Some((name, e)) = operand {
                     let (v, ty) = self.eval(e, None)?;
-                    self.push_var(name, ty, v);
+                    self.push_var(name.as_str(), ty, v);
                 }
                 let mut hit = None;
                 for (i, (c, _)) in whens.iter().enumerate() {
@@ -4236,7 +4314,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                     None => 1,
                 };
                 let (nv, ns) = (self.vars.len(), self.scope.len());
-                let slot = self.push_var(var, DataType::Int4, Value::Null);
+                let slot = self.push_var(var.as_str(), DataType::Int4, Value::Null);
                 let mut i = lo;
                 let mut any = false;
                 let mut out = Flow::Normal;
@@ -4526,9 +4604,12 @@ impl<'c, 'a> Interp<'c, 'a> {
                                 "RETURN NEXT must have a parameter",
                             ));
                         }
+                        // (A lone composite one is the row itself, of NULLs then: exec_stmt_return_next.)
+                        let lone = self.out_slots.len() == 1;
                         self.out_slots
                             .iter()
-                            .map(|&s| self.vars[s].value.clone())
+                            .map(|&s| &self.vars[s].value)
+                            .map(|v| if lone { v.clone() } else { self.passed(v) })
                             .collect()
                     }
                     Some(e) => {
@@ -4628,7 +4709,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                             .iter()
                             .map(|&s| {
                                 (
-                                    if self.out_slots.len() == 1 { String::new() } else { self.vars[s].name.clone() },
+                                    if self.out_slots.len() == 1 { String::new() } else { self.vars[s].name.to_string() },
                                     self.vars[s].ty.clone(),
                                     self.vars[s].declared_domain(),
                                 )
@@ -4861,7 +4942,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 if let [t] = &targets[..]
                     && t.parts.len() == 1
                 {
-                    self.push_var(&t.parts[0], DataType::Record, Value::Null);
+                    self.push_var(t.parts[0].as_str(), DataType::Record, Value::Null);
                 }
                 let r = (|| -> Result<Option<Flow>> {
                     let mut any = false;
@@ -4926,7 +5007,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         if self.cx().sess.cluster.statements().is_none() {
             return;
         }
-        let vars: Vec<(String, i32)> = self.scope.iter().map(|(n, slot)| (n.clone(), *slot as i32 + 1)).collect();
+        let vars: Vec<(String, i32)> = self.scope.iter().map(|(n, slot)| (n.to_string(), *slot as i32 + 1)).collect();
         crate::ext::pg_stat_statements::nested(self.cx().sess, text, &vars, rows, started.elapsed());
     }
 
@@ -5167,7 +5248,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             values: self.values_as_constants(),
             param_colls: None,
             pl_vars: self.vars.iter().map(|v| (v.coll.clone(), v.declared_domain())).collect(),
-            fn_name: self.fn_name.clone(),
+            fn_name: self.fn_name.to_string(),
             quals,
             aliases,
             conflict: Some(self.conflict),
@@ -5518,13 +5599,8 @@ impl<'c, 'a> Interp<'c, 'a> {
                 .iter()
                 .map(|(n, t)| OutCol::new(n.clone(), t.clone()))
                 .collect();
-            for ((t, v), c) in targets.iter().zip(row).zip(&cols) {
-                self.assign_row(
-                    std::slice::from_ref(t),
-                    Some(vec![v]),
-                    &Shape::of(std::slice::from_ref(c)),
-                )?;
-            }
+            // (Each to its own, a composite one whole.)
+            self.assign_each(&targets, &row, &cols)?;
         }
         Ok(())
     }
@@ -5550,7 +5626,7 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     /// What messages call variable `slot`, written `name`: a parameter written `$n` by the name it has.
     fn shown<'n>(&'n self, slot: usize, name: &'n str) -> &'n str {
-        match self.vars[slot].name.as_str() {
+        match &*self.vars[slot].name {
             "" => name,
             own => own,
         }
@@ -5615,7 +5691,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 let (scope, nvars) = (self.scope.len(), self.vars.len());
                 for ((p, _), v) in params.iter().zip(values) {
                     let (v, ty, coll) = v.expect("checked");
-                    let slot = self.push_var(p, ty, v);
+                    let slot = self.push_var(p.clone(), ty, v);
                     if let Some(coll) = coll {
                         self.vars[slot].coll = coll;
                     }

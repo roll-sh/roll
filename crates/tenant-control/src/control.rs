@@ -52,6 +52,10 @@ pub trait Engine: Send + Sync + 'static {
     fn size_now(&self, _id: &str, _tenant: &str, _keeps: Duration) -> Option<SizeNow> {
         None
     }
+    /// Once an hour, on one node: put the product's own rows in order, of all databases at once.
+    fn tidy(&self) -> Result<()> {
+        Ok(())
+    }
     /// Delete the product's own rows of a database that is gone for good (tokens, users).
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()>;
 }
@@ -671,6 +675,9 @@ impl Control {
         }
         if let Err(e) = self.shorten().await {
             tracing::warn!(product = self.product().name, error = %e, "how far back databases go couldn't be looked at; trying again in an hour");
+        }
+        if let Err(e) = self.engine.tidy() {
+            tracing::warn!(product = self.product().name, error = %e, "the product's own rows couldn't be put in order; trying again in an hour");
         }
         if self.catalog.garbage_due()? {
             let began = code_sql::now_ms();

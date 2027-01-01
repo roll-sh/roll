@@ -1,0 +1,325 @@
+> SET TIME ZONE 'UTC'
+-- SET
+
+> SET DateStyle = 'ISO, MDY'
+-- SET
+
+> CREATE FUNCTION a364_parts(t text, ty text) RETURNS void LANGUAGE plpgsql AS $$ DECLARE i int; BEGIN
+>     EXECUTE format('CREATE TABLE %s (at %s, v int) PARTITION BY RANGE (at)', t, ty);
+>     FOR i IN 0..3 LOOP
+>         EXECUTE format('CREATE TABLE %s%s PARTITION OF %s FOR VALUES FROM (%L) TO (%L)', t, i, t, CURRENT_DATE - 2 + i, CURRENT_DATE - 1 + i);
+>         EXECUTE format('INSERT INTO %s SELECT g, %s FROM generate_series(%L::timestamp, %L::timestamp + interval ''23 hours'', ''6 hours'') g', t, i, CURRENT_DATE - 2 + i, CURRENT_DATE - 2 + i);
+>     END LOOP;
+> END $$
+-- CREATE FUNCTION
+
+> SELECT a364_parts('a364_pz', 'timestamptz'), a364_parts('a364_ps', 'timestamp'), a364_parts('a364_pd', 'date')
+a364_parts:void | a364_parts:void | a364_parts:void
+ |  | 
+-- SELECT 1
+
+> ANALYZE a364_pz, a364_ps, a364_pd
+-- ANALYZE
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pz WHERE at >= CURRENT_DATE
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on a364_pz2 a364_pz_1
+        Filter: (at >= CURRENT_DATE)
+  ->  Seq Scan on a364_pz3 a364_pz_2
+        Filter: (at >= CURRENT_DATE)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pz WHERE at >= CURRENT_DATE - 1 AND at < CURRENT_DATE
+QUERY PLAN:text
+Append
+  Subplans Removed: 3
+  ->  Seq Scan on a364_pz1 a364_pz_1
+        Filter: ((at < CURRENT_DATE) AND (at >= (CURRENT_DATE - 1)))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pz WHERE at BETWEEN CURRENT_DATE AND now()
+QUERY PLAN:text
+Append
+  Subplans Removed: 3
+  ->  Seq Scan on a364_pz2 a364_pz_1
+        Filter: ((at >= CURRENT_DATE) AND (at <= now()))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pz WHERE at IN (CURRENT_DATE, CURRENT_DATE - 1)
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on a364_pz1 a364_pz_1
+        Filter: (at = ANY (ARRAY[(CURRENT_DATE)::timestamp with time zone, ((CURRENT_DATE - 1))::timestamp with time zone]))
+  ->  Seq Scan on a364_pz2 a364_pz_2
+        Filter: (at = ANY (ARRAY[(CURRENT_DATE)::timestamp with time zone, ((CURRENT_DATE - 1))::timestamp with time zone]))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_ps WHERE at >= CURRENT_DATE
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on a364_ps2 a364_ps_1
+        Filter: (at >= CURRENT_DATE)
+  ->  Seq Scan on a364_ps3 a364_ps_2
+        Filter: (at >= CURRENT_DATE)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_ps WHERE at > now()
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on a364_ps2 a364_ps_1
+        Filter: (at > now())
+  ->  Seq Scan on a364_ps3 a364_ps_2
+        Filter: (at > now())
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pd WHERE at >= now()
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on a364_pd2 a364_pd_1
+        Filter: (at >= now())
+  ->  Seq Scan on a364_pd3 a364_pd_2
+        Filter: (at >= now())
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pd WHERE at >= date_trunc('day', now())
+QUERY PLAN:text
+Append
+  Subplans Removed: 2
+  ->  Seq Scan on a364_pd2 a364_pd_1
+        Filter: (at >= date_trunc('day'::text, now()))
+  ->  Seq Scan on a364_pd3 a364_pd_2
+        Filter: (at >= date_trunc('day'::text, now()))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pd WHERE at = LOCALTIMESTAMP
+QUERY PLAN:text
+Append
+  Subplans Removed: 3
+  ->  Seq Scan on a364_pd2 a364_pd_1
+        Filter: (at = LOCALTIMESTAMP)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) DELETE FROM a364_pz WHERE at < CURRENT_DATE - 1
+QUERY PLAN:text
+Delete on a364_pz
+  Delete on a364_pz0 a364_pz_1
+  ->  Append
+        Subplans Removed: 3
+        ->  Seq Scan on a364_pz0 a364_pz_1
+              Filter: (at < (CURRENT_DATE - 1))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) UPDATE a364_pd SET v = v + 1 WHERE at > now()
+QUERY PLAN:text
+Update on a364_pd
+  Update on a364_pd2 a364_pd_1
+  Update on a364_pd3 a364_pd_2
+  ->  Append
+        Subplans Removed: 2
+        ->  Seq Scan on a364_pd2 a364_pd_1
+              Filter: (at > now())
+        ->  Seq Scan on a364_pd3 a364_pd_2
+              Filter: (at > now())
+-- EXPLAIN
+
+> SELECT (SELECT count(*) FROM a364_pz WHERE at >= CURRENT_DATE) AS pz, (SELECT count(*) FROM a364_ps WHERE at >= CURRENT_DATE) AS ps,
+>     (SELECT count(*) FROM a364_pd WHERE at >= date_trunc('day', now())) AS pd, (SELECT count(*) FROM a364_pd WHERE at > now() - interval '1 day') > 0 AS pd2
+pz:int8 | ps:int8 | pd:int8 | pd2:bool
+8 | 8 | 8 | t
+-- SELECT 1
+
+> CREATE TABLE a364_pf (at timestamp, v int) PARTITION BY RANGE (at)
+-- CREATE TABLE
+
+> CREATE TABLE a364_pf1 PARTITION OF a364_pf FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')
+-- CREATE TABLE
+
+> CREATE TABLE a364_pf2 PARTITION OF a364_pf FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')
+-- CREATE TABLE
+
+> CREATE TABLE a364_pf3 PARTITION OF a364_pf DEFAULT
+-- CREATE TABLE
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pf WHERE at >= date '2026-02-01' AND at < date '2026-02-10'
+QUERY PLAN:text
+Seq Scan on a364_pf2 a364_pf
+  Filter: ((at >= '2026-02-01'::date) AND (at < '2026-02-10'::date))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pf WHERE at < date '2026-02-01'
+QUERY PLAN:text
+Append
+  ->  Seq Scan on a364_pf1 a364_pf_1
+        Filter: (at < '2026-02-01'::date)
+  ->  Seq Scan on a364_pf3 a364_pf_2
+        Filter: (at < '2026-02-01'::date)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pf WHERE at = date 'infinity'
+QUERY PLAN:text
+Seq Scan on a364_pf3 a364_pf
+  Filter: (at = 'infinity'::date)
+-- EXPLAIN
+
+> CREATE TABLE a364_pl (d date, v int) PARTITION BY LIST (d)
+-- CREATE TABLE
+
+> CREATE TABLE a364_pl1 PARTITION OF a364_pl FOR VALUES IN ('2026-01-01')
+-- CREATE TABLE
+
+> CREATE TABLE a364_pl2 PARTITION OF a364_pl FOR VALUES IN ('2026-01-02')
+-- CREATE TABLE
+
+> CREATE TABLE a364_pl3 PARTITION OF a364_pl DEFAULT
+-- CREATE TABLE
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pl WHERE d = timestamp '2026-01-02'
+QUERY PLAN:text
+Seq Scan on a364_pl2 a364_pl
+  Filter: (d = '2026-01-02 00:00:00'::timestamp without time zone)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pl WHERE d = timestamp '2026-01-02 05:00'
+QUERY PLAN:text
+Seq Scan on a364_pl3 a364_pl
+  Filter: (d = '2026-01-02 05:00:00'::timestamp without time zone)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pl WHERE d <> timestamp '2026-01-02 05:00'
+QUERY PLAN:text
+Append
+  ->  Seq Scan on a364_pl1 a364_pl_1
+        Filter: (d <> '2026-01-02 05:00:00'::timestamp without time zone)
+  ->  Seq Scan on a364_pl2 a364_pl_2
+        Filter: (d <> '2026-01-02 05:00:00'::timestamp without time zone)
+  ->  Seq Scan on a364_pl3 a364_pl_3
+        Filter: (d <> '2026-01-02 05:00:00'::timestamp without time zone)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_pl WHERE d <= timestamp '2026-01-01 05:00'
+QUERY PLAN:text
+Append
+  ->  Seq Scan on a364_pl1 a364_pl_1
+        Filter: (d <= '2026-01-01 05:00:00'::timestamp without time zone)
+  ->  Seq Scan on a364_pl3 a364_pl_2
+        Filter: (d <= '2026-01-01 05:00:00'::timestamp without time zone)
+-- EXPLAIN
+
+> CREATE TABLE a364_pt (at timestamptz, v int) PARTITION BY RANGE (at)
+-- CREATE TABLE
+
+> CREATE TABLE a364_pt1 PARTITION OF a364_pt FOR VALUES FROM ('2026-01-01') TO ('2026-01-02')
+-- CREATE TABLE
+
+> CREATE TABLE a364_pt2 PARTITION OF a364_pt FOR VALUES FROM ('2026-01-02') TO ('2026-01-03')
+-- CREATE TABLE
+
+> INSERT INTO a364_pt SELECT g, extract(hour FROM g) FROM generate_series(timestamptz '2026-01-01', '2026-01-02 23:00', '1 hour') g
+-- INSERT 0 48
+
+> PREPARE a364_q(date) AS SELECT count(*), min(at), max(at) FROM a364_pt WHERE at >= $1
+-- PREPARE
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> EXPLAIN (COSTS OFF) EXECUTE a364_q('2026-01-02')
+QUERY PLAN:text
+Aggregate
+  ->  Append
+        Subplans Removed: 1
+        ->  Seq Scan on a364_pt2 a364_pt_1
+              Filter: (at >= $1)
+-- EXPLAIN
+
+> EXECUTE a364_q('2026-01-02')
+count:int8 | min:timestamptz | max:timestamptz
+24 | 2026-01-02 00:00:00+00 | 2026-01-02 23:00:00+00
+-- SELECT 1
+
+> SET TIME ZONE 'Asia/Tokyo'
+-- SET
+
+> EXPLAIN (COSTS OFF) EXECUTE a364_q('2026-01-02')
+QUERY PLAN:text
+Aggregate
+  ->  Append
+        ->  Seq Scan on a364_pt1 a364_pt_1
+              Filter: (at >= $1)
+        ->  Seq Scan on a364_pt2 a364_pt_2
+              Filter: (at >= $1)
+-- EXPLAIN
+
+> EXECUTE a364_q('2026-01-02')
+count:int8 | min:timestamptz | max:timestamptz
+33 | 2026-01-02 00:00:00+09 | 2026-01-03 08:00:00+09
+-- SELECT 1
+
+> SET TIME ZONE 'America/New_York'
+-- SET
+
+> EXPLAIN (COSTS OFF) EXECUTE a364_q('2026-01-02')
+QUERY PLAN:text
+Aggregate
+  ->  Append
+        Subplans Removed: 1
+        ->  Seq Scan on a364_pt2 a364_pt_1
+              Filter: (at >= $1)
+-- EXPLAIN
+
+> EXECUTE a364_q('2026-01-02')
+count:int8 | min:timestamptz | max:timestamptz
+19 | 2026-01-02 00:00:00-05 | 2026-01-02 18:00:00-05
+-- SELECT 1
+
+> RESET plan_cache_mode
+-- RESET
+
+> CREATE TABLE a364_ci (at timestamp, d date)
+-- CREATE TABLE
+
+> CREATE TABLE a364_ci1 (CHECK (at >= '2026-01-01' AND at < '2026-02-01' AND d < '2026-02-01')) INHERITS (a364_ci)
+-- CREATE TABLE
+
+> CREATE TABLE a364_ci2 (CHECK (at >= '2026-02-01' AND at < '2026-03-01' AND d >= '2026-02-01')) INHERITS (a364_ci)
+-- CREATE TABLE
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_ci WHERE at >= date '2026-02-01'
+QUERY PLAN:text
+Append
+  ->  Seq Scan on a364_ci a364_ci_1
+        Filter: (at >= '2026-02-01'::date)
+  ->  Seq Scan on a364_ci2 a364_ci_2
+        Filter: (at >= '2026-02-01'::date)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT * FROM a364_ci WHERE d < timestamp '2026-02-01 00:00'
+QUERY PLAN:text
+Append
+  ->  Seq Scan on a364_ci a364_ci_1
+        Filter: (d < '2026-02-01 00:00:00'::timestamp without time zone)
+  ->  Seq Scan on a364_ci1 a364_ci_2
+        Filter: (d < '2026-02-01 00:00:00'::timestamp without time zone)
+-- EXPLAIN
+
+> RESET ALL
+-- RESET
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> DROP TABLE a364_pz, a364_ps, a364_pd, a364_pf, a364_pl, a364_pt, a364_ci CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to table a364_ci1
+DETAIL: drop cascades to table a364_ci2
+-- DROP TABLE
+
+> DROP FUNCTION a364_parts(text, text)
+-- DROP FUNCTION
+

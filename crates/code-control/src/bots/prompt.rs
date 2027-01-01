@@ -261,15 +261,19 @@ async fn repo_files(code: &Code, repo: &RepoRow, paths: &[&str], mut budget: usi
     let Some(head) = code.head(repo)? else { return Ok(Vec::new()) };
     let mut files = Vec::new();
     for path in paths {
-        let Ok(Some(f)) = code.store.read_file(&repo.id, &head, path).await else { continue };
-        if f.mode != code_store::Mode::Regular {
+        let regular = |e: code_store::TreeEntry| e.file_mode() == Some(code_store::Mode::Regular);
+        if !code.store.entry(&repo.id, &head, path).ok().flatten().is_some_and(regular) {
             continue;
         }
         let path = path.to_string();
-        if f.data.len() > budget {
-            files.push(RepoFile::TooLarge { path });
-            continue;
-        }
+        let f = match code.store.read_file_within(&repo.id, &head, &path, budget as u64).await {
+            Ok(code_store::Within::File(f)) => f,
+            Ok(code_store::Within::Longer(_)) => {
+                files.push(RepoFile::TooLarge { path });
+                continue;
+            }
+            Ok(code_store::Within::None) | Err(_) => continue,
+        };
         budget -= f.data.len();
         let text = format!("## {path} (the repo's default branch, {})\n\n{}", repo.default_branch, String::from_utf8_lossy(&f.data));
         files.push(RepoFile::Read { path, blob: f.oid.to_string(), text });

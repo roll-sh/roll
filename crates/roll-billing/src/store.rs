@@ -139,6 +139,8 @@ pub struct AccountRow {
     /// Stripe's id of what the subscription is (or was) paid with (`pm_…`): usage is charged to it.
     /// None once the customer chose another in Stripe's portal: that one is the customer's default.
     pub payment_method: Option<String>,
+    /// Whose free month it is (`Directory::maker`): kept, so an org that was deleted still counts.
+    pub person: Option<String>,
 }
 
 impl AccountRow {
@@ -148,7 +150,7 @@ impl AccountRow {
     }
 }
 
-const ACCOUNT_COLS: &str = "id, plan, price_nanos, included_nanos, quotas, cap_nanos, big_vms, stripe_customer, stripe_subscription, past_due_since, fell_back, suspended, pushed, created_at, internal, ci_vcpus, ended_subscription, payment_method";
+const ACCOUNT_COLS: &str = "id, plan, price_nanos, included_nanos, quotas, cap_nanos, big_vms, stripe_customer, stripe_subscription, past_due_since, fell_back, suspended, pushed, created_at, internal, ci_vcpus, ended_subscription, payment_method, person";
 
 fn account_row(r: &code_sql::Row<'_>) -> code_sql::Result<AccountRow> {
     Ok(AccountRow {
@@ -170,6 +172,7 @@ fn account_row(r: &code_sql::Row<'_>) -> code_sql::Result<AccountRow> {
         ci_vcpus: r.get(15)?,
         ended_subscription: r.get(16)?,
         payment_method: r.get(17)?,
+        person: r.get(18)?,
     })
 }
 
@@ -202,6 +205,17 @@ pub fn accounts(c: &Conn<'_>) -> code_sql::Result<Vec<AccountRow>> {
 /// Makes the account's row (on `free`) unless it has one: whether it was made.
 pub fn ensure(c: &Conn<'_>, id: &str, now: i64) -> code_sql::Result<bool> {
     Ok(c.execute("INSERT INTO billing_accounts (id, created_at, updated_at) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING", params![id, now, now])? == 1)
+}
+
+/// The other accounts on `free` whose use comes out of `person`'s free month: theirs and the orgs they
+/// made, deleted ones too. One that paid for a plan this month, owes, or has terms of its own isn't.
+pub fn free_with(c: &Conn<'_>, person: &str, but: &str, period: &str) -> code_sql::Result<Vec<String>> {
+    c.query(
+        "SELECT a.id FROM billing_accounts a WHERE a.person = ? AND a.id <> ? AND a.plan = 'free' AND a.past_due_since IS NULL AND a.included_nanos IS NULL AND COALESCE(a.internal, 0) = 0
+         AND NOT EXISTS (SELECT 1 FROM billing_invoices i WHERE i.account = a.id AND i.period = ? AND i.state = 'paid' AND i.plan_nanos <> 0) ORDER BY a.id",
+        params![person, but, period],
+        |r| r.get(0),
+    )
 }
 
 /// What a plan gives free in a month: GB of sleeping disk, and CI time at list price.
@@ -331,17 +345,25 @@ pub struct Line {
 /// rest of it, priced once), then the CI minutes that were free, as a line that takes them off (one
 /// for each org that used some, by its share).
 pub fn lines(c: &Conn<'_>, account: &str, period: &str, free: Free) -> code_sql::Result<Vec<Line>> {
+    lines_of(c, &[account], period, free)
+}
+
+/// [`lines`] of several accounts that have what's free between them.
+fn lines_of(c: &Conn<'_>, accounts: &[&str], period: &str, free: Free) -> code_sql::Result<Vec<Line>> {
+    let (any, of) = (marks(accounts), [accounts, &[period]].concat());
     let rows: Vec<(Line, i64)> = c.query(
-        "SELECT product, resource, description, unit, SUM(quantity), SUM(amount_nanos), SUM(asleep_gb_ms), org FROM billing_usage WHERE account = ? AND period = ?
-         GROUP BY product, resource, description, unit, org ORDER BY product, resource, description, org",
-        params![account, period],
+        &format!(
+            "SELECT product, resource, description, unit, SUM(quantity), SUM(amount_nanos), SUM(asleep_gb_ms), org FROM billing_usage WHERE account IN ({any}) AND period = ?
+             GROUP BY product, resource, description, unit, org ORDER BY product, resource, description, org"
+        ),
+        &of,
         |r| Ok((Line { product: r.get(0)?, resource: r.get(1)?, description: r.get(2)?, unit: r.get(3)?, quantity: r.get(4)?, amount_nanos: r.get(5)?, free_nanos: 0, org: r.get(7)? }, r.get(6)?)),
     )?;
     let (mut out, asleep): (Vec<Line>, Vec<i64>) = rows.into_iter().unzip();
     free_asleep(&mut out, &asleep, free.asleep_gb, crate::period_ms(period));
     let floors = c.query(
-        "SELECT product, resource, description, quantity, minimum, rate_num, rate_den, org FROM billing_floors WHERE account = ? AND period = ? AND quantity < minimum ORDER BY key",
-        params![account, period],
+        &format!("SELECT product, resource, description, quantity, minimum, rate_num, rate_den, org FROM billing_floors WHERE account IN ({any}) AND period = ? AND quantity < minimum ORDER BY key"),
+        &of,
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, Rate { num: r.get(5)?, den: r.get(6)? }, r.get::<_, String>(7)?)),
     )?;
     for (product, resource, description, quantity, minimum, rate, org) in floors {
@@ -463,17 +485,21 @@ pub fn days(c: &Conn<'_>, account: &str, org: Option<&str>, start_ms: i64, days:
     Ok(out)
 }
 
-/// CI's time in a period at list price, before what's free.
-pub fn ci_total(c: &Conn<'_>, account: &str, period: &str) -> code_sql::Result<Nanos> {
+fn marks(accounts: &[&str]) -> String {
+    vec!["?"; accounts.len()].join(", ")
+}
+
+/// The accounts' CI time in a period at list price, before what's free.
+pub fn ci_total(c: &Conn<'_>, accounts: &[&str], period: &str) -> code_sql::Result<Nanos> {
     c.query_row(
-        "SELECT COALESCE(SUM(amount_nanos), 0) FROM billing_usage WHERE account = ? AND period = ? AND product = ?",
-        params![account, period, crate::ci::PRODUCT],
+        &format!("SELECT COALESCE(SUM(amount_nanos), 0) FROM billing_usage WHERE account IN ({}) AND period = ? AND product = ?", marks(accounts)),
+        [accounts, &[period, crate::ci::PRODUCT]].concat(),
         |r| r.get(0),
     )
 }
 
-pub fn usage_total(c: &Conn<'_>, account: &str, period: &str, free: Free) -> code_sql::Result<Nanos> {
-    Ok(lines(c, account, period, free)?
+pub fn usage_total(c: &Conn<'_>, accounts: &[&str], period: &str, free: Free) -> code_sql::Result<Nanos> {
+    Ok(lines_of(c, accounts, period, free)?
         .iter()
         .map(|l| l.amount_nanos)
         .sum())

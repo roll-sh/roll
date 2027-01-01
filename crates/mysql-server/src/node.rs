@@ -11,7 +11,7 @@ use budget::cores::Cores;
 use budget::{Budget, Share, Who};
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use mysql_engine::{LoginRecord, Verifier};
+use mysql_engine::{Before, LoginRecord, Verifier};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -123,6 +123,7 @@ pub(crate) struct Account {
     pub host: String,
     pub id: u64,
     pub verifier: [u8; 32],
+    pub before: Option<Before>,
     /// Connections it may have itself; 0: as many as the database.
     pub most: u32,
     pub who: Option<Who>,
@@ -142,7 +143,7 @@ impl Known {
         }
         // The last hundredth of them is for the API's users: whoever else takes all there are doesn't keep the owner out.
         let kept = if l.owners { 0 } else { self.max_connections / 100 };
-        Some(Account { host: l.host.clone(), id: l.id, verifier, most: l.max_connections, who: None, max_connections: self.max_connections - kept, owners: l.owners })
+        Some(Account { host: l.host.clone(), id: l.id, verifier, before: l.before, most: l.max_connections, who: None, max_connections: self.max_connections - kept, owners: l.owners })
     }
 }
 
@@ -161,6 +162,11 @@ pub trait Catalog: Send + Sync + 'static {
             }
             Ok(all)
         })
+    }
+
+    /// Somebody tried the password that user `id` of `db` had before: it's still in use somewhere. Told of every such try.
+    fn tried_old<'a>(&'a self, _db: &'a str, _id: u64, _before: &'a Before) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
     }
 
     /// The database and whoever pays for it: all of theirs share an owner's part of the node. `None`: it is

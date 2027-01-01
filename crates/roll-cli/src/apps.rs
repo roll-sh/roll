@@ -4279,6 +4279,19 @@ pub async fn logs(api: &Api, json_out: bool, l: Logs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The TXT record (name, value) an apex's certificate needs beside roll's own, out of its
+/// `tls_error` (`proof_missing` in apps-control's model.rs).
+fn provider_record(tls_error: &str) -> Option<(&str, &str)> {
+    let (name, rest) = tls_error.strip_prefix("no TXT ")?.split_once(" with ")?;
+    Some((name, rest.split_once(" seen yet")?.0))
+}
+
+fn print_provider_record(domain: &Value) {
+    if let Some((name, value)) = domain["tls_error"].as_str().and_then(provider_record) {
+        println!("  TXT    {name}  \"{value}\"  (for its certificate; not needed where its DNS is on Cloudflare)");
+    }
+}
+
 pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()> {
     let out = match d {
         Domains::List { target } => {
@@ -4307,6 +4320,7 @@ pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()
                     println!("Added {p}, redirecting to {}: point it at roll too:", s(&v["hostname"]));
                     println!("  CNAME  {p}  →  {}", s(&w["target"]));
                     println!("  TXT    _roll-challenge.{p}  \"{}\"", s(&w["token"]));
+                    print_provider_record(&w);
                 }
             }
             if !json_out {
@@ -4320,6 +4334,7 @@ pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()
                 }
                 let h = s(&v["hostname"]);
                 println!("  TXT    _roll-challenge.{}  \"{}\"", h.strip_prefix("*.").unwrap_or(&h), s(&v["token"]));
+                print_provider_record(&v);
                 println!("roll checks every minute; `roll domains verify {}` checks now.", s(&v["hostname"]));
                 return Ok(());
             }

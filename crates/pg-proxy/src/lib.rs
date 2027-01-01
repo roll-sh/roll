@@ -287,7 +287,7 @@ impl<R: Router> Proxy<R> {
                 return Ok(());
             }
             Located::Elsewhere(mut node) => {
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut node).await;
+                let _ = roll_net::both_ways::both_ways(&mut client, &mut node).await;
                 return Ok(());
             }
             Located::Unavailable(why) => {

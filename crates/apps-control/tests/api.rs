@@ -168,6 +168,8 @@ struct FakeTls {
     failed: Mutex<Vec<(String, String)>>,
     /// It can issue a wildcard's certificate (DNS-01).
     dns01: std::sync::atomic::AtomicBool,
+    /// It waits without a reason.
+    quiet: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -182,7 +184,7 @@ impl apps_control::integrations::DomainTls for FakeTls {
         }
         Ok(Some(match self.issued.lock().iter().any(|h| h == host) {
             true => (apps_control::model::TlsStatus::Issued, None),
-            false => (apps_control::model::TlsStatus::Pending, Some("waiting for HTTP validation".into())),
+            false => (apps_control::model::TlsStatus::Pending, (!self.quiet.load(Ordering::SeqCst)).then(|| "waiting for HTTP validation".into())),
         }))
     }
     async fn remove(&self, host: &str) -> anyhow::Result<()> {
@@ -6681,6 +6683,16 @@ async fn a_held_domain_is_claimed_by_proving_its_dns() {
     w.dns.add("_roll-challenge.www.victim.com", "TXT", d["token"].as_str().unwrap());
     let (_, v) = call(&w.api, "POST", &format!("{base}/www.victim.com/verify"), None).await;
     assert_eq!(v["status"], "active", "{v}");
+    // Proved by its TXT record alone, it says its certificate waits for the CNAME, until that's there.
+    w.tls.quiet.store(true, Ordering::SeqCst);
+    let (_, d) = call(&w.api, "POST", &base, Some(json!({"hostname": "late.victim.com"}))).await;
+    w.dns.add("_roll-challenge.late.victim.com", "TXT", d["token"].as_str().unwrap());
+    let verify = format!("{base}/late.victim.com/verify");
+    let (_, v) = call(&w.api, "POST", &verify, None).await;
+    assert!(v["status"] == "active" && v["tls"] == "pending" && v["tls_error"].as_str().is_some_and(|e| e.starts_with("late.victim.com has no CNAME to up.roll.test")), "{v}");
+    w.dns.add("late.victim.com", "CNAME", "up.roll.test");
+    assert_eq!(call(&w.api, "POST", &verify, None).await.1["tls_error"], Value::Null);
+    assert_eq!(call(&w.api, "DELETE", &format!("{base}/late.victim.com"), None).await.0, StatusCode::NO_CONTENT);
     // Unverified, it expires; the verified ones stay.
     assert_eq!(call(&w.api, "POST", &base, Some(json!({"hostname": "squat.example.com"}))).await.0, StatusCode::CREATED);
     assert!(w.apps.expire_domain_claims(apps_control::PENDING_CLAIM_TTL).await.unwrap().is_empty(), "nothing is a week old");

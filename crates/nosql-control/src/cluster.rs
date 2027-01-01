@@ -115,7 +115,7 @@ impl nosql_server::Fleet for NosqlFleet {
                 tracing::debug!(db = id, error = %e, "nosql: handed-over connection ended early");
                 return;
             }
-            let _ = tokio::io::copy_bidirectional(&mut client, &mut owner).await;
+            let _ = roll_net::both_ways::both_ways(&mut client, &mut owner).await;
         })
     }
 }

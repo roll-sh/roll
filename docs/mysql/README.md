@@ -263,6 +263,9 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
   value could be another one: an expression of a TIMESTAMP, with `/` or with `WEEK(d)`, and tables on the side of an
   outer join that may be missing. It can be made all the same; a DATETIME column, or a generated column that the query
   names, is the way to have those served.
+- A generated column, virtual or stored, is worked out when its row is written, with the settings of the session that writes it (`sql_mode`,
+  `div_precision_increment`, `lc_time_names`, the time zone), and kept with the row. So its index always has what the table has. MySQL works a virtual one out
+  again for each reader, and its index can keep entries that are no row's any more. (An `UPDATE` of any column works all of them out anew here.)
 - `REORGANIZE PARTITION` of a LIST table that leaves out a value some row has is an error. MySQL drops those rows and
   says nothing.
 - `UPDATE … ORDER BY` and `DELETE … ORDER BY` go through all their rows, also when a trigger deletes some of them
@@ -360,6 +363,8 @@ it stay until the connection ends (`wait_timeout`, 8 hours). Here the store ends
   and where rows, tables or names are locked (`FOR UPDATE`, `FOR SHARE`, `LOCK TABLES`, `GET_LOCK`): whoever asks
   for those counts on what they saw, and gets the error.
 - `BEGIN` alone holds nothing: the session sleeps and is still in it when it wakes.
+- A prepared statement that names a user variable keeps the database loaded while the variable isn't of the type it had at `PREPARE`, until
+  it is deallocated or the connection ends: an idle one does after `wait_timeout`, 8 hours unless it is set, and a day at most.
 
 ## What a transaction sees
 
@@ -379,6 +384,48 @@ in `tests/compat/pending.txt`.
   or a function can change in the select list for each row just before that is written, as MySQL does. **Not the same**: a
   user variable in the select list of a derived table or a common table expression, which MySQL takes into the query
   around it, is evaluated while the rows are read here.
+- **A user variable that gets a value in each row** (`SELECT @n := @n + 1 …`), as running sums, row numbers and ranks were written
+  before window functions, is worked out in MySQL's order: after `ORDER BY`, `LIMIT` and `HAVING`, from the left to the right, and
+  what a condition gives it is for the row that it lets through. It's read as what it was when the statement began: 2.50 in a variable
+  that was an integer is 3. `SET @n = NULL` leaves the type it had, and one that never had a value is taken for what a `?` would be
+  there (`query/variables_row_by_row`). MySQL calls this deprecated and its order undefined: write window functions in new statements.
+  - **Where the answer is stored, only what numbers or adds up the rows of one table is taken.** `INSERT … SELECT`, `REPLACE … SELECT`,
+    `CREATE TABLE … SELECT`, `UPDATE` and `DELETE` that give a variable a value and read it may do that in
+    - the select list of a query over one table, or over one query in `FROM` (and `(SELECT @n := 0) i` beside it, behind a comma or `JOIN`), without groups, aggregates, windows, `DISTINCT` or
+      `HAVING`, and with an `ORDER BY`: `INSERT INTO w SELECT id, @n := @n + 1 FROM t, (SELECT @n := 0) i ORDER BY x`. The query may itself be a
+      derived table or a common table of the statement.
+    - the `SET` of an `UPDATE` of one table with an `ORDER BY`, or without a `WHERE`
+    - the rows of `VALUES`.
+
+    The `ORDER BY` may be missing where the table has no index but its primary key and no partitions. Of rows that are equal in it, which one gets which number
+    is open, in MySQL as here, and with `ROW_NUMBER()` too: `ORDER BY score, id` settles it. **Everything else is refused with 1235**, as what MySQL stores
+    then hangs on its plan: the variable in a `WHERE`, `ON`, `HAVING`, `GROUP BY`, `ORDER BY` or `LIMIT`, over a join, beside groups, in a subquery, or beside a subquery in the `WHERE` or `ORDER BY`,
+    and where a `:=` stands behind a value that may be NULL, as in `n * (@a := x)` or `a AND (@b := y)`: MySQL doesn't always get there. (In `IF`, `CASE`, `IFNULL`,
+    `CONCAT`, a comparison, and first in a calculation, `LPAD` or `ROUND` it's taken. In `LEAST` and `GREATEST` it isn't.) What a function that is
+    called, a trigger of the table, or a trigger behind that one gives a variable counts as the statement's. So a function that counts, `rownum()`, is taken in the statement's own
+    select list, in `SET` and in `VALUES`, but not in a view, a derived table or a common table, and a table whose trigger counts isn't filled from itself. Nor may a statement compare a variable, `IF(@p = g, …)`, that only a function or a
+    trigger gives a value: if it's NULL before the first row, it is for all rows in MySQL. To write it instead, number the rows first, in a derived
+    table with an `ORDER BY` of its own, and join that: `… FROM t JOIN (SELECT id, @n := @n + 1 n FROM u, (SELECT @n := 0) i ORDER BY x) v USING (id)`,
+    in `UPDATE … JOIN` too. Put groups in a query of their own and count around it: `SELECT g, s, @n := @n + 1 FROM (SELECT g, SUM(x) s FROM t
+    GROUP BY g) v ORDER BY s`. Or write a window function. A variable that is only read (`WHERE id = @id`) or only given a value is taken
+    anywhere, `SELECT … INTO @v` and `SET` are as ever, and a `:=` in an `UPDATE` or `DELETE` through a view is MySQL's error 1288.
+  - **A plain `SELECT` shows an answer for all of these**, which may be another one than MySQL's: where a join, a group, a condition or a
+    `HAVING` with an alias reads or gives the variable, where there is no `ORDER BY` (the rows come in the order of the plan, and are counted in
+    it), and where a function that gives a variable a value stands beside groups: MySQL calls it for each row. Names of variables that differ in an accent, `@é` and `@e`, are two
+    here and one in MySQL. What a variable has after a statement that failed, or after `DISTINCT`, isn't the same
+    either.
+  - **Stored otherwise than in MySQL, on purpose:** functions, procedures and triggers that count in a variable. There, a program keeps the type that a
+    variable had when the connection first ran it, so a sum that began as an integer stays one and loses its decimals, until the next
+    connection. Here it has the type it has when the program is called, and the sum is the true one.
+    And a trigger that counts goes through the rows in the order in which they're written: without an `ORDER BY` that is the plan's, as for an
+    `AUTO_INCREMENT` column.
+  - The number of a variable that was a DECIMAL has its own digits in a text column, 30 at most, where MySQL writes 30 after a sort or a
+    group. A text that is added to a variable that was an integer, in a derived table, is whole here and cut to the integer's width there. A
+    date that is given to a variable which was a DECIMAL or an integer, and calculated with, is an error (1292) in a strict change, and the number that it
+    begins with there. A prepared statement takes the types that its variables had at `PREPARE` until it is prepared again; MySQL takes them anew
+    once its table was altered or truncated. `LOAD DATA … (a, b) SET b = …` for a column that is in the list too is 1110 here.
+  - A session with a variable whose `NULL` came from a column or an expression, or with a prepared statement whose variable has another type since,
+    keeps its database loaded while it's idle, until `wait_timeout` (8 hours unless it's set, a day at most).
 - At `READ COMMITTED` a locking read, an `UPDATE` or a `DELETE` lets go of rows that don't fit its condition, also of
   those it found through an index: a job queue's workers lock only the jobs they take. What the transaction had locked
   or changed before stays locked, and what a subquery of the condition locked. **Two deliberate differences**, both
@@ -548,8 +595,8 @@ compared, and only a wrong one costs it:
 - **Who guesses elsewhere is in nobody's way**, and a user or a database that doesn't exist counts like any other. Who waits or is refused costs the
   catalog nothing, and no wrong password wakes a database.
 - **An old worker that goes on with the password from before a change** hears 1045 like everybody, and it costs the good ones beside it nothing. The
-  node remembers for that the last two passwords (what `caching_sha2_password` checks with) that were right from there. It's in memory only: after each
-  of roll's releases such a worker counts as one who guesses, and the good ones behind its address wait, until it's stopped.
+  catalog keeps for that what checks the last password before this one, until nobody has tried it for a week (docs/databases/mysql-users.md, "Passwords"). A user that is
+  locked has none: who tries to log in as one counts as somebody who guesses.
 - **65,536 users and databases are counted at most, 1,024 of one network**, by a hash and without their names, and apart from them as many right
   logins. When there are too many, those counts go that have used least, and the oldest right logins. Right ones never push out wrong ones, nor the other
   way round. What was used within a day is kept, also of a database that sleeps: some 200 bytes, without a timer.
@@ -911,8 +958,10 @@ in both.
   `COALESCE(? / ?, 0)`, `IF(…, ? / ?, 0)` and GREATEST. `tests/compat/sql/query/sent_quotients.sql` has it as a difference that is meant.)
 - **A number that is sent to a text column**, `SET v = ?, d = ? / ?`, makes MySQL prepare the statement anew by what was sent, and `d` is then
   calculated exactly, 0.333333333. Here it is the double that it is without `v`.
-- **Zeros at the end of a number that goes into a text column**: of two equal numbers `GREATEST(1.5, c)` hands on another one in MySQL, `1.500000000`
-  and not `1.5`; `IF(g > 1, ? / ?, w)` beside a text `w` stores a sent quotient's thirty places there and those it has here; and `n + ?` through a
+- **A number of a `FLOAT(M,D)` or `DOUBLE(M,D)` column that goes straight into a text column**, calculated with or not, has the D digits it shows here, 0.3333. MySQL
+  stores all of its digits, 0.3333333333333333, but for a `DOUBLE(M,D)` column that goes into a `TEXT` as it is. In CONCAT and the like it has the D digits in both. (MySQL calls
+  these types deprecated: a DECIMAL has none of this.)
+- **Zeros at the end of a number that goes into a text column**: `IF(g > 1, ? / ?, w)` beside a text `w` stores a sent quotient's thirty places there and those it has here; and `n + ?` through a
   UNION stores thirty places here and those of `n` there. The number is the same.
 - **IF or CASE beside a DECIMAL column, with a text sent**, `IF(price IS NULL, ?, price)` with 'n/a': as in MySQL a text that is no number is shown as it is where the IF itself is
   a column of the answer, and is a DECIMAL wherever something is made of it (0 for 'n/a'), also to sort by. With DISTINCT, GROUP BY or a UNION, in a derived
@@ -1064,21 +1113,24 @@ digits, and here the digits that show are compared, as MySQL does it once the ta
 
 **A DOUBLE or FLOAT that becomes a text** is written plainly while there is room and with an exponent else, as in MySQL: 24 characters for a DOUBLE column, 22 for
 a calculated or sent one, 12 for a FLOAT (`tests/compat/sql/types/small_numbers_as_texts.sql`). `CAST(d AS CHAR(22))` of a DOUBLE column has all 24
-characters it needs, where MySQL cuts the exponent's last digit off and warns. What is stored into a CHAR or VARCHAR, or is in a UNION with such, has as much room as the
+characters it needs, where MySQL cuts the exponent's last digit off and warns, or says nothing (`CONCAT(MAX(d) OVER ())`). What is stored into a CHAR or VARCHAR, or is in a UNION with such, has as much room as the
 column has characters: 0.12345678901234567 is 0.12345679 in a VARCHAR(10). (In columns of up to five characters some are refused with 1406 that MySQL stores as 0.)
 
 One that lies in the middle of its two shortest texts has the one with the even last digit, as there: 4208670871.23828125 is
 4208670871.2382812 (`types/doubles_between_two_texts.sql`). **A number in a JSON text** is the nearest DOUBLE here. MySQL can take the one beside it where a number has
 17 digits or more: `CAST('[4208670871.23828125]' AS JSON)` is [4208670871.2382817] there.
 
-How many digits it has once a function or a query has handed it on isn't always the same (`f` a DOUBLE column, `g` a FLOAT one):
+What a function hands on has the digits that it has there (`types/floats_handed_on.sql`; `f` a DOUBLE column, `g` a FLOAT one): IFNULL, COALESCE, GREATEST, LEAST,
+ANY_VALUE, MAX and MIN give a calculated number, 19.989999771118164 for a FLOAT of 19.99, in 22 characters; IF, CASE and NULLIF give what they were given, 19.99, and a DOUBLE has
+the 24 characters of its column. Two differ:
 
 | What becomes a text | In MySQL | Here |
 |---|---|---|
-| `IFNULL(g, 1)`, `COALESCE(g, 1)`, `COALESCE(g, g)`, `ANY_VALUE(g)` | a DOUBLE's digits, 19.989999771118164 for 19.99 | a FLOAT's six |
-| `CASE WHEN 1 THEN g ELSE f END` | a FLOAT's six | a DOUBLE's |
-| `IF(1, f, 0)`, `NULLIF(f, 9)`, `f` out of a derived table with DISTINCT | 24 characters | 22 |
-| `MAX(f)`, `(SELECT f …)` | 22 characters | 24 |
+| `IF(id > 0, g, f)` and CASE with a FLOAT and a DOUBLE or DECIMAL | the digits of whichever was taken | a DOUBLE's |
+| `IF(1, f, 0)` out of a derived table with DISTINCT | 24 characters | 22 |
+
+Of the older forms, FLOAT(8,2) and ZEROFILL, a function keeps less than there: IF, CASE and NULLIF of a number with ZEROFILL are written without the zeros, and a FLOAT(8,2) or
+DOUBLE(12,3) that goes through a function into a VARCHAR is stored as 19.99, where MySQL stores 19.989999771118164.
 
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
 whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a
@@ -1119,7 +1171,7 @@ table that has some keeps them, and what mysqldump writes of it loads, as a dump
 
 **A new table's columns from a query**, `CREATE TABLE … SELECT`, are those that MySQL makes, of sent values too, which make a column of the
 parameter's type (`tests/compat/sql/ddl/columns_of_a_query.sql`). These differ, and hold the same values: a subquery's or a window's INT is
-an INT (`(SELECT MAX(n) FROM t)`, BIGINT there), `COALESCE(NULL, ?)` with a text is a TEXT (BLOB there), a user variable that has no value yet is a BLOB (TEXT there), `@x + 1` is a DOUBLE until `@x` has a value,
+an INT (`(SELECT MAX(n) FROM t)`, BIGINT there), `COALESCE(NULL, ?)` with a text is a TEXT (BLOB there), 
 `CAST(d AS CHAR)` of a DOUBLE column has 24 characters (22 there, where a number whose text is longer is refused), with several
 sent values the number types may be wider or narrower (MySQL prepares anew with all of them when one doesn't fit), and what a function
 makes of constants takes NULL where it could be NULL for others (`REPEAT('a', 5)`, `UUID()`, `CHAR(65)`; NOT NULL there).

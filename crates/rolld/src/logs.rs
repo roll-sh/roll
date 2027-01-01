@@ -224,7 +224,7 @@ impl Access {
     fn fields(&self, bytes: u64) -> Map<String, Value> {
         let mut f = Map::new();
         f.insert("listener".into(), self.listener.into());
-        f.insert("method".into(), self.method.as_str().into());
+        f.insert("method".into(), roll_edge::http::method_name(&self.method).into());
         f.insert("route".into(), self.route.clone().into());
         f.insert("product".into(), self.product.into());
         f.insert("status".into(), self.status.into());
@@ -264,7 +264,7 @@ impl Access {
         if json_on() {
             write_line(line("INFO", "access", "request", self.fields(bytes)));
         } else {
-            let (method, route) = (self.method.as_str(), self.route.as_str());
+            let (method, route) = (roll_edge::http::method_name(&self.method), self.route.as_str());
             tracing::debug!(target: "access", listener = self.listener, method, route, product = self.product, status = self.status, duration_ms = ms(self.started.elapsed()), bytes, forwarded = self.forwarded, indexing = self.indexing, held_ms = self.held().map(ms), "request");
         }
     }
@@ -361,6 +361,9 @@ const UNMATCHED: &str = "unmatched";
 pub async fn access(req: Request, next: Next) -> Response<Body> {
     let started = Instant::now();
     let route = req.extensions().get::<MatchedPath>().map_or(UNMATCHED, |m| m.as_str()).to_string();
+    if let Some(asked) = req.extensions().get::<roll_edge::drain::Route>().filter(|_| route != UNMATCHED) {
+        asked.is(&route);
+    }
     let via_edge = req.extensions().get::<roll_edge::http::ViaEdge>().is_some();
     let forwarded = req.extensions().get::<roll_cluster::Forwarded>().is_some();
     let method = req.method().clone();
@@ -374,29 +377,39 @@ pub async fn access(req: Request, next: Next) -> Response<Body> {
     Access { listener: "api", method, route, product, forwarded, indexing, status: resp.status().as_u16(), started, ttfb: started.elapsed(), step }.wrap(resp)
 }
 
+/// The product whose host it is.
+fn by_host(host: &roll_edge::Host) -> Option<&'static str> {
+    use roll_edge::Host;
+    match host {
+        Host::Redis(_) => Some("redis"),
+        Host::Kafka(_) => Some("streams"),
+        Host::Tasks => Some("tasks"),
+        Host::S3 { .. } => Some("storage"),
+        Host::Nosql(_) => Some("nosql"),
+        Host::Sqlite(_) => Some("sqlite"),
+        Host::Mq(_) => Some("queues"),
+        Host::Search(_) => Some("search"),
+        Host::Preview(_) => Some("preview"),
+        Host::App(_) | Host::Custom => Some("apps"),
+        Host::Oci => Some("packages"),
+        // A model gateway's public address: the host names the owner, so only this is logged.
+        Host::Gateway(_) => Some("gateway"),
+        Host::Dashboard | Host::Api | Host::Git | Host::Pg(_) | Host::Mysql(_) | Host::Site(_) | Host::Origin | Host::Unknown => None,
+    }
+}
+
 /// The edge HTTPS listener's access lines.
 pub struct EdgeAccess;
 
 impl roll_edge::http::Observe for EdgeAccess {
+    fn name(&self, host: &roll_edge::Host) -> &'static str {
+        by_host(host).unwrap_or(if matches!(host, roll_edge::Host::Dashboard) { "dashboard" } else { UNMATCHED })
+    }
+
     fn observe(&self, host: &roll_edge::Host, method: &Method, started: Instant, resp: Response<Body>) -> Response<Body> {
         use roll_edge::Host;
         let (routed, step) = resp.extensions().get::<Routed>().map(|r| (r.0.clone(), r.1)).unzip();
-        let by_host = match host {
-            Host::Redis(_) => Some("redis"),
-            Host::Kafka(_) => Some("streams"),
-            Host::Tasks => Some("tasks"),
-            Host::S3 { .. } => Some("storage"),
-            Host::Nosql(_) => Some("nosql"),
-            Host::Sqlite(_) => Some("sqlite"),
-            Host::Mq(_) => Some("queues"),
-            Host::Search(_) => Some("search"),
-            Host::Preview(_) => Some("preview"),
-            Host::App(_) => Some("apps"),
-            Host::Oci => Some("packages"),
-            // A model gateway's public address: the host names the owner, so only this is logged.
-            Host::Gateway(_) => Some("gateway"),
-            Host::Dashboard | Host::Api | Host::Git | Host::Pg(_) | Host::Mysql(_) | Host::Site(_) | Host::Origin | Host::Unknown => None,
-        };
+        let by_host = by_host(host);
         let (route, product) = match (routed, by_host) {
             (Some(r), Some(p)) => (r, p),
             (Some(r), None) => {
@@ -1024,6 +1037,15 @@ mod tests {
         }));
         // The first line has everything since the process began.
         assert_eq!(system_database_fields("n1", (0, 0), &Opened::new(), &had, &longest)["SystemDatabaseOpened"], 5);
+    }
+
+    #[test]
+    fn an_access_line_names_the_usual_methods() {
+        let named = |method: &[u8]| {
+            let a = Access { listener: "api", method: Method::from_bytes(method).unwrap(), route: "/v1/info".into(), product: SERVICE, forwarded: false, indexing: false, status: 200, started: Instant::now(), ttfb: Duration::ZERO, step: Duration::ZERO };
+            a.fields(0)["method"].as_str().unwrap().to_string()
+        };
+        assert_eq!([&b"PATCH"[..], b"LIST", b"get", b"UNUSUAL"].map(named), ["PATCH", "LIST", "other", "other"]);
     }
 
     #[test]

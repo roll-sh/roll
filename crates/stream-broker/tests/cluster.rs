@@ -92,6 +92,13 @@ struct InProcess {
     unanswered: Arc<AtomicUsize>,
 }
 
+/// Two ends of a connection.
+async fn sockets() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (here, there) = tokio::join!(tokio::net::TcpStream::connect(l.local_addr().unwrap()), l.accept());
+    (here.unwrap(), there.unwrap().0)
+}
+
 impl Splicer for InProcess {
     fn connect(&self, to: &Node, hop: Hop) -> BoxFuture<'static, std::io::Result<Box<dyn Io>>> {
         let (owner, unanswered) = (self.nodes.read().unwrap().get(&to.id).cloned(), self.unanswered.clone());
@@ -101,7 +108,7 @@ impl Splicer for InProcess {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 return Err(std::io::ErrorKind::TimedOut.into());
             };
-            let (here, there) = tokio::io::duplex(64 << 10);
+            let (here, there) = sockets().await;
             tokio::spawn(server::serve_spliced(owner, there, hop));
             Ok(Box::new(here) as Box<dyn Io>)
         })
@@ -1682,16 +1689,19 @@ async fn a_slow_client_has_its_answers_when_the_stream_moves() {
         let t = TopicProduceData::default().with_name(TopicName(StrBytes::from_static_str("large"))).with_partition_data(vec![PartitionProduceData::default().with_records(Some(one(1)))]);
         c.send(9, &ProduceRequest::default().with_acks(-1).with_timeout_ms(20_000).with_topic_data(vec![t])).await
     };
-    // Half a megabyte at a time, and a pause.
+    // Half a megabyte at a time, and a pause; once a long one.
     let (near, far) = tokio::io::duplex(64 << 10);
     let node = tokio::net::TcpStream::connect(&a.kafka).await.unwrap();
     tokio::spawn(async move {
         let ((mut from, mut to), (mut answers, mut on)) = (tokio::io::split(far), node.into_split());
         tokio::spawn(async move { tokio::io::copy(&mut from, &mut on).await });
         let mut b = vec![0; 512 << 10];
+        let mut all = 0;
         while let Ok(n @ 1..) = answers.read(&mut b).await {
             to.write_all(&b[..n]).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            let long = all < 4 << 20 && all + n >= 4 << 20;
+            all += n;
+            tokio::time::sleep(Duration::from_millis(if long { 7000 } else { 50 })).await;
         }
         let _ = to.shutdown().await;
     });
@@ -1964,5 +1974,147 @@ async fn a_compaction_counts_once_the_catalog_has_it() {
         let b = replace(&f, a, "b", &id).await;
         assert_eq!(append(&b, "state", &[("k7", Some("7"))]).await, 7);
         assert_eq!(consume(&b, "state", 8).await, (0..8).collect::<Vec<_>>(), "lost: {lost}");
+    }
+}
+
+
+// ── a connection that the server ends ──
+
+/// How a client is connected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum By {
+    Itself,
+    /// The stream's owner isn't the node it came to.
+    AnotherNode,
+    Tls,
+}
+
+async fn connected(by: By, owner: &TestNode, other: &TestNode) -> Box<dyn Io> {
+    let plain = async |n: &TestNode| tokio::net::TcpStream::connect(&n.kafka).await.unwrap();
+    match by {
+        By::Itself => Box::new(plain(owner).await),
+        By::AnotherNode => Box::new(plain(other).await),
+        By::Tls => {
+            use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+            let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let key = stream_broker::tls::load_key(ck.signing_key.serialize_pem().as_bytes()).unwrap();
+            let tls = stream_broker::tls::acceptor_from(vec![ck.cert.der().clone()], key).unwrap();
+            let ((near, far), b) = (sockets().await, owner.broker.clone());
+            let peer = far.peer_addr().unwrap();
+            tokio::spawn(async move { server::serve_connection(b, tls.accept(far).await.unwrap(), peer, true, None).await });
+            let mut roots = RootCertStore::empty();
+            roots.add(ck.cert.der().clone()).unwrap();
+            let cfg = ClientConfig::builder_with_provider(roll_tls::provider(tokio_rustls::rustls::crypto::ring::default_provider)).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+            Box::new(tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect("localhost".try_into().unwrap(), near).await.unwrap())
+        }
+    }
+}
+
+/// The stream moves while a client has a large answer to take, and a produce's behind it. It asks on meanwhile, and has both
+/// answers, and then the connection's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_client_that_asks_on_has_its_answers_when_the_stream_moves() {
+    for by in [By::Itself, By::AnotherNode, By::Tls] {
+        let mut f = Fleet::new(Kind::Memory, "asks-on").unwrap();
+        f.handoff_timeout = Some(T);
+        let nodes = f.nodes(&["a", "b"]).await;
+        let (owner, other) = owner_and_other(&nodes);
+        create_topic(other, "large", serde_json::json!({})).await;
+        let id = stream_id(owner);
+        let one = |bytes: usize| batch::build(&[NewRecord { value: Some(vec![b'x'; bytes].into()), ..Default::default() }], BatchOptions::default(), stream_broker::ids::now_ms());
+        let mut c = Conn::connect(&owner.kafka).await;
+        for _ in 0..24 {
+            assert_eq!(produce(&mut c, "large", one(900 << 10), T).await, Some(0));
+        }
+        let (near, far) = tokio::io::duplex(64 << 10);
+        let node = connected(by, owner, other).await;
+        let took = Arc::new(AtomicUsize::new(0));
+        let all = took.clone();
+        tokio::spawn(async move {
+            let ((mut from, mut to), (mut answers, mut on)) = (tokio::io::split(far), tokio::io::split(node));
+            tokio::spawn(async move {
+                let asks = tokio::io::copy(&mut from, &mut on);
+                let _ = tokio::time::timeout(Duration::from_secs(3), asks).await;
+                let _ = on.write_all(&[0, 0, 0, 20, 0, 3, 0, 9]).await;
+                let _ = on.flush().await;
+                std::future::pending::<()>().await
+            });
+            let mut b = vec![0; 512 << 10];
+            while let Ok(n @ 1..) = answers.read(&mut b).await {
+                all.fetch_add(n, Ordering::SeqCst);
+                to.write_all(&b[..n]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(n as u64 * 150 / (512 << 10))).await;
+            }
+            let _ = to.shutdown().await;
+        });
+        let mut slow = Conn::over(Box::new(near));
+        let most = fetch_request::FetchPartition::default().with_partition_max_bytes(32 << 20).with_current_leader_epoch(-1).with_last_fetched_epoch(-1);
+        let most = fetch_request::FetchTopic::default().with_topic(TopicName(StrBytes::from_static_str("large"))).with_partitions(vec![most]);
+        slow.send(12, &FetchRequest::default().with_replica_id(BrokerId(-1)).with_max_wait_ms(100).with_min_bytes(1).with_max_bytes(32 << 20).with_session_epoch(-1).with_topics(vec![most])).await;
+        let t = TopicProduceData::default().with_name(TopicName(StrBytes::from_static_str("large"))).with_partition_data(vec![PartitionProduceData::default().with_records(Some(one(1)))]);
+        let last = slow.send(9, &ProduceRequest::default().with_acks(-1).with_timeout_ms(20_000).with_topic_data(vec![t])).await;
+        let end = || owner.broker.find_stream("test")?.topic("large")?.partition(0)?.loaded().map(|log| log.log_end());
+        eventually("its record", T, || end() == Some(25)).await;
+        assert!(owner.cluster.handoff(&fleet::key(&id)));
+        let mut heard = 0;
+        while let Some(frame) = slow.recv_frame().await {
+            heard = i32::from_be_bytes(frame[..4].try_into().unwrap());
+        }
+        assert_eq!(heard, last, "{by:?}: after {} bytes", took.load(Ordering::SeqCst));
+    }
+}
+
+/// A producer without idempotence has many requests on their way when the stream moves: what is stored has its answer, and what has none
+/// isn't stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn what_a_producer_has_no_answer_for_isnt_stored() {
+    for by in [By::Itself, By::AnotherNode, By::Tls] {
+        let mut f = Fleet::new(Kind::Memory, "on-their-way").unwrap();
+        f.handoff_timeout = Some(T);
+        let nodes = f.nodes(&["a", "b"]).await;
+        let (owner, other) = owner_and_other(&nodes);
+        create_topic(other, "steady", serde_json::json!({})).await;
+        let id = stream_id(owner);
+        for round in 0..3 {
+            let now = nodes.iter().find(|n| serving(n, &id)).unwrap();
+            let end = |n: &TestNode| n.broker.log(&n.broker.stream(&id).unwrap().topic("steady").unwrap(), &n.broker.stream(&id).unwrap().topic("steady").unwrap().partition(0).unwrap()).unwrap().log_end();
+            let before = end(now);
+            let (mut answers, mut asks) = tokio::io::split(connected(by, now, nodes.iter().find(|n| n.id != now.id).unwrap()).await);
+            let asking = tokio::spawn(async move {
+                let one = batch::build(&[NewRecord { value: Some(vec![b'x'; 20 << 10].into()), ..Default::default() }], BatchOptions::default(), stream_broker::ids::now_ms());
+                let (near, mut far) = tokio::io::duplex(1 << 20);
+                let mut c = Conn::over(Box::new(near));
+                let mut b = vec![0; 1 << 20];
+                loop {
+                    let t = TopicProduceData::default().with_name(TopicName(StrBytes::from_static_str("steady"))).with_partition_data(vec![PartitionProduceData::default().with_records(Some(one.clone()))]);
+                    c.send(9, &ProduceRequest::default().with_acks(-1).with_timeout_ms(20_000).with_topic_data(vec![t])).await;
+                    let n = far.read(&mut b).await.unwrap();
+                    if asks.write_all(&b[..n]).await.is_err() || asks.flush().await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let hears = async {
+                let (mut heard, mut all) = (0, Vec::new());
+                let mut b = vec![0; 64 << 10];
+                while let Ok(n @ 1..) = answers.read(&mut b).await {
+                    all.extend_from_slice(&b[..n]);
+                    while all.len() >= 4 && all.len() >= 4 + u32::from_be_bytes(all[..4].try_into().unwrap()) as usize {
+                        all.drain(..4 + u32::from_be_bytes(all[..4].try_into().unwrap()) as usize);
+                        heard += 1;
+                    }
+                }
+                heard
+            };
+            let moves = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(now.cluster.handoff(&fleet::key(&id)));
+            };
+            let (heard, ()) = tokio::join!(hears, moves);
+            asking.abort();
+            eventually("the next owner", T, || nodes.iter().any(|n| serving(n, &id))).await;
+            let stored = end(nodes.iter().find(|n| serving(n, &id)).unwrap()) - before;
+            assert!(heard > 0 && heard == stored, "{by:?}, round {round}: {heard} answers, {stored} stored");
+        }
     }
 }

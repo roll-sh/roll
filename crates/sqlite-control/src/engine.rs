@@ -115,6 +115,7 @@ impl Engine {
                     self.look(id, |o| {
                         o.payer = new.clone();
                         o.db.counts_for(who(id, &new));
+                        o.db.store().counts_for(who(id, &new));
                         Some(())
                     });
                     new
@@ -282,6 +283,7 @@ impl Engine {
             // (Both wait: one for storage, the other for the catalog. One that can't be opened waits for nobody.)
             let (store, now) = tokio::try_join!(store, async { Ok(room.await) })?;
             store.keeps(d.keeps());
+            store.counts_for(who(id, &payer));
             let was = size_of(&store).unwrap_or_default();
             let db = self.over(id, &payer, store, now.room.after(was - d.size_bytes))?;
             if let Some(later) = now.later {

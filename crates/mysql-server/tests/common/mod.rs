@@ -427,6 +427,9 @@ pub struct Users {
     pub gone: Mutex<Vec<String>>,
     /// Everybody's password; [`PASSWORD`] if there is none.
     pub password: Mutex<Option<String>>,
+    /// And the one before that, with how often it was told that somebody tried it.
+    pub before: Mutex<Option<String>>,
+    pub tried_old: AtomicUsize,
     pub max_connections: Mutex<Option<u32>>,
     /// Who pays for whatever database is asked for.
     pub owner: Mutex<Option<String>>,
@@ -437,7 +440,7 @@ pub struct Users {
 impl Default for Users {
     fn default() -> Users {
         let local = LocalUsers::new([("app", PASSWORD, false), ("reader", PASSWORD, true)]);
-        Users { local, lookups: AtomicUsize::new(0), payers: AtomicUsize::new(0), takes: AtomicU64::new(0), says_nothing: AtomicBool::new(false), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
+        Users { local, lookups: AtomicUsize::new(0), payers: AtomicUsize::new(0), takes: AtomicU64::new(0), says_nothing: AtomicBool::new(false), gone: Mutex::default(), password: Mutex::default(), before: Mutex::default(), tried_old: AtomicUsize::new(0), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
     }
 }
 
@@ -451,6 +454,9 @@ impl Catalog for Users {
         if let Some(p) = self.password.lock().as_deref() {
             known.logins.iter_mut().for_each(|l| l.verifier = Verifier::Is(auth::verifier(p)));
         }
+        if let Some(p) = self.before.lock().as_deref() {
+            known.logins.iter_mut().for_each(|l| l.before = Some(mysql_engine::Before { verifier: auth::verifier(p), tried_ms: 0 }));
+        }
         known.max_connections = self.max_connections.lock().unwrap_or(20_000);
         Box::pin(async move {
             // (No sleep of nothing: that takes a turn of the runtime, and a catalog that answers at once wouldn't.)
@@ -463,6 +469,11 @@ impl Catalog for Users {
             }
             Ok(known)
         })
+    }
+
+    fn tried_old<'a>(&'a self, _: &'a str, _: u64, _: &'a mysql_engine::Before) -> BoxFuture<'a, ()> {
+        self.tried_old.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
     }
 
     fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {

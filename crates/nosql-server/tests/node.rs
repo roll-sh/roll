@@ -407,6 +407,41 @@ async fn a_client_that_pauses_has_its_answers_when_its_database_moves() {
     assert_eq!(heard, (0..=READS).collect());
 }
 
+/// A database moves away while a client still has answers of some 20 MB to take, and a write's behind them. It asks on
+/// meanwhile, and has them all, and then the connection's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_asks_on_has_its_answers_when_its_database_moves() {
+    let n = start(NodeConfig::default(), ListenOptions::default()).await;
+    let c = Client::connect(user(n.addr, "cassandra@n1", "pw1")).await.unwrap();
+    create(&c, "srv_asks").await;
+    c.query(&format!("INSERT INTO srv_asks.t (k, v) VALUES (1, '{}')", "x".repeat(100 << 10)), q()).await.unwrap();
+    drop(c);
+    let mut slow = Raw::connect(n.addr).await;
+    slow.send(&envelope(4, 0, 1, 1, &startup_body(&[("CQL_VERSION", "3.0.0")]))).await;
+    assert_eq!(slow.read().await.unwrap().opcode, 3);
+    let login = b"\0cassandra@n1\0pw1";
+    slow.send(&envelope(4, 0, 2, 15, &[&(login.len() as u32).to_be_bytes()[..], login].concat())).await;
+    assert_eq!(slow.read().await.unwrap().opcode, 0x10);
+    const READS: i16 = 200;
+    for stream in 0..READS {
+        slow.send(&envelope(4, 0, stream, 7, &query_body("SELECT v FROM srv_asks.t WHERE k = 1", 0))).await;
+    }
+    slow.send(&envelope(4, 0, READS, 7, &query_body("INSERT INTO srv_asks.t (k, v) VALUES (2, 'x')", 0))).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let began = Instant::now();
+    n.node.release("n1").await;
+    assert!(began.elapsed() < Duration::from_secs(4), "the move took {:?}", began.elapsed());
+    for stream in 0..20 {
+        slow.send(&envelope(4, 0, 1000 + stream, 7, &query_body("SELECT v FROM srv_asks.t WHERE k = 1", 0))).await;
+    }
+    let mut heard = std::collections::BTreeSet::new();
+    while let Some(f) = slow.read().await {
+        assert_eq!(f.opcode, 8);
+        heard.insert(f.stream);
+    }
+    assert_eq!(heard, (0..=READS).collect());
+}
+
 /// A database asked to unload by a request whose client hangs up (a delete, a restore, a setting)
 /// is asleep in the end or serves again, wherever the unload was: the next client gets in and
 /// finds every row.

@@ -1,0 +1,59 @@
+>>> 5f85cb4f s1 CREATE TABLE t (id INT PRIMARY KEY, n BIGINT UNSIGNED, s VARCHAR(20))
+  ok 0
+>>> 2ddf49c3 s1 INSERT INTO t VALUES (1, 100000000, 'b'), (2, 3, 'c')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c34552a0 s1 CREATE TABLE w (id INT, a VARCHAR(90))
+  ok 0
+>>> 4be192b2 s1 INSERT INTO w SELECT id, REPEAT('a', n) FROM t
+  error 1301 HY000 Result of repeat() was larger than max_allowed_packet (67108864) - truncated
+>>> 2c538132 s1 INSERT INTO w SELECT id, LPAD(s, n, 'x') FROM t
+  error 1301 HY000 Result of lpad() was larger than max_allowed_packet (67108864) - truncated
+>>> af3da130 s1 INSERT INTO w SELECT id, LENGTH(CONCAT(REPEAT('a', 60000000), REPEAT(s, 10000000))) FROM t
+  error 1301 HY000 Result of concat() was larger than max_allowed_packet (67108864) - truncated
+>>> fe53a35c s1 INSERT INTO w SELECT id, LENGTH(CAST(s AS BINARY(100000000))) FROM t
+  error 1301 HY000 Result of cast_as_binary() was larger than max_allowed_packet (67108864) - truncated
+>>> 6937244e s1 UPDATE t SET n = LENGTH(SPACE(n))
+  error 1301 HY000 Result of space() was larger than max_allowed_packet (67108864) - truncated
+>>> 937f5cc0 s1 DELETE FROM t WHERE REPEAT('a', n) IS NULL
+  error 1301 HY000 Result of repeat() was larger than max_allowed_packet (67108864) - truncated
+>>> a85e7173 s1 SELECT * FROM w
+# id long(11) charset 63 from test.w
+# a var_string(360) charset 255 from test.w
+  = id | a
+  rows 0
+>>> 8c313871 s1 SELECT id, REPEAT(s, n), LENGTH(CAST(s AS BINARY(300))) FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# REPEAT(s, n) long_blob(268435456,31) charset 255
+# LENGTH(CAST(s AS BINARY(300))) longlong(10) charset 63 binary
+  = id | REPEAT(s, n) | LENGTH(CAST(s AS BINARY(300)))
+  1 | \N | 300
+  2 | ccc | 300
+  rows 2
+  warning 1301 Result of repeat() was larger than max_allowed_packet (67108864) - truncated
+>>> ff49d02a s1 INSERT IGNORE INTO w SELECT id, REPEAT('a', n) FROM t
+  ok 2 Records: 2  Duplicates: 0  Warnings: 1
+  warning 1301 Result of repeat() was larger than max_allowed_packet (67108864) - truncated
+>>> 210bd15d s1 SET SESSION sql_mode = ''
+  ok 0
+>>> d5c00d0b s1 INSERT INTO w SELECT id, REPEAT('b', n) FROM t
+  ok 2 Records: 2  Duplicates: 0  Warnings: 1
+  warning 1301 Result of repeat() was larger than max_allowed_packet (67108864) - truncated
+>>> a432a940 s1 SELECT * FROM w ORDER BY id, a
+# id long(11) charset 63 from test.w
+# a var_string(360) charset 255 from test.w
+  = id | a
+  1 | \N
+  1 | \N
+  2 | aaa
+  2 | bbb
+  rows 4
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# n longlong(20) charset 63 unsigned from test.t
+# s var_string(80) charset 255 from test.t
+  = id | n | s
+  1 | 100000000 | b
+  2 | 3 | c
+  rows 2
+>>> b8432616 s1 DROP TABLE t, w
+  ok 0
