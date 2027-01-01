@@ -38,6 +38,9 @@ pub struct Rows {
 pub struct Answer {
     pub results: Vec<Rows>,
     pub ms: f64,
+    /// It only read, and no function it called wrote anything: asked again it's the same.
+    #[serde(skip)]
+    pub changed_nothing: bool,
 }
 
 /// MySQL refused statement `n`.

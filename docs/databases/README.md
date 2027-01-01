@@ -984,6 +984,8 @@ costs nothing for it.
 
 - **What**: queries, rows read, rows written, commits, wakes, working time, and the bytes on its bill (above). While a database is open,
   what it grew by is an estimate, taken once a minute while it's used, and its next close says the number.
+- **A query over HTTP that is asked of the next owner** because its database moved (`run_on_owner`) is counted by both: as two queries, and
+  with the rows that the first had read.
 - **A database that sleeps** gets smaller while its history grows old. The collection of garbage says so (`Collected::shorter`),
   and its bill follows from that day on.
 - **Who paid**: the account when the day ended. A database that goes to another project is on that one's bill from that

@@ -35,7 +35,6 @@ fn db_key(id: &str) -> String {
 
 /// How long a request waits for its database to open.
 const OPENING: Duration = Duration::from_secs(30);
-const MOVING: &str = "the database is moving to another node; try again";
 
 /// One database's place: whoever holds its lock opens or closes it, and others wait.
 type Slot = Arc<tokio::sync::Mutex<Option<Open>>>;
@@ -221,7 +220,7 @@ impl Engine {
         if let Some(db) = self.ready(id, tenant) {
             return Ok(db);
         }
-        let Some(me) = self.me.upgrade() else { return Err(Error::Busy("this node is stopping; try again".into())) };
+        let Some(me) = self.me.upgrade() else { return Err(Error::Moving) };
         let of = id.to_string();
         match tokio::time::timeout(OPENING, tokio::spawn(async move { me.opened(&of).await })).await {
             Ok(Ok(opened)) => opened,
@@ -245,7 +244,7 @@ impl Engine {
                     self.tidy(id, slot);
                     return Err(match other {
                         Ok(Route::Forward(_)) => Error::Elsewhere,
-                        _ => Error::Busy(MOVING.into()),
+                        _ => Error::Moving,
                     });
                 }
             },
@@ -441,7 +440,7 @@ fn unopened(id: &str, e: sqlite_store::Error) -> Error {
     match e {
         E::Storage(why) => tenant_control::unopened(id, &why),
         E::Corrupt(_) => tenant_control::unopened(id, &e.into()),
-        E::Unknown => stored(E::Fenced),
+        E::Unknown | E::Fenced | E::Closed => Error::Moving,
         e => stored(e),
     }
 }
@@ -451,7 +450,9 @@ fn stored(e: sqlite_store::Error) -> Error {
     match e {
         E::OutOfHistory(why) => Error::OutOfHistory(why),
         E::Unknown => Error::Uncertain(e.to_string()),
-        E::Fenced | E::Closed | E::Busy => Error::Busy(MOVING.into()),
+        E::Fenced | E::Closed => Error::Busy("the database is moving to another node; try again".into()),
+        // (More is to be written than it can: it would only be more if it was asked again at once.)
+        E::Busy => Error::Busy("the database has more to store than it can just now; try again".into()),
         E::Storage(why) if tenant_log::is_newer(&why) => tenant_control::newer(&why),
         e => Error::Internal(e.into()),
     }
@@ -517,10 +518,7 @@ impl tenant_control::Engine for Engine {
             let id = d.id.clone();
             // (However long it takes: no client waits for this. On a task of its own: it's never left half open.)
             let opened = tokio::spawn(async move { me.opened(&id).await.map(drop) }).await;
-            opened.map_err(|e| Error::Internal(e.into()))?.map_err(|e| match e {
-                Error::Busy(why) if why == MOVING => Error::Elsewhere,
-                e => e,
-            })
+            opened.map_err(|e| Error::Internal(e.into()))?
         })
     }
 
@@ -602,6 +600,7 @@ fn refused(e: Error) -> Refused {
     match e {
         Error::Busy(why) => Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", why),
         Error::Elsewhere => Refused::elsewhere(),
+        e @ Error::Moving => Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", e.to_string()),
         // It was deleted just now: a client isn't told that from a token that opens nothing.
         Error::NotFound(_) | Error::Conflict { .. } => Refused::unauthorized(),
         Error::Uncertain(why) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, "uncertain", why),
@@ -625,7 +624,7 @@ mod tests {
     fn an_opening_that_failed_did_nothing() {
         use sqlite_store::Error as E;
         for e in [E::Storage(Arc::new(anyhow::anyhow!("away"))), E::Corrupt("a gap in the commits".into()), E::Unknown, E::Fenced] {
-            assert!(matches!(unopened("sq-1", e.clone()), Error::Busy(_)), "{e:?}");
+            assert!(matches!(unopened("sq-1", e.clone()), Error::Busy(_) | Error::Moving), "{e:?}");
         }
     }
 
