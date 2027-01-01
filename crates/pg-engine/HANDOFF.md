@@ -51764,7 +51764,7 @@ Counted from above, decoded and with what the allocator adds (`row_memory`), nev
 
 Tests: `tests/rewrite_rows.rs`, `tests/matview_rows.rs` (held, streamed, gone over in the middle; heaps modelled and not). **Open:** a rewrite that keeps the rows' places (one PostgreSQL doesn't do) and one under another oid hold their
 rows; REFRESH .. CONCURRENTLY compares in memory; a CREATE TABLE AS whose inserts a change stream logs collects its rows.
-**A transaction's write buffer is a 64th of the server's memory, 64 MB at most** (`storage::default_spill_bytes`, a364, 2027-01-01): so 64 MB from 4 GB on, as before, 16 MB on a server with 1 GB. Each big transaction has one, and up to as much again
+**A transaction's write buffer is a 64th of the server's memory, 64 MB at most** (`storage::default_spill_bytes`, a364, 2027-01-01): so 64 MB from 4 GB on, as before, 16 MB on a server with 1 GB, 8 MB at least. (That least for a compute on roll's servers, whose `server_memory` is its own size: 128 MB would give 2 MB, and what a load costs then, in files and bytes written, isn't measured yet.) Each big transaction has one, and up to as much again
 while it goes to a run: four REFRESHes of a table with 20,000 rows of 16 kB took a server with 1 GB down by it.
 
 **A rewrite removes the old rows once all new ones are made** (a364, 2027-01-01; found by rv-a364-corr). A function called by an ALTER's USING or DEFAULT, or for a stored generated column, saw the table it rewrites empty, or a partition of it, and

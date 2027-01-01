@@ -620,7 +620,8 @@ pub fn with_txn_spill_bytes<R>(n: usize, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The default `StoreOptions::txn_spill_bytes`: 64 MB, on a server with less than 4 GB a 64th of its memory. Each transaction that
+/// The default `StoreOptions::txn_spill_bytes`: 64 MB, on a server with less than 4 GB a 64th of its memory, but 8 MB at least (a
+/// smaller one makes more and smaller files of a load). Each transaction that
 /// writes much has a buffer of that size, and up to as much again while it goes to its run.
 pub(crate) fn default_spill_bytes() -> usize {
     match SPILL_BYTES_HERE.with(|c| c.get()) {
@@ -633,7 +634,7 @@ pub(crate) fn default_spill_bytes() -> usize {
 }
 
 fn spill_bytes_for(memory: u64) -> usize {
-    (memory / 64).clamp(1 << 20, 64 << 20) as usize
+    (memory / 64).clamp(8 << 20, 64 << 20) as usize
 }
 
 impl Default for StoreOptions {
@@ -7461,6 +7462,14 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 64 MB from 4 GB on, 8 MB at least.
+    #[test]
+    fn a_write_buffer_goes_by_the_servers_memory() {
+        for (server, buffer) in [(128, 8), (512, 8), (1024, 16), (2048, 32), (4096, 64), (65536, 64)] {
+            assert_eq!(spill_bytes_for(server << 20), buffer << 20, "{server} MB");
+        }
+    }
 
     #[test]
     fn reverse_scan_matches_forward() {
