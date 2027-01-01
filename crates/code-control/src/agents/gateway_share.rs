@@ -555,9 +555,19 @@ pub(super) async fn list(State(code): State<Arc<Code>>, caller: Caller, Path(own
     Ok(Json(json!({ "shares": shares, "orgs": orgs })))
 }
 
+/// A token's rules have to cover the org too: the gate asked them about the person's space only.
+pub(super) fn reaches(ext: &axum::http::Extensions, org: &crate::model::Owner) -> Result<()> {
+    use roll_auth::scope::{Action, Outcome, Resource};
+    let there = Resource { product: "agents".into(), id: Some(org.name.clone()), ..Default::default() };
+    match roll_auth::Grant::on(ext).filter(|g| g.kind != roll_auth::GrantKind::Session) {
+        Some(g) if g.allows(&there, Action::Admin) != Outcome::Allow => Err(Error::Forbidden(format!("this token can't manage {}'s agents", org.name))),
+        _ => Ok(()),
+    }
+}
+
 /// `PUT …/gateway/shares/{org} {sandboxes?}`: the org's bots, and its sandboxes unless told
 /// otherwise, run on this person's gateway. Only the person's own, and only in an org they run.
-pub(super) async fn put(State(code): State<Arc<Code>>, caller: Caller, Path((owner, org)): Path<(String, String)>, Body(b): Body) -> Result<Json<Value>> {
+pub(super) async fn put(State(code): State<Arc<Code>>, caller: Caller, ext: axum::http::Extensions, Path((owner, org)): Path<(String, String)>, Body(b): Body) -> Result<Json<Value>> {
     let o = manageable(&code, &caller, &owner)?;
     let want: ShareSet = serde_json::from_value(b).map_err(|e| Error::Invalid(format!("invalid share: {e}")))?;
     if o.kind != OwnerKind::User {
@@ -570,6 +580,7 @@ pub(super) async fn put(State(code): State<Arc<Code>>, caller: Caller, Path((own
     if to.kind != OwnerKind::Org || !runs(&code, &o.id, &to.id)? {
         return Err(Error::Forbidden(format!("only someone who runs {} can use their model access in it", to.name)));
     }
+    reaches(&ext, &to)?;
     // Another person's that no longer stands makes room.
     if let Some((from, _)) = share(code.db.sql(), &to.id)?
         && from != o.id
