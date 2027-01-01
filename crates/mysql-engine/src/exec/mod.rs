@@ -60,7 +60,7 @@ fn sort_by<T>(all: &mut [T], work: &mut mysql_types::Work, mut compare: impl FnM
 
 /// Rows a cursor gives at once, about.
 pub const BATCH: usize = 256;
-/// So long a statement works before others have a turn: a thread is every database's. (Or longer, where that is dear: [`budget::cores::Runs::slice`].)
+/// So long a statement works before others have a turn: a thread is every database's.
 const SLICE: Duration = Duration::from_millis(5);
 /// And bytes: a batch that has so many is given as it is.
 const BATCH_BYTES: usize = 4 << 20;
@@ -109,7 +109,7 @@ impl<'a> Cx<'a> {
     pub async fn step(&mut self) -> Result<()> {
         self.killer.check()?;
         self.killer.lets_go().await;
-        if self.since.began().elapsed() >= SLICE && self.since.had(self.killer.runs().map_or(SLICE, |r| r.slice())) {
+        if self.since.had(SLICE) {
             tokio::task::yield_now().await;
             self.since = Computes::begins();
             self.env.work.rested();

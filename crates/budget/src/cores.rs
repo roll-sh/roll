@@ -65,7 +65,9 @@ pub const FREE: Duration = Duration::from_millis(5);
 const ROUND: Duration = Duration::from_millis(2);
 /// If the runtime took longer than that for its turn, as there was much to do, the places have as long in a row, up to this. Or work that needs a
 /// place would have five milliseconds of every eighty where a node is full, and nobody would say for how long it waits.
-const IN_A_ROW: Duration = Duration::from_millis(100);
+/// (With 25, 50 and 100 ms fifty commands of 25 ms on a full node of two processors took 3.4, 3.0 and 2.5 s at most, and 11.4 without it; a small read
+/// waited for 56, 60 and 66 ms, and 30. Longer slices than 5 ms made more of them, and the reads slower.)
+const IN_A_ROW: Duration = Duration::from_millis(50);
 /// In a database who began first goes on first, but a command stands behind those that began while it computed, and so many times as long: many small
 /// ones are over one after the other, and not all at the end, and a long one doesn't keep them waiting.
 const LATER: u64 = 4;
@@ -74,10 +76,6 @@ const LATER: u64 = 4;
 const NEAR: Duration = Duration::from_millis(250);
 /// So often those are let go who asked for a place with a small command, and whose owner isn't heavy any more.
 const LETS_GO: Duration = Duration::from_millis(50);
-/// A command has a slice of so much at least, and at most ([`Runs::slice`]).
-const SLICE: (Duration, Duration) = (Duration::from_millis(5), Duration::from_millis(20));
-/// Of what the places have in a row, one slice is so much: the runtime lets so many tasks follow each other at once, then its queue comes.
-const SLICES: u32 = 4;
 /// A place that nobody had for so long: the runtime has had its turn meanwhile.
 const RESTED: Duration = Duration::from_micros(200);
 /// A place that is given back goes by way of the runtime ([`Cores::pass`]). The runtime's thread that has the task for it may be in a long
@@ -1143,12 +1141,6 @@ impl Runs {
         }
     }
 
-    /// How much it computes at a stretch before others have their turn. That's more where the runtime has so much to do that each change costs
-    /// a round of all of it.
-    pub fn slice(&self) -> Duration {
-        self.now.lock().place.map_or(SLICE.0, |p| (p.row / SLICES).clamp(SLICE.0, SLICE.1))
-    }
-
     /// Whether its owner takes more than what is taken for granted while others are there.
     pub fn is_heavy(&self) -> bool {
         self.is_heavy_at(Instant::now())
@@ -2107,11 +2099,8 @@ mod tests {
             runtime.spawn(async move {
                 let works = std::pin::pin!(async {
                     while !over.load(Relaxed) {
-                        let slice = runs.slice().as_millis() as usize;
-                        for _ in 0..slice {
-                            compute(1);
-                        }
-                        theirs.fetch_add(slice, Relaxed);
+                        compute(5);
+                        theirs.fetch_add(5, Relaxed);
                         tokio::task::yield_now().await;
                     }
                 });
