@@ -778,6 +778,9 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             continue;
         }
         manifests.agree(&id, &m).await?;
+        // For all of this tenant, and it's looked at again a quarantine after it: what it let go of is due by then, or it would be found
+        // once more and wait anew.
+        let since = found(now, quarantine);
         if list {
             // What was under way when its owner died is named by now, or never will be.
             let listed = objects.list(&format!("{TENANTS}{id}/")).await?;
@@ -793,27 +796,27 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             }
             let young = listed.iter().any(|(k, _)| made_ms(k).is_some_and(|at| at > old) && !needs.contains(k));
             for (k, _) in listed.into_iter().filter(|(k, _)| made_ms(k).is_some_and(|at| at <= old) && !needs.contains(k)) {
-                book.drop(k, found(now, quarantine));
+                book.drop(k, since);
             }
             if young {
-                book.look(&id, now + quarantine.max(1), true);
+                book.look(&id, since + quarantine.max(1), true);
             }
         }
         // An owner that writes to a log sees to its history itself when it next stores a state.
         if m.run.is_none() && m.expires_ms().is_some_and(|at| at <= now) && m.trim(now) {
             for k in std::mem::take(&mut m.dropped) {
-                book.drop(k, found(now, quarantine));
+                book.drop(k, since);
             }
             m.made = (tuning().random)();
             shorter.push((id.clone(), m.clone(), version));
             // It may not come to that, or nobody hear of it: see again.
-            book.look(&id, now + quarantine.max(1), false);
+            book.look(&id, since + quarantine.max(1), false);
             book.shorter.insert(id.clone());
         } else if was_shorter && m.run.is_none() {
             stores.push((id.clone(), m.weight(&id)?.0));
         }
         if let Some(at) = m.expires_ms() {
-            book.look(&id, if m.run.is_some() { at.max(now + quarantine) } else { at }.max(now + 1), false);
+            book.look(&id, if m.run.is_some() { at.max(since + quarantine) } else { at }.max(now + 1), false);
         }
     }
 

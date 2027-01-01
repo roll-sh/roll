@@ -798,9 +798,9 @@ const fn hours(n: u64) -> Duration {
     Duration::from_secs(n * 3600)
 }
 
-/// A pass whose first list takes nine hours. What `meanwhile` does is done before it reads any manifest.
-async fn a_pass_of_nine_hours(slow: &Arc<Bucket>, log: &Arc<Log>, meanwhile: impl Future<Output = ()>) {
-    slow.hold(Some("dblog/seg"));
+/// A pass whose list of `what` takes nine hours, and what happens meanwhile. (The segments are listed before any manifest is read.)
+async fn a_pass_of_nine_hours(slow: &Arc<Bucket>, log: &Arc<Log>, what: &str, meanwhile: impl Future<Output = ()>) {
+    slow.hold(Some(what));
     let pass = tokio::spawn({
         let log = log.clone();
         async move { log.collect_garbage().await.unwrap() }
@@ -827,7 +827,7 @@ async fn the_quarantine_is_whole_however_long_a_pass_takes() {
     one.flush().await.unwrap();
     let there = count(&one, "dblog/seg/").await;
     assert!(there > 0);
-    a_pass_of_nine_hours(&slow, &two, async {
+    a_pass_of_nine_hours(&slow, &two, "dblog/seg", async {
         layer(&one, &t, 5).await;
         t.close().await.unwrap();
     })
@@ -851,11 +851,48 @@ async fn history_that_a_long_pass_cuts_waits_as_long_as_any() {
     later(hours(6));
     let layers = async || one.objects().list("dblog/t/kv/a/o/").await.unwrap().len();
     assert_eq!(layers().await, 2);
-    a_pass_of_nine_hours(&slow, &two, async {}).await;
+    a_pass_of_nine_hours(&slow, &two, "dblog/seg", async {}).await;
     later(hours(1));
     two.collect_garbage().await.unwrap();
     assert_eq!(layers().await, 2, "its manifest let go of one an hour ago");
     later(hours(10));
     two.collect_garbage().await.unwrap();
     assert_eq!(layers().await, 1);
+}
+
+/// The same for what is found in the list of a tenant's objects. And if it's that list that takes long, nothing is put off: there is new
+/// garbage in it each time, so the tenant is listed again, and each time the old would be found anew.
+#[tokio::test]
+async fn garbage_that_is_listed_waits_as_long_as_any_and_no_longer() {
+    for (i, (slowly, whole)) in [("dblog/seg", true), ("dblog/t/kv/a", false)].into_iter().enumerate() {
+        let b = Bucket::new(43 + i as u64, Faults::default());
+        let (first, slow) = (b.another(), b.another());
+        let cfg = LogConfig { quarantine: hours(10), ..quick() };
+        let (one, two) = (start("n1", first.objects(), cfg.clone()).await, start("n2", slow.objects(), cfg).await);
+        one.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+        let t = one.open("kv/a").await.unwrap().tenant;
+        for s in ["a", "b", "c"] {
+            // The third names the log.
+            say(&t, s).await;
+        }
+        let left = t.new_key("layer");
+        b.objects().put(&left, bytes("x")).await.unwrap();
+        // What its owner had under way when it died: whoever has the tenant next has it searched for.
+        let garbage = async |n: u64| b.objects().put(&format!("dblog/t/kv/a/o/layer-{:x}-00000000-{n}", (Tuning::DEFAULT.clock)() + AHEAD.get()), bytes("x")).await.unwrap();
+        first.die();
+        later(hours(6));
+        two.open("kv/a").await.unwrap().tenant.close().await.unwrap();
+        two.flush().await.unwrap();
+        two.collect_garbage().await.unwrap();
+        later(hours(6));
+        garbage(1).await;
+        a_pass_of_nine_hours(&slow, &two, slowly, async {}).await;
+        garbage(2).await;
+        later(hours(1));
+        two.collect_garbage().await.unwrap();
+        assert_eq!(b.objects().exists(&left).await.unwrap(), whole, "ten hours after that pass began, {slowly}");
+        later(hours(9));
+        two.collect_garbage().await.unwrap();
+        assert!(!b.objects().exists(&left).await.unwrap(), "{slowly}");
+    }
 }
