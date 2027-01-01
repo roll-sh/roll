@@ -2816,7 +2816,7 @@ impl Runtime {
     /// the project replays writes).
     async fn proxy(self: &Arc<Self>, preview: &str, service: &str, mut req: Request, feedback: bool) -> Response {
         let started = std::time::Instant::now();
-        let (method, path) = (req.method().to_string(), req.uri().path().chars().take(300).collect::<String>());
+        let (method, path) = (roll_net::said::method_start(req.method().as_str()), req.uri().path().chars().take(300).collect::<String>());
         let visitor = req.extensions().get::<OwnVisit>().cloned();
         let trace = self.trace_of(preview, &mut req);
         let write = match self.write_to_keep(preview, service, &mut req).await {
