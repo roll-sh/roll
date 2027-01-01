@@ -120,19 +120,6 @@ export const INTERNAL_WHY: Record<NonNullable<BillingSummary["internal"]>, strin
   marked: "marked roll's own by its operator",
 };
 
-/** The 7 days a past-due account keeps its plan (docs/billing.md, "Past due"). */
-export const PAST_DUE_GRACE_MS = 7 * 24 * 3_600_000;
-
-/** How long a past-due account has before it falls to free's limits: "4 days", "11 hours", or null once over. */
-export function graceLeft(pastDueSince: number | null, now: number): string | null {
-  if (pastDueSince == null) return null;
-  const left = pastDueSince + PAST_DUE_GRACE_MS - now;
-  if (left <= 0) return null;
-  const hours = Math.ceil(left / 3_600_000);
-  if (hours >= 48) return `${Math.floor(hours / 24)} days`;
-  return hours === 1 ? "1 hour" : `${hours} hours`;
-}
-
 export interface SpendRow {
   key: string;
   product: string;
@@ -207,6 +194,7 @@ export function statementCsv(s: Statement): string {
   total("included usage applied", s.included_applied_usd);
   total("overage", s.overage_usd);
   total("overage due (whole cents)", s.overage_due_usd);
+  total("overage charged so far", s.charged_usd);
   total("total due", s.total_due_usd);
   return rows.map((r) => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }

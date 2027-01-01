@@ -329,7 +329,7 @@ function Plan({ summary: s, href, spent, late, lost, personal }: { summary: Bill
             : "The spend cap is reached, so machines are asleep. Nothing is deleted. They wake once the cap is raised."}
         </p>
       )}
-      {s.past_due_since != null && <p className="mt-2.5 leading-relaxed text-danger">The last payment failed. The billing page says how long the plan holds.</p>}
+      {s.past_due_since != null && <p className="mt-2.5 leading-relaxed text-danger">A payment failed, so this account is on Free&apos;s limits until it&apos;s paid.</p>}
     </div>
   );
 }

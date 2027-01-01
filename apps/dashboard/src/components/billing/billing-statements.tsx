@@ -10,7 +10,7 @@ import { Connecting } from "../loading";
 import { LoadFailed } from "../loading";
 
 const STATE: Record<Statement["state"], string> = { open: "open", settled: "settled" };
-const INVOICE: Record<string, string> = { pending: "invoice pending", sent: "invoiced", manual: "invoiced by roll" };
+const INVOICE: Record<string, string> = { charged: "charged", manual: "invoiced by roll" };
 
 /** Save a statement as CSV, every amount as the API gave it. */
 function download(s: Statement) {

@@ -3,7 +3,7 @@
 //! read, a paid plan's Checkout URL handed back, and the org marked roll's own and back.
 
 use async_trait::async_trait;
-use roll_billing::stripe::{Checkout, FinalInvoice, InvoiceItem, Stripe, StripeError};
+use roll_billing::stripe::{Charge, Charged, Checkout, Stripe, StripeError};
 use std::sync::Arc;
 
 struct FakeStripe;
@@ -19,11 +19,11 @@ impl Stripe for FakeStripe {
     async fn portal(&self, _: &str, _: &str) -> Result<String, StripeError> {
         Ok("https://billing.stripe.test/p".into())
     }
-    async fn final_invoice(&self, _: &FinalInvoice) -> Result<Option<String>, StripeError> {
-        Ok(None)
+    async fn charge(&self, _: &Charge) -> Result<Charged, StripeError> {
+        Ok(Charged { invoice: "in_1".into(), paid: true })
     }
-    async fn invoice_item(&self, _: &InvoiceItem) -> Result<String, StripeError> {
-        Ok("ii_1".into())
+    async fn customer_of(&self, _: &str) -> Result<Option<String>, StripeError> {
+        Ok(None)
     }
 }
 
