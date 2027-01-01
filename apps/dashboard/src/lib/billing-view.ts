@@ -73,11 +73,12 @@ export interface MonthView {
   ends: number;
 }
 
-export function monthView(s: Pick<BillingSummary, "period" | "usage_usd" | "included_usd" | "overage_usd" | "cap_usd">, now: number): MonthView {
+export function monthView(s: Pick<BillingSummary, "period" | "usage_usd" | "included_usd" | "overage_usd" | "cap_usd" | "elsewhere_usd">, now: number): MonthView {
   const { start, end } = monthBounds(s.period);
   const span = end - start;
   const gone = Math.min(span, Math.max(1, now - start));
-  const usage = nanos(s.usage_usd);
+  // The free month is shared: it ends for all of them when it's used up.
+  const usage = nanos(s.usage_usd) + nanos(s.elsewhere_usd ?? "0");
   const included = nanos(s.included_usd);
   const cap = s.cap_usd == null ? null : nanos(s.cap_usd);
   const limit = cap == null ? null : included + cap;

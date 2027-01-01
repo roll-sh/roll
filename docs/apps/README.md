@@ -8692,7 +8692,8 @@ for on 2026-12-29).
 calendar month, at roll's prices, over all its projects: the limit for an account without a plan
 (docs/billing.md, "roll apps"). One with a plan has none: what it uses is on its bill, and its
 services stop the same way when its plan covers no more (its spend cap, or an unpaid invoice). The account is the person or the organisation a project belongs to
-(`integrations::Payers`); roll's own accounts and the operator's projects have none. The node that
+(`integrations::Payers`); without a plan, a person and the organisations they made share one allowance
+(rolld's `apps::Payers` answers one `free:usr_…` for them), or another organisation would be another $10; roll's own accounts and the operator's projects have none. The node that
 checks projects' limits adds the month up every 30 s, and past the allowance every service of the
 account is paused as at a hard limit ("Spend limits" below): instances stop, visitors get the 402
 page, and deploys, jobs, shells and new services are refused until the month ends. What a deleted
