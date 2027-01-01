@@ -71,7 +71,7 @@ A container's disk is empty at each start. Keep files in object storage and data
 
 ### My own domain doesn't open
 
-HTTPS on your own domain isn't available yet. [Addresses and domains](/docs/apps/domains) says what works.
+Run `roll domains verify www.example.com`: it says which DNS record is missing or wrong. A new record can take a few minutes to show, and the certificate comes a minute or two after it. [Your own domain](/docs/apps/domains) has the records.
 
 ## A command is refused
 
