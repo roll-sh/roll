@@ -225,6 +225,27 @@ one thing you remember from its page: the gelato shop, the building, the plug, t
 - A new product needs a drawing in `THINGS`, a place in `ORDER` (count the headline's "Fifteen"), its few words in `FOR`, its
   `WORDS`, and a phrase in `SAID`. Every class starts with `al-`.
 
+## The comparison pages
+
+`/compare`, `/compare/roll-vs-<company>` and `/alternatives/<company>` (`components/marketing/compare/`, data in `lib/compare/`)
+answer "roll vs Railway" and "Upstash alternatives". They're honest first: each says when to take the other one and
+what roll hasn't got, and only what people can use on roll.sh today is compared.
+
+- **One record a company** (`records.ts`): the answer, the table's rows, when to take which, the move, questions and
+  sources. The page, its Markdown (`text.ts`) and its schema.org come from it. `others.ts` is the same for the alternatives.
+  `pages.ts` has only names, titles and descriptions, because every public page loads it.
+- **Every fact about somebody else is read on their own page**, which is in `sources`, on the day `CHECKED_ON` says. What
+  isn't there is left out, and a row one side has no answer for isn't shown. Move the date only after reading all of them
+  again. What 2 vCPUs cost elsewhere is `components/marketing/other-sandboxes.ts`, for the home page too.
+- **When roll changes, change `ROWS`** (roll's side of every table) and read the records' `has` and `theirs`: Postgres,
+  disks, plans people can buy, a published price or a second place to run make many of them wrong.
+- **The picture is a horizon** (`horizon.tsx`): them above the line in their colour, roll below it in the logo's bands, both
+  put to the same made-up day, month or team by their own rules (`scene.ts`). What differs is what doesn't mirror, also
+  where the other one wins (Vercel is on for less time than roll). It says it's made up by what you can change in it.
+- On an alternatives page everyone stands on that line, and whoever hasn't what you ask for goes under it.
+- Other companies' marks are in `marks.tsx` and only name them; every page says roll isn't connected to them.
+- A new company needs an entry in `COMPANIES`, a record and a mark. An unknown address is a real 404. Every class starts with `cp-`.
+
 ## The agents page
 
 `/products/agents` (`routes/products/agents.tsx`, `components/marketing/building/`) isn't made of those
