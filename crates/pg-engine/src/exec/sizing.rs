@@ -4319,6 +4319,11 @@ pub fn modelled_tid(table: u32, key: &[u8], ctx: &ExecCtx) -> Option<Tid> {
     ctx.sess.db.models(table).read().heaps.get(&table)?.tid_of(key)
 }
 
+thread_local! {
+    /// Scans that pruned their table's pages before they read it (`EstPrune::all_now`), for tests.
+    pub static PRUNED_FIRST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A scan of an estimated heap checks each page once per visit, before
 /// the filter or the command using its rows can change the free space.
 pub(super) struct EstPrune {
@@ -4440,6 +4445,18 @@ impl EstPrune {
                 self.visit(table, page, ctx);
             }
         }
+    }
+
+    /// Every pending page visited now, by a scan that will read the whole table while nothing
+    /// looks at its pages: what `read` would do on the way, without asking for each row's page.
+    pub(super) fn all_now(mut self, table: u32, ctx: &ExecCtx) -> Result<()> {
+        let pages: Vec<_> = ctx.sess.db.relfiles.pages.read().pending(table).collect();
+        for page in pages {
+            ctx.check()?;
+            self.visit(table, page, ctx);
+        }
+        PRUNED_FIRST.set(PRUNED_FIRST.get() + 1);
+        Ok(())
     }
 
     pub(super) fn visit(&mut self, table: u32, page: u32, ctx: &ExecCtx) {

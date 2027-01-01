@@ -9123,14 +9123,13 @@ impl Node for ScanNode {
         let filtered = p.filter.is_some();
         // (The rows left out go to `rest` as stored when the scan reads all of the table's,
         // forward, a batch at a time from the store, `next_plain`: told once when it doesn't.)
-        if let Some(r) = &mut rest {
+        let whole = {
             let rows = index_prefix(p.table.oid, 0);
             let rg = ranges_of(&self.phase, b);
-            let whole = rg.len() == 1 && rg[0].0 == rows && rg[0].1 == prefix_end(&rows);
-            if !whole || self.cur_range != 0 || self.iter.is_some() || self.rev || self.skip.is_some() || p.current_of.is_some() {
-                r.none();
-                rest = None;
-            }
+            rg.len() == 1 && rg[0].0 == rows && rg[0].1 == prefix_end(&rows)
+        } && self.cur_range == 0 && self.iter.is_none() && !self.rev && self.skip.is_none() && p.current_of.is_none();
+        if !whole && let Some(r) = rest.take() {
+            r.none();
         }
         // (Where in the store's batch they are: `rest` is shown the batch once its last row
         // is read, before the scan fills it again, and no row is copied for it.)
@@ -9141,6 +9140,21 @@ impl Node for ScanNode {
         let mut read = 0u32;
         if filtered {
             self.kfilter_made(ctx);
+        }
+        // (A bulk DELETE of a table past the model prunes the pages an UPDATE left now, all at
+        // once: to prune each as the scan comes to it, every row's page is looked up. PostgreSQL
+        // prunes a page before it deletes there, and a deletion changes no other page, so it is the
+        // same in the end. Nothing may look at the pages meanwhile: the filter only compares stored
+        // values, and no other session holds a lock that could make this one wait. One that takes
+        // its first lock on the table later still can, and finds free space PostgreSQL would only
+        // make after the wait.)
+        if whole
+            && self.est_prune.is_some()
+            && (!filtered || matches!(self.kfilter, Some(Some((_, Some(_))))))
+            && !ctx.txn.borrow().others_change(self.plan.table.oid)
+            && let Some(prune) = self.est_prune.take()
+        {
+            prune.all_now(self.plan.table.oid, ctx)?;
         }
         loop {
             if let Err(e) = ctx.check() {

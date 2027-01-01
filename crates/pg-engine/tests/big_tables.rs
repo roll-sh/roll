@@ -428,6 +428,109 @@ fn prune_once_per_page_visit() {
     });
 }
 
+/// A bulk DELETE over a whole table past the model prunes the pages an UPDATE left at once, before
+/// it reads them (`EstPrune::all_now`), and leaves the table as the DELETE that prunes each as it
+/// comes to it: the same counts and free space, and the same places for the rows written after it.
+/// So do one that fails halfway and one rolled back to a savepoint. Where another session may
+/// make it wait, or something in the statement may look at the pages, it goes the other way.
+#[test]
+fn a_bulk_delete_prunes_first() {
+    let first = || pg_engine::exec::sizing::PRUNED_FIRST.get();
+    with_max_versions(1000, || {
+        let dir = tempfile::tempdir().unwrap();
+        let eng = open(dir.path());
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        let mut o = eng.connect(2, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE EXTENSION pg_freespacemap;
+CREATE FUNCTION pages() RETURNS bigint LANGUAGE plpgsql STABLE AS 'BEGIN RETURN 1; END'");
+        let make = |s: &mut Session, t: &str| {
+            run(s, &format!("CREATE TABLE {t} (id int NOT NULL, a int NOT NULL, b text) WITH (autovacuum_enabled = off, fillfactor = 70);
+INSERT INTO {t} SELECT g, g * 7919 % 1000, 'some text ' || g % 100 FROM generate_series(1, 6000) g;
+CREATE INDEX ON {t} (a);
+CREATE UNIQUE INDEX ON {t} (id);
+UPDATE {t} SET b = b || '+' WHERE id % 2 = 0;
+UPDATE {t} SET b = b || '-' WHERE id % 5 = 0"));
+        };
+        let seen = |s: &mut Session, t: &str| {
+            run(s, "SELECT pg_stat_force_next_flush()");
+            let mut out = Vec::new();
+            for q in [
+                "SELECT n_live_tup, n_dead_tup, n_tup_del, n_tup_hot_upd FROM pg_stat_user_tables WHERE relname = '{t}'",
+                "SELECT count(*), sum(avail) FROM pg_freespace('{t}')",
+                "SELECT id, ctid, b FROM {t} ORDER BY id",
+            ] {
+                out.push(rows(s, &q.replace("{t}", t)));
+            }
+            out
+        };
+        // (How the DELETE ends; then the rows after it.)
+        for (n, (before, delete, fails, after)) in [
+            ("", "DELETE FROM {t} WHERE id % 4 = 1", false, ""),
+            ("", "DELETE FROM {t}", false, ""),
+            ("BEGIN;\nSAVEPOINT a", "DELETE FROM {t} WHERE id % 4 = 1", false, "ROLLBACK TO a;\nCOMMIT"),
+            ("BEGIN ISOLATION LEVEL REPEATABLE READ;\nSELECT 1 FROM pg_class LIMIT 1", "DELETE FROM {t} WHERE id % 4 = 1", true, "ROLLBACK"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (now, by) = (format!("now{n}"), format!("by{n}"));
+            make(&mut s, &now);
+            make(&mut s, &by);
+            run(&mut o, &format!("BEGIN;\nLOCK TABLE {by} IN ROW SHARE MODE;\nLOCK TABLE {now} IN ACCESS SHARE MODE"));
+            for (t, more) in [(&now, 1), (&by, 0)] {
+                run(&mut s, before);
+                if fails {
+                    // (A row changed since the snapshot: the DELETE comes to it after 4,000 others.)
+                    let mut c = eng.connect(3, "postgres", "postgres", "t").unwrap();
+                    run(&mut c, &format!("UPDATE {t} SET a = a WHERE id = 4001"));
+                }
+                let was = first();
+                let r = s.query(&delete.replace("{t}", t));
+                assert_eq!(r.is_err(), fails, "{t}: {:?}", r.err());
+                assert_eq!(first() - was, more, "{t}: {delete}");
+                run(&mut s, after);
+            }
+            run(&mut o, "COMMIT");
+            // (Failed, it counts the dead rows of the pages behind the failure as pruned too: another
+            // n_dead_tup until a VACUUM counts afresh.)
+            let mut counts = !fails;
+            let same = |s: &mut Session, what: &str, counts: bool| {
+                let (mut a, mut b) = (seen(s, &now), seen(s, &by));
+                if !counts {
+                    (a[0].clear(), b[0].clear());
+                }
+                assert_eq!(a, b, "{n}, {delete}: {what}");
+            };
+            same(&mut s, "after the DELETE", counts);
+            for step in ["UPDATE {t} SET b = b || '*' WHERE id % 3 = 0", "INSERT INTO {t} SELECT g, g, 'new' FROM generate_series(7001, 7300) g", "VACUUM {t}", "UPDATE {t} SET b = b || '/' WHERE id % 7 = 0"] {
+                for t in [&now, &by] {
+                    run(&mut s, &step.replace("{t}", t));
+                }
+                counts |= step.starts_with("VACUUM");
+                same(&mut s, step, counts);
+            }
+        }
+        // What could look at the pages, or wait, on the way.
+        make(&mut s, "x");
+        run(&mut s, "CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN OLD; END'");
+        let trigger = |w: &str| format!("CREATE TRIGGER tr {w} DELETE ON x FOR EACH ROW EXECUTE FUNCTION tf()");
+        for (before, delete) in [
+            (String::new(), "DELETE FROM x WHERE id % 4 = 1 RETURNING ctid"),
+            (String::new(), "DELETE FROM x WHERE id % 4 = pages()"),
+            (String::new(), "DELETE FROM x WHERE id % 4 = 1 AND ctid > '(3,0)'"),
+            (String::new(), "DELETE FROM x WHERE id % 4 = 1 AND EXISTS (SELECT 1 FROM x y WHERE y.id = x.id + 1)"),
+            (trigger("BEFORE"), "DELETE FROM x WHERE id % 4 = 1"),
+            (trigger("AFTER"), "DELETE FROM x WHERE id % 4 = 1"),
+        ] {
+            run(&mut s, &format!("BEGIN;\n{before}"));
+            let was = first();
+            run(&mut s, delete);
+            assert_eq!(first(), was, "{before} {delete}");
+            run(&mut s, "ROLLBACK");
+        }
+    });
+}
+
 /// A TID fetch goes straight to the tuple. A TID range scan reads and
 /// prunes the page, even when none of the requested offsets is live.
 #[test]
