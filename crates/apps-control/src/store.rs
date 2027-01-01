@@ -4362,7 +4362,8 @@ impl Store {
     }
 
     /// Holds that a move of roll's own set, before it stopped doing that: lifted, or given back to
-    /// the rollback of somebody else's that it moved. Which environments' were lifted.
+    /// the rollback of somebody else's that it moved. Which environments' were lifted. One that can't be is said and tried again the
+    /// next time; the others don't wait for it.
     pub fn lift_moves_holds(&self) -> Result<Vec<(String, String)>> {
         let held: Vec<(String, String, String)> = self.db.query(
             &format!("SELECT service, name, held_by FROM environments WHERE EXISTS (SELECT 1 FROM deployments WHERE id = held_by AND {})", crate::model::IS_MOVE),
@@ -4371,11 +4372,16 @@ impl Store {
         )?;
         let mut lifted = Vec::new();
         for (service, env, by) in held {
-            let made = self.moved_from(&by)?;
-            let back = self.db.query_row("SELECT 1 FROM deployments WHERE id = ? AND cause = 'rollback'", [&made], |_| Ok(())).optional()?.is_some();
-            let n = self.execute("UPDATE environments SET held_by = ? WHERE service = ? AND name = ? AND held_by = ?", params![back.then_some(made), service, env, by])?;
-            if n > 0 && !back {
-                lifted.push((service, env));
+            let lift = || -> Result<bool> {
+                let made = self.moved_from(&by)?;
+                let back = self.db.query_row("SELECT 1 FROM deployments WHERE id = ? AND cause = 'rollback'", [&made], |_| Ok(())).optional()?.is_some();
+                let n = self.execute("UPDATE environments SET held_by = ? WHERE service = ? AND name = ? AND held_by = ?", params![back.then_some(made), service, env, by])?;
+                Ok(n > 0 && !back)
+            };
+            match lift() {
+                Ok(true) => lifted.push((service, env)),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(%service, %env, error = %e, "apps: a hold of a move of roll's own couldn't be lifted"),
             }
         }
         Ok(lifted)
@@ -9873,6 +9879,41 @@ mod tests {
         let (live, of) = s.original_of(&moved).unwrap();
         assert_eq!((live.id, of), (back, Some(made)));
         assert_eq!(s.moved_from("dep_none").unwrap(), "dep_none");
+    }
+
+    /// The holds that moves of roll's own set: gone, but where a person had rolled back before, and one that can't be changed keeps none
+    /// of the others.
+    #[test]
+    fn each_hold_of_a_move_is_lifted_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
+        let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
+        let made = |service: &str, trigger: Trigger, of: Option<&str>, actor: &str| {
+            let d = NewDeployment { trigger, revision: None, message: String::new(), image: Some("img".into()), plan: None, rollback_of: of.map(str::to_string), run: Default::default(), upload: None, status: DeployStatus::Queued, actor: Some(actor.into()), no_traffic: false, no_cache: false, git: None, expect_vars: None };
+            s.create_deployment(service, "production", d, "", None).unwrap().id
+        };
+        let mut rollback = String::new();
+        for (service, rolled_back) in [("svc_a", false), ("svc_b", false), ("svc_c", true), ("svc_d", false)] {
+            s.db.execute("INSERT INTO environments (service, name, branch, ephemeral, active, slug, port, created_at) VALUES (?, 'production', NULL, 0, NULL, ?, NULL, 0)", params![service, service]).unwrap();
+            let mut live = made(service, Trigger::Upload, None, "operator");
+            if rolled_back {
+                live = made(service, Trigger::Rollback, Some(&live), "operator");
+                rollback = live.clone();
+            }
+            let moved = made(service, Trigger::Rollback, Some(&live), crate::model::ROLL);
+            assert!(s.set_hold(service, "production", Some(&moved)).unwrap());
+        }
+        let refuse = match s.db.backend() {
+            code_sql::Backend::Sqlite => "CREATE TRIGGER refused BEFORE UPDATE OF held_by ON environments WHEN OLD.service = 'svc_a' BEGIN SELECT RAISE(ABORT, 'not now'); END",
+            code_sql::Backend::Postgres => "CREATE FUNCTION refused() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''not now''; END'; CREATE TRIGGER refused BEFORE UPDATE OF held_by ON environments FOR EACH ROW WHEN (OLD.service = 'svc_a') EXECUTE FUNCTION refused()",
+        };
+        s.db.write(|c| c.execute_batch(refuse)).unwrap();
+        let mut lifted = s.lift_moves_holds().unwrap();
+        lifted.sort();
+        assert_eq!(lifted, [("svc_b".to_string(), "production".to_string()), ("svc_d".to_string(), "production".to_string())]);
+        let held = |service: &str| s.environment(service, "production").unwrap().held_by;
+        assert!(held("svc_a").is_some(), "tried again the next time");
+        assert_eq!((held("svc_b"), held("svc_c"), held("svc_d")), (None, Some(rollback), None));
     }
 
     #[test]

@@ -139,6 +139,10 @@ pub(crate) enum How {
     Merge,
 }
 
+/// Going back to an earlier moment replays so many bytes of the log at most, about. Of small changes all over a database each needs the page as
+/// it was, and a log like that of 128 MB took 46 s over 300 MB of data, with 30 ms for a request.
+const REPLAYED: u64 = 128 << 20;
+
 impl Db {
     pub(crate) async fn open(store: Arc<Store>, id: &str, claim: bool) -> Result<Db> {
         // What the first reads need is on its way while the log still takes the database over.
@@ -150,6 +154,7 @@ impl Db {
             _ => begin(&store, &opened.state)?,
         };
 
+        opened.tenant.replays_at_most(REPLAYED);
         let head = stack.covered();
         let count = stack.runs.first().and_then(Run::layer).map_or(stack.base_count, |l| l.meta.ceil);
         // (Until whoever opens it says whose it is.)
@@ -592,14 +597,15 @@ impl Core {
         let covered = next.covered();
         self.durable(covered).await?;
         if !self.last.load(Relaxed) {
-            // The log names layers that this state doesn't have yet: it must stay for them.
-            let ahead = !pending.is_empty() || next.layers().count() > next.stored().len() + next.parts.len();
             let state = self.state(&next, pending);
+            // The log names layers that this state isn't made of yet.
+            let made_of: HashSet<&String> = next.stored().iter().filter_map(Run::layer).chain(&next.parts).map(|l| &l.meta.key).collect();
+            let ahead = state.refs.iter().filter(|k| !made_of.contains(k)).cloned().collect();
             #[cfg(debug_assertions)]
             self.agrees(Some((&state, &next)), false);
             let tenant = self.tenant.read().await;
             let tenant = tenant.as_ref().ok_or(Error::Closed)?;
-            let advanced = if ahead { tenant.advance_kept(state).await } else { tenant.advance(state).await };
+            let advanced = tenant.advance_ahead(state, ahead).await;
             // It may be stored, and only the answer lost. Then what it let go of may be deleted at any moment, and the
             // next state would name it again: go on from what is stored, not from here.
             advanced.map_err(|e| self.fail(e.into()))?;
@@ -668,7 +674,7 @@ impl Core {
         // By what was committed, not by what is said to be pending.
         let now = self.inner.lock().stack.clone();
         let mut later = now.runs.iter().filter_map(Run::layer).filter(|l| l.meta.to > n.covered).peekable();
-        // (The history has to keep a state with names for a commit after it, which a close can't say: `advance_kept`.)
+        // (The history has to keep the names for a commit after it, which a close can't say: `advance_ahead`.)
         if last && state.is_some() && later.peek().is_some() {
             self.disagrees(&format!("a close stores a state up to {}, with a large commit after it", n.covered));
         }

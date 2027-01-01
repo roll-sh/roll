@@ -23,7 +23,8 @@ fn pass(hours: i64) {
 }
 
 async fn node(b: &Arc<Bucket>, quarantine: Duration) -> Arc<Log> {
-    Tuning { clock: now, ..Tuning::DEFAULT }.set();
+    // Every state stays in the history.
+    Tuning { clock: now, base_gap: 0, replay: 0, ..Tuning::DEFAULT }.set();
     Log::start("n", b.objects(), LogConfig { quarantine, ..quick() }).await.unwrap()
 }
 
@@ -47,14 +48,14 @@ async fn manifest(b: &Arc<Bucket>, id: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum How {
     Advance,
-    Kept,
+    Ahead,
     Close,
 }
 
 async fn store(t: Tenant, how: How, s: State) -> Result<()> {
     match how {
         How::Advance => t.advance(s).await,
-        How::Kept => t.advance_kept(s).await,
+        How::Ahead => t.advance_ahead(s.clone(), s.refs).await,
         How::Close => t.close_with(Some(s)).await.map(drop),
     }
 }
@@ -95,7 +96,7 @@ async fn a_branch(at_now: bool) {
     let t = log.open("kv/a").await.unwrap().tenant;
     let first = say(&t, "1").await;
     let old = layer(&log, &t).await;
-    t.advance_kept(state(first, &[&old])).await.unwrap();
+    t.advance(state(first, &[&old])).await.unwrap();
     let last = say(&t, "2").await;
     if !at_now {
         let newer = layer(&log, &t).await;
@@ -144,7 +145,7 @@ async fn sent_again_after_a_day() {
 
 #[tokio::test(start_paused = true)]
 async fn a_state_that_comes_too_long_after_its_objects_isnt_stored() {
-    for how in [How::Advance, How::Kept, How::Close] {
+    for how in [How::Advance, How::Ahead, How::Close] {
         // Set back by as much, the clock can't say how long it was.
         for (hours, stored) in [(0, true), (11, true), (13, false), (72, false), (-11, true), (-13, false)] {
             a_new_object(how, hours, DAY, stored).await;

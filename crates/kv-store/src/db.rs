@@ -375,8 +375,8 @@ pub(crate) struct DbInner {
 struct Next {
     state: State,
     change: u64,
-    /// With names for commits after it.
-    ahead: bool,
+    /// Names for commits after it.
+    ahead: Vec<String>,
 }
 
 /// What the states of an open database name, for [`DbInner::agrees`].
@@ -776,9 +776,9 @@ impl Db {
             // let go of may be deleted by now. Without the tenant nobody stores one after this.)
             let published = db.published.lock().await;
             let next = db.state()?;
-            // One with names for commits to come has to be kept by the history (`advance_kept`), which a close can't
+            // One with names for commits to come has to be kept by the history (`advance_ahead`), which a close can't
             // say. Then the state that is stored stays: it has those names too, and the log all that came after it.
-            let state = (next.change > *published && !next.ahead).then_some(next.state);
+            let state = (next.change > *published && next.ahead.is_empty()).then_some(next.state);
             #[cfg(debug_assertions)]
             db.agrees(state.as_ref());
             let mut tenant = db.tenant.lock().take().ok_or_else(|| db.gone_error())?;
@@ -1264,7 +1264,7 @@ impl DbInner {
         #[cfg(debug_assertions)]
         self.agrees(Some(&state));
         let (tenant, covered) = (self.tenant()?, state.covered);
-        let stored = if ahead { tenant.advance_kept(state).await } else { tenant.advance(state).await };
+        let stored = tenant.advance_ahead(state, ahead).await;
         // The database ends here, and has to: if the state was NOT stored, it would go on with new tables that no stored
         // manifest names, and those may be collected after a day.
         stored.map_err(|e| self.fail(&e.to_string()))?;
@@ -1280,15 +1280,14 @@ impl DbInner {
         let tree = self.tree();
         let mut state = tree.levels.state()?;
         let ahead: Vec<String> = self.ahead.lock().iter().filter(|a| a.0 > state.covered).flat_map(|a| a.1.clone()).collect();
-        let next = Next { change: tree.levels.change, ahead: !ahead.is_empty(), state: State::default() };
-        state.refs.extend(ahead);
+        state.refs.extend(ahead.iter().cloned());
         // What a job reads, too, though a drop may have taken it from the tables: what the job makes of it still has
         // those rows, and with them the names of their large values.
         let jobs: Vec<TableRef> = tree.claimed.values().map(|t| t.meta.clone()).collect();
         state.refs.extend(named(&jobs));
         state.refs.sort_unstable();
         state.refs.dedup();
-        Ok(Next { state, ..next })
+        Ok(Next { state, change: tree.levels.change, ahead })
     }
 
     /// Whether what is stored from now on, `state` or else the one before, is as [`DbInner::state`] says. If not the

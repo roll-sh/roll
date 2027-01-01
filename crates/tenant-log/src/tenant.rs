@@ -8,7 +8,7 @@ use crate::{Error, Lsn, Result, State};
 use parking_lot::Mutex;
 use pg_storage::ObjectVersion;
 use std::sync::Arc;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -23,6 +23,8 @@ pub(crate) struct Shared {
     pub spare: Spare,
     /// [`Tenant::keeps`](crate::Tenant::keeps), in ms.
     pub keeps: AtomicI64,
+    /// [`Tenant::replays_at_most`](crate::Tenant::replays_at_most).
+    pub replays: AtomicU64,
 }
 
 /// Keys given out for objects of a tenant that no stored manifest has named yet. What is left of
@@ -93,9 +95,9 @@ impl Held {
 pub(crate) enum Step {
     /// These frames are to be durable.
     Commit(Vec<Batch>),
-    /// A state of the product's, and whether the history always keeps it. None: only to leave the log,
+    /// A state of the product's, and those of its objects that frames after it name. None: only to leave the log,
     /// or name it from a later segment on.
-    Advance(Option<(State, bool)>),
+    Advance(Option<(State, Vec<String>)>),
     Close(Option<State>),
 }
 
@@ -279,7 +281,7 @@ impl Shared {
     /// `state` is `m`'s from now on. Not if it names a new object that was stored long ago: nobody named it since, so a
     /// collector may have deleted it (this machine was suspended, say). Then the tenant is given up here. Its frames are
     /// where they were, and the next open writes them out anew.
-    async fn advance(&self, m: &mut Manifest, state: &State) -> Result<()> {
+    async fn advance(&self, m: &mut Manifest, state: &State, ahead: &[String]) -> Result<()> {
         let quarantine = self.log.config().quarantine;
         if !quarantine.is_zero()
             && let Some(key) = m.too_late(state, quarantine / 2)
@@ -287,7 +289,7 @@ impl Shared {
             tracing::error!(key, tenant = &*self.id, "a state comes too long after an object that it names, and the open tenant is given up");
             return Err(Error::Fenced(self.id.to_string()));
         }
-        Ok(m.advance(self.log.objects(), &self.id, state.clone()).await?)
+        Ok(m.advance(self.log.objects(), &self.id, state.clone(), ahead, self.replays.load(Relaxed)).await?)
     }
 
     /// The manifest after `step`. With every frame it has in storage of the tenant's own it names no
@@ -326,9 +328,8 @@ impl Shared {
                 } else {
                     m.extend(log.fresh(id, self.handle)?.0);
                 }
-                if let Some((state, keep)) = state {
-                    self.advance(m, state).await?;
-                    m.keep |= keep;
+                if let Some((state, ahead)) = state {
+                    self.advance(m, state, ahead).await?;
                 }
                 // Without a new state it's about what whoever takes the tenant over has to read: all there is gets out of the log.
                 m.settle(log.objects(), id, if run.is_some() && state.is_some() { m.state.covered } else { Lsn::MAX }).await?;
@@ -337,7 +338,7 @@ impl Shared {
                 log.leave(id, self.handle, Duration::ZERO)?;
                 m.extend(log.fresh(id, self.handle)?.0);
                 if let Some(state) = state {
-                    self.advance(m, state).await?;
+                    self.advance(m, state, &[]).await?;
                 }
                 m.trim(now_ms());
                 m.settle(log.objects(), id, Lsn::MAX).await?;
