@@ -7429,19 +7429,26 @@ async fn a_deployment_keeps_its_upload_when_its_client_is_gone() {
         assert!(!client.is_finished(), "gone too late to be seen");
         client.abort();
         let _ = client.await;
-        // (Whatever it began to write is there once somebody else has written.)
-        let other = db.clone();
-        tokio::task::spawn_blocking(move || other.execute("DELETE FROM slow WHERE i = 0", code_sql::params![])).await.unwrap().unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let (_, all) = call(&w.api, "GET", &format!("{env}/deploys"), None).await;
-        if let Some(d) = all.as_array().unwrap().first() {
+        // What it had begun ends either way: as a deployment that has its archive, or with nothing left of it.
+        let until = Instant::now() + Duration::from_secs(20);
+        let made = loop {
+            let (_, all) = call(&w.api, "GET", &format!("{env}/deploys"), None).await;
+            if let Some(d) = all.as_array().unwrap().first() {
+                break Some(d["id"].as_str().unwrap().to_string());
+            }
+            if stored() == 0 {
+                break None;
+            }
+            assert!(Instant::now() < until, "an archive that nobody has");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        if let Some(d) = made {
             assert_eq!(stored(), 1, "what it's built from is there");
             // (Whoever would have woken its worker may be gone: the next minute's pass does.)
             w.apps.wake_queued().await;
-            assert_eq!(settled(&w, svc["id"].as_str().unwrap(), "production", d["id"].as_str().unwrap()).await["status"], "active");
+            assert_eq!(settled(&w, svc["id"].as_str().unwrap(), "production", &d).await["status"], "active");
             return;
         }
-        assert_eq!(stored(), 0, "nobody has it");
     }
     panic!("none was written");
 }
