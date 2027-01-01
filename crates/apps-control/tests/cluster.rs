@@ -546,7 +546,7 @@ async fn a_fence_that_cant_be_raised_stops_deploys_and_nothing_else() {
     let (st, before) = visit(&f.nodes[0]).await;
     assert_eq!(st, StatusCode::OK, "{before}");
     let sid = id.clone();
-    assert!(f.nodes[0].apps.db(move |s| s.raise_fence(&sid, 1_000_000)).await.unwrap());
+    assert!(f.nodes[0].apps.db(move |s| s.raise_fence(&sid, i64::MAX)).await.unwrap());
     let owner = f.nodes.iter().position(|n| n.apps.owns(&id)).unwrap();
     let dead = f.nodes.remove(owner);
     dead.server.abort();
