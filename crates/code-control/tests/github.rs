@@ -2259,9 +2259,9 @@ async fn push_webhooks_for_branches_tags_and_echoes() {
 
 /// roll secrets for acme/app (until the flag says it's on no project): STRIPE_KEY in production
 /// holds [`PUSHED`]. Records each push it was asked about and what it found (as roll secrets
-/// reports a leak).
+/// reports a leak). It doesn't answer for the ref in the last.
 #[derive(Default)]
-struct PushSecrets(Mutex<Vec<Asked>>, std::sync::atomic::AtomicBool);
+struct PushSecrets(Mutex<Vec<Asked>>, std::sync::atomic::AtomicBool, Mutex<Option<String>>);
 
 /// (repo, installation, pusher, ref, keys found).
 type Asked = (String, String, Option<String>, String, Vec<String>);
@@ -2283,6 +2283,7 @@ impl code_control::SecretEnv for PushSecrets {
         Ok(repo == "acme/app" && !self.1.load(std::sync::atomic::Ordering::SeqCst))
     }
     async fn scan_push(&self, repo: &str, push: &code_control::PushScan, candidates: Vec<String>) -> anyhow::Result<Vec<code_control::FoundLeak>> {
+        anyhow::ensure!(self.2.lock().as_deref() != Some(push.r#ref.as_str()), "roll secrets doesn't answer");
         let found: Vec<code_control::FoundLeak> = candidates
             .iter()
             .enumerate()
@@ -2292,6 +2293,46 @@ impl code_control::SecretEnv for PushSecrets {
         self.0.lock().push((repo.to_string(), push.principal.clone(), push.pusher.clone(), push.r#ref.clone(), found.iter().map(|l| l.key.clone()).collect()));
         Ok(found)
     }
+}
+
+/// One commit pushed to a branch and to the default branch: each push is read by itself (the branch's adds nothing that the default
+/// branch hasn't by then), and the commit's one check fails if either does, whichever is read last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_on_two_branches_has_the_check_of_both() {
+    let g = github_mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let w = seed(home, &format!("{}/git/acme/app.git", g.base));
+    let a = common::app_with(|c| c.review_app_retry_ms = 50);
+    let secrets = Arc::new(PushSecrets::default());
+    a.code.set_secret_env(secrets.clone());
+    enable(&a, &g, quiet_mirror());
+    connect(&a).await;
+    write(&w, "vendor.js", &format!("const stripe = \"{PUSHED}\";\n"));
+    git(home, &w, &["add", "-A"]);
+    git(home, &w, &["commit", "-qm", "vendor"]);
+    git(home, &w, &["push", "-q", "origin", "main", "main:both", "main:later"]);
+    let (before, at) = (rev(home, &w, "main~1"), rev(home, &w, "main"));
+    let push = |to: &str, before: &str| {
+        json!({
+            "ref": format!("refs/heads/{to}"), "before": before, "after": at, "created": before == ZERO,
+            "repository": repo_json(&g.mock), "sender": { "login": "human", "id": 5 }, "installation": { "id": INSTALLATION },
+        })
+    };
+    // What the commit's check was said to be, each time.
+    let said = || -> Vec<String> { g.mock.calls.lock().iter().filter(|(_, p, b)| p.contains("/check-runs") && b["output"]["title"].as_str().is_some_and(|t| t.starts_with("Adds "))).map(|(_, _, b)| b["conclusion"].as_str().unwrap().to_string()).collect() };
+    *secrets.2.lock() = Some("refs/heads/main".into());
+    assert_eq!(hook(&a, "push", "b-main", &push("main", &before), SECRET).await, StatusCode::OK);
+    until("roll's main moved", || async { a.ok("GET", "/v1/code/repos/acme/app", None).await["head_git"] == at.as_str() }).await;
+    assert_eq!(hook(&a, "push", "b-both", &push("both", ZERO), SECRET).await, StatusCode::OK);
+    until("the branch's check", || async { !said().is_empty() }).await;
+    assert_eq!(said(), ["success"]);
+    *secrets.2.lock() = None;
+    until("the default branch's check", || async { said().len() == 2 }).await;
+    assert_eq!(said(), ["success", "failure"]);
+    assert_eq!(hook(&a, "push", "b-later", &push("later", ZERO), SECRET).await, StatusCode::OK);
+    until("another branch's check", || async { said().len() == 3 }).await;
+    assert_eq!(said(), ["success", "failure", "failure"]);
 }
 
 /// GitHub.com runs no pre-receive hook: a push that adds a production value is scanned after it

@@ -183,3 +183,79 @@ impl Drop for Client {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    const MB: usize = 1 << 20;
+
+    fn ip(n: u8) -> Option<IpAddr> {
+        Some(IpAddr::from([192, 0, 2, n]))
+    }
+
+    /// Whoever takes next to nothing of a file keeps it for as long as nobody else waits for room, and not longer. Whoever takes it at
+    /// once gets all of it, and what's sent keeps no room.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_client_gives_its_room_to_who_waits() {
+        let room = Room::new(0);
+        let files = Files::new(Some(&room));
+        let long = 100 * MB;
+        let file = async |n: u8| files.file(&Caller::Anonymous, ip(n), long as u64).await;
+        let taken = file(1).await.unwrap();
+        assert_eq!(room.held(), READ * long);
+        let mut slow = files.send(Bytes::from(vec![7; long]), taken, false);
+        // (However fast it began.)
+        for _ in 0..200 {
+            assert_eq!(slow.frame().await.unwrap().unwrap().into_data().unwrap().len(), PIECE);
+        }
+        tokio::time::sleep(LONG * 5).await;
+        assert_eq!(room.held(), long, "nobody waits");
+        let began = Instant::now();
+        let next = file(2).await.unwrap();
+        assert!(began.elapsed() < WAITS && room.held() == READ * long, "{:?}", began.elapsed());
+        assert!(slow.collect().await.is_err(), "it hears that it hasn't all");
+        // One that reads.
+        let all = files.send(Bytes::from(vec![7; long]), next, false).collect().await.unwrap().to_bytes();
+        tokio::task::yield_now().await;
+        assert_eq!((all.len(), room.held()), (long, 0));
+        // One that goes away, and one within this process.
+        let mut gone = files.send(Bytes::from(vec![7; long]), file(1).await.unwrap(), false);
+        gone.frame().await.unwrap().unwrap();
+        drop(gone);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(room.held(), 0);
+        let whole = files.send(Bytes::from(vec![7; long]), file(1).await.unwrap(), true).collect().await.unwrap().to_bytes();
+        assert_eq!((whole.len(), room.held()), (long, long));
+        drop(whole);
+        assert_eq!((room.held(), files.strangers.held()), (0, 0));
+    }
+
+    /// However many strangers read long files, there's room for whoever is signed in, for strangers' shorter ones, and for the longest
+    /// a push may bring on the smallest node; what's longer is refused at once.
+    #[tokio::test(start_paused = true)]
+    async fn strangers_leave_room_for_others() {
+        let room = Room::of_memory(3800 * MB);
+        let files = Files::new(Some(&room));
+        let mut theirs = Vec::new();
+        for n in 0..40 {
+            theirs.extend(files.file(&Caller::Anonymous, ip(n), 20 << 20).await.ok());
+        }
+        assert!((4..=8).contains(&theirs.len()), "{}", theirs.len());
+        let began = Instant::now();
+        assert!(files.file(&Caller::Admin, ip(1), 50 << 20).await.is_ok());
+        assert!(files.file(&Caller::Anonymous, ip(99), 400 << 10).await.is_ok());
+        assert!(files.file(&Caller::Anonymous, ip(1), LITTLE as u64).await.unwrap().is_none());
+        assert_eq!(began.elapsed(), Duration::ZERO, "none of them waits");
+        assert!(matches!(files.file(&Caller::Anonymous, ip(1), 20 << 20).await, Err(Error::Unavailable(_))));
+        assert_eq!(began.elapsed(), WAITS);
+        for who in [Caller::Anonymous, Caller::Admin] {
+            assert!(matches!(files.file(&who, ip(1), 200 << 20).await, Err(Error::Coded(413, "file_too_long", _))));
+            assert!(matches!(files.folder(&who, ip(1), 10 * MB).await, Err(Error::Coded(413, "folder_too_long", _))));
+        }
+        drop(theirs);
+        assert!(files.file(&Caller::Anonymous, ip(1), 100 << 20).await.is_ok());
+        assert_eq!((room.held(), files.strangers.held()), (0, 0));
+    }
+}
