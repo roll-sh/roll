@@ -131,12 +131,15 @@ async fn import(code: &Arc<Code>, hub: &Hub, repo_id: &str) -> Result<()> {
     }
     let prs = hub.client.list_pull_requests(link.installation_id, &link.owner, &link.repo, "open").await.map_err(gh)?;
     let drafts: Vec<ChangeDraft> = prs.iter().map(mapping::pull_request_draft).collect();
-    let missing: Vec<String> = drafts.iter().map(|d| d.head_sha.clone()).collect();
-    match ingest::ensure_commits(code, &side, &r, &missing).await {
-        // One pull request roll can't take in leaves out only itself: each is fetched alone below.
-        Err(Error::Invalid(e)) => tracing::warn!(repo = %r.full_name(), error = %e, "importing the open pull requests' commits together"),
-        Err(e) => return Err(e),
-        Ok(_) => {}
+    // Forks' by themselves, after the repository's own: what they alone bring is code from outside.
+    for outside in [false, true] {
+        let missing: Vec<String> = drafts.iter().filter(|d| ingest::is_outside(d) == outside).map(|d| d.head_sha.clone()).collect();
+        match ingest::ensure_commits_of(code, &side, &r, &missing, outside).await {
+            // One pull request roll can't take in leaves out only itself: each is fetched alone below.
+            Err(Error::Invalid(e)) => tracing::warn!(repo = %r.full_name(), error = %e, "importing the open pull requests' commits together"),
+            Err(e) => return Err(e),
+            Ok(()) => {}
+        }
     }
     for d in &drafts {
         if let Err(e) = ingest::upsert_change(code, &side, &r, d).await {

@@ -18,6 +18,7 @@ pub mod connections;
 pub(crate) mod inbox;
 pub(crate) mod ingest;
 pub(crate) mod mirror;
+pub(crate) mod missed;
 pub(crate) mod outbox;
 pub(crate) mod reviews;
 pub(crate) mod sync;
@@ -469,6 +470,7 @@ pub(crate) fn resume(code: &Arc<Code>, r: &RepoRow) {
     code.kick_deliveries();
     match r.import.as_ref().and_then(|i| i.get("state")).and_then(serde_json::Value::as_str) {
         Some("done") => {
+            missed::start(code, &r.id);
             mirror::start(code, &r.id);
             sync::start_reconcile(code, &r.id, true);
         }
