@@ -489,6 +489,8 @@ impl Scope<'_> {
     }
 
     /// A user variable as this type: as its own, the one that it had when the statement began (`typing::variable`), or as another.
+    /// (Apart: every other cast passes here.)
+    #[inline(never)]
     fn variable_as(&mut self, e: &Expr, ty: &Type, row: &[Value]) -> Out {
         let v = self.eval(e, row)?;
         Ok(match &v {
