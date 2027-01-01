@@ -29,6 +29,7 @@ import { loadOrgs } from "@/lib/org-scope";
 import { confirmAction } from "../confirm-dialog";
 import { whenOpened } from "../lazy-dialogs";
 import { NameHint, useOwnerName } from "../code/names";
+import { NameProof } from "../orgs/name-proof";
 import { btn, Connecting, CopyButton, danger, ErrorNote, input, primary, useCopy } from "../ui";
 import { useSiteHost } from "@/lib/site";
 import { workspaceApi, type Group } from "@/lib/workspace-api";
@@ -535,12 +536,12 @@ function Rename({ org }: { org: Org }) {
           });
         }}
       >
-        <span className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1">
           <input aria-label="New name" className={`${input} h-8 w-full font-mono`} value={name} placeholder={org.name} onChange={(e) => setName(e.target.value.toLowerCase())} spellCheck={false} autoComplete="off" />
-          <span className="mt-1 block">
-            <NameHint status={status} available={`${site}/${name} is free`} />
-          </span>
-        </span>
+          <div className="mt-1">
+            {status.domain ? <NameProof key={name} name={name} domain={status.domain} onProved={status.again} /> : <NameHint status={status} available={`${site}/${name} is free`} />}
+          </div>
+        </div>
         <button type="submit" className={`${btn} h-8`} disabled={status.state !== "available" || busy !== null}>
           {busy ? "Renaming…" : "Rename"}
         </button>

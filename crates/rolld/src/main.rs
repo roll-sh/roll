@@ -1160,6 +1160,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     workspace.set_owners(std::sync::Arc::new(people.clone()));
     // Orgs (docs/orgs.md): each has a roll code owner of its name, and roll code reads what a
     // person reaches of their orgs on every request.
+    let accounts = people.accounts.clone();
+    workspace.set_txt_lookup(std::sync::Arc::new(move |host| {
+        let accounts = accounts.clone();
+        Box::pin(async move { accounts.txt(&host).await })
+    }));
     workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone(), packages: packages_slot.clone() }));
     if let Some(b) = &billing {
         workspace.set_affiliate_rules(std::sync::Arc::new(billing::AffiliateRules(b.clone())));

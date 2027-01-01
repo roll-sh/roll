@@ -126,6 +126,7 @@ pub fn router(ws: Arc<Workspace>) -> Router {
         .route("/v1/orgs/{org}/affiliated/{other}", put(affiliate).delete(end_affiliation))
         .route("/v1/orgs/{org}/affiliated/asks/{ask}", delete(drop_affiliation_ask))
         .route("/v1/orgs/{org}/affiliated/asks/{ask}/accept", post(accept_affiliation))
+        .route("/v1/org-names/{name}/proof", post(prove_name))
         .route("/v1/org-invites", get(my_org_invites))
         .route("/v1/org-invites/{invite}/accept", post(accept_org_invite))
         .route("/v1/org-invites/{invite}/decline", post(decline_org_invite))
@@ -653,7 +654,7 @@ async fn set_elevation_policy(State(ws): S, me: Caller, Path(id): Path<String>, 
 
 // ── Orgs (docs/orgs.md): rolld's gate decides `/v1/orgs/{org}…` from the person's org role (its
 // catalogue rows), lets a person make an org (a person's own), and lets only a person's session
-// answer an invite (`/v1/org-invites`, no row); each write here checks the caller's rules again. ──
+// answer an invite (`/v1/org-invites`, no row) or prove a name (`/v1/org-names`); each write here checks the caller's rules again. ──
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -705,6 +706,20 @@ async fn create_org(State(ws): S, me: Caller, b: Bytes) -> crate::Result<Respons
     let maker = me.person.as_ref().map(|p| p.user.clone());
     let org = blocking(ws, move |ws| ws.create_org(&actor, maker.as_deref(), &name, display_name.as_deref())).await?;
     Ok((StatusCode::CREATED, Json(org)).into_response())
+}
+
+/// The record that proves a well-known name is the caller's to take, looked for when it was asked
+/// for before: a person's session's, as taking the name is theirs.
+async fn prove_name(State(ws): S, me: Caller, Path(name): Path<String>) -> crate::Result<Response> {
+    let person = me.session_person()?.to_string();
+    let who = person.clone();
+    let (mut proof, look) = blocking(ws.clone(), move |ws| ws.name_record(&who, &name)).await?;
+    if look && let Some(txt) = ws.txt_lookup.get() && txt(proof.dns.name.clone()).await.iter().any(|v| v.trim() == proof.dns.value) {
+        let name = proof.name.clone();
+        blocking(ws, move |ws| ws.name_proved(&person, &name)).await?;
+        proof.proved = true;
+    }
+    Ok(Json(proof).into_response())
 }
 
 async fn org(State(ws): S, me: Caller, Path(org): Path<String>) -> crate::Result<Response> {
