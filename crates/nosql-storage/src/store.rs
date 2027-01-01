@@ -495,7 +495,7 @@ impl Store {
     }
 
     pub async fn collect_garbage(&self, min_age: Duration) -> Result<GcStats> {
-        gc::collect_garbage(self.objects(), min_age, self.now_ms()).await
+        gc::collect_garbage(self.objects(), min_age, || self.now_ms()).await
     }
 
     /// One maintenance pass (the background loop runs this every `maintenance_interval`).

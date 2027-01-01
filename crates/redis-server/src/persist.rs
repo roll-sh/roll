@@ -1542,6 +1542,9 @@ pub async fn collect_garbage(objects: &Objects, min_age: Duration, retain_ms: im
         }
         st.manifests += 1;
     }
+    // What a manifest let go of while this pass read them counts from here, not from its start: the wait
+    // is whole however long a pass takes.
+    let read = redis_engine::util::now_ms();
     let live = |key: &str| {
         keep.contains(key)
             || key.strip_prefix("redis/seg/").and_then(|k| k.split_once('/')).is_some_and(|(node, _)| {
@@ -1549,7 +1552,7 @@ pub async fn collect_garbage(objects: &Objects, min_age: Duration, retain_ms: im
                 after.get(node).is_some_and(|a| seq_of(key).is_some_and(|s| s > *a))
             })
     };
-    let cutoff = now - min_age.as_millis() as i64;
+    let cutoff = if min_age.is_zero() { read } else { now - min_age.as_millis() as i64 };
     let mut next = HashMap::new();
     let mut doomed = Vec::new();
     for (key, size) in candidates {
@@ -1557,7 +1560,7 @@ pub async fn collect_garbage(objects: &Objects, min_age: Duration, retain_ms: im
             continue;
         }
         st.unreferenced += 1;
-        let since = pending.remove(&key).unwrap_or(now);
+        let since = pending.remove(&key).unwrap_or(read);
         if since <= cutoff {
             doomed.push((key, size));
         } else {
