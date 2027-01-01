@@ -718,7 +718,8 @@ somebody whose other connections do small commands all the time would wait for a
 by, a round being as many turns as owners wait, and so has each of an owner's databases among these. With 100 owners who all want to
 compute that's 590 turns at most: reckoned with 7 ms for each, 2.1 s on two processors and 3.4 s on 1.2. That's for one turn, and for who
 comes first in their owner's line: who has nine others of their own account before them waits for those too, and a statement that
-computes for 50 ms needs several turns. Whose single pieces are longer than six turns have more than their share by it: beside nine
+computes for 50 ms needs several turns. For one database of an owner the two multiply where both had far more than the others: with ten
+databases that want to compute it may then be minutes (reckoned, not seen). Whose single pieces are longer than six turns have more than their share by it: beside nine
 others 15 % and not 10 with pieces of 50 ms, and 35 % with 150 ms.
 
 Those who wait are kept in order, so that who is next is found in the same time however many they are: 0.7 µs with 50,000
