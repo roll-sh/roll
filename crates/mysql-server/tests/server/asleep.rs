@@ -708,6 +708,118 @@ async fn others_go_on_while_a_transaction_holds_a_move_up() {
     quiet.query("get").await.unwrap();
 }
 
+/// `n` databases of this node's, with a client each.
+async fn with_clients(s: &Server, cluster: &Cluster, n: usize) -> Vec<Client> {
+    let mut clients = Vec::new();
+    for id in (1..=n).map(|n| format!("my-{n}")) {
+        cluster.places.lock().insert(id.clone(), "a".into());
+        let mut c = Client::connect(s.addr, &format!("app.{id}")).await;
+        c.query("get").await.unwrap();
+        clients.push(c);
+    }
+    clients
+}
+
+/// All databases have to leave at the same moment, and closing them takes a while. Each one's clients wait for its own close and those of a
+/// few others, not for all.
+#[tokio::test]
+async fn databases_that_leave_together_go_a_few_at_a_time() {
+    const N: usize = 40;
+    let ms = Duration::from_millis;
+    // (So much time that on a busy machine too, where a close takes several times as long, everybody gets a turn: who doesn't leaves with
+    // all others that didn't.)
+    let (s, cluster) = alone(Config { grace: ms(200_000), sleep_after: ms(60_000), unload_after: ms(60_000), ..quick() }).await;
+    let mut clients = with_clients(&s, &cluster, N).await;
+    s.counts.close_computes.store(30, SeqCst);
+    let began = std::time::Instant::now();
+    cluster.ending.lock().values().for_each(|e| e.cancel());
+    // What others had of the processor meanwhile, and not the time: on a busy machine that says little.
+    let (over, done) = (|| s.counts.closed.load(SeqCst) >= N, || s.counts.slices.load(SeqCst));
+    let waited = futures::future::join_all(clients.iter_mut().map(|c| async move {
+        let mut longest = 0;
+        while !over() {
+            let before = done();
+            c.query("get").await.unwrap();
+            longest = longest.max(done() - before);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        longest
+    }))
+    .await;
+    let (all, longest) = (done(), *waited.iter().max().unwrap());
+    println!("all had left after {:?}; nobody waited for more than {longest} of {all} steps", began.elapsed());
+    assert!(longest < all / 2, "somebody waited for {longest} of {all} steps");
+}
+
+/// A database that is at work for its clients stays open while nobody uses it, until it's done. If it has to leave it does, as any other.
+#[tokio::test]
+async fn a_database_at_work_stays_open_until_it_has_to_leave() {
+    let ms = Duration::from_millis;
+    for leaves in [false, true] {
+        let (s, cluster) = alone(quick()).await;
+        s.counts.at_work.store(true, SeqCst);
+        let clients = with_clients(&s, &cluster, 3).await;
+        drop(clients);
+        tokio::time::sleep(ms(1500)).await;
+        assert_eq!((s.node.loaded(), s.counts.closed.load(SeqCst)), (3, 0), "nobody uses them");
+        match leaves {
+            true => cluster.ending.lock().values().for_each(|e| e.cancel()),
+            false => s.counts.at_work.store(false, SeqCst),
+        }
+        let began = std::time::Instant::now();
+        until("they are closed", || s.counts.closed.load(SeqCst) == 3).await;
+        assert!(began.elapsed() < ms(4000), "{:?}", began.elapsed());
+    }
+}
+
+/// Databases whose clients don't end their transactions hold nobody else up, and are gone when their time is over, as if each left alone.
+#[tokio::test]
+async fn transactions_in_the_way_of_some_hold_no_other_database_up() {
+    let ms = Duration::from_millis;
+    let (s, cluster) = alone(Config { grace: ms(3000), idle_grace: ms(10_000), sleep_after: ms(10_000), unload_after: ms(10_000), ..quick() }).await;
+    let mut clients = with_clients(&s, &cluster, 24).await;
+    for c in &mut clients[..12] {
+        c.query("begin").await.unwrap();
+    }
+    let began = std::time::Instant::now();
+    cluster.ending.lock().values().for_each(|e| e.cancel());
+    until("those without one have left", || s.counts.closed.load(SeqCst) >= 12).await;
+    let (free, closed) = (began.elapsed(), s.counts.closed.load(SeqCst));
+    while s.counts.closed.load(SeqCst) < 24 {
+        assert!(began.elapsed() < ms(4500), "{} have left", s.counts.closed.load(SeqCst));
+        tokio::time::sleep(ms(5)).await;
+    }
+    println!("{closed} had left after {free:?}, all after {:?}", began.elapsed());
+    assert!(free < ms(1200), "{free:?}");
+}
+
+/// Who waits for their turn serves its clients only as long as the database is this node's.
+#[tokio::test]
+async fn a_database_that_is_lost_while_it_waits_for_its_turn_is_let_go_at_once() {
+    let ms = Duration::from_millis;
+    let s = server(Config { grace: ms(10_000), sleep_after: ms(10_000), unload_after: ms(10_000), ..quick() }, None).await;
+    let owner = Until::default();
+    let (lost, ending) = (owner.lost.clone(), owner.ending.clone());
+    s.node.set_owner(Arc::new(owner));
+    let mut clients = Vec::new();
+    for n in 1..=12 {
+        clients.push(Client::connect(s.addr, &format!("app.my-{n}")).await);
+    }
+    // Each of those that go first takes longer than this test.
+    s.counts.close_computes.store(60_000, SeqCst);
+    ending.cancel();
+    tokio::time::sleep(ms(100)).await;
+    let mut served = 0;
+    for c in &mut clients {
+        served += tokio::time::timeout(ms(50), c.query("get")).await.is_ok() as usize;
+    }
+    assert!(served >= 4, "{served} of those that wait were served");
+    lost.store(true, SeqCst);
+    let began = std::time::Instant::now();
+    until("those that wait are gone", || s.node.loaded() <= 8).await;
+    assert!(began.elapsed() < ms(500), "{:?}", began.elapsed());
+}
+
 /// What was in the way is over, and nothing else is: the database moves then, however busy it is.
 #[tokio::test]
 async fn a_move_is_made_as_soon_as_the_transaction_in_its_way_is_over() {

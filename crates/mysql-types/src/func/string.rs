@@ -267,7 +267,7 @@ pub(super) fn given(c: &Call, s: String, env: &mut Env) -> Result<Value> {
     Ok(Value::bytes(cs.encode(&s)))
 }
 
-/// NULL and a warning when a result of `len` bytes passes max_allowed_packet; otherwise that much is taken
+/// NULL and a warning, in a strict change an error, when a result of `len` bytes passes max_allowed_packet; otherwise that much is taken
 /// for it.
 pub(super) fn too_long(c: &Call, len: usize, env: &mut Env) -> Result<bool> {
     if len <= env.max_allowed_packet {
@@ -277,7 +277,7 @@ pub(super) fn too_long(c: &Call, len: usize, env: &mut Env) -> Result<bool> {
     }
     let name = c.def.name;
     let max = env.max_allowed_packet;
-    env.warn(1301, format!("Result of {name}() was larger than max_allowed_packet ({max}) - truncated"));
+    env.strict(1301, format!("Result of {name}() was larger than max_allowed_packet ({max}) - truncated"))?;
     Ok(true)
 }
 

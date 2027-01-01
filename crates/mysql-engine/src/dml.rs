@@ -364,7 +364,8 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
     let (mut queried, from_types, mut late): (Option<Reader>, Vec<Type>, _) = match &i.source {
         Source::Query(q) => {
             let types = q.columns.iter().map(|c| c.ty.clone()).collect();
-            match q.held_back() {
+            // (What a condition gives a variable, the row that it lets through sees. Then nothing waits.)
+            match if q.assigns_as_it_reads() { None } else { q.held_back() } {
                 Some((read, late)) => (Some(Reader::new(cx.joined(&read).await?)), types, Some((late, Expressions::new(q.subqueries.clone())))),
                 None => (Some(Reader::new(cx.all(q).await?)), types, None),
             }

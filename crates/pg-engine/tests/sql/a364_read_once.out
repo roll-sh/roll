@@ -1,0 +1,233 @@
+> CREATE TABLE a364_k (n int GENERATED ALWAYS AS IDENTITY, who text, d date, at timestamptz)
+-- CREATE TABLE
+
+> CREATE SCHEMA a364_a
+-- CREATE SCHEMA
+
+> CREATE SCHEMA a364_b
+-- CREATE SCHEMA
+
+> CREATE FUNCTION a364_a.put(w text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN INSERT INTO public.a364_k (who, d, at) VALUES (w, '2/1/2026', '2026-06-01 12:00'); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a364_b.put(w text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN INSERT INTO public.a364_k (who, d, at) VALUES (w, '2/1/2026', '2026-06-01 12:00'); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a364_say() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN '2/1/2026'::date - date '2026-01-01'; END $$
+-- CREATE FUNCTION
+
+> SET DateStyle = 'ISO, MDY'
+-- SET
+
+> SET TIME ZONE 'UTC'
+-- SET
+
+> PREPARE a364_one(text) AS INSERT INTO a364_k (who, d, at) VALUES ($1, '2/1/2026', '2026-06-01 12:00')
+-- PREPARE
+
+> EXECUTE a364_one('prepared, month first')
+-- INSERT 0 1
+
+> SELECT a364_a.put('function a, month first')
+put:void
+
+-- SELECT 1
+
+> SELECT a364_say()
+a364_say:text
+31
+-- SELECT 1
+
+> DO $$ BEGIN INSERT INTO a364_k (who, d, at) VALUES ('block', '2/1/2026', '2026-06-01 12:00'); END $$
+-- DO
+
+> INSERT INTO a364_k (who, d, at) VALUES ('statement', '2/1/2026', '2026-06-01 12:00')
+-- INSERT 0 1
+
+> SET DateStyle = 'ISO, DMY'
+-- SET
+
+> SET TIME ZONE 'Asia/Tokyo'
+-- SET
+
+> PREPARE a364_two(text) AS INSERT INTO a364_k (who, d, at) VALUES ($1, '2/1/2026', '2026-06-01 12:00')
+-- PREPARE
+
+> EXECUTE a364_two('prepared, day first')
+-- INSERT 0 1
+
+> EXECUTE a364_one('prepared, month first')
+-- INSERT 0 1
+
+> EXECUTE a364_two('prepared, day first')
+-- INSERT 0 1
+
+> EXECUTE a364_one('prepared, month first')
+-- INSERT 0 1
+
+> SELECT a364_b.put('function b, day first'), a364_a.put('function a, month first')
+put:void | put:void
+ | 
+-- SELECT 1
+
+> SELECT a364_say()
+a364_say:text
+31
+-- SELECT 1
+
+> DO $$ BEGIN INSERT INTO a364_k (who, d, at) VALUES ('block', '2/1/2026', '2026-06-01 12:00'); END $$
+-- DO
+
+> INSERT INTO a364_k (who, d, at) VALUES ('statement', '2/1/2026', '2026-06-01 12:00')
+-- INSERT 0 1
+
+> SET DateStyle = 'ISO, MDY'
+-- SET
+
+> SET TIME ZONE 'America/New_York'
+-- SET
+
+> DO $$ BEGIN FOR i IN 1..8 LOOP PERFORM a364_b.put('function b, day first'), a364_a.put('function a, month first'); END LOOP; END $$
+-- DO
+
+> EXECUTE a364_one('prepared, month first')
+-- INSERT 0 1
+
+> EXECUTE a364_two('prepared, day first')
+-- INSERT 0 1
+
+> EXECUTE a364_one('prepared, month first')
+-- INSERT 0 1
+
+> EXECUTE a364_two('prepared, day first')
+-- INSERT 0 1
+
+> EXECUTE a364_one('prepared, month first')
+-- INSERT 0 1
+
+> EXECUTE a364_two('prepared, day first')
+-- INSERT 0 1
+
+> EXECUTE a364_one('prepared, month first')
+-- INSERT 0 1
+
+> EXECUTE a364_two('prepared, day first')
+-- INSERT 0 1
+
+> EXECUTE a364_one('prepared, month first')
+-- INSERT 0 1
+
+> EXECUTE a364_two('prepared, day first')
+-- INSERT 0 1
+
+> EXECUTE a364_one('prepared, month first')
+-- INSERT 0 1
+
+> EXECUTE a364_two('prepared, day first')
+-- INSERT 0 1
+
+> DO $$ BEGIN INSERT INTO a364_k (who, d, at) VALUES ('block', '2/1/2026', '2026-06-01 12:00'); END $$
+-- DO
+
+> INSERT INTO a364_k (who, d, at) VALUES ('statement', '2/1/2026', '2026-06-01 12:00')
+-- INSERT 0 1
+
+> SELECT who, d, at AT TIME ZONE 'UTC' AS at, count(*) FROM a364_k GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
+who:text | d:date | at:timestamp | count:int8
+block | 2026-01-02 | 2026-06-01 03:00:00 | 1
+block | 2026-02-01 | 2026-06-01 12:00:00 | 1
+block | 2026-02-01 | 2026-06-01 16:00:00 | 1
+function a, month first | 2026-02-01 | 2026-06-01 12:00:00 | 10
+function b, day first | 2026-01-02 | 2026-06-01 03:00:00 | 9
+prepared, day first | 2026-01-02 | 2026-06-01 03:00:00 | 8
+prepared, month first | 2026-02-01 | 2026-06-01 12:00:00 | 9
+statement | 2026-01-02 | 2026-06-01 03:00:00 | 1
+statement | 2026-02-01 | 2026-06-01 12:00:00 | 1
+statement | 2026-02-01 | 2026-06-01 16:00:00 | 1
+-- SELECT 10
+
+> CREATE TABLE a364_t1 (d date)
+-- CREATE TABLE
+
+> CREATE TABLE a364_t2 (d date)
+-- CREATE TABLE
+
+> CREATE FUNCTION a364_fire() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.d := '2/1/2026'::date; RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> CREATE TRIGGER t BEFORE INSERT ON a364_t1 FOR EACH ROW EXECUTE FUNCTION a364_fire()
+-- CREATE TRIGGER
+
+> CREATE TRIGGER t BEFORE INSERT ON a364_t2 FOR EACH ROW EXECUTE FUNCTION a364_fire()
+-- CREATE TRIGGER
+
+> SET DateStyle = 'ISO, MDY'
+-- SET
+
+> INSERT INTO a364_t1 VALUES (NULL)
+-- INSERT 0 1
+
+> SET DateStyle = 'ISO, DMY'
+-- SET
+
+> INSERT INTO a364_t2 VALUES (NULL), (NULL)
+-- INSERT 0 2
+
+> INSERT INTO a364_t1 VALUES (NULL), (NULL)
+-- INSERT 0 2
+
+> SELECT 't1' AS t, d FROM a364_t1 UNION ALL SELECT 't2', d FROM a364_t2
+t:text | d:date
+t1 | 2026-02-01
+t1 | 2026-02-01
+t1 | 2026-02-01
+t2 | 2026-01-02
+t2 | 2026-01-02
+-- SELECT 5
+
+> DROP TABLE a364_t1, a364_t2
+-- DROP TABLE
+
+> DROP FUNCTION a364_fire()
+-- DROP FUNCTION
+
+> SET DateStyle = 'ISO, DMY'
+-- SET
+
+> RESET ALL
+-- RESET
+
+> SELECT a364_say()
+a364_say:text
+31
+-- SELECT 1
+
+> SET DateStyle = 'ISO, DMY'
+-- SET
+
+> DISCARD PLANS
+-- DISCARD PLANS
+
+> SELECT a364_say()
+a364_say:text
+1
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> DROP SCHEMA a364_a, a364_b CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to function a364_b.put(text)
+DETAIL: drop cascades to function a364_a.put(text)
+-- DROP SCHEMA
+
+> DROP TABLE a364_k
+-- DROP TABLE
+
+> DROP FUNCTION a364_say()
+-- DROP FUNCTION
+

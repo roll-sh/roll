@@ -161,7 +161,15 @@ fn compute(c: &Call, a: &[Value], env: &mut Env, ints: Ints, reals: Reals, decim
     if let (Value::Int(x), Value::Int(y), true) = (&a[0], &a[1], c.ty.is_integer()) {
         return integer(c, ints(*x as i128, *y as i128));
     }
-    let (x, y) = (cast::to_decimal(&a[0], c.arg(0), env)?, cast::to_decimal(&a[1], c.arg(1), env)?);
+    // (In a text column a moment with parts of a second has all six digits of them, and one without has none.)
+    let mut side = |n: usize| match c.arg(n) {
+        t if c.kept && t.scale > 0 && matches!(t.kind, Kind::DateTime | Kind::Timestamp) => {
+            let all = cast::to_decimal(&a[n], &Type { scale: 6, ..t.clone() }, env)?;
+            Ok(all.truncate(0).ok().filter(|whole| *whole == all).unwrap_or(all))
+        }
+        t => cast::to_decimal(&a[n], t, env),
+    };
+    let (x, y) = (side(0)?, side(1)?);
     if c.ty.is_integer() {
         return integer(c, ints(x.to_i128().unwrap_or(0), y.to_i128().unwrap_or(0)));
     }

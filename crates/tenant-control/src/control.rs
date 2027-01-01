@@ -7,9 +7,10 @@ use crate::{Catalog, Charge, Cuts, DAY_MS, Database, Error, Found, HISTORY_DAYS,
 use code_sql::now_ms;
 use parking_lot::Mutex;
 use roll_cluster::Cluster;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tenant_log::{At, Log};
@@ -51,6 +52,10 @@ pub trait Engine: Send + Sync + 'static {
     /// written to it since that was opened: without asking storage.
     fn size_now(&self, _id: &str, _tenant: &str, _keeps: Duration) -> Option<SizeNow> {
         None
+    }
+    /// Once an hour, on one node: put the product's own rows in order, of all databases at once.
+    fn tidy(&self) -> Result<()> {
+        Ok(())
     }
     /// Delete the product's own rows of a database that is gone for good (tokens, users).
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()>;
@@ -131,6 +136,11 @@ pub struct Control {
     /// What accounts' databases may do.
     rooms: Mutex<HashMap<String, Said>>,
     asks: Together<Room>,
+    /// Open databases of accounts that have no room, and until when they are looked at more often than others ([`SOON`]).
+    tight: Mutex<HashMap<String, Instant>>,
+    /// One of them closed, and what was counted is written in a moment.
+    flushes: AtomicBool,
+    me: Weak<Self>,
 }
 
 /// What an account's databases may do, as it was last told.
@@ -144,6 +154,11 @@ struct Said {
 
 /// How long it's good to know what an account's databases may do.
 const KNOWN: Duration = Duration::from_secs(60);
+/// How often an account that has no room is looked at while its databases are in use: somebody may have made some, here or on another node,
+/// and its clients wait for it.
+const SOON: Duration = Duration::from_secs(15);
+/// So long after they last did something. (Then they're looked at when they do again, as all others.)
+const IN_USE: Duration = Duration::from_secs(600);
 /// And how long it's remembered, for when nobody can tell just then.
 const REMEMBERED: Duration = Duration::from_secs(3600);
 /// How long a database that is opened waits for what its account may do.
@@ -186,7 +201,7 @@ impl Control {
             let asks = Together::new(AT_ONCE, move |accounts| of.upgrade().map(|c| c.ask_rooms(accounts)).unwrap_or_default());
             Self {
                 asks, catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new(),
-                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), cuts: Mutex::new(Cuts::NOW), charges: OnceLock::new(), notify: OnceLock::new(), rooms: Mutex::default(),
+                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), cuts: Mutex::new(Cuts::NOW), charges: OnceLock::new(), notify: OnceLock::new(), rooms: Mutex::default(), tight: Mutex::default(), flushes: AtomicBool::new(false), me: me.clone(),
             }
         })
     }
@@ -349,7 +364,7 @@ impl Control {
     }
 
     /// Somebody made room for the account of database `id`, or changed what counts: its databases that are open here hear of it
-    /// at once. (Those on other nodes within a minute.) What they wrote until now is counted first, as every minute: or they would have
+    /// at once. (Those on other nodes within a minute, or [`SOON`].) What they wrote until now is counted first, as every minute: or they would have
     /// it given back.
     async fn made_room(&self, account: Option<&str>) -> Result<()> {
         let Some(account) = account.filter(|_| self.allowances.get().is_some()) else { return Ok(()) };
@@ -365,12 +380,91 @@ impl Control {
     /// Databases that did something in the last minute: what they store counts, whoever pays for it and whether or not there
     /// are limits, and they grow no more once their account has all it may.
     fn used(&self, ids: &[String]) -> Result<()> {
+        let tight = self.look(ids)?;
+        self.watch(tight);
+        Ok(())
+    }
+
+    /// Database `id` was opened, and told that it may do this.
+    pub fn told(&self, id: &str, room: Room) {
+        if room.is_tight() {
+            self.watch(vec![id.to_string()]);
+        }
+    }
+
+    /// Database `id` was closed, and what it stores is counted ([`Usage::add`]). If its account has no room that is written now, and not with
+    /// the next minute's: the account's others may wait for what it let go of. (Of all that close within a second at once.)
+    pub fn closed(&self, id: &str) {
+        if self.tight.lock().contains_key(id)
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+            && !self.flushes.swap(true, SeqCst)
+        {
+            let me = self.me.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Some(c) = me.upgrade() {
+                    c.flushes.store(false, SeqCst);
+                    c.usage.flush().await;
+                }
+            });
+        }
+    }
+
+    fn watch(&self, tight: Vec<String>) {
+        if tight.is_empty() {
+            return;
+        }
+        let until = Instant::now() + IN_USE;
+        let first = {
+            let mut all = self.tight.lock();
+            let first = all.is_empty();
+            all.extend(tight.into_iter().map(|id| (id, until)));
+            first
+        };
+        if first && let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(Self::look_soon(self.me.clone()));
+        }
+    }
+
+    /// Look at them again and again, for as long as there are any.
+    async fn look_soon(me: Weak<Self>) {
+        loop {
+            tokio::time::sleep(SOON).await;
+            let Some(c) = me.upgrade() else { return };
+            let all = c.clone();
+            let looked = tokio::task::spawn_blocking(move || {
+                let now = Instant::now();
+                let ids: Vec<String> = c.tight.lock().iter().filter(|(_, until)| **until > now).map(|(id, _)| id.clone()).collect();
+                let still = c.look(&ids).unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "seeing whether full accounts have room again failed; trying again soon");
+                    ids.clone()
+                });
+                // (What came meanwhile stays.)
+                let (seen, still): (HashSet<_>, HashSet<_>) = (ids.into_iter().collect(), still.into_iter().collect());
+                let mut all = c.tight.lock();
+                all.retain(|id, until| *until > now && (!seen.contains(id) || still.contains(id)));
+                if all.is_empty() {
+                    all.shrink_to_fit();
+                }
+                !all.is_empty()
+            });
+            match looked.await {
+                Ok(true) => {}
+                Ok(false) => return,
+                // (They're found again when they do something.)
+                Err(_) => return all.tight.lock().clear(),
+            }
+        }
+    }
+
+    /// Count what these databases store, and tell those that are open what they may do. Those whose account has no room come back.
+    fn look(&self, ids: &[String]) -> Result<Vec<String>> {
         let used = self.catalog.sizes(ids)?;
         used.iter().for_each(|d| self.engine.keeps(&d.id, &d.tenant, d.keeps));
         let open: Vec<_> = used.iter().filter_map(|d| Some((d, self.engine.size_now(&d.id, &d.tenant, d.keeps)?))).collect();
         self.catalog.grow(&open)?;
         if self.allowances.get().is_none() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // Only accounts that were in use lately stay known, and on a node that isn't used only those that may not do everything.
         {
@@ -387,11 +481,16 @@ impl Control {
             }
         }
         let rooms = self.ask_rooms(of.keys().map(|a| a.to_string()).collect());
+        let is_open: HashSet<&str> = open.iter().map(|(d, _)| &*d.id).collect();
+        let mut tight = Vec::new();
         for (account, ids) in of {
             let room = rooms.get(account).copied().unwrap_or_default();
             ids.iter().for_each(|id| self.engine.room(id, room));
+            if room.is_tight() {
+                tight.extend(ids.into_iter().filter(|id| is_open.contains(id)).map(String::from));
+            }
         }
-        Ok(())
+        Ok(tight)
     }
 
     /// Who pays for database `id`. One that nobody pays for, or whose payer can't be found just now,
@@ -671,6 +770,9 @@ impl Control {
         }
         if let Err(e) = self.shorten().await {
             tracing::warn!(product = self.product().name, error = %e, "how far back databases go couldn't be looked at; trying again in an hour");
+        }
+        if let Err(e) = self.engine.tidy() {
+            tracing::warn!(product = self.product().name, error = %e, "the product's own rows couldn't be put in order; trying again in an hour");
         }
         if self.catalog.garbage_due()? {
             let began = code_sql::now_ms();

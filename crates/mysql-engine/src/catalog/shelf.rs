@@ -7,6 +7,7 @@
 //! its name. Nothing is lost with it: statistics are stored when they are found, and rows are counted when a table is read.
 
 use super::{Relation, Routine};
+use crate::bind::numbering::Named;
 use crate::kept::{ENTRY, Room};
 use crate::names::Name;
 use crate::programs::Program;
@@ -14,7 +15,7 @@ use budget::Hold;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 pub struct Shelf {
@@ -49,12 +50,23 @@ struct Slot {
     used: AtomicU64,
     /// It is among [`Shelf::bodies`].
     listed: AtomicBool,
+    /// What the text names, once somebody asked: few have more than some hundred bytes of it.
+    named: OnceLock<Arc<Named>>,
 }
 
 impl Compiled {
     /// They are of one definition.
     pub fn is(&self, o: &Compiled) -> bool {
         Arc::ptr_eq(&self.0, &o.0)
+    }
+
+    /// What the variables and programs are that its text names. (One that names very many is gone through each time.)
+    pub fn named(&self, body: &str) -> Arc<Named> {
+        if let Some(n) = self.0.named.get() {
+            return n.clone();
+        }
+        let new = Arc::new(Named::of(body));
+        if new.bytes() <= 4096 { self.0.named.get_or_init(|| new).clone() } else { new }
     }
 
     /// To be had by whoever compiles it, for as long as that computes and no longer: others hold memory while they wait for it.

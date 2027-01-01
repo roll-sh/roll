@@ -298,6 +298,8 @@ pub struct Query {
     pub mixed: bool,
     /// Which of its columns decide others.
     pub rules: Option<Arc<crate::bind::depends::Rules>>,
+    /// Of a statement's own query: a variable whose values it shows, but that nobody may store (`bind::numbering`).
+    pub unsure: Option<String>,
 }
 
 /// More is refused: common tables that each name the one before nest without a high tree.
@@ -384,7 +386,8 @@ pub enum Op {
     /// A derived table, view or CTE, filling `slots`.
     /// `shown`: its rows are kept with the digits its columns show.
     Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool, shown: bool },
-    Filter { input: Arc<Node>, on: Vec<Expr> },
+    /// `single`: each row that passes goes on before the next is looked at ([`Node::row_by_row`]).
+    Filter { input: Arc<Node>, on: Vec<Expr>, single: bool },
     /// For each row of `left`, the rows of `right`, which may read the left row's slots (an index
     /// lookup, a lateral table). They are only read when the left row alone meets `first`.
     NestedLoop { left: Arc<Node>, right: Arc<Node>, kind: Join, first: Vec<Expr>, on: Vec<Expr> },
@@ -440,6 +443,48 @@ impl Query {
         Some((Query { root, plain: None, columns, ..self.clone() }, late))
     }
 
+    /// MySQL works a select list out for each row that it gives, after ORDER BY, LIMIT and HAVING: `@n := @n + 1` counts in the order of
+    /// the answer, and only the rows that are in it. So the columns with variables come last here too, over what they need of the row.
+    pub fn evaluated_last(self) -> Query {
+        if !matches!(self.root.op, Op::Sort { .. } | Op::Limit { .. } | Op::Distinct { .. }) {
+            return self;
+        }
+        // One that the sort or DISTINCT looks at is worked out before that, and then all of them are.
+        if self.root.looks_at().into_iter().any(|n| n < self.columns.len() && self.sees(&self.root, n)) {
+            return self;
+        }
+        let Some((read, late)) = self.held_back() else { return self };
+        let null = Type::new(mysql_types::Kind::Null);
+        let (rows, cost) = (self.root.rows, self.root.cost);
+        // The block's row again, for subqueries too, and the other columns after it.
+        let mut again: Vec<Expr> = (0..late.width).map(|_| crate::typing::constant(Value::Null, null.clone())).collect();
+        for (at, slot) in late.slots.iter().enumerate() {
+            again[*slot] = crate::typing::column(late.from + at, null.clone(), true);
+        }
+        let own = |n: usize| crate::typing::column(n, self.columns[n].ty.clone(), self.columns[n].nullable);
+        again.extend((0..self.columns.len()).map(own));
+        let mut exprs: Vec<Expr> = (0..self.columns.len()).map(|n| Expr { kind: ExprKind::Slot(late.width + n), ..own(n) }).collect();
+        for (n, e) in late.columns {
+            exprs[n] = e;
+        }
+        let input = Node { op: Op::Project { input: Arc::new(read.root), exprs: again }, rows, cost };
+        Query { root: Node { op: Op::Project { input: Arc::new(input), exprs }, rows, cost }, plain: None, ..self }
+    }
+
+    /// Whether the answer's column `n` has a variable in it, below what sorts and limits the answer.
+    fn sees(&self, node: &Node, n: usize) -> bool {
+        match &node.op {
+            Op::Sort { input, .. } | Op::Limit { input, .. } | Op::Distinct { input, .. } => self.sees(input, n),
+            Op::Project { exprs, .. } => exprs.get(n).is_some_and(|e| self.varies(e)),
+            _ => false,
+        }
+    }
+
+    /// A condition of this block gives a variable a value while its rows are read: each has to be done with before the next is.
+    pub fn assigns_as_it_reads(&self) -> bool {
+        self.root.assigns()
+    }
+
     fn varies(&self, e: &Expr) -> bool {
         e.any(&mut |e| match &e.kind {
             ExprKind::UserVar(_) | ExprKind::AssignUserVar(..) | ExprKind::Stored(..) => true,
@@ -447,6 +492,18 @@ impl Query {
             _ => false,
         })
     }
+}
+
+/// What a statement says that would store what such a variable has: [`Query::unsure`].
+pub fn is_storable(unsure: Option<&str>) -> Result<(), mysql_types::Error> {
+    unsure.map_or(Ok(()), |name| Err(mysql_types::Error::unsupported(format!(
+        "@{name} given a value and read in a statement that writes, but for numbering the rows of one table, in an ORDER BY, in the select list or in SET: write a window function, or number the rows in a derived table with an ORDER BY of its own and join that"
+    ))))
+}
+
+/// One of them gives a user variable a value.
+pub fn assign(all: &[Expr]) -> bool {
+    all.iter().any(|e| e.any(&mut |e| matches!(e.kind, ExprKind::AssignUserVar(..))))
 }
 
 impl Node {
@@ -492,6 +549,59 @@ impl Node {
             _ => return None,
         };
         Some((Node { op, rows: self.rows, cost: self.cost }, late))
+    }
+
+    /// What a condition gives a variable is for the row that it lets through, and what the select list gives one is for the next row's
+    /// condition. So where a condition gives or reads one of the variables that the statement gives a value (`given`), the rows go on one by
+    /// one. A scan looks at many at once: such a condition and what is asked after it stand behind it. (One that locks its rows takes them
+    /// singly.)
+    pub fn row_by_row(&mut self, given: &impl Fn(&str) -> bool) {
+        let waits = |c: &Expr| c.any(&mut |e| matches!(&e.kind, ExprKind::AssignUserVar(..)) || matches!(&e.kind, ExprKind::UserVar(name) if given(name)));
+        let below = |n: &mut Arc<Node>| crate::walk::deeper(|| Arc::make_mut(n).row_by_row(given));
+        match &mut self.op {
+            Op::Scan(s) => {
+                let Some(at) = s.filter.iter().position(waits) else { return };
+                let s = Arc::make_mut(s);
+                if s.lock.is_some() {
+                    s.single = true;
+                    return;
+                }
+                let on = s.filter.split_off(at);
+                let (rows, cost) = (self.rows, self.cost);
+                let scan = Node { op: Op::Scan(Arc::new(s.clone())), rows, cost };
+                self.op = Op::Filter { input: Arc::new(scan), on, single: true };
+            }
+            Op::Filter { input, on, single } => {
+                *single = on.iter().any(waits);
+                below(input);
+            }
+            Op::Project { input, .. } | Op::Aggregate { input, .. } | Op::Window { input, .. } | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => below(input),
+            Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => {
+                below(left);
+                below(right);
+            }
+            _ => {}
+        }
+    }
+
+    /// The columns of the answer that ORDER BY and DISTINCT look at.
+    fn looks_at(&self) -> Vec<usize> {
+        match &self.op {
+            Op::Limit { input, .. } => input.looks_at(),
+            Op::Sort { input, by, .. } => by.iter().flat_map(|o| o.expr.slots()).chain(input.looks_at()).collect(),
+            Op::Distinct { input, columns } => (0..*columns).chain(input.looks_at()).collect(),
+            _ => vec![],
+        }
+    }
+
+    fn assigns(&self) -> bool {
+        match &self.op {
+            Op::Filter { input, single, .. } => *single || input.assigns(),
+            Op::Project { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } | Op::Distinct { input, .. } => input.assigns(),
+            Op::NestedLoop { left, right, first, on, .. } => assign(first) || assign(on) || left.assigns() || right.assigns(),
+            Op::HashJoin { left, right, on, .. } => assign(on) || left.assigns() || right.assigns(),
+            _ => false,
+        }
     }
 
     /// How wide this node's rows are, in a block whose joined rows are `block` wide.
@@ -606,6 +716,8 @@ pub struct Scan {
     /// What is left to check of the row, before it leaves the scan.
     pub filter: Vec<Expr>,
     pub lock: Option<Lock>,
+    /// As [`Op::Filter`] has it.
+    pub single: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -715,7 +827,7 @@ pub enum Edge {
 
 impl Query {
     pub fn new(root: Node, width: usize, columns: Vec<Output>, subqueries: Arc<[Subquery]>) -> Query {
-        let mut q = Query { plain: None, indexed: false, root, width, columns, subqueries, depth: 0, counts: None, free: false, apart: true, by_key: false, gathers: false, otherwise: false, takes: true, mixed: false, rules: None };
+        let mut q = Query { plain: None, indexed: false, root, width, columns, subqueries, depth: 0, counts: None, free: false, apart: true, by_key: false, gathers: false, otherwise: false, takes: true, mixed: false, rules: None, unsure: None };
         q.measure();
         q
     }

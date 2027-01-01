@@ -170,7 +170,11 @@ impl DomainTls for SaasTls {
     async fn ensure(&self, host: &str) -> anyhow::Result<Option<(TlsStatus, Option<String>)>> {
         use roll_edge::saas::HostnameCert;
         Ok(Some(match self.0.ensure(host).await? {
-            HostnameCert::Pending(why) => (TlsStatus::Pending, why),
+            // Only an apex needs the record: any other name has its CNAME.
+            HostnameCert::Pending(p) => match p.proof.filter(|_| apps_control::model::is_apex(host)) {
+                Some((name, value)) if p.why.is_none() => (TlsStatus::Pending, Some(apps_control::model::proof_missing(&name, &value, host))),
+                _ => (TlsStatus::Pending, p.why),
+            },
             HostnameCert::Issued => (TlsStatus::Issued, None),
             HostnameCert::Failed(why) => (TlsStatus::Failed, Some(why)),
         }))
@@ -2022,7 +2026,16 @@ impl apps_control::integrations::Payers for Payers {
             Err(roll_workspace::Error::NotFound(_)) => return Ok(Payer::Gone),
             Err(e) => return Err(e.to_string()),
         };
-        Ok(if self.orgs.internal(&account)?.is_some() { Payer::Roll } else { Payer::Account(account) })
+        if self.orgs.internal(&account)?.is_some() {
+            return Ok(Payer::Roll);
+        }
+        let billed = self.billing.as_ref().map_or(Ok(false), |b| b.bills(&account)).map_err(|e: roll_billing::Error| e.to_string())?;
+        if billed {
+            return Ok(Payer::Account(account));
+        }
+        // The allowance is the person's, shared by the orgs they made: another org is no second one.
+        // (Not the person's own account: theirs may have a plan, which pays for none of it.)
+        Ok(Payer::Account(format!("free:{}", self.orgs.maker(&account)?.unwrap_or(account))))
     }
 }
 
@@ -2471,6 +2484,27 @@ struct PgResult {
 mod tests {
     use super::*;
     use axum::routing::{delete, get, post};
+
+    /// The apps allowance is a person's: the orgs they made without a plan share it, so making
+    /// another org is no second one. Somebody else's is another.
+    #[test]
+    fn a_person_and_the_orgs_they_made_share_one_apps_allowance() {
+        use apps_control::integrations::{Payer, Payers as _};
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+        let workspace = Arc::new(roll_workspace::Workspace::new(db).unwrap());
+        let project = |owner: &str, name: &str| workspace.create(owner, name, "", None).unwrap().id;
+        let org = |maker: &str, name: &str| workspace.create_org(&roll_workspace::Actor { id: maker.into(), user: Some(maker.into()), ..Default::default() }, Some(maker), name, None).unwrap().id;
+        let (one, two) = (org("usr_ada", "ada-one"), org("usr_ada", "ada-two"));
+        let hers = [project("usr_ada", "own"), project(&one, "a"), project(&two, "b")];
+        let his = project("usr_bob", "own");
+        let payers = Payers { workspace: workspace.clone(), orgs: Arc::new(crate::billing::Orgs::new(workspace.clone())), billing: None };
+        for p in &hers {
+            assert!(matches!(payers.payer(p).unwrap(), Payer::Account(a) if a == "free:usr_ada"), "{p}");
+        }
+        assert!(matches!(payers.payer(&his).unwrap(), Payer::Account(a) if a == "free:usr_bob"));
+        assert_eq!(payers.billed("free:usr_ada").unwrap(), None);
+    }
 
     /// A data copy's tools are never a tag that moves: the image roll apps falls back to is the
     /// one roll Postgres' newest computes are pinned to, by digest, and every version's is.

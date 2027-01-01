@@ -439,15 +439,15 @@ pub fn with_known(
                 if args.len() == 2 && matches!(d.name, "=" | "<>" | "<" | "<=" | ">" | ">=") =>
             {
                 let mut args = vec![val(&args[0], any)?, val(&args[1], any)?];
-                // (A key compared with a constant of the other time stamp type: the
-                // comparison reads TimeZone, stable, so the executor prunes with it.)
+                // (A timestamptz compared with a date or a timestamp: the comparison reads
+                // TimeZone, stable, so the executor prunes with it.)
                 for (k, c) in [(0, 1), (1, 0)] {
                     if let Some(key_ty) = tz_cross(&args[k], &args[c]) {
                         *any = true;
-                        if let Expr::Const(v, vt) = strip_const(&args[c])
-                            && let Some(v) = tz_converted(v, vt, &key_ty, eval)
+                        if let Expr::Const(v, _) = strip_const(&args[c])
+                            && let Some((v, ty)) = tz_converted(v, &key_ty, eval)
                         {
-                            args[c] = Expr::Const(v, key_ty);
+                            args[c] = Expr::Const(v, ty);
                         }
                     }
                 }
@@ -471,22 +471,19 @@ pub fn with_known(
                 if let Some(key_ty) = tz_cross(left, &right) {
                     *any = true;
                     if let Expr::Const(Value::Array(a), _) = strip_const(&right) {
-                        let elem_ty = a.elem.clone();
+                        let ty = compared_as(&key_ty);
                         let conv: Option<Vec<Value>> = a
                             .items
                             .iter()
                             .map(|v| match v {
                                 Value::Null => Some(Value::Null),
-                                v => tz_converted(v, &elem_ty, &key_ty, eval),
+                                v => tz_converted(v, &key_ty, eval).map(|(v, _)| v),
                             })
                             .collect();
                         if let Some(vals) = conv {
                             right = Expr::Const(
-                                Value::Array(Arc::new(crate::types::array::ArrayValue::from_vec(
-                                    key_ty.clone(),
-                                    vals,
-                                ))),
-                                crate::types::DataType::array_of(key_ty),
+                                Value::Array(Arc::new(crate::types::array::ArrayValue::from_vec(ty.clone(), vals))),
+                                crate::types::DataType::array_of(ty),
                             );
                         }
                     }
@@ -507,8 +504,8 @@ pub fn with_known(
             e => e,
         }
     }
-    /// The key's type when `key` reads columns of a time stamp type and `other` is a
-    /// constant (an array of them) of the other one.
+    /// The key's type when `key` reads columns of a date or time stamp type and `other` is a
+    /// constant (an array of them) of one that TimeZone relates to it.
     fn tz_cross(key: &Expr, other: &Expr) -> Option<crate::types::DataType> {
         use crate::types::DataType as T;
         if key.columns().is_empty() || !matches!(strip_const(other), Expr::Const(..)) {
@@ -520,42 +517,68 @@ pub fn with_known(
             t => t,
         };
         match (&kt, &ot) {
-            (T::Timestamp(_), T::Timestamptz(_)) | (T::Timestamptz(_), T::Timestamp(_)) => Some(kt),
+            (T::Timestamp(_) | T::Date, T::Timestamptz(_)) | (T::Timestamptz(_), T::Timestamp(_) | T::Date) => Some(kt),
             _ => None,
         }
     }
-    /// `v` (of type `from`) as a value of the other time stamp type `to`, when the
-    /// conversion is exact there and an hour either side (no daylight-saving shift for the
-    /// comparison to straddle); None otherwise (that clause then prunes nothing).
+    /// The type of what `tz_converted` makes for a key of type `key`.
+    fn compared_as(key: &crate::types::DataType) -> crate::types::DataType {
+        use crate::types::DataType as T;
+        if *key == T::Date { T::Timestamp(-1) } else { key.clone() }
+    }
+    /// What stands between the bounds of a key of type `key` where `v` stands by its instant, which is what the comparison goes by
+    /// (`ops::instants`). None: near a clock change, where the keys' instants may not be in the keys' order; that clause prunes nothing
+    /// then, for a partition with matching rows could go. (For a date key it is a timestamp: of the day, or within it.)
     fn tz_converted(
         v: &Value,
-        from: &crate::types::DataType,
-        to: &crate::types::DataType,
+        key: &crate::types::DataType,
         eval: &mut dyn FnMut(&Expr) -> crate::error::Result<Value>,
-    ) -> Option<Value> {
+    ) -> Option<(Value, crate::types::DataType)> {
+        use crate::types::DataType as T;
         const HOUR: i64 = 3_600_000_000;
-        let raw = |v: &Value| match v {
-            Value::Timestamp(t) | Value::Timestamptz(t) => Some(*t),
-            _ => None,
-        };
-        let with = |v: &Value, t: i64| match v {
-            Value::Timestamp(_) => Value::Timestamp(t),
-            _ => Value::Timestamptz(t),
-        };
-        let mut cast = |v: Value, a: &crate::types::DataType, b: &crate::types::DataType| {
-            eval(&Expr::Cast(Box::new(Expr::Const(v, a.clone())), a.clone(), b.clone(), false)).ok()
-        };
-        let x = raw(v)?;
-        x.checked_sub(HOUR)?.checked_add(2 * HOUR)?;
-        let out = cast(v.clone(), from, to)?;
-        let y = raw(&out)?;
-        for d in [-HOUR, 0, HOUR] {
-            let back = cast(with(&out, y.checked_add(d)?), to, from)?;
-            if raw(&back)? != x + d {
-                return None;
+        const DAY: i64 = 24 * HOUR;
+        let mut cast = |v: Value, a: T, b: T| eval(&Expr::Cast(Box::new(Expr::Const(v, a.clone())), a, b, false)).ok();
+        let (local, zoned) = (T::Timestamp(-1), T::Timestamptz(-1));
+        let out = match (v, key) {
+            // (The key is an instant itself.)
+            (Value::Date(_), T::Timestamptz(_)) => cast(v.clone(), T::Date, zoned)?,
+            (Value::Timestamp(_), T::Timestamptz(_)) => cast(v.clone(), local, zoned)?,
+            (Value::Timestamptz(t), _) if !crate::types::datetime::ts_is_finite(*t) => Value::Timestamp(*t),
+            (Value::Timestamptz(x), T::Timestamp(_)) => {
+                let mut at = |t: i64| match cast(Value::Timestamptz(t), zoned.clone(), local.clone())? {
+                    Value::Timestamp(y) => Some(y),
+                    _ => None,
+                };
+                let (y, past) = (at(*x)?, at(x.checked_sub(DAY + HOUR)?)?);
+                let mut instant = |y: i64| cast(Value::Timestamp(y), local.clone(), zoned.clone());
+                // (Of an hour that comes twice a local time is one instant alone.)
+                if instant(y)? != *v {
+                    return None;
+                }
+                // The local times a clock has just skipped are instants after the change, and so after the local times that follow: up to
+                // as long after it as it skipped (an hour, in Samoa once a day).
+                let skipped = y - past - (DAY + HOUR);
+                if skipped > 0 && !matches!(instant(y - skipped)?, Value::Timestamptz(t) if t < *x) {
+                    return None;
+                }
+                Value::Timestamp(y)
             }
-        }
-        Some(out)
+            (Value::Timestamptz(x), T::Date) => {
+                let Value::Date(day) = cast(v.clone(), zoned.clone(), T::Date)? else { return None };
+                let mut begins = |d: i32| match cast(Value::Date(d), T::Date, zoned.clone())? {
+                    Value::Timestamptz(t) => Some(t),
+                    _ => None,
+                };
+                let (before, this, next) = (begins(day.checked_sub(1)?)?, begins(day)?, begins(day.checked_add(1)?)?);
+                if !(before < this && this <= *x && *x < next) {
+                    return None;
+                }
+                let midnight = (day as i64).checked_mul(DAY)?;
+                Value::Timestamp(if this == *x { midnight } else { midnight + DAY / 2 })
+            }
+            _ => return None,
+        };
+        Some((out, compared_as(key)))
     }
     let mut any = false;
     let out = quals

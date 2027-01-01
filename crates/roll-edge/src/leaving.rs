@@ -560,7 +560,7 @@ mod tests {
             for _ in 0..50 {
                 let (mut io, mut client, _) = pair(&drain);
                 let (mut hop, mut owner) = tokio::io::duplex(1 << 10);
-                tokio::spawn(async move { tokio::io::copy_bidirectional(&mut io, &mut hop).await });
+                tokio::spawn(async move { roll_net::both_ways::both_ways(&mut io, &mut hop).await });
                 let taken = tokio::spawn(async move {
                     let mut taken = 0;
                     while owner.read_u8().await.is_ok() {
@@ -669,7 +669,7 @@ mod tests {
         let (mut io, mut client, _) = pair_of(&drain, Ends::Postgres);
         let (mut hop, mut owner) = tokio::io::duplex(1 << 10);
         client.write_all(b"Q").await.unwrap();
-        let passes = tokio::spawn(async move { tokio::io::copy_bidirectional(&mut io, &mut hop).await });
+        let passes = tokio::spawn(async move { roll_net::both_ways::both_ways(&mut io, &mut hop).await });
         let began = Instant::now();
         let stopped = tokio::spawn(stop(drain));
         owner.read_u8().await.unwrap();
@@ -715,7 +715,7 @@ mod tests {
             let done = [DONE, b"I"].concat();
             ask(&mut io, &mut client, &done, 1).await;
             let (mut hop, mut owner) = tokio::io::duplex(1 << 10);
-            let passes = tokio::spawn(async move { tokio::io::copy_bidirectional(&mut io, &mut hop).await });
+            let passes = tokio::spawn(async move { roll_net::both_ways::both_ways(&mut io, &mut hop).await });
             let stopped = tokio::spawn(stop(drain));
             let (mut asked, mut got) = (0, vec![0; done.len()]);
             client.read_exact(&mut got).await.unwrap();
@@ -755,7 +755,7 @@ mod tests {
             for _ in 0..20 {
                 let (mut io, client, _) = pair_of(&drain, Ends::Several);
                 let (mut hop, owner) = tokio::io::duplex(1 << 10);
-                tokio::spawn(async move { tokio::io::copy_bidirectional(&mut io, &mut hop).await });
+                tokio::spawn(async move { roll_net::both_ways::both_ways(&mut io, &mut hop).await });
                 // Answers in order, each 30 ms after it came, the slow one after 2 s. At the end of what comes it answers what it has, and ends.
                 let taken = tokio::spawn(async move {
                     let (mut from, mut to) = tokio::io::split(owner);

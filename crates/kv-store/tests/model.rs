@@ -27,6 +27,7 @@ fn tiny(spill: &std::path::Path) -> StoreOptions {
         table_bytes: 20 << 10,
         block_bytes: 512,
         large_value: 700,
+        freeing_after: Duration::from_millis(1),
         ..Default::default()
     }
 }
@@ -100,9 +101,14 @@ struct World {
     /// The first byte of keys: a dropped one isn't used again.
     prefix: u8,
     branches: u32,
+    full: bool,
+    /// Written anew to make room, on the nodes before this one.
+    freeing_bytes: u64,
     /// How many keys there are, and where most are written just now, if that's in one place.
     keys: u32,
     place: Option<u32>,
+    /// A key before all others is written with what nobody else is there for, as a table's counter is.
+    front: bool,
     /// The most levels it had.
     levels: usize,
 }
@@ -121,16 +127,48 @@ impl World {
             options.cache_bytes = 0;
         }
         let (log, store) = node(&bucket, options.clone()).await;
-        while !matches!(store.create("mysql/m", DAY).await, Ok(()) | Err(Error::Log(tenant_log::Error::Exists(_)))) {}
-        let db = open(&store, "mysql/m").await;
-        let mut w = Self { bucket, options, log, store, db, history: BTreeMap::from([(0, Arc::default())]), open: Vec::new(), rng: StdRng::seed_from_u64(seed), prefix: 1, branches: 0, keys: if is_deep { 2 * KEYS } else { KEYS }, place: None, levels: 0 };
-        w.fill().await;
+        let keys = if is_deep { 2 * KEYS } else { KEYS };
+        // Every fifth is a branch: much of what it has is its parent's.
+        let parent = seed.is_multiple_of(5);
+        let mut map = Map::new();
+        let first = if parent { "mysql/p" } else { "mysql/m" };
+        while !matches!(store.create(first, DAY).await, Ok(()) | Err(Error::Log(tenant_log::Error::Exists(_)))) {}
+        let mut db = open(&store, first).await;
+        if parent {
+            let rows: Map = (0..keys).map(|n| (row_key(1, n), Bytes::from(vec![n as u8; n as usize % 900]))).collect();
+            // (Storage may fail.)
+            while map.is_empty() {
+                if let Ok(tx) = db.begin(TxOptions::default()) {
+                    let mut all = true;
+                    for (k, v) in &rows {
+                        all &= tx.load(k.clone(), Some(v.clone())).await.is_ok();
+                    }
+                    if all && tx.commit().await.is_ok() {
+                        map = rows.clone();
+                        break;
+                    }
+                }
+                db = open(&store, first).await;
+            }
+            let _ = db.close().await;
+            while !matches!(log.branch("mysql/p", "mysql/m", At::Now, DAY).await, Ok(_) | Err(tenant_log::Error::Exists(_))) {}
+            db = open(&store, "mysql/m").await;
+        }
+        let history = BTreeMap::from([(db.version(), Arc::new(map))]);
+        let mut w = Self { bucket, options, log, store, db, history, open: Vec::new(), rng: StdRng::seed_from_u64(seed), prefix: 1, branches: 0, full: !seed.is_multiple_of(3), freeing_bytes: 0, keys, place: None, front: seed % 8 < 4, levels: 0 };
+        // (A branch has its parent's.)
+        if !parent {
+            w.fill().await;
+        }
         w
     }
 
     /// A commit while nobody else is there. False: it failed.
-    async fn put(&mut self, rows: Vec<(Bytes, Option<Bytes>)>) -> bool {
+    async fn put(&mut self, mut rows: Vec<(Bytes, Option<Bytes>)>) -> bool {
         self.open.clear();
+        if self.front {
+            rows.push((vec![self.prefix].into(), Some(self.value())));
+        }
         let mut after = (*self.newest()).clone();
         let Ok(tx) = self.db.begin(TxOptions::default()) else { return false };
         for (k, v) in rows {
@@ -337,6 +375,7 @@ impl World {
             tokio::time::sleep(Duration::from_millis(1)).await;
             self.bucket = self.bucket.another();
             let (log, store) = node(&self.bucket, self.options.clone()).await;
+            self.freeing_bytes += self.store.stats().freeing_bytes;
             self.log = log;
             self.store = store;
         } else {
@@ -399,6 +438,10 @@ impl World {
         if let Err(Error::Gone(_)) = self.db.begin(TxOptions::default()) {
             self.reopen(true, None).await;
         }
+        // Two of three are full, and what is deleted in them is merged ahead of time. (Nobody is refused here: none of these says that it grows.)
+        if self.full && what % 50 == 0 {
+            self.db.may_grow(Some(0));
+        }
         if self.open.is_empty() || (what < 80 && self.open.len() < 4) {
             let isolation = if self.rng.gen_bool(0.7) { Isolation::RepeatableRead } else { Isolation::ReadCommitted };
             let Ok(tx) = self.db.begin(TxOptions { isolation, lock_wait: Duration::from_millis(1), ..Default::default() }) else { return };
@@ -438,8 +481,8 @@ impl World {
     }
 }
 
-/// How many levels it had at the most.
-async fn run(seed: u64, steps: usize) -> usize {
+/// What was written anew to make room, and how many levels it had at the most.
+async fn run(seed: u64, steps: usize) -> (u64, usize) {
     let dir = tempfile::tempdir().unwrap();
     let mut w = World::new(seed, dir.path()).await;
     // (A step of a deep one writes more.)
@@ -447,7 +490,7 @@ async fn run(seed: u64, steps: usize) -> usize {
         w.step().await;
     }
     w.reopen(true, None).await;
-    w.levels
+    (w.freeing_bytes, w.levels)
 }
 
 /// `KV_SEEDS=from-to` runs others, and with `KV_DEEP=1` each of them is deep.
@@ -455,16 +498,20 @@ async fn run(seed: u64, steps: usize) -> usize {
 async fn it_is_a_map_with_a_history() {
     let (from, to) = std::env::var("KV_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((0, 24));
     let runs: Vec<_> = (from..to).map(|seed| (seed, tokio::spawn(run(seed, 2500)))).collect();
-    let mut failed = Vec::new();
-    let mut levels = BTreeMap::new();
+    let (mut failed, mut freeing, mut levels) = (Vec::new(), 0, BTreeMap::new());
     for (seed, r) in runs {
         match r.await {
-            Ok(n) => *levels.entry(n).or_insert(0) += 1,
+            Ok((bytes, n)) => {
+                freeing += bytes;
+                *levels.entry(n).or_insert(0) += 1;
+            }
             Err(_) => failed.push(seed),
         }
     }
     println!("so many had that many levels with tables in them: {levels:?}");
     assert!(failed.is_empty(), "seeds {failed:?}");
+    println!("{} KB written anew to make room", freeing >> 10);
+    assert!(freeing > 0);
     let deep: usize = levels.iter().filter(|(n, _)| **n > 2).map(|(_, n)| *n).sum();
     assert!(deep as u64 >= (to - from) / 4, "too few were deep: {levels:?}");
 }

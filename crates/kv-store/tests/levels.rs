@@ -37,3 +37,40 @@ async fn a_deletion_stays_until_it_has_met_its_row() {
         tx.rollback().await.unwrap();
     }
 }
+
+/// Rows that come in order are written out and go down a level once, and the tables they lie in stay: also when every commit writes a key far
+/// before them too, and the counter that gives them their numbers. What lies between isn't written anew with those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tables_that_nothing_falls_into_stay() {
+    const ROWS: u32 = 8_000;
+    let value = |n: u32| bytes::Bytes::from((0..500u32).map(|i| (i.wrapping_mul(n.wrapping_mul(2_654_435_761) | 1) >> 11) as u8).collect::<Vec<_>>());
+    for (far, most) in [(true, 35), (false, 27)] {
+        let (bucket, _s, db) = database(StoreOptions { memtable_bytes: 64 << 10, table_bytes: 64 << 10, block_bytes: 4 << 10, inline_bytes: 0, ..Default::default() }).await;
+        let counter = db.counter(7).await.unwrap();
+        for from in (0..ROWS).step_by(100) {
+            let tx = db.begin(TxOptions::default()).unwrap();
+            if far {
+                tx.load(key(0), Some(value(from))).await.unwrap();
+            }
+            assert_eq!(counter.take(100, 1, 1, u64::MAX), Some(u64::from(from) + 1));
+            for n in from + 1..from + 101 {
+                tx.load(key(n), Some(value(n))).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+            db.flush().await.unwrap();
+            merged(&db).await.expect("the merges come to an end");
+        }
+        let tx = db.begin(TxOptions::default()).unwrap();
+        let rows = all(&tx).await;
+        assert_eq!(rows.len(), ROWS as usize + usize::from(far));
+        assert!(rows.iter().skip(usize::from(far)).zip(1..).all(|(r, n)| *r == (key(n), value(n))));
+        assert!(!far || rows[0].1 == value(ROWS - 100));
+        // (Every table there ever was.)
+        let written: usize = bucket.all().await.iter().filter(|(k, _)| k.contains("/o/table-")).map(|(_, b)| b.len()).sum();
+        let shape = merged(&db).await.unwrap();
+        println!("a key far before them {far}: {} KB were written for {} KB, {shape:?}", written >> 10, db.size_now() >> 10);
+        assert!(written as u64 * 10 <= db.size_now() * most, "{} KB were written for {} KB, {shape:?}", written >> 10, db.size_now() >> 10);
+        // Nor are there many small ones in place of the large.
+        assert!(shape.iter().sum::<usize>() as u64 <= 2 * db.size_now() / (64 << 10) + 8, "{shape:?}");
+    }
+}

@@ -366,7 +366,8 @@ You need the AWS CLI, Node 24, pnpm, Docker with buildx, and the GitHub CLI.
 2. Make two API tokens (My Profile → API Tokens → Create Token → Custom):
    - **apply**: Zone Read, DNS Edit, Zone Settings Edit and Workers Routes Edit, on roll.sh and
      roll.site. You use it on your machine.
-   - **rolld**: DNS Edit on roll.sh and roll.site, nothing else. The nodes use it for ACME DNS-01.
+   - **rolld**: DNS Edit on roll.sh and roll.site, and SSL and Certificates Edit on roll.site.
+     The nodes use it for ACME DNS-01 and for customers' own domains.
      It goes into Secrets Manager in step 3.
 
 ### 2. GitHub
@@ -514,6 +515,19 @@ whose names contain `{region}`, and drop `workerRoutes`. Apply the copy with `--
 --stack roll-cloud --region <region>`. Each file's comment names its region, so neither file
 touches the other's records. The global names (`roll.sh`, `api.roll.sh`, `git.roll.sh`,
 `*.roll.site`) stay in the first file.
+
+#### Customers' own domains
+
+They're Cloudflare for SaaS custom hostnames on roll.site's zone (docs/apps/README.md,
+"Networking"). In this order:
+
+1. `apply.mjs` has made `up.roll.site`, the fallback origin, and the cache and configuration rules
+   for names outside roll.site. The apply token needs Cache Rules Edit, Config Rules Edit and SSL
+   and Certificates Edit for that.
+2. The rolld token has SSL and Certificates Edit on roll.site.
+3. The stack's `AppsCustomDomains` is `true` (`ROLL_APPS_TLS=cloudflare`).
+
+The first 100 custom hostnames are free, then each is $0.10 a month.
 
 ### 5. The first deploy
 

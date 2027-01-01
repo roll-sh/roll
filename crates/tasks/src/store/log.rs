@@ -125,6 +125,7 @@ pub fn objects_from_url(url: &str) -> Result<(Arc<dyn ObjectStore>, String)> {
         "memory" => (Arc::new(object_store::memory::InMemory::new()), prefix),
         "file" => {
             std::fs::create_dir_all(rest)?;
+            // (What is in it is synced; its own entry, in the one above, isn't.)
             (Arc::new(object_store::local::LocalFileSystem::new_with_prefix(rest)?.with_fsync(true)), "tasks".into())
         }
         "s3" | "s3express" => {
@@ -563,14 +564,26 @@ impl Follower {
         }
         let from = self.last;
         loop {
-            let seq = self.last + 1;
-            match objects.get(&wal_path(&prefix, seq)).await {
-                Ok(r) => {
-                    let bytes = r.bytes().await?;
-                    self.apply(seq, &bytes)?;
-                }
-                Err(object_store::Error::NotFound { .. }) => return Ok(self.last - from),
-                Err(e) => return Err(e.into()),
+            // One after the other, as there are a few at most while it follows closely. Who finds more than that after a
+            // while of nothing is far behind, and mustn't be when the leader dies now: then as many at once as it found
+            // so far. (Not more: each that isn't there yet is a request too.)
+            let found = self.last - from;
+            let at_once = if found < 8 { 1 } else { found.min(64) };
+            let mut next = futures::stream::iter(self.last + 1..=self.last + at_once)
+                .map(|seq| {
+                    let (objects, path) = (objects.clone(), wal_path(&prefix, seq));
+                    async move {
+                        match objects.get(&path).await {
+                            Ok(r) => Ok(Some((seq, r.bytes().await?))),
+                            Err(object_store::Error::NotFound { .. }) => Ok(None),
+                            Err(e) => Err(anyhow::Error::from(e)),
+                        }
+                    }
+                })
+                .buffered(at_once as usize);
+            while let Some(entry) = next.next().await {
+                let Some((seq, bytes)) = entry? else { return Ok(self.last - from) };
+                self.apply(seq, &bytes)?;
             }
         }
     }

@@ -130,6 +130,10 @@ impl ScanCursor {
         Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), others, open: None, lock, flight: None, rest: None, enough: usize::MAX })
     }
 
+    pub fn is_single(&self) -> bool {
+        self.scan.single
+    }
+
     /// The next rows, at least one; `None` at the end.
     pub async fn next(&mut self, cx: &mut Cx<'_>, block: &mut Block) -> Result<Option<Vec<Row>>> {
         loop {

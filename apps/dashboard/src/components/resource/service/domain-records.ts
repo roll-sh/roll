@@ -26,19 +26,15 @@ export function recordsOf(d: Domain): { records: DnsRecord[]; rest?: string } {
   // The TXT alone proves whose it is. Its visitors still need the way here.
   if (d.target) records.push({ type: isTop(d.hostname) ? "ALIAS" : "CNAME", name: d.hostname, value: d.target });
   if (d.record !== "cname" && d.token) records.push({ type: "TXT", name: proof, value: d.token });
-  if (d.status === "active") return { records: records.map((r) => ({ ...r, state: "found" })) };
+  // The certificate's provider may want one more for the top of a domain (`proof_missing` in crates/apps-control/src/model.rs).
+  const [, name, value] = (d.tls === "pending" && /^no TXT (\S+) with (\S+) seen yet/.exec(d.tls_error ?? "")) || [];
+  const more: DnsRecord[] = name && value ? [{ type: "TXT", name, value }] : [];
+  const unseen = more.map((r): DnsRecord => ({ ...r, state: "missing", says: "Not seen yet" }));
+  // Known to be theirs, and its certificate may still wait for the way here.
+  if (d.status === "active") return { records: [...records.map((r): DnsRecord => ({ ...r, ...((r.type !== "TXT" && d.tls === "pending" && wayIn(d.tls_error ?? "")) || is("found")) })), ...unseen] };
   const said = d.error;
-  if (!said) return { records };
-  const is = (state: DnsRecord["state"], says?: string) => ({ state, says });
-  const points = /points at (.+?) instead of /.exec(said);
-  const addresses = /answers with addresses \((.+?)\)/.exec(said);
-  const way = points
-    ? is("wrong", `It points at ${points[1]} now. Change it to this`)
-    : addresses
-      ? is("wrong", `It has addresses now: ${addresses[1]}. Take those out, and on Cloudflare turn the proxy off for it`)
-      : /has no CNAME to /.test(said)
-        ? is("missing", "Not there yet")
-        : undefined;
+  if (!said) return { records: [...records, ...more] };
+  const way = wayIn(said);
   const other = /holds something else \((.+?)\)/.exec(said);
   const whose = /holds the token with more around it/.test(said)
     ? is("wrong", "There's more in it than this value, as quotes")
@@ -49,8 +45,22 @@ export function recordsOf(d: Domain): { records: DnsRecord[]; rest?: string } {
         : /no TXT .+ with the token yet/.test(said)
           ? is("missing", "Not there yet")
           : undefined;
-  if (!way && !whose) return { records, rest: said };
-  return { records: records.map((r) => ({ ...r, ...((r.type === "TXT" ? whose : way) ?? is("found")) })) };
+  if (!way && !whose) return { records: [...records, ...more], rest: said };
+  return { records: [...records.map((r) => ({ ...r, ...((r.type === "TXT" ? whose : way) ?? is("found")) })), ...unseen] };
+}
+
+const is = (state: DnsRecord["state"], says?: string) => ({ state, says });
+/** What's wrong with the CNAME or ALIAS, in a sentence of the server's. */
+function wayIn(said: string) {
+  const points = /points at (.+?) instead of /.exec(said);
+  const addresses = /answers with addresses \((.+?)\)/.exec(said);
+  return points
+    ? is("wrong", `It points at ${points[1]} now. Change it to this`)
+    : addresses
+      ? is("wrong", `It has addresses now: ${addresses[1]}. Take those out, and on Cloudflare turn the proxy off for it`)
+      : /has no CNAME to /.test(said)
+        ? is("missing", "Not there yet")
+        : undefined;
 }
 
 /** One of them in a line: what it waits for, by name. */
@@ -64,6 +74,7 @@ export function waitsFor(records: readonly DnsRecord[]): string {
 /** What to do about them, as "add the TXT and change the CNAME". */
 export function toDo(records: readonly DnsRecord[]): string {
   const left = records.filter((r) => r.state !== "found");
-  const each = (say: string, of: readonly DnsRecord[]) => (of.length ? [`${say} the ${of.map((r) => r.type).join(" and the ")}`] : []);
+  const named = (of: readonly DnsRecord[]) => [...new Set(of.map((r) => r.type))].map((type) => (of.filter((r) => r.type === type).length > 1 ? `both ${type} records` : `the ${type}`));
+  const each = (say: string, of: readonly DnsRecord[]) => (of.length ? [`${say} ${named(of).join(" and ")}`] : []);
   return [...each("change", left.filter((r) => r.state === "wrong")), ...each("add", left.filter((r) => r.state !== "wrong"))].join(" and ");
 }

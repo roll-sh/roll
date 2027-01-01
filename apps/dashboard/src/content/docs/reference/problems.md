@@ -59,7 +59,7 @@ The app was asleep. [Sleep and waking](/docs/apps/sleep) explains how to keep on
 
 ### Visitors see a page that says the app is paused
 
-The account's apps used their {{apps.free}} for this month. They start again when the next month does. `roll apps usage` shows what used it.
+The account's apps used their {{apps.free}} for this month. A person shares it with the Free organisations they made, so it can be used up in another one. They start again when the next month does. `roll apps usage` shows what used it.
 
 ### A push doesn't go live
 

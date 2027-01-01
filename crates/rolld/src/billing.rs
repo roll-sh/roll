@@ -42,6 +42,10 @@ pub struct Orgs {
 }
 
 impl Orgs {
+    pub fn new(workspace: Arc<roll_workspace::Workspace>) -> Self {
+        Orgs { workspace, accounts: OnceLock::new() }
+    }
+
     /// Accounts open after billing: until then nobody is an admin to billing.
     pub fn set_accounts(&self, accounts: Arc<roll_accounts::Accounts>) {
         let _ = self.accounts.set(accounts);
@@ -84,6 +88,19 @@ impl roll_billing::Directory for Orgs {
         let by = org.created_by.as_str();
         let operator = by == "operator" || by.starts_with("token:") || (by.starts_with("usr_") && self.admin(by)?);
         Ok(operator.then_some(Internal::Operator))
+    }
+
+    /// Whoever made an org, whether they're still in it: one that changes hands takes no second
+    /// free month along.
+    fn maker(&self, account: &str) -> Result<Option<String>, String> {
+        if !account.starts_with("org_") {
+            return Ok(account.starts_with("usr_").then(|| account.to_string()));
+        }
+        match self.workspace.org(roll_workspace::Scope::All, account) {
+            Ok(o) => Ok(Some(o.created_by).filter(|by| by.starts_with("usr_"))),
+            Err(roll_workspace::Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn payers(&self, account: &str) -> Result<Vec<roll_billing::Paid>, String> {
@@ -133,7 +150,7 @@ impl roll_billing::Leader for Leader {
 
 pub fn start(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, cluster: Arc<roll_cluster::Cluster>) -> anyhow::Result<Started> {
     let env = |k: &str| std::env::var(k).ok();
-    let orgs = Arc::new(Orgs { workspace, accounts: OnceLock::new() });
+    let orgs = Arc::new(Orgs::new(workspace));
     let Some(stripe) = roll_billing::stripe::StripeConfig::from_lookup(env).map_err(anyhow::Error::msg)? else {
         return Ok(Started { billing: None, router: roll_billing::api::off_router(), orgs });
     };

@@ -39,6 +39,8 @@ function fakeCloudflare() {
       // A route of ours on a pattern we no longer list: deleted.
       routes: [{ id: id(), pattern: "cdn.roll.site/*", script: "roll-cdn" }, { id: id(), pattern: "other.roll.site/*", script: "someone-else" }],
       cache: null,
+      config: null,
+      fallback: null,
     },
   };
   const writes = [];
@@ -104,12 +106,21 @@ function fakeCloudflare() {
       if (req.method === "DELETE") zone.routes.splice(i, 1);
       return send(200, { result: { id: rid } });
     }
-    if (kind === "rulesets" && url.pathname.endsWith("/phases/http_request_cache_settings/entrypoint")) {
-      if (req.method === "GET") return zone.cache ? send(200, { result: { rules: zone.cache } }) : send(404, {});
+    const phase = kind === "rulesets" && { http_request_cache_settings: "cache", http_config_settings: "config" }[url.pathname.split("/").at(-2)];
+    if (phase) {
+      if (req.method === "GET") return zone[phase] ? send(200, { result: { rules: zone[phase] } }) : send(404, {});
       if (req.method === "PUT") {
-        zone.cache = data.rules.map((r) => ({ id: r.id ?? id(), ...r, version: "2" }));
-        return send(200, { result: { rules: zone.cache } });
+        zone[phase] = data.rules.map((r) => ({ id: r.id ?? id(), ...r, version: "2" }));
+        return send(200, { result: { rules: zone[phase] } });
       }
+    }
+    if (kind === "custom_hostnames" && sub === "fallback_origin") {
+      // Refused until its record is there, proxied.
+      if (req.method === "PUT") {
+        if (!zone.records.some((r) => r.name === data.origin && r.proxied)) return send(400, {});
+        zone.fallback = data.origin;
+      }
+      return zone.fallback ? send(200, { result: { origin: zone.fallback } }) : send(404, {});
     }
     return send(404, {});
   });
@@ -164,7 +175,10 @@ test("dry run plans and changes nothing; a run converges; the next run plans not
     // rule stays, and ours come after it (a later rule's settings win).
     assert.deepEqual(cloud.cache.map((r) => r.id === "rule-other" ? "other" : `${r.action_parameters.cache} ${r.expression}`), ["other", 'false not (http.host eq "roll.sh" and starts_with(http.request.uri.path, "/assets/"))']);
     assert.ok(cloud.cache[1].description.endsWith(`(${COMMENT})`));
-    assert.equal(site.cache, null, "roll.site's zone lists no cache rules: left alone");
+    // Customers' own domains: their fallback origin, and nothing cached or rewritten there.
+    assert.equal(site.fallback, "up.roll.site");
+    assert.deepEqual([site.cache[0].action_parameters.cache, site.config[0].action_parameters.email_obfuscation], [false, false]);
+    assert.equal(cloud.config, undefined, "roll.sh's zone lists no configuration rules: left alone");
 
     fake.writes.length = 0;
     const again = await run(api, origin, false);
@@ -207,6 +221,8 @@ test("a second region's file manages only its own records", () =>
       zone.records = zone.records.filter((r) => r.name.includes("{region}"));
       delete zone.workerRoutes;
       delete zone.cacheRules;
+      delete zone.configRules;
+      delete zone.fallbackOrigin;
     }
     const lines = [];
     const conflicts = await apply({ config: eu, token: "test-token", api, origin: { dns: "eu.elb.example", ips: [] }, dryRun: false, log: (l) => lines.push(l) });

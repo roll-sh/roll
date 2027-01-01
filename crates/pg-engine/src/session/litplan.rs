@@ -932,6 +932,19 @@ pub(super) struct Parsed {
     pub bq: Arc<BoundQuery>,
 }
 
+impl Parsed {
+    /// Whether it is how `p` was parsed: with these parameters' types, and its literals, where a setting or the clock read them, read
+    /// then. (The same text may have been prepared twice under different settings: each statement has its own dates.)
+    fn is_of(&self, p: &Prepared) -> bool {
+        let literals = match (&self.literals, &p.plans.lock().literals) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        literals && self.param_types == p.param_types
+    }
+}
+
 const MAX_PARAM_KEYS: usize = 256;
 /// Longer statements aren't kept: their trees are big, and seldom sent again and again.
 const MAX_PARAM_SQL: usize = 8192;
@@ -1128,7 +1141,7 @@ impl Session {
             }
             e = self.param_entry(&p.sql, &oids)?;
         }
-        if e.parsed.param_types != p.param_types {
+        if !e.parsed.is_of(p) {
             return None;
         }
         let (bq, cost) = self.param_current(&p.sql, &oids, &env, true)?;
@@ -1202,7 +1215,7 @@ impl Session {
             let Some(now) = self.param_entry(&p.sql, &oids) else { return };
             e = now;
         }
-        if e.custom_is_generic.is_some() || e.env != env || e.parsed.param_types != p.param_types {
+        if e.custom_is_generic.is_some() || e.env != env || !e.parsed.is_of(p) {
             return;
         }
         // (Bound over other sizes, it could differ by its estimates alone.)
@@ -1239,7 +1252,7 @@ impl Session {
             }
             e = self.param_entry(&p.sql, &oids)?;
         }
-        if e.parsed.param_types != p.param_types || e.values_ok == Some(false) {
+        if !e.parsed.is_of(p) || e.values_ok == Some(false) {
             return None;
         }
         let (a, checked) = (e.unplanned.clone()?, e.values_ok == Some(true));

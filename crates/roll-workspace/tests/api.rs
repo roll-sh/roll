@@ -1879,6 +1879,82 @@ async fn a_well_known_name_takes_a_record_at_its_domain() {
     assert_eq!(make(ann).await.0, StatusCode::CREATED);
 }
 
+type Told = Vec<(String, roll_workspace::unused::NameNews)>;
+
+/// What a test says is in an org, and what its owners were told.
+#[derive(Default)]
+struct Uses(std::sync::Mutex<(std::collections::HashSet<String>, Told)>);
+
+impl roll_workspace::unused::OrgUse for Uses {
+    fn in_use(&self, id: &str, _: Option<&str>) -> Result<bool, String> {
+        Ok(self.0.lock().unwrap().0.contains(id))
+    }
+    fn tell(&self, _: &str, name: &str, news: roll_workspace::unused::NameNews) -> Result<(), String> {
+        self.0.lock().unwrap().1.push((name.into(), news));
+        Ok(())
+    }
+}
+
+/// An org with nothing in it for 30 days has its owners told, and 14 days later its name is
+/// anybody's and it has another; one with something in it, then or before, keeps its name.
+#[tokio::test]
+async fn an_unused_orgs_name_comes_free_after_its_owners_are_told() {
+    use roll_workspace::unused::NameNews;
+    const DAY: i64 = 24 * 3_600_000;
+    let api = Api::new();
+    api.ws.set_org_owners(Arc::new(CodeOwners));
+    let uses = Arc::new(Uses::default());
+    api.ws.set_org_use(uses.clone());
+    let (ann, bob) = (Some("usr_ann"), Some("usr_bob"));
+    let mut ids = std::collections::HashMap::new();
+    for name in ["empty", "coded", "late", "canvas"] {
+        let (s, o) = api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": name }))).await;
+        assert_eq!(s, StatusCode::CREATED);
+        ids.insert(name, o["id"].as_str().unwrap().to_string());
+    }
+    uses.0.lock().unwrap().0.insert(ids["coded"].clone());
+    let (_, p) = api.call_as(ann, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web", "org": ids["canvas"] }))).await;
+    let (s, _) = api.call(Method::PUT, &format!("/v1/workspace/projects/{}/resources/redis/rdb_1", p["id"].as_str().unwrap()), Some(json!({ "x": 0, "y": 0 }))).await;
+    assert!(s.is_success(), "{s}");
+    let start = api.call_as(ann, Method::GET, "/v1/orgs/empty", None).await.1["created_at"].as_i64().unwrap() + 60_000;
+    let at = |days: i64| start + days * DAY;
+    let told = || std::mem::take(&mut uses.0.lock().unwrap().1);
+
+    assert_eq!(api.ws.sweep_unused_orgs(at(29)).unwrap(), 0);
+    assert_eq!(told(), []);
+    assert_eq!(api.ws.sweep_unused_orgs(at(30)).unwrap(), 0);
+    let mut heard = told();
+    heard.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(heard, [("empty".to_string(), NameNews::FreeAt(at(44))), ("late".into(), NameNews::FreeAt(at(44)))]);
+    assert_eq!(api.call_as(ann, Method::GET, "/v1/orgs/late", None).await.1["name_free_at"], at(44));
+
+    // Something is in one of them in time.
+    uses.0.lock().unwrap().0.insert(ids["late"].clone());
+    assert_eq!(api.ws.sweep_unused_orgs(at(43)).unwrap(), 0);
+    assert!(told().contains(&("late".into(), NameNews::Kept)));
+    assert_eq!(api.ws.sweep_unused_orgs(at(44)).unwrap(), 1);
+    assert_eq!(told(), [("empty".to_string(), NameNews::Free)]);
+    let (_, org) = api.call_as(ann, Method::GET, &format!("/v1/orgs/{}", ids["empty"]), None).await;
+    assert!(org["name"].as_str().unwrap().starts_with("org-") && org["name_free_at"].is_null(), "{org}");
+    for name in ["coded", "late", "canvas"] {
+        assert_eq!(api.call_as(ann, Method::GET, &format!("/v1/orgs/{name}"), None).await.0, StatusCode::OK, "{name}");
+    }
+    assert_eq!(api.call_as(bob, Method::POST, "/v1/orgs", Some(json!({ "name": "empty" }))).await.0, StatusCode::CREATED);
+
+    // One that was used has as long again once it's empty, and its name is kept for its owners then.
+    uses.0.lock().unwrap().0.remove(&ids["late"]);
+    for day in [50, 79] {
+        api.ws.sweep_unused_orgs(at(day)).unwrap();
+    }
+    assert!(!told().iter().any(|t| t.0 == "late"));
+    for (day, freed) in [(80, 0), (94, 1)] {
+        api.ws.sweep_unused_orgs(at(day)).unwrap();
+        let (_, org) = api.call_as(ann, Method::GET, &format!("/v1/orgs/{}", ids["late"]), None).await;
+        assert_eq!(i64::from(org["name"] != "late"), freed, "{day}: {org}");
+    }
+    assert_eq!(api.call_as(bob, Method::POST, "/v1/orgs", Some(json!({ "name": "late" }))).await.0, StatusCode::CONFLICT);
+}
+
 /// Resending an org invite (docs/orgs.md, "Invite and accept"): a fresh link for the same person
 /// and role, the old one dead at once; only someone who may give its role resends it.
 #[tokio::test]

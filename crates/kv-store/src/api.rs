@@ -99,6 +99,11 @@ pub struct StoreOptions {
     /// Databases whose tables are merged at the same time. (One that takes longer than half a minute
     /// doesn't count any more, up to four times as many.)
     pub merges: usize,
+    /// What one account's full databases on the node have written anew at most, together and at once, to make room of what was deleted in
+    /// them; and as much more in an hour (`freeing.rs`).
+    pub freeing_bytes: u64,
+    /// So long deletions in a full database are gathered before that.
+    pub freeing_after: Duration,
     /// A transaction's changes in memory; more spill to `spill_dir`.
     pub tx_memory: usize,
     /// Where large transactions spill. `None`: a transaction is refused at `tx_memory`.
@@ -134,6 +139,8 @@ impl Default for StoreOptions {
             memtables_bytes: 256 << 20,
             work_bytes: 512 << 20,
             merges: 2,
+            freeing_bytes: 1 << 30,
+            freeing_after: Duration::from_secs(1),
             tx_memory: 8 << 20,
             spill_dir: None,
             spill_bytes: 16 << 30,

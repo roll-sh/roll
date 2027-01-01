@@ -379,7 +379,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                     let spliced = async {
                         owner.write_all(&first).await?;
                         owner.flush().await?;
-                        tokio::io::copy_bidirectional(&mut io, &mut owner).await
+                        roll_net::both_ways::both_ways(&mut io, &mut owner).await
                     };
                     if let Err(e) = spliced.await {
                         debug!(%peer, stream = %stream.id, to = %node.id, error = %e, "a spliced connection ended with an error");

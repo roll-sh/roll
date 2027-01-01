@@ -261,8 +261,8 @@ enum ExchangeCmd {
     /// Declare an exchange.
     Declare {
         name: String,
-        /// direct, fanout, topic, headers, or a plugin type such as x-delayed-message (not dependable
-        /// yet: a message can arrive more than once or not at all).
+        /// direct, fanout, topic, headers, or a plugin type such as x-delayed-message (after a server
+        /// failed, a message can arrive late, or twice).
         #[arg(long = "type", short = 't', default_value = "direct")]
         kind: String,
         #[arg(long)]
@@ -771,9 +771,6 @@ pub async fn run(api: &Api, json: bool, q: Queues) -> anyhow::Result<()> {
                     }));
 
                     let v = api.post(&vpath(vh, "/exchanges"), body).await?;
-                    if kind == "x-delayed-message" {
-                        eprintln!("note: delayed exchanges aren't dependable yet: a message can arrive more than once or not at all");
-                    }
                     (v, format!("declared {kind} exchange {name} in {vh}"))
                 }
                 ExchangeCmd::Rm { name } => {

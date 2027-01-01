@@ -4938,6 +4938,7 @@ impl Apps {
     /// Every minute (one node): expire unverified claims older than [`PENDING_CLAIM_TTL`], check
     /// pending custom domains' DNS, and ask where verified ones' certificates are.
     async fn domains_loop(self: Arc<Self>) {
+        let mut awaited = !self.deps.tls.issues();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(60)) => {}
@@ -4946,6 +4947,7 @@ impl Apps {
             if !self.deps.cluster.singleton("apps:domains") {
                 continue;
             }
+            awaited = awaited || self.db(|s| s.await_certificates()).await.is_ok();
             let _ = self.expire_domain_claims(PENDING_CLAIM_TTL).await;
             let age = PENDING_CLAIM_TTL.as_millis() as i64;
             let _ = self.db(move |s| s.expire_claim_tokens(s.now()? - age)).await;

@@ -23,9 +23,10 @@
 
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
@@ -51,48 +52,109 @@ pub(crate) const GOODBYE: Duration = Duration::from_secs(1);
 /// done. One that asks for something to be done (neither `GET` nor `HEAD`), from its start; every other from its
 /// answer's start; each until its answer's last byte. Not an event stream or a WebSocket: they don't end by themselves.
 #[derive(Clone)]
-pub struct Asked(Arc<watch::Sender<usize>>);
+pub struct Asked(Arc<Under>);
+
+struct Under {
+    count: watch::Sender<usize>,
+    /// Each by its number, for the log of a stop that they hold up.
+    each: Mutex<HashMap<u64, Began>>,
+    next: AtomicU64,
+}
+
+#[derive(Clone)]
+struct Began {
+    method: Method,
+    route: Route,
+    at: tokio::time::Instant,
+}
+
+/// What a request asks for, as a log may say it: the pattern of its route, never its path. In the request's extensions, where whoever
+/// matches it says so.
+#[derive(Clone, Default)]
+pub struct Route(Arc<(OnceLock<String>, OnceLock<&'static str>)>);
+
+impl Route {
+    /// The pattern it matched (the first to say so counts).
+    pub fn is(&self, pattern: &str) {
+        let _ = self.0.0.set(pattern.to_string());
+    }
+
+    /// What its host is for, where no pattern is known.
+    pub fn on(&self, host: &'static str) {
+        let _ = self.0.1.set(host);
+    }
+
+    fn name(&self) -> &str {
+        self.0.0.get().map_or_else(|| self.0.1.get().copied().unwrap_or("unmatched"), String::as_str)
+    }
+}
+
+/// A request that came ([`Asked::request`]), until its answer begins.
+pub struct Coming {
+    began: Began,
+    held: Option<Held>,
+}
+
+impl Coming {
+    /// For the request's extensions.
+    pub fn route(&self) -> Route {
+        self.began.route.clone()
+    }
+}
 
 impl Default for Asked {
     fn default() -> Self {
-        Self(Arc::new(watch::channel(0).0))
+        Self(Arc::new(Under { count: watch::channel(0).0, each: Mutex::default(), next: AtomicU64::new(0) }))
     }
 }
 
 /// One of them, until it's dropped.
-pub struct Held(Asked);
+pub struct Held(Asked, u64);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.0.0.send_modify(|n| *n -= 1);
+        self.0.0.each.lock().unwrap().remove(&self.1);
+        self.0.0.count.send_modify(|n| *n -= 1);
     }
 }
 
 impl Asked {
-    fn hold(&self) -> Held {
-        self.0.send_modify(|n| *n += 1);
-        Held(self.clone())
+    fn hold(&self, began: Began) -> Held {
+        let id = self.0.next.fetch_add(1, Ordering::Relaxed);
+        self.0.each.lock().unwrap().insert(id, began);
+        self.0.count.send_modify(|n| *n += 1);
+        Held(self.clone(), id)
     }
 
     /// A request came.
-    pub fn request(&self, method: &Method) -> Option<Held> {
-        (!matches!(*method, Method::GET | Method::HEAD)).then(|| self.hold())
+    pub fn request(&self, method: &Method) -> Coming {
+        let began = Began { method: method.clone(), route: Route::default(), at: tokio::time::Instant::now() };
+        let held = (!matches!(*method, Method::GET | Method::HEAD)).then(|| self.hold(began.clone()));
+        Coming { began, held }
     }
 
     /// Its answer begins: what holds until its last byte.
-    pub fn answer(&self, held: Option<Held>, status: StatusCode, headers: &HeaderMap) -> Option<Held> {
+    pub fn answer(&self, coming: Coming, status: StatusCode, headers: &HeaderMap) -> Option<Held> {
         let endless = status == StatusCode::SWITCHING_PROTOCOLS
             || headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/event-stream"));
-        (!endless).then(|| held.unwrap_or_else(|| self.hold()))
+        (!endless).then(|| coming.held.unwrap_or_else(|| self.hold(coming.began)))
     }
 
     pub fn count(&self) -> usize {
-        *self.0.borrow()
+        *self.0.count.borrow()
+    }
+
+    /// The five that have been under way longest, for a log: `POST /v1/things/{id} 31.2s, …`.
+    pub fn longest(&self) -> String {
+        let mut each: Vec<Began> = self.0.each.lock().unwrap().values().cloned().collect();
+        each.sort_by_key(|b| b.at);
+        let said: Vec<String> = each.iter().take(5).map(|b| format!("{} {} {:.1}s", crate::http::method_name(&b.method), b.route.name(), b.at.elapsed().as_secs_f64())).collect();
+        said.join(", ")
     }
 
     /// Resolves once there is none.
     pub async fn none(&self) {
-        let _ = self.0.subscribe().wait_for(|n| *n == 0).await;
+        let _ = self.0.count.subscribe().wait_for(|n| *n == 0).await;
     }
 }
 
@@ -354,7 +416,7 @@ impl Drain {
             let (left, waited_ms) = (self.2.count(), began.elapsed().as_millis() as u64);
             match left {
                 0 => tracing::info!(asked, waited_ms, "edge: waited for the requests under way"),
-                _ => tracing::warn!(asked, left, waited_ms, "edge: requests still under way at the end of a stop; they get no answer"),
+                _ => tracing::warn!(asked, left, waited_ms, requests = self.2.longest(), "edge: requests still under way at the end of a stop; they get no answer"),
             }
         }
         let _ = tokio::time::timeout(GOODBYE, open.wait_for(|n| *n == 0)).await;
@@ -471,5 +533,31 @@ impl Drain {
     pub fn router(&self) -> axum::Router {
         let d = self.clone();
         axum::Router::new().route("/healthz", axum::routing::get(move || std::future::ready(d.healthz())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a stop waited for in vain is said by method and route pattern, the longest first: a change from its start, a read once its
+    /// answer begins, with the time since it came.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_says_what_it_waited_for() {
+        let (asked, none) = (Asked::default(), HeaderMap::new());
+        let land = asked.request(&Method::POST);
+        land.route().on("api");
+        land.route().is("/v1/things/{id}/land");
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let read = asked.request(&Method::GET);
+        read.route().on("storage");
+        let silent = asked.request(&Method::from_bytes(b"UNUSUAL").unwrap());
+        tokio::time::advance(Duration::from_millis(11_200)).await;
+        assert_eq!(asked.longest(), "POST /v1/things/{id}/land 31.2s, other unmatched 11.2s");
+        let read = asked.answer(read, StatusCode::OK, &none);
+        drop(silent);
+        assert_eq!((asked.count(), asked.longest()), (2, "POST /v1/things/{id}/land 31.2s, GET storage 11.2s".to_string()));
+        drop((asked.answer(land, StatusCode::SWITCHING_PROTOCOLS, &none), read));
+        assert_eq!((asked.count(), asked.longest()), (0, String::new()));
     }
 }

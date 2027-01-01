@@ -320,7 +320,9 @@ impl Session {
         let start = self.transaction.tx.as_deref().expect("just opened").statement();
         let made = Table { name: the_file().name, columns, ..Table::NONE };
         let mut file = File { sink, format, text: Vec::new(), at: 0, ended: false, kept: Kept::new(self.killer.room(&self.engine)), rows: 0 };
+        self.loading = true;
         let out = self.load_rows(&mut file, l.skip_lines, made, &otherwise, &insert).await;
+        self.loading = false;
         self.forget_lent(&the_file());
         self.rows_before = 0;
         let out = undone(self.transaction.tx.as_deref().expect("it is open"), start, out);

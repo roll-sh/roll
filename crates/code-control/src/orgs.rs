@@ -6,6 +6,7 @@
 use crate::model::{Owner, OwnerKind, RepoRow};
 use crate::db::now;
 use crate::{Caller, Code, Error, Result, names, new_id};
+use code_sql::OptionalExtension;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -321,6 +322,21 @@ impl Code {
             return Err(Error::Conflict(format!("{n} is taken")));
         }
         self.redirect_roll_own(id, &n)
+    }
+
+    /// Whether something real is under owner `id`: code in a repo, a bot, or a machine (its agents',
+    /// its sandboxes', its model gateway's).
+    pub fn owner_in_use(&self, id: &str) -> Result<bool> {
+        let any = |t: &str, live: &str| self.db.sql().query_row(&format!("SELECT 1 FROM {t} WHERE owner_id = ?{live} LIMIT 1"), [id], |r| r.get::<_, i64>(0)).optional();
+        if any("bots", "")?.is_some() || any("agent_machines", " AND revoked_at IS NULL")?.is_some() {
+            return Ok(true);
+        }
+        for r in self.db.repos(Some(id))? {
+            if self.head(&r)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// How many repos owner `id` holds.

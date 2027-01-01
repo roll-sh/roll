@@ -65,7 +65,7 @@ impl Tasks {
 fn log_objects(storage: &StorageConfig) -> anyhow::Result<(Arc<dyn ObjectStore>, String)> {
     Ok(match storage {
         StorageConfig::Local(dir) => {
-            std::fs::create_dir_all(dir)?;
+            pg_storage::objects::create_dir(dir, true)?;
             // Commits are on disk when a write is acknowledged.
             (Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir)?.with_fsync(true)), "tasks".into())
         }

@@ -27,6 +27,7 @@ mod codec;
 mod db;
 #[cfg(test)]
 mod formats;
+mod freeing;
 mod locks;
 mod mem;
 mod merge;
@@ -42,7 +43,7 @@ pub use api::*;
 pub use codec::Pieces;
 pub use cache::CacheStats;
 pub use room::{Aside, Ends, Grow, Reads, Wanted};
-pub use db::{Counter, Db, Store, StoreStats};
+pub use db::{Counter, Db, Deleted, Store, StoreStats};
 pub use tx::{Cursor, InUse, LockCursor, Tx};
 
 use bytes::Bytes;
