@@ -217,8 +217,12 @@ async fn serve_signing(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directo
 /// So long the answers of a connection that its database ends keep that here until they are written, and so long its client may take
 /// none of them although some wait for it.
 const GOODBYE: Duration = Duration::from_secs(1);
-/// And so long it all may take, however slowly the client reads.
+/// And so long it all may take after that, however slowly the client reads (or until this node is gone: one that stops gives its clients
+/// some 10 s),
 const LAST_GOODBYE: Duration = Duration::from_secs(30);
+/// with pauses as long as this. (Through a node that passes the connection on, what a client takes shows here a MB or two at a time: of one
+/// that reads 0.3 MB/s, every five seconds.)
+const LAST_PAUSE: Duration = Duration::from_secs(10);
 
 /// The database has ended the connection, which reads nothing any more. What runs of it (`all` of `requests` are free after that) is still
 /// answered, for as long as the database waits for that, and `lease` keeps it here until the answers are written: this node may be gone
@@ -229,7 +233,7 @@ async fn last_answers(mut writer: tokio::task::JoinHandle<Option<FrameWriter>>, 
     let done = async {
         tokio::select! {
             r = tokio::time::timeout(LAST_STATEMENTS, requests.acquire_many(all as u32)) => r.is_ok(),
-            () = counters.nothing_taken() => false,
+            () = counters.nothing_taken(GOODBYE) => false,
         }
     };
     let done = tokio::select! {
@@ -246,7 +250,7 @@ async fn last_answers(mut writer: tokio::task::JoinHandle<Option<FrameWriter>>, 
     drop(lease);
     tokio::select! {
         _ = &mut writer => return,
-        () = counters.nothing_taken() => {}
+        () = counters.nothing_taken(LAST_PAUSE) => {}
         () = tokio::time::sleep(LAST_GOODBYE) => {}
     }
     writer.abort();
@@ -1216,10 +1220,10 @@ struct IoCounters {
 const MAX_RECORDED: usize = 64 << 10;
 
 impl IoCounters {
-    /// Resolves once something has waited for the client for [`GOODBYE`], and it took nothing at all meanwhile.
-    async fn nothing_taken(&self) {
+    /// Resolves once something has waited for the client for so long as `pause`, and it took nothing at all meanwhile.
+    async fn nothing_taken(&self, pause: Duration) {
         let (mut had, mut since) = (self.written.load(Ordering::Relaxed), Instant::now());
-        while since.elapsed() < GOODBYE {
+        while since.elapsed() < pause {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let has = self.written.load(Ordering::Relaxed);
             if has != had || !self.waits.load(Ordering::Relaxed) {
