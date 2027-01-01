@@ -221,11 +221,11 @@ pub fn variable(name: String, ty: Type) -> Expr {
 }
 
 /// A program's variable or parameter, or NEW's or OLD's column. A date or a time is told from one that is written, by [`from_where`]: it's
-/// this cast to its own type.
-pub fn local(v: Value, ty: Type) -> Expr {
+/// this cast to its own type, where the value goes into a column (`kept`). Elsewhere it's the constant that an index is asked for.
+pub fn local(v: Value, ty: Type, kept: bool) -> Expr {
     let weight = strength(&ty);
     let it = weighing(constant(v, ty), weight);
-    if it.ty.is_temporal() { Expr { kind: ExprKind::Cast(Box::new(it.clone())), ..it } } else { it }
+    if kept && it.ty.is_temporal() { Expr { kind: ExprKind::Cast(Box::new(it.clone())), ..it } } else { it }
 }
 
 /// A column or a program's variable, and nothing made of it.
