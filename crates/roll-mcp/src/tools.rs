@@ -967,7 +967,7 @@ static TOOLS: &[Tool] = &[
     t("workspace_remove_member", "Remove a member", "Take a person out of a project: their session and tokens stop reaching it at once, and their tokens confined to it are revoked. The last owner can't be removed.", "workspace", "DELETE", "/v1/workspace/projects/{id}/members/{user}", &[WS, req("user", "The member (usr_…)")]).destructive(),
     // Groups (docs/members-v1-1.md): a group's members get its role on a project, added to their
     // own. Making groups and their members is the operator's (or the IdP's, through SCIM).
-    t("workspace_list_groups", "List a project's groups", "The groups with a role on a workspace project: each group's role, a developer role's environments and how many members it has. A member's access is the union of their own role and their groups'.", "workspace", "GET", "/v1/workspace/projects/{id}/groups", &[WS]),
+    t("workspace_list_groups", "List a project's groups", "The groups with a role on a workspace project, and the orgs it's shared with (source org:<org id>): each one's role, a developer role's environments and how many members it has. A member's access is the union of their own role and their groups'.", "workspace", "GET", "/v1/workspace/projects/{id}/groups", &[WS]),
     t(
         "workspace_set_group_role",
         "Give a group a role",
@@ -979,6 +979,17 @@ static TOOLS: &[Tool] = &[
     )
     .destructive(),
     t("workspace_remove_group_role", "Take a group's role away", "Take a group's role on a project away: its members keep only their own roles (and other groups'), at once.", "workspace", "DELETE", "/v1/workspace/projects/{id}/groups/{group}", &[WS, req("group", "The group (grp_…)")]).destructive(),
+    t(
+        "workspace_share_project",
+        "Share a project with an org",
+        "Give everyone in an org a role on a project, or change it. The project stays its owner's, who pays for it; whoever joins the org is in and whoever leaves is out, at once. Never owner, never more than the caller's own role, and only an org the caller is in.",
+        "workspace",
+        "PUT",
+        "/v1/workspace/projects/{id}/orgs/{org}",
+        &[WS, ORG, breq("role", Ty::Choice(&["viewer", "developer", "admin"]), "What the org's people may do in the project"), b("environments", Ty::Arr, "A developer role's environments (default: every environment that isn't protected)")],
+    )
+    .destructive(),
+    t("workspace_unshare_project", "Stop sharing a project with an org", "Take a project away from an org it's shared with: the org's people are out at once, except those who are in the project another way.", "workspace", "DELETE", "/v1/workspace/projects/{id}/orgs/{org}", &[WS, ORG]).destructive(),
     // Orgs (docs/orgs.md): reading them is a tool; making, inviting, changing roles and moving
     // things are a person's calls in the dashboard or `roll org`.
     t("workspace_list_orgs", "List orgs", "The orgs the caller is in: name, display name, their role (member, admin, owner), the base repo permission and base project role members get, and the member count.", "workspace", "GET", "/v1/orgs", &[]),
@@ -2735,6 +2746,7 @@ mod tests {
                 v
             };
             let roles: Vec<String> = roll_auth::roles::Role::ALL.iter().map(|r| r.as_str().to_string()).collect();
+            let below_owner: Vec<String> = roles.iter().filter(|r| *r != "owner").cloned().collect();
             let actions: Vec<String> = roll_auth::scope::Action::ALL.iter().map(|a| a.as_str().to_string()).collect();
             let sets: Vec<(&str, &str, Vec<String>)> = vec![
                 ("workspace_place_resource", "kind", workspace.clone()),
@@ -2754,8 +2766,9 @@ mod tests {
                 ("search_link_stream", "start", stream_list("STARTS")),
                 ("search_link_stream", "id_from", stream_list("ID_FROM")),
                 ("workspace_invite_member", "role", roles.clone()),
-                ("workspace_set_member_role", "role", roles.clone()),
-                ("workspace_set_group_role", "role", roles.into_iter().filter(|r| r != "owner").collect()),
+                ("workspace_set_member_role", "role", roles),
+                ("workspace_set_group_role", "role", below_owner.clone()),
+                ("workspace_share_project", "role", below_owner),
                 ("access_request_access", "action", actions.clone()),
                 ("access_who_can", "action", actions),
                 ("access_request", "role", roll_workspace::elevation::ROLES.iter().map(|r| r.as_str().to_string()).collect()),

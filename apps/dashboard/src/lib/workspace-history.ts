@@ -46,6 +46,14 @@ const REVOKED: Record<string, string> = {
   leaked: "was revoked: its link leaked",
 };
 
+/** How sharing with an org ended, where nobody in the project stopped it. */
+const SHARE_ENDED: Record<string, (org: string) => string> = {
+  org_removed: (org) => `${org} took it out of its projects`,
+  owner_left: (org) => `It isn't shared with ${org} any more: its owner left ${org}`,
+  moved_in: (org) => `It isn't shared with ${org} any more: it's ${org}'s own`,
+  group_deleted: (org) => `It isn't shared with ${org} any more: ${org} was deleted`,
+};
+
 /** One event as a sentence; null for an accepted invite, which the `member.added` after it says. */
 export function eventLine(e: WorkspaceEvent, names: Map<string, string>): string | null {
   const d = e.data;
@@ -68,8 +76,10 @@ export function eventLine(e: WorkspaceEvent, names: Map<string, string>): string
     case "member.deactivated":
       return `${who}'s account can't sign in any more`;
     case "group.role_set":
+      if (d.org) return d.from == null ? `${by} shared it with everyone in ${text(d.name)}, as ${role(d.to)}` : `${by} made everyone in ${text(d.name)} ${role(d.to)} (was ${role(d.from)})`;
       return d.from == null ? `${by} gave ${group} ${role(d.to)}` : `${by} made ${group} ${role(d.to)} (was ${role(d.from)})`;
     case "group.role_removed":
+      if (d.org) return SHARE_ENDED[text(d.reason)]?.(text(d.name)) ?? `${by} stopped sharing it with ${text(d.name)}`;
       return d.reason === "group_deleted" ? `${group[0].toUpperCase()}${group.slice(1)} was deleted` : `${by} took ${group}'s role away`;
     case "invite.sent":
       return `${by} invited ${text(d.email) || "someone"} as ${as}`;

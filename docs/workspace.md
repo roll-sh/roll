@@ -251,6 +251,8 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 | `GET /v1/workspace/projects/{id}/groups` | | `GroupRole[]` |
 | `PUT /v1/workspace/projects/{id}/groups/{group}` | `{role, environments?}` | `GroupRole` |
 | `DELETE /v1/workspace/projects/{id}/groups/{group}` | | 204 |
+| `PUT /v1/workspace/projects/{id}/orgs/{org}` | `{role, environments?}` | `GroupRole`: the project is shared with the org ([Sharing with an org](#sharing-with-an-org)) |
+| `DELETE /v1/workspace/projects/{id}/orgs/{org}` | | 204: it isn't any more |
 | `GET /v1/workspace/groups` | | `Group[]` the caller sees, by name |
 | `POST /v1/workspace/groups` | `{name, description?}` | 201 `Group` |
 | `GET /v1/workspace/groups/{group}` | | `Group` |
@@ -440,7 +442,8 @@ its phase 2 policy (below).
   is `grp_` and 12 random characters of lowercase base32; `source` is `roll`, or
   `scim:<SSO connection>` for a group an identity provider keeps over SCIM (docs/accounts.md);
   `members` is how many people are in it; `yours` (a person's list only) says the caller is in it.
-- `GroupRole`: `{project, group, name, source, role, environments, members, added_by, added_at}`.
+- `GroupRole`: `{project, group, name, source, role, environments, members, added_by, added_at}`. An org
+  the project is shared with is one too, with `source` `org:<org id>` and the org's name.
   `role` is `viewer`, `developer` or `admin`: a group never holds `owner` (D10, a 400).
 - `GroupMember`: `{user, handle, email?, added_at}`; `email` only for the operator.
 - A person's rules on a project are the union of their own membership's and each of their groups'
@@ -481,6 +484,16 @@ its phase 2 policy (below).
   `Workspace::restore`, except those of groups deleted since (dropped, each a `group.role_remove`
   in the audit log).
 
+### Sharing with an org
+
+docs/orgs.md, "Sharing a project", has the rules. An org's people are a group roll keeps (`source`
+`org:<org id>`, `crates/roll-workspace/src/org_shares.rs`), made at the org's first share and changed in the same
+write as the org's members; a share is its role on the project, so all of the above holds for it. Such a group
+is in no list of groups, counts towards no limit on them, and can't be renamed, filled or deleted (403 `managed`).
+
+`Project.shared_with` is `{id, name, display_name, role, by?}[]`, left out when empty: the orgs it's shared with, a
+person seeing those they're in; `by` is the handle of who shared it.
+
 ### Events
 
 `GET …/projects/{id}/events?after=<seq>&limit=&kinds=` is what changed in a project (who holds a
@@ -515,8 +528,8 @@ answers `{events: [], next}` at the head, for a follower that starts from now (w
 | `member.removed` | someone was removed (`reason: "removed"`), left (`left`), their account was deleted (`offboarded`: one in each project they were a member of), or the project moved out of their org and they hold no role of their own on it (`org_transfer`; `role` null) | `user`, `handle`, `role`, `environments`, `reason` |
 | `member.role_changed` | a member's role or environments changed (a change to the same role is none) | `user`, `handle`, `from` and `to` (`{role, environments}`) |
 | `member.deactivated` | a person's account can't sign in any more (an admin or SCIM disabled it; roll accounts' offboarding outbox): one in each project they reach, directly or through a group. They stay members (counting for nothing) until it's enabled again; a deleted account is `member.removed` | `user`, `handle` (their id: the account can't be looked up), `role` (their highest there) |
-| `group.role_set` | a group was given a role on the project (`from: null`), or its role changed | `group`, `name`, `from`, `to` |
-| `group.role_removed` | a group's role was taken away (`reason: "removed"`), or the group was deleted (`group_deleted`, also when it was deleted while the project was and the project came back) | `group`, `name`, `role`, `environments`, `reason` |
+| `group.role_set` | a group was given a role on the project (`from: null`), or its role changed; an org it's shared with too | `group`, `name`, `from`, `to`, `org` (its id, for an org) |
+| `group.role_removed` | a group's role was taken away (`reason: "removed"`), or the group was deleted (`group_deleted`, also when it was deleted while the project was and the project came back). An org's share also ends by `org_removed` (from the org's side), `owner_left` (its owner left the org) and `moved_in` (the project is the org's own now) | `group`, `name`, `role`, `environments`, `reason`, `org` (a share's) |
 | `invite.sent` | an invite was made | `invite`, `email` (admins only), `role`, `environments`, `expires_at` |
 | `invite.accepted` | an invite was accepted | `invite`, `user`, `handle`, `role`, `environments` |
 | `invite.revoked` | an invite stopped working unused: `reason` is `revoked`, `replaced` (a new invite to the same address), `declined` (with `user`, `handle`), `inviter_role` (its inviter's role no longer gives it), `inviter_offboarded` or `leaked` | `invite`, `role`, `environments`, `reason` |

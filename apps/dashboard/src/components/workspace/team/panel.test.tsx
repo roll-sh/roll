@@ -6,7 +6,7 @@ import { ApiError } from "@/lib/roll-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import PeoplePanel from "./panel";
 
-const { calls, sent, fails, answers } = vi.hoisted(() => ({ calls: [] as string[], sent: [] as unknown[], fails: new Set<string>(), answers: {} as Record<string, unknown> }));
+const { calls, sent, fails, answers, orgs } = vi.hoisted(() => ({ orgs: [] as object[], calls: [] as string[], sent: [] as unknown[], fails: new Set<string>(), answers: {} as Record<string, unknown> }));
 vi.mock("@/lib/roll-api", async (orig) => {
   const real = await orig<{ ApiError: typeof ApiError }>();
   const answer = async (path: string) => {
@@ -27,6 +27,8 @@ vi.mock("@/lib/roll-api", async (orig) => {
   };
 });
 vi.mock("@/lib/accounts-session", async (orig) => ({ ...(await orig<object>()), useSession: () => ({ status: "signed_in", user: { id: "usr_1", handle: "maya", admin: false } }) }));
+
+vi.mock("@/lib/org-scope", async (orig) => ({ ...(await orig<object>()), useOrgs: () => ({ orgs, scope: "personal", status: "ready" }) }));
 
 const KEY = "/v1/storage/buckets/invoices/keys/bk_1";
 const GROUP = "/v1/workspace/projects/prj_1/groups/grp_1";
@@ -131,4 +133,33 @@ it("tells the only owner why they can't leave, and what they can do", async () =
   expect(within(row).getByText("You're the only owner, so you can't leave. Make somebody else an owner first, or delete shop in its settings.")).toBeInTheDocument();
   expect(within(row).queryByRole("button", { name: "Leave shop" })).not.toBeInTheDocument();
   answers[at("members")] = was;
+});
+
+/** docs/orgs.md, "Sharing a project": two presses, and as far from ending it. */
+it("shares the project with everybody in an organisation, and whoever runs the organisation can end it", async () => {
+  const was = answers[at("groups")];
+  orgs.push({ id: "org_1", name: "acme", display_name: "Acme", role: "owner", members: 4, base_project_role: "none" });
+  const panel = (role: string) => render(<PeoplePanel project={{ ...project, owner: "usr_1", role } as WorkspaceProject} first={{ current: null }} close={vi.fn()} onLeft={vi.fn()} />);
+  const { unmount } = panel("owner");
+  await userEvent.click(await screen.findByRole("button", { name: "Everybody in Acme" }));
+  expect(screen.getByText(/It stays yours, and on your bill\.$/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /^Owner/ })).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: /^Viewer/ }));
+  await userEvent.click(screen.getByRole("button", { name: "Share" }));
+  await waitFor(() => expect([calls, sent]).toEqual([[`PUT ${at("orgs/org_1")}`], [{ role: "viewer", environments: null }]]));
+  unmount();
+  forgetKnown();
+
+  answers[at("groups")] = [{ group: "grp_9", name: "Acme", source: "org:org_1", role: "admin", environments: null, members: 1 }];
+  answers["/v1/workspace/groups/grp_9/members"] = [{ user: "usr_5", handle: "lena" }];
+  panel("viewer");
+  expect(await screen.findByText("Through Acme")).toBeInTheDocument();
+  const row = screen.getByText("Everybody in it, 1 person").closest("li")!;
+  await userEvent.click(within(row).getByRole("button", { name: /Admin/ }));
+  await userEvent.click(within(row).getByRole("button", { name: "Stop sharing with Acme" }));
+  expect(screen.getByText(/^lena is in only through Acme and will be out at once\./)).toBeInTheDocument();
+  await userEvent.click(await screen.findByRole("button", { name: /^Stop sharing/ }));
+  await waitFor(() => expect(calls.at(-1)).toBe("DELETE /v1/orgs/org_1/shared/prj_1"));
+  answers[at("groups")] = was;
+  orgs.length = 0;
 });

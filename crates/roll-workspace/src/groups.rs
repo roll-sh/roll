@@ -94,7 +94,8 @@ pub struct Group {
     pub id: String,
     pub name: String,
     pub description: String,
-    /// `roll`, or `scim:<SSO connection id>`: only SCIM changes such a group's name and members.
+    /// `roll`; `scim:<SSO connection id>`: only SCIM changes such a group's name and members; or
+    /// `org:<org id>`: the org's people, kept by roll (`crate::org_shares`).
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
@@ -111,6 +112,11 @@ impl Group {
     /// The SSO connection that keeps it, for a SCIM group.
     pub fn connection(&self) -> Option<&str> {
         self.source.strip_prefix("scim:")
+    }
+
+    /// The org whose people it is, for one roll keeps (`crate::org_shares`).
+    pub fn org(&self) -> Option<&str> {
+        self.source.strip_prefix(crate::org_shares::SOURCE)
     }
 }
 
@@ -159,14 +165,22 @@ pub struct Counts {
     pub skipped: usize,
 }
 
-const GROUP_COLUMNS: &str = "g.id, g.name, g.description, g.source, g.external_id, g.created_by, g.created_at, (SELECT COUNT(*) FROM group_members m WHERE m.group_id = g.id)";
+/// A group `g`'s name: an org's people go by the org's.
+pub(crate) const NAME: &str = "COALESCE((SELECT CASE WHEN o.display_name <> '' THEN o.display_name ELSE o.name END FROM orgs o WHERE o.id = SUBSTR(g.source, 5)), g.name)";
+
+/// Groups of an org's people are no one's to list, count or fill.
+const NOT_ORGS: &str = "g.source NOT LIKE 'org:%'";
+
+fn group_columns() -> String {
+    format!("g.id, {NAME}, g.description, g.source, g.external_id, g.created_by, g.created_at, (SELECT COUNT(*) FROM group_members m WHERE m.group_id = g.id)")
+}
 
 fn group_row(r: &code_sql::Row<'_>) -> code_sql::Result<Group> {
     Ok(Group { id: r.get(0)?, name: r.get(1)?, description: r.get(2)?, source: r.get(3)?, external_id: r.get(4)?, created_by: r.get(5)?, created_at: r.get(6)?, members: r.get(7)?, yours: false })
 }
 
 pub(crate) fn load(c: &Conn<'_>, id: &str) -> Result<Option<Group>> {
-    Ok(c.query_row(&format!("SELECT {GROUP_COLUMNS} FROM groups g WHERE g.id = ?"), [id], group_row).optional()?)
+    Ok(c.query_row(&format!("SELECT {} FROM groups g WHERE g.id = ?", group_columns()), [id], group_row).optional()?)
 }
 
 fn no_group(id: &str) -> Error {
@@ -216,7 +230,7 @@ fn held_by(c: &Conn<'_>, group: &str) -> Result<Vec<roles::Membership>> {
     })?)
 }
 
-/// `user`'s memberships on `project` now: their own and their groups'.
+/// `user`'s memberships on `project` now: their own, their groups' and their org's.
 fn memberships_on(c: &Conn<'_>, project: &str, user: &str) -> Result<Vec<roles::Membership>> {
     let rows: Vec<(String, Option<String>, i64)> = c.query(
         "SELECT role, environments, 0 FROM members WHERE project_id = ?1 AND user_id = ?2 UNION ALL \
@@ -224,9 +238,11 @@ fn memberships_on(c: &Conn<'_>, project: &str, user: &str) -> Result<Vec<roles::
         [project, user],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    let org = crate::orgs::project_role(c, project, user)?.map(|role| roles::Membership { project: project.into(), role, environments: None });
     Ok(rows
         .into_iter()
         .map(|(role, envs, via)| roles::Membership { project: project.into(), role: if via == 1 { group_role(&role) } else { Role::parse(&role).unwrap_or(Role::Viewer) }, environments: envs_of(envs) })
+        .chain(org)
         .collect())
 }
 
@@ -324,15 +340,16 @@ impl Workspace {
     pub fn groups(&self, viewer: Option<&str>) -> Result<Vec<Group>> {
         self.db.read(|c| {
             let all: Vec<Group> = match viewer {
-                None => c.query(&format!("SELECT {GROUP_COLUMNS} FROM groups g ORDER BY g.name, g.id"), (), group_row)?,
+                None => c.query(&format!("SELECT {} FROM groups g WHERE {NOT_ORGS} ORDER BY g.name, g.id", group_columns()), (), group_row)?,
                 Some(user) => {
                     // Theirs, and those with a role on a project they manage.
                     let mine = format!(
-                        "SELECT {GROUP_COLUMNS} FROM groups g WHERE g.id IN (SELECT group_id FROM group_members WHERE user_id = ?1) \
+                        "SELECT {} FROM groups g WHERE {NOT_ORGS} AND (g.id IN (SELECT group_id FROM group_members WHERE user_id = ?1) \
                          OR g.id IN (SELECT gr.group_id FROM group_roles gr WHERE gr.project_id IN \
                            (SELECT project_id FROM members WHERE user_id = ?1 AND role IN ('admin', 'owner') \
-                            UNION SELECT r2.project_id FROM group_members m2 JOIN group_roles r2 ON r2.group_id = m2.group_id WHERE m2.user_id = ?1 AND r2.role IN ('admin', 'owner'))) \
-                         ORDER BY g.name, g.id"
+                            UNION SELECT r2.project_id FROM group_members m2 JOIN group_roles r2 ON r2.group_id = m2.group_id WHERE m2.user_id = ?1 AND r2.role IN ('admin', 'owner')))) \
+                         ORDER BY g.name, g.id",
+                        group_columns()
                     );
                     let inside: HashSet<String> = c.query("SELECT group_id FROM group_members WHERE user_id = ?", [user], |r| r.get(0))?.into_iter().collect();
                     c.query(&mine, [user], group_row)?.into_iter().map(|g| Group { yours: inside.contains(&g.id), ..g }).collect()
@@ -376,7 +393,7 @@ impl Workspace {
         let id = format!("grp_{}", random(12));
         let now = self.db.now_ms()?;
         let counts = self.db.write(|c| {
-            let n: i64 = c.query_row("SELECT COUNT(*) FROM groups", (), |r| r.get(0))?;
+            let n: i64 = c.query_row(&format!("SELECT COUNT(*) FROM groups g WHERE {NOT_ORGS}"), (), |r| r.get(0))?;
             if n >= GROUPS_MAX {
                 return Err(limit(&format!("the server has at most {GROUPS_MAX} groups")));
             }
@@ -414,6 +431,7 @@ impl Workspace {
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             let g = load(c, id)?.ok_or_else(|| no_group(id))?;
+            not_an_orgs(&g)?;
             if let Some(n) = &name {
                 if g.connection().is_some() && *n != g.name {
                     return Err(Error::Managed(format!("{} is kept by its identity provider: rename it there", g.name)));
@@ -439,6 +457,7 @@ impl Workspace {
     pub fn delete_group(&self, actor: &Actor, id: &str) -> Result<()> {
         operator_only(actor, "deleting a group")?;
         let g = self.group(None, id)?;
+        not_an_orgs(&g)?;
         if self.keeper(&g) == Keeper::Provider {
             return Err(Error::Managed(format!("{} is kept by its identity provider: delete it there, or turn the connection's SCIM groups off first", g.name)));
         }
@@ -447,21 +466,7 @@ impl Workspace {
 
     fn drop_group(&self, actor: &Actor, id: &str) -> Result<()> {
         let now = self.db.now_ms()?;
-        self.db.write(|c| {
-            let g = load(c, id)?.ok_or_else(|| no_group(id))?;
-            let lost = held_by(c, id)?;
-            record_loss(c, now, "group.delete", "", actor, Loss { group: id, lost: &lost, who: Who::Everyone }, json!({ "name": g.name, "source": g.source }))?;
-            crate::orgs::drop_group_links(c, now, actor, id)?;
-            for m in &lost {
-                let data = json!({ "group": id, "name": g.name, "role": m.role, "environments": m.environments, "reason": "group_deleted" });
-                events::emit(c, &m.project, now, Event::GroupRoleRemoved, id, &actor.id, data)?;
-            }
-            for t in ["group_roles", "group_members", "groups"] {
-                let col = if t == "groups" { "id" } else { "group_id" };
-                c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
-            }
-            Ok::<_, Error>(())
-        })?;
+        self.db.write(|c| drop_in(c, now, actor, id))?;
         self.run_events();
         Ok(())
     }
@@ -519,62 +524,14 @@ impl Workspace {
     /// role, and the one it replaces, covered by the actor's rules; and the actor the operator or
     /// in the group (D11).
     pub fn set_group_role(&self, actor: &Actor, project: &str, group: &str, role: &str, environments: Option<Vec<String>>) -> Result<GroupRole> {
-        let role = Role::parse(role).ok_or_else(|| Error::BadRequest(format!("unknown role {role:?}: one of viewer, developer, admin")))?;
-        if role == Role::Owner && !decisions::GROUPS_HOLD_OWNER {
-            return Err(Error::BadRequest("a group never holds owner: owners are people (make someone an owner in Members)".into()));
-        }
-        crate::members::check_envs(role, &environments)?;
+        let role = grants(role, &environments)?;
         let now = self.db.now_ms()?;
-        self.db.write(|c| {
-            owner_of(c, actor.scope(), project)?;
-            let g = load(c, group)?.ok_or_else(|| no_group(group))?;
-            may_assign(c, actor, group)?;
-            let old: Option<(String, Option<String>)> = c.query_row("SELECT role, environments FROM group_roles WHERE project_id = ? AND group_id = ?", [project, group], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            let old = old.map(|(r, e)| (group_role(&r), envs_of(e)));
-            if let Some((r, e)) = &old
-                && !actor.may_grant(project, *r, e.as_deref())
-            {
-                return Err(Error::Forbidden(format!("you can't change {}'s role here: its {} is more than your own role gives", g.name, r.as_str())));
-            }
-            if !actor.may_grant(project, role, environments.as_deref()) {
-                return Err(Error::Forbidden(format!("you can't give {} the role {}: it's more than your own role gives", g.name, role.as_str())));
-            }
-            if old.is_none() {
-                let here: i64 = c.query_row("SELECT COUNT(*) FROM group_roles WHERE project_id = ?", [project], |r| r.get(0))?;
-                if here >= PROJECT_GROUPS_MAX {
-                    return Err(limit(&format!("a project gives roles to at most {PROJECT_GROUPS_MAX} groups")));
-                }
-                let theirs: i64 = c.query_row("SELECT COUNT(*) FROM group_roles WHERE group_id = ?", [group], |r| r.get(0))?;
-                if theirs >= GROUP_PROJECTS_MAX {
-                    return Err(limit(&format!("a group has a role on at most {GROUP_PROJECTS_MAX} projects")));
-                }
-                if over_projects(c, group, project, crate::members::PROJECTS_MAX)? > 0 {
-                    return Err(limit(&format!("someone in {} would be in more than {} projects", g.name, crate::members::PROJECTS_MAX)));
-                }
-                c.execute("INSERT INTO group_roles (project_id, group_id, role, environments, added_by, added_at) VALUES (?, ?, ?, ?, ?, ?)", params![project, group, role.as_str(), envs_json(&environments), actor.id, now])?;
-                record(c, now, "group.role", project, actor, None, json!({ "group": group, "new": { "role": role, "environments": environments } }))?;
-                let data = json!({ "group": group, "name": g.name, "from": null, "to": { "role": role, "environments": environments } });
-                events::emit(c, project, now, Event::GroupRoleSet, group, &actor.id, data)?;
-            } else {
-                c.execute("UPDATE group_roles SET role = ?, environments = ? WHERE project_id = ? AND group_id = ?", params![role.as_str(), envs_json(&environments), project, group])?;
-                // Only a change that narrows the role can have cut someone off: theirs is checked again.
-                let (r, e) = old.clone().expect("old");
-                let was = roles::Membership { project: project.into(), role: r, environments: e.clone() };
-                let is = roles::Membership { project: project.into(), role, environments: environments.clone() };
-                let detail = json!({ "old": { "role": r, "environments": e }, "new": { "role": role, "environments": environments } });
-                if (r, &e) != (role, &environments) {
-                    let data = json!({ "group": group, "name": g.name, "from": detail["old"].clone(), "to": detail["new"].clone() });
-                    events::emit(c, project, now, Event::GroupRoleSet, group, &actor.id, data)?;
-                }
-                if still_covered(std::slice::from_ref(&is), &was) {
-                    record(c, now, "group.role", project, actor, None, json!({ "group": group, "old": detail["old"].clone(), "new": detail["new"].clone() }))?;
-                } else {
-                    record_loss(c, now, "group.role", project, actor, Loss { group, lost: std::slice::from_ref(&was), who: Who::Everyone }, detail)?;
-                }
-            }
-            Ok(())
-        })?;
+        self.db.write(|c| set_role(c, now, actor, project, group, role, &environments))?;
         self.run_events();
+        self.group_role_now(project, group)
+    }
+
+    pub(crate) fn group_role_now(&self, project: &str, group: &str) -> Result<GroupRole> {
         self.db.read(|c| project_group_rows(c, "gr.project_id = ? AND gr.group_id = ?", [project, group]))?.pop().ok_or_else(|| no_group(group))
     }
 
@@ -583,19 +540,11 @@ impl Workspace {
         let now = self.db.now_ms()?;
         self.db.write(|c| {
             owner_of(c, actor.scope(), project)?;
-            let found: Option<(String, Option<String>)> = c.query_row("SELECT role, environments FROM group_roles WHERE project_id = ? AND group_id = ?", [project, group], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            let Some((role, envs)) = found else { return Err(Error::NotFound(format!("{group} has no role in {project}"))) };
-            let (role, envs) = (group_role(&role), envs_of(envs));
+            let Some((role, envs)) = role_on(c, project, group)? else { return Err(Error::NotFound(format!("{group} has no role in {project}"))) };
             if !actor.may_grant(project, role, envs.as_deref()) {
                 return Err(Error::Forbidden(format!("you can't take away a {}: it's more than your own role gives", role.as_str())));
             }
-            let was = roles::Membership { project: project.into(), role, environments: envs.clone() };
-            record_loss(c, now, "group.role_remove", project, actor, Loss { group, lost: std::slice::from_ref(&was), who: Who::Everyone }, json!({ "role": role, "environments": envs }))?;
-            let name: Option<String> = c.query_row("SELECT name FROM groups WHERE id = ?", [group], |r| r.get(0)).optional()?;
-            let data = json!({ "group": group, "name": name, "role": role, "environments": envs, "reason": "removed" });
-            events::emit(c, project, now, Event::GroupRoleRemoved, group, &actor.id, data)?;
-            c.execute("DELETE FROM group_roles WHERE project_id = ? AND group_id = ?", [project, group])?;
-            Ok(())
+            end_role(c, now, actor, project, group, "removed")
         })?;
         self.run_events();
         Ok(())
@@ -655,7 +604,7 @@ impl Workspace {
         let args: Vec<&str> = std::iter::once(source.as_str()).chain(value).collect();
         self.db.read(|c| {
             let total: i64 = c.query_row(&format!("SELECT COUNT(*) FROM groups g WHERE g.source = ? {clause}"), &args, |r| r.get(0))?;
-            let page = c.query(&format!("SELECT {GROUP_COLUMNS} FROM groups g WHERE g.source = ? {clause} ORDER BY g.created_at, g.id LIMIT {} OFFSET {}", count.max(0), offset.max(0)), &args, group_row)?;
+            let page = c.query(&format!("SELECT {} FROM groups g WHERE g.source = ? {clause} ORDER BY g.created_at, g.id LIMIT {} OFFSET {}", group_columns(), count.max(0), offset.max(0)), &args, group_row)?;
             Ok((total, page))
         })
     }
@@ -814,6 +763,122 @@ impl Workspace {
     }
 }
 
+/// The role a group may be given, as a body says it: never `owner` (D10).
+pub(crate) fn grants(role: &str, environments: &Option<Vec<String>>) -> Result<Role> {
+    let role = Role::parse(role).ok_or_else(|| Error::BadRequest(format!("unknown role {role:?}: one of viewer, developer, admin")))?;
+    if role == Role::Owner && !decisions::GROUPS_HOLD_OWNER {
+        return Err(Error::BadRequest("a group never holds owner: owners are people (make someone an owner in Members)".into()));
+    }
+    crate::members::check_envs(role, environments)?;
+    Ok(role)
+}
+
+/// The role `group` has on `project`.
+fn role_on(c: &Conn<'_>, project: &str, group: &str) -> Result<Option<(Role, Option<Vec<String>>)>> {
+    let found: Option<(String, Option<String>)> = c.query_row("SELECT role, environments FROM group_roles WHERE project_id = ? AND group_id = ?", [project, group], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    Ok(found.map(|(r, e)| (group_role(&r), envs_of(e))))
+}
+
+/// [`Workspace::set_group_role`], in its write.
+pub(crate) fn set_role(c: &Conn<'_>, now: i64, actor: &Actor, project: &str, group: &str, role: Role, environments: &Option<Vec<String>>) -> Result<()> {
+    let owner = owner_of(c, actor.scope(), project)?;
+    let g = load(c, group)?.ok_or_else(|| no_group(group))?;
+    may_assign(c, actor, group)?;
+    if g.org() == Some(owner.as_str()) {
+        return Err(Error::Conflict(format!("the project is {}'s own: its people get in by its roles", g.name)));
+    }
+    let old = role_on(c, project, group)?;
+    if let Some((r, e)) = &old
+        && !actor.may_grant(project, *r, e.as_deref())
+    {
+        return Err(Error::Forbidden(format!("you can't change {}'s role here: its {} is more than your own role gives", g.name, r.as_str())));
+    }
+    if !actor.may_grant(project, role, environments.as_deref()) {
+        return Err(Error::Forbidden(format!("you can't give {} the role {}: it's more than your own role gives", g.name, role.as_str())));
+    }
+    let said = |from: Value| {
+        let mut data = json!({ "group": group, "name": g.name, "from": from, "to": { "role": role, "environments": environments } });
+        if let Some(o) = g.org() {
+            data["org"] = json!(o);
+        }
+        data
+    };
+    let Some((r, e)) = old else {
+        let here: i64 = c.query_row("SELECT COUNT(*) FROM group_roles WHERE project_id = ?", [project], |r| r.get(0))?;
+        if here >= PROJECT_GROUPS_MAX {
+            return Err(limit(&format!("a project gives roles to at most {PROJECT_GROUPS_MAX} groups and orgs")));
+        }
+        let theirs: i64 = c.query_row("SELECT COUNT(*) FROM group_roles WHERE group_id = ?", [group], |r| r.get(0))?;
+        if theirs >= GROUP_PROJECTS_MAX {
+            return Err(limit(&format!("{} has a role on at most {GROUP_PROJECTS_MAX} projects", g.name)));
+        }
+        if over_projects(c, group, project, crate::members::PROJECTS_MAX)? > 0 {
+            return Err(limit(&format!("someone in {} would be in more than {} projects", g.name, crate::members::PROJECTS_MAX)));
+        }
+        c.execute("INSERT INTO group_roles (project_id, group_id, role, environments, added_by, added_at) VALUES (?, ?, ?, ?, ?, ?)", params![project, group, role.as_str(), envs_json(environments), actor.id, now])?;
+        record(c, now, "group.role", project, actor, None, json!({ "group": group, "new": { "role": role, "environments": environments } }))?;
+        events::emit(c, project, now, Event::GroupRoleSet, group, &actor.id, said(Value::Null))?;
+        return Ok(());
+    };
+    c.execute("UPDATE group_roles SET role = ?, environments = ? WHERE project_id = ? AND group_id = ?", params![role.as_str(), envs_json(environments), project, group])?;
+    // Only a change that narrows the role can have cut someone off: theirs is checked again.
+    let was = roles::Membership { project: project.into(), role: r, environments: e.clone() };
+    let is = roles::Membership { project: project.into(), role, environments: environments.clone() };
+    let detail = json!({ "old": { "role": r, "environments": e }, "new": { "role": role, "environments": environments } });
+    if (r, &e) != (role, environments) {
+        events::emit(c, project, now, Event::GroupRoleSet, group, &actor.id, said(detail["old"].clone()))?;
+    }
+    if still_covered(std::slice::from_ref(&is), &was) {
+        record(c, now, "group.role", project, actor, None, json!({ "group": group, "old": detail["old"].clone(), "new": detail["new"].clone() }))?;
+    } else {
+        record_loss(c, now, "group.role", project, actor, Loss { group, lost: std::slice::from_ref(&was), who: Who::Everyone }, detail)?;
+    }
+    Ok(())
+}
+
+/// `group`'s role on `project` ends, if it has one, for `reason`: whoever it let in is out at once.
+pub(crate) fn end_role(c: &Conn<'_>, now: i64, actor: &Actor, project: &str, group: &str, reason: &str) -> Result<()> {
+    let Some((role, environments)) = role_on(c, project, group)? else { return Ok(()) };
+    let g = load(c, group)?;
+    let was = roles::Membership { project: project.into(), role, environments: environments.clone() };
+    record_loss(c, now, "group.role_remove", project, actor, Loss { group, lost: std::slice::from_ref(&was), who: Who::Everyone }, json!({ "role": role, "environments": environments }))?;
+    let mut data = json!({ "group": group, "name": g.as_ref().map(|g| &g.name), "role": role, "environments": environments, "reason": reason });
+    if let Some(o) = g.as_ref().and_then(Group::org) {
+        data["org"] = json!(o);
+    }
+    events::emit(c, project, now, Event::GroupRoleRemoved, group, &actor.id, data)?;
+    c.execute("DELETE FROM group_roles WHERE project_id = ? AND group_id = ?", [project, group])?;
+    Ok(())
+}
+
+/// Group `id` goes, with its members and its roles, in the write that deletes it.
+pub(crate) fn drop_in(c: &Conn<'_>, now: i64, actor: &Actor, id: &str) -> Result<()> {
+    let g = load(c, id)?.ok_or_else(|| no_group(id))?;
+    let lost = held_by(c, id)?;
+    record_loss(c, now, "group.delete", "", actor, Loss { group: id, lost: &lost, who: Who::Everyone }, json!({ "name": g.name, "source": g.source }))?;
+    crate::orgs::drop_group_links(c, now, actor, id)?;
+    for m in &lost {
+        let mut data = json!({ "group": id, "name": g.name, "role": m.role, "environments": m.environments, "reason": "group_deleted" });
+        if let Some(o) = g.org() {
+            data["org"] = json!(o);
+        }
+        events::emit(c, &m.project, now, Event::GroupRoleRemoved, id, &actor.id, data)?;
+    }
+    for t in ["group_roles", "group_members", "groups"] {
+        let col = if t == "groups" { "id" } else { "group_id" };
+        c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
+    }
+    Ok(())
+}
+
+/// An org's people are in its group while they're in the org, and no other way.
+fn not_an_orgs(g: &Group) -> Result<()> {
+    match g.org() {
+        Some(_) => Err(Error::Managed(format!("these are the people of {}: they change with the org", g.name))),
+        None => Ok(()),
+    }
+}
+
 fn scim_actor(conn: &str) -> Actor {
     Actor { id: format!("scim:{conn}"), ..Default::default() }
 }
@@ -840,6 +905,9 @@ enum Keeper {
 
 impl Workspace {
     fn keeper(&self, g: &Group) -> Keeper {
+        if g.org().is_some() {
+            return Keeper::Provider;
+        }
         let Some(conn) = g.connection() else { return Keeper::Roll };
         let people = self.people.get();
         if people.is_some_and(|p| p.connection_gone(conn)) {
@@ -868,6 +936,7 @@ impl Workspace {
 }
 
 fn managed(g: &Group, keeper: Keeper, removing: bool) -> Result<()> {
+    not_an_orgs(g)?;
     match keeper {
         Keeper::Roll => Ok(()),
         Keeper::Paused if removing => Ok(()),
@@ -917,7 +986,7 @@ fn add_members(c: &Conn<'_>, now: i64, group: &str, actor: &Actor, users: &[Stri
         if c.query_row("SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?", [group, u.as_str()], |r| r.get::<_, i64>(0)).optional()?.is_some() {
             continue;
         }
-        let theirs: i64 = c.query_row("SELECT COUNT(*) FROM group_members WHERE user_id = ?", [u.as_str()], |r| r.get(0))?;
+        let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM group_members gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = ? AND {NOT_ORGS}"), [u.as_str()], |r| r.get(0))?;
         if theirs >= GROUPS_PER_PERSON_MAX {
             counts.skipped += 1;
             continue;
@@ -958,7 +1027,7 @@ pub(crate) fn remove_members(c: &Conn<'_>, now: i64, group: &str, actor: &Actor,
 fn project_group_rows(c: &Conn<'_>, filter: &str, p: impl code_sql::Params) -> Result<Vec<GroupRole>> {
     Ok(c.query(
         &format!(
-            "SELECT gr.project_id, gr.group_id, g.name, g.source, gr.role, gr.environments, (SELECT COUNT(*) FROM group_members m WHERE m.group_id = gr.group_id), gr.added_by, gr.added_at \
+            "SELECT gr.project_id, gr.group_id, {NAME}, g.source, gr.role, gr.environments, (SELECT COUNT(*) FROM group_members m WHERE m.group_id = gr.group_id), gr.added_by, gr.added_at \
              FROM group_roles gr JOIN groups g ON g.id = gr.group_id WHERE {filter} ORDER BY g.name, gr.group_id"
         ),
         p,
