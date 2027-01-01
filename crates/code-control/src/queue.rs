@@ -72,6 +72,8 @@ pub struct Worker {
     task: Mutex<Option<tokio::task::AbortHandle>>,
     /// Held: the default branch's settings can't be used (said once on entering and leaving).
     held: AtomicBool,
+    /// The default branch is being moved to its batch.
+    landing: AtomicBool,
 }
 
 #[derive(Default)]
@@ -806,10 +808,26 @@ impl Code {
         }
         let mut failures = 0u32;
         loop {
-            // In a cluster a batch runs only while this node owns the repo; a handoff waits for it.
+            // In a cluster a batch runs only while this node owns the repo. A handoff waits for it, but not for long: the next owner puts
+            // a batch that isn't through back in line ([`Code::recover_queue`]). Only one that is landing has all the time a handoff
+            // gives: whether it did is best known here.
+            w.landing.store(false, Ordering::SeqCst);
             let step = match self.cluster() {
                 Some(c) => match c.guard(&repo_id) {
-                    Some(g) => self.while_owner_guarded(&repo_id, &g, self.step(&repo_id, &w)).await,
+                    Some(g) => {
+                        let over = async {
+                            g.ending().await;
+                            tokio::time::sleep(c.patience()).await;
+                            while w.landing.load(Ordering::SeqCst) {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            step = c.while_guarded(&g, self.step(&repo_id, &w)) => step,
+                            () = over => None,
+                        }
+                    }
                     None => None,
                 },
                 None => Some(self.step(&repo_id, &w).await),
@@ -1298,12 +1316,15 @@ impl Code {
         if let Some(v) = w.view.lock().as_mut() {
             v.state = "landing";
         }
+        w.landing.store(true, Ordering::SeqCst);
         for m in members {
             self.db.set_entry(&m.entry.id, EntryState::Landing, Some(batch), Some(&cs_id(&m.tip)))?;
             self.landing_changes.put((r.id.clone(), m.tip), m.change.id.clone());
         }
         self.emit_queue(r);
-        match self.store.advance(&r.id, &r.default_branch, head, tip).await {
+        let advanced = self.store.advance(&r.id, &r.default_branch, head, tip).await;
+        w.landing.store(false, Ordering::SeqCst);
+        match advanced {
             Ok(_) => {}
             Err(e) => {
                 info!(repo = %r.full_name(), error = %e, "the default branch moved under the merge queue; rebuilding the batch");
