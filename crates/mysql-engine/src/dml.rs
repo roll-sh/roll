@@ -379,7 +379,8 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
     let mut own = Among::default();
     let Among { spare, nulls } = among.unwrap_or(&mut own);
     let auto = table.columns.iter().position(|c| c.auto_increment);
-    let single = !many && mode != OnDuplicate::Ignore && matches!(&i.source, Source::Values(rows) if rows.len() == 1);
+    let ignores = matches!(mode, OnDuplicate::Ignore | OnDuplicate::Update { ignore: true });
+    let single = !many && !ignores && matches!(&i.source, Source::Values(rows) if rows.len() == 1);
     // (ON DUPLICATE KEY UPDATE takes SELECT's rows for one each.)
     let one = mode == OnDuplicate::Update { ignore: false } && !many && !matches!(&i.source, Source::Values(rows) if rows.len() > 1);
     let fires = me.fires(true, RowEvent::Insert);
@@ -470,6 +471,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 }
             }
         }
+        read_by_defaults(cx, &me.rows, &me.rules, &[], &mut row).await;
         for (at, e) in &me.rules.defaults {
             if !given[*at] {
                 let v = expressions.value(cx, e, &row).await?;
@@ -677,8 +679,25 @@ fn number(v: &Value, ty: &Type, counter: &Counter, by: Numbering, spare: &mut st
     Ok(of(n))
 }
 
+/// What a `DEFAULT (expression)` finds in generated columns, but those that a copied row has from `sources`. Nothing is said of them yet: they are
+/// worked out once the row has its defaults.
+async fn read_by_defaults(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, sources: &[Option<usize>], row: &mut Row) {
+    let is_generated = |e: &Expr| matches!(e.kind, crate::plan::ExprKind::Slot(n) if rules.generated.iter().any(|(at, _)| *at == n));
+    if !rules.defaults.iter().any(|(_, e)| e.any(&mut { is_generated })) {
+        return;
+    }
+    let said = cx.env.warnings.clone();
+    let mut expressions = Expressions::new(std::sync::Arc::from([]));
+    for (at, e) in rules.generated.iter().filter(|(at, _)| !matches!(sources.get(*at), Some(Some(_)))) {
+        let v = expressions.value(cx, e, row).await.and_then(|v| cast::store(&v, &e.ty, &rows.types[*at], &rows.table.columns[*at].name, cx.env));
+        row[*at] = v.unwrap_or(Value::Null);
+    }
+    cx.env.warnings = said;
+}
+
 /// `DEFAULT (expr)` of the columns a copied row has no source for.
 pub async fn fill_defaults(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, sources: &[Option<usize>], row: &mut Row) -> Result<()> {
+    read_by_defaults(cx, rows, rules, sources, row).await;
     let mut expressions = Expressions::new(std::sync::Arc::from([]));
     for (at, e) in rules.defaults.iter().filter(|(at, _)| sources[*at].is_none()) {
         let v = expressions.value(cx, e, row).await?;
