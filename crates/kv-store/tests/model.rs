@@ -31,6 +31,11 @@ fn tiny(spill: &std::path::Path) -> StoreOptions {
     }
 }
 
+/// Smaller still, and none of them in the manifest: then what is written lies in three and four levels soon.
+fn deep(spill: &std::path::Path) -> StoreOptions {
+    StoreOptions { table_bytes: 1 << 10, block_bytes: 256, memtable_bytes: 4 << 10, inline_bytes: 0, ..tiny(spill) }
+}
+
 struct OpenTx {
     tx: Tx,
     isolation: Isolation,
@@ -75,6 +80,13 @@ async fn open(store: &Arc<Store>, id: &str) -> Db {
     panic!("{id} can't be opened: {:?}", store.open(id).await.err());
 }
 
+/// Some keys begin with others.
+fn row_key(prefix: u8, n: u32) -> Bytes {
+    let mut k = vec![prefix, (n >> 6) as u8, (n & 63) as u8];
+    k.truncate(if n.is_multiple_of(7) { 2 } else { 3 });
+    k.into()
+}
+
 struct World {
     bucket: Arc<Bucket>,
     options: StoreOptions,
@@ -88,12 +100,18 @@ struct World {
     /// The first byte of keys: a dropped one isn't used again.
     prefix: u8,
     branches: u32,
+    /// How many keys there are, and where most are written just now, if that's in one place.
+    keys: u32,
+    place: Option<u32>,
+    /// The most levels it had.
+    levels: usize,
 }
 
 impl World {
     async fn new(seed: u64, spill: &std::path::Path) -> Self {
         let bucket = Bucket::new(seed, Faults::default());
-        let mut options = tiny(spill);
+        let is_deep = seed % 3 == 1 || std::env::var_os("KV_DEEP").is_some();
+        let mut options = if is_deep { deep(spill) } else { tiny(spill) };
         if seed % 4 >= 2 {
             // One request in a hundred fails, and as many writes do after they happened.
             *bucket.faults.lock() = Faults { refused: 0.01, unanswered: 0.01, ..Default::default() };
@@ -105,7 +123,60 @@ impl World {
         let (log, store) = node(&bucket, options.clone()).await;
         while !matches!(store.create("mysql/m", DAY).await, Ok(()) | Err(Error::Log(tenant_log::Error::Exists(_)))) {}
         let db = open(&store, "mysql/m").await;
-        Self { bucket, options, log, store, db, history: BTreeMap::from([(0, Arc::default())]), open: Vec::new(), rng: StdRng::seed_from_u64(seed), prefix: 1, branches: 0 }
+        let mut w = Self { bucket, options, log, store, db, history: BTreeMap::from([(0, Arc::default())]), open: Vec::new(), rng: StdRng::seed_from_u64(seed), prefix: 1, branches: 0, keys: if is_deep { 2 * KEYS } else { KEYS }, place: None, levels: 0 };
+        w.fill().await;
+        w
+    }
+
+    /// A commit while nobody else is there. False: it failed.
+    async fn put(&mut self, rows: Vec<(Bytes, Option<Bytes>)>) -> bool {
+        self.open.clear();
+        let mut after = (*self.newest()).clone();
+        let Ok(tx) = self.db.begin(TxOptions::default()) else { return false };
+        for (k, v) in rows {
+            if tx.load(k.clone(), v.clone()).await.is_err() {
+                return false;
+            }
+            match v {
+                Some(v) => drop(after.insert(k, v)),
+                None => drop(after.remove(&k)),
+            }
+        }
+        match tx.commit().await {
+            Ok(version) => drop(self.history.insert(version, Arc::new(after))),
+            Err(Error::Gone(_)) => self.reopen(true, Some(after)).await,
+            Err(_) => self.reopen(true, None).await,
+        }
+        true
+    }
+
+    /// Every key of one that is to be deep has a row at first.
+    async fn fill(&mut self) {
+        let keys = if self.keys > KEYS { self.keys } else { 0 };
+        for from in (0..keys).step_by(50) {
+            let rows = (from..from + 50).map(|n| (row_key(self.prefix, n), Some(self.value()))).collect();
+            if !self.put(rows).await {
+                return;
+            }
+        }
+    }
+
+    /// Some rows go, from all over, and then it's written in one place again and again, each time into tables: only those of that place are
+    /// merged then, with what lies there in the levels below.
+    async fn burst(&mut self) {
+        let gone = (0..12).map(|_| (row_key(self.prefix, self.rng.gen_range(0..self.keys)), None)).collect();
+        self.put(gone).await;
+        for _ in 0..3 {
+            let at = self.rng.gen_range(0..self.keys);
+            for _ in 0..4 {
+                let rows = (at..at + 3).map(|n| (row_key(self.prefix, n), Some(self.value()))).collect();
+                self.put(rows).await;
+                // (It's done later if it fails.)
+                let _ = self.db.flush().await;
+            }
+            // For the merges: where they stand when the next comes isn't to be luck alone.
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
     }
 
     fn newest(&self) -> Arc<Map> {
@@ -113,11 +184,11 @@ impl World {
     }
 
     fn key(&mut self) -> Bytes {
-        let n: u32 = self.rng.gen_range(0..KEYS);
-        // Some keys begin with others.
-        let mut k = vec![self.prefix, (n >> 6) as u8, (n & 63) as u8];
-        k.truncate(if n.is_multiple_of(7) { 2 } else { 3 });
-        k.into()
+        let n: u32 = match self.place {
+            Some(at) if self.rng.gen_bool(0.9) => at + self.rng.gen_range(0..12),
+            _ => self.rng.gen_range(0..self.keys),
+        };
+        row_key(self.prefix, n)
     }
 
     fn value(&mut self) -> Bytes {
@@ -313,10 +384,18 @@ impl World {
             Ok(version) => drop(self.history.insert(version, Arc::default())),
             Err(_) => self.reopen(true, Some(Map::new())).await,
         }
+        self.fill().await;
     }
 
     async fn step(&mut self) {
         let what = self.rng.gen_range(0..1000);
+        if self.keys > KEYS && what % 40 == 0 {
+            self.place = self.rng.gen_bool(0.7).then(|| self.rng.gen_range(0..self.keys));
+            if self.rng.gen_bool(0.5) {
+                self.burst().await;
+            }
+        }
+        self.levels = self.levels.max(self.db.shape().iter().filter(|n| **n > 0).count());
         if let Err(Error::Gone(_)) = self.db.begin(TxOptions::default()) {
             self.reopen(true, None).await;
         }
@@ -359,27 +438,35 @@ impl World {
     }
 }
 
-async fn run(seed: u64, steps: usize) {
+/// How many levels it had at the most.
+async fn run(seed: u64, steps: usize) -> usize {
     let dir = tempfile::tempdir().unwrap();
     let mut w = World::new(seed, dir.path()).await;
-    for _ in 0..steps {
+    // (A step of a deep one writes more.)
+    for _ in 0..if w.keys > KEYS { steps / 3 } else { steps } {
         w.step().await;
     }
     w.reopen(true, None).await;
+    w.levels
 }
 
-/// `KV_SEEDS=from-to` runs others.
+/// `KV_SEEDS=from-to` runs others, and with `KV_DEEP=1` each of them is deep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn it_is_a_map_with_a_history() {
     let (from, to) = std::env::var("KV_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((0, 24));
     let runs: Vec<_> = (from..to).map(|seed| (seed, tokio::spawn(run(seed, 2500)))).collect();
     let mut failed = Vec::new();
+    let mut levels = BTreeMap::new();
     for (seed, r) in runs {
-        if r.await.is_err() {
-            failed.push(seed);
+        match r.await {
+            Ok(n) => *levels.entry(n).or_insert(0) += 1,
+            Err(_) => failed.push(seed),
         }
     }
+    println!("so many had that many levels with tables in them: {levels:?}");
     assert!(failed.is_empty(), "seeds {failed:?}");
+    let deep: usize = levels.iter().filter(|(n, _)| **n > 2).map(|(_, n)| *n).sum();
+    assert!(deep as u64 >= (to - from) / 4, "too few were deep: {levels:?}");
 }
 
 /// Transfers between accounts at every isolation level that locks what it reads, while others look
