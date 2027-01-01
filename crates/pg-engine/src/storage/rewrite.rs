@@ -119,6 +119,29 @@ enum State {
     Off,
 }
 
+/// Rows counted, with a sum over their keys: of the same rows the same, in any order.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Marks {
+    rows: u64,
+    sum: u64,
+}
+
+impl Marks {
+    #[inline]
+    pub fn add(&mut self, key: &[u8]) {
+        let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+        let (words, rest) = key.as_chunks::<8>();
+        let mut h = words.iter().fold(key.len() as u64, |h, w| mix(h, u64::from_le_bytes(*w)));
+        if !rest.is_empty() {
+            let mut w = [0; 8];
+            w[..rest.len()].copy_from_slice(rest);
+            h = mix(h, u64::from_le_bytes(w));
+        }
+        self.rows += 1;
+        self.sum = self.sum.wrapping_add(mix(h, h >> 32));
+    }
+}
+
 /// The rows of [start, end) a statement keeps, written as it reads them.
 pub struct Rewrite {
     counts: Arc<Counts>,
@@ -145,6 +168,9 @@ pub struct Rewrite {
     kept: u64,
     gone: u64,
     seen: (u64, u64),
+    /// The rows kept and deleted, and those their scan read (None: it isn't done).
+    marks: Marks,
+    read: Option<Marks>,
     /// The kept rows, the most memory they may hold (`hold`), and the count of kept rows
     /// at which `look` is due whatever was deleted.
     held: Held,
@@ -214,11 +240,31 @@ struct Held {
     used: Vec<bool>,
     /// The store writes column blocks: batches go `add_rows_cols`.
     cols: bool,
+    /// The last row's key (empty: none yet).
+    last: Vec<u8>,
     /// What it holds, about: the chunks and the buffers (blocks the cache may have let go).
     bytes: usize,
 }
 
 impl Held {
+    /// Whether the rows `left` of `batch` come after the last one held and one after the other,
+    /// by their whole keys; noted as held. (`add_rows` keeps of each what the batch's keys don't
+    /// share, which takes them in order.)
+    fn ascend(&mut self, batch: &RowBatch, left: &[u32]) -> bool {
+        let mut last = &self.last[..];
+        for &i in left {
+            let key = batch.key(i as usize);
+            if last >= key {
+                return false;
+            }
+            last = key;
+        }
+        let Some(&z) = left.last() else { return true };
+        self.last.clear();
+        self.last.extend_from_slice(batch.key(z as usize));
+        true
+    }
+
     /// The chunk with room for `need` bytes more.
     fn chunk(&mut self, need: usize) -> &mut Vec<u8> {
         if self.chunks.last().is_none_or(|c| c.capacity() - c.len() < need) {
@@ -240,8 +286,8 @@ impl Held {
     /// The rows `left` of `batch` (their indexes, ascending), a batch of the store's scan:
     /// its rows are in key order (`Scan::fill_batch`), so every key between two that share
     /// their first bytes shares them too.
-    fn add_rows(&mut self, batch: &RowBatch, left: &[u32]) {
-        let (Some(&first), Some(&last)) = (left.first(), left.last()) else { return };
+    fn add_rows(&mut self, batch: &RowBatch, left: &[u32]) -> bool {
+        let (Some(&first), Some(&last)) = (left.first(), left.last()) else { return true };
         let theirs = batch.bufs();
         let (base, nb) = (self.bufs.len(), theirs.len());
         for b in theirs {
@@ -273,7 +319,10 @@ impl Held {
                     fits = false;
                     break;
                 }
-                debug_assert!(key[..share] == a[..share], "a batch's keys out of order");
+                // (`ascend` has asked for more.)
+                if key[..share] != a[..share] {
+                    return false;
+                }
                 let end = u64::from_be_bytes(key[klen - 8..].try_into().expect("8 bytes"));
                 let n = tails.len();
                 tails.extend_from_slice(&end.wrapping_shl(shift).to_be_bytes());
@@ -311,6 +360,7 @@ impl Held {
             }
         }
         (self.tails, self.places) = (tails, places);
+        true
     }
 
     /// `add_rows` where the store writes column blocks (format 5's own: format 4's as it was).
@@ -318,8 +368,8 @@ impl Held {
     /// carries the column blocks its rows were made from, which hold no value of the kept rows':
     /// only the buffers the kept rows' values lie in are held and counted, each once.
     #[inline(never)]
-    fn add_rows_cols(&mut self, batch: &RowBatch, left: &[u32]) {
-        let (Some(&first), Some(&last)) = (left.first(), left.last()) else { return };
+    fn add_rows_cols(&mut self, batch: &RowBatch, left: &[u32]) -> bool {
+        let (Some(&first), Some(&last)) = (left.first(), left.last()) else { return true };
         let theirs = batch.bufs();
         let (base, nb) = (self.bufs.len(), theirs.len());
         let mut used = std::mem::take(&mut self.used);
@@ -346,7 +396,10 @@ impl Held {
                     fits = false;
                     break;
                 }
-                debug_assert!(key[..share] == a[..share], "a batch's keys out of order");
+                // (`ascend` has asked for more.)
+                if key[..share] != a[..share] {
+                    return false;
+                }
                 let end = u64::from_be_bytes(key[klen - 8..].try_into().expect("8 bytes"));
                 let n = tails.len();
                 tails.extend_from_slice(&end.wrapping_shl(shift).to_be_bytes());
@@ -414,6 +467,7 @@ impl Held {
             }
         }
         (self.tails, self.places, self.used) = (tails, places, used);
+        true
     }
 
     /// A `WHOLE` row: its key's length and its key, its buffer among the batch's, the place
@@ -674,6 +728,8 @@ impl Store {
             kept: 0,
             gone: 0,
             seen: (0, 0),
+            marks: Marks::default(),
+            read: None,
             held: Held { cols: self.opts.colblocks, ..Held::default() },
             hold: self.hold_limit(),
             look_at: window,
@@ -696,6 +752,29 @@ impl Rewrite {
         }
         self.state = State::Off;
         self.held = Held::default();
+    }
+
+    /// The rows `keys` the statement deleted (each locked unchanged since the snapshot).
+    pub fn deleted_rows(&mut self, keys: &[&[u8]]) {
+        if self.on() {
+            keys.iter().for_each(|k| self.marks.add(k));
+        }
+        self.deleted(keys.len() as u64);
+    }
+
+    /// Its scan is done, and read these rows.
+    pub fn read(&mut self, read: Marks) {
+        self.read = Some(read);
+    }
+
+    /// `finish` of a statement whose scan gave its rows: where those kept and those deleted are
+    /// the ones it read, each once.
+    pub fn finish_read(mut self) -> Option<Prepared> {
+        if self.on() && self.read != Some(self.marks) {
+            self.stop("the rows kept and deleted aren't those read");
+            return None;
+        }
+        self.finish()
     }
 
     /// `n` more rows the statement deleted (each locked unchanged since the snapshot).
@@ -728,10 +807,15 @@ impl Rewrite {
         if !self.on() {
             return;
         }
-        match self.held.cols {
-            true => self.held.add_rows_cols(batch, left),
-            false => self.held.add_rows(batch, left),
+        let held = self.held.ascend(batch, left)
+            && match self.held.cols {
+                true => self.held.add_rows_cols(batch, left),
+                false => self.held.add_rows(batch, left),
+            };
+        if !held {
+            return self.stop("rows out of the order of their keys");
         }
+        left.iter().for_each(|&i| self.marks.add(batch.key(i as usize)));
         self.kept += left.len() as u64;
         self.full();
     }
@@ -743,6 +827,11 @@ impl Rewrite {
         let (Some(value), true) = (value, self.on()) else {
             return self.keep_none(value.is_some());
         };
+        if self.held.last.as_slice() >= key {
+            return self.stop("rows out of the order of their keys");
+        }
+        self.held.last.clear();
+        self.held.last.extend_from_slice(key);
         self.held.add_row(key, value);
         self.kept += 1;
         if self.kept >= self.look_at {
@@ -1573,6 +1662,38 @@ mod tests {
         }
     }
 
+    /// Rows out of key order end a rewrite, in either form, within a batch and from one to the next.
+    #[test]
+    fn rows_out_of_key_order_end_a_rewrite() {
+        let _one = ONE.lock();
+        with_limits(4096, 2048, || {
+            for cols in [false, true] {
+                let (start, end) = range(9);
+                let dir = tempfile::tempdir().unwrap();
+                let s = Store::open(dir.path(), StoreOptions { colblocks: cols, ..opts() }).unwrap();
+                let key = |i: u64| [keys::index_prefix(9, 0), i.to_be_bytes().to_vec()].concat();
+                s.commit((0..20_000).map(|i| (key(i), Some(Bytes::from_static(b"row")))).collect(), |_| Ok(())).unwrap();
+                s.flush_memtables().unwrap();
+                s.compact().unwrap();
+                for (what, batches, on) in [
+                    ("in order", [[1, 2, 5, 9], [10, 11, 600, 70_000]], true),
+                    ("another in the middle", [[1, 2, 256 + 5, 9], [10, 11, 12, 13]], false),
+                    ("another at the end", [[1, 2, 5, 256 + 9], [10, 11, 12, 13]], false),
+                    ("the next batch before this one", [[10, 11, 12, 13], [1, 2, 5, 9]], false),
+                    ("a row twice", [[1, 2, 5, 9], [9, 10, 11, 12]], false),
+                ] {
+                    let mut rw = s.rewrite_rows(&start, &end, s.visible_ts(), 1).unwrap().expect("a rewrite");
+                    for b in batches {
+                        let mut batch = RowBatch::default();
+                        b.iter().for_each(|&i| batch.push(&key(i), Bytes::from_static(b"row")));
+                        rw.keep_batch(&batch, &[0, 1, 2, 3]);
+                    }
+                    assert_eq!(rw.on(), on, "{what}, cols {cols}");
+                }
+            }
+        });
+    }
+
     /// When a rewrite writes: only once the rows deleted so far make the commit's compaction
     /// write the table again (an eighth of a table with values in L0; over half of one
     /// without), and it stops when they no longer do (a DELETE of the first rows alone, too
@@ -1626,8 +1747,8 @@ mod tests {
         assert_eq!(run(&|i| i < 2_000, None), (false, false));
         // (A quarter: the compaction is due whatever follows, and it goes on.)
         assert_eq!(run(&|i| i < 5_000, None), (true, true));
-        // (A row out of order: found when the rows are written, and no file is left.)
-        assert_eq!(run(&|i| i % 4 == 1, Some((16_000, true))), (true, false));
+        // (A row out of order: given up there.)
+        assert_eq!(run(&|i| i % 4 == 1, Some((16_000, true))), (false, false));
         assert_eq!(run(&|i| i % 4 == 1, Some((16_000, false))), (false, false));
         assert_eq!(files(), before);
         // (None under an older snapshot, of a table whose deletions can't make a compaction

@@ -3781,6 +3781,18 @@ impl Engine {
         self.open.lock().dbs.values().any(|db| db.name == name && !db.store.fenced())
     }
 
+    /// What its open databases' stores have in memory written to files; `merge`: and the merges
+    /// that are due done (tests).
+    #[doc(hidden)]
+    pub fn databases_flushed_for_test(&self, merge: bool) {
+        for db in self.opened_databases() {
+            db.store.flush_memtables().unwrap();
+            if merge {
+                db.store.maybe_compact().unwrap();
+            }
+        }
+    }
+
     /// The rewrites its open databases' stores put in place and gave up (`Store::rewrite_counts`):
     /// this engine's, not the process's (`storage::rewrite::INSTALLED`, `DROPPED`).
     #[doc(hidden)]
