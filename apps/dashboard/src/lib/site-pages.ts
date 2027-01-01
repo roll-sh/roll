@@ -185,7 +185,7 @@ function facts(path: string, page: SitePage): object | undefined {
   );
 }
 
-/** A page's whole head, for its route (lib/site-route.ts). */
+/** A page's whole head, for its route (lib/product-route.ts). */
 export function siteHead(path: string) {
   const page = SITE_PAGES[path]!;
   const { title, description, picture, alt, shared = title } = page;

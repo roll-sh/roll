@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
 import { SecretsPage } from "@/components/marketing/secrets-page/page";
-import { productRoute } from "@/lib/site-route";
+import { productRoute } from "@/lib/product-route";
 
 /** The secrets page has a page of its own, as the agents page does; every other product's is `$product.tsx`. */
 export const Route = createFileRoute("/products/secrets")({

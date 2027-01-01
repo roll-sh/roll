@@ -4,7 +4,7 @@ import { Download } from "lucide-react";
 import { Hero } from "@/components/hero";
 import { MarketingFooter, MarketingHeader } from "@/components/marketing/chrome";
 import { WRAP } from "@/components/marketing/layout";
-import { siteRoute } from "@/lib/site-route";
+import { siteRoute } from "@/lib/product-route";
 
 export const Route = createFileRoute("/brand")({
   ...siteRoute("/brand"),

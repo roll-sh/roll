@@ -103,7 +103,7 @@ its first frame. After changing `DitherScape`'s valley, make it again with
 
 What a public page says about itself to a search engine, an AI assistant or whoever is sent a link to it is
 `lib/site-pages.ts`: its title, its description, its picture, its one address (`canonical`) and the facts as
-data (schema.org). A route takes it with `siteRoute` (`lib/site-route.ts`), so none of it is in the entry.
+data (schema.org). A route takes it with `siteRoute` (`lib/product-route.ts`), so none of it is in the entry.
 
 - A title says what the page is for somebody who has never heard of roll, in under 60 characters with
   " · roll"; a description is one or two plain sentences. What customers can't have yet says "Not open yet."
