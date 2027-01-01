@@ -51717,7 +51717,7 @@ plan before one is kept. Not for arrays, enums, ranges, composites, reg* types a
 
 **A literal whose input reads the clock is in no plan kept by its text** (a364, 2027-01-01; found by rv-a368-4). 'now', 'today' and a time that takes today's date were bound into the plan kept for a simple query's template or a Parse's text, so the
 next statements of a session stored the first one's time. `datetime::read_by_clock` says whether an input read it (not which word was written), and `literals::recording` counts that as rows read: nothing of it is kept. Test:
-`a_literal_read_by_the_clock_is_in_no_kept_plan`. **Open:** a literal in a PL/pgSQL or SQL function is read again when the function plans again (a change of the catalog, a custom plan), where 18.6 reads it once, until it analyzes again.
+`a_literal_read_by_the_clock_is_in_no_kept_plan`. (What is kept with the reading of its literals: "What is kept between two runs" below.)
 
 **A text becomes a date by its transaction's clock, and a clock is always given** (a364, 2027-01-01; found by rv-a368-4). A bound parameter, a fast path call's argument and what COPY FROM reads had a `FormatCtx` whose clock was 0: 'now', 'today' and the
 like were 2000-01-01, and `WHERE d > $1` with 'yesterday' took every row. `datetime::Clock` has no public field now: it is made `at` a transaction's start, or `NONE` for what only writes values (reading by that fails in builds with assertions, and
@@ -51771,3 +51771,11 @@ while it goes to a run: four REFRESHes of a table with 20,000 rows of 16 kB took
 what it gave was stored without an error; an index on an expression that reads the table was built from that. 18.6's sees the old heap to the end. Rows held: the deletion comes after `rewrite_rows`. Streamed: if an expression may read a table
 (`reads_tables`: any function somebody made, a domain's checks), the new rows go into a file first (`RowsLeft::New`); else each is written as it is made, as before. CREATE TABLE AS, REFRESH and CLUSTER never had this. What the function writes
 there goes with the old rows, as in 18.6. Tests: golden a364_rewrite_reads, `tests/rewrite_rows.rs` (`sees`, `puts`).
+**What is kept between two runs carries the reading of its literals** (a364, 2027-01-01; the fifth find of one kind by rv-a368-4 and a372, so all of it was looked through). A literal read by the clock or a setting (`datetime::read_by_session`) is its statement's, with a
+`FormatCtx` beside it, until PostgreSQL would analyze again; nothing kept by a text alone may have one. What is kept, by what, and how it holds to that:
+- plans of templates (`lit_plans`): by `Env`, which has the settings' generation, and not at all if the clock was read; `SHARED` between sessions: by the settings' values.
+- bindings by a Parse's text (`param_plans`): a statement uses one only if it is its own reading (`Parsed::is_of`): the same text may be prepared twice under two settings.
+- a prepared statement: `PlanUses::literals`.
+- PL/pgSQL statements: `PlPlans::literals`, per session, by function (a routine's text, which sessions and functions share, has nothing that was read by a setting; a trigger's by its table too, `Interp::fired_on`; a DO block's by its run), while the catalog's version and the path are those of then. `PLANS`, by the body's text, gets no plan with such a literal.
+- SQL functions that run statement by statement keep no reading: each call reads anew, where 18.6 reads once. **Open.**
+DISCARD PLANS and ALL forget all of them (`Session::reset_plans`), RESET none. Tests: golden a364_read_once, a364_do_literals, `a_text_prepared_twice_has_its_own_dates_each_time`.

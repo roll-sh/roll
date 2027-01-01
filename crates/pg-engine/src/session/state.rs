@@ -532,6 +532,9 @@ pub struct PlPlans {
     /// Whether its custom plans are that generic plan (`plpgsql`'s `value_free_vars`): the
     /// variables it reads when they are, None when they may not be.
     pub custom_generic: Option<(std::sync::Weak<crate::sql::plan::Plan>, Option<Vec<usize>>)>,
+    /// The clock and the settings its literals were read with as it was analyzed, if some are read by those, with a hash of the catalog's
+    /// version and the path of then: its later plans read them so while that holds (`Binder::read_literals_as`).
+    pub literals: Option<(u64, Arc<crate::types::text::FormatCtx>)>,
 }
 
 /// One SQL function statement's CachedPlanSource counters (choose_custom_plan).

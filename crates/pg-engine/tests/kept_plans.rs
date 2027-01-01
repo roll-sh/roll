@@ -150,6 +150,26 @@ fn a_literal_read_by_the_clock_is_in_no_kept_plan() {
     });
 }
 
+/// A text prepared twice, under two settings: each statement keeps the date it read.
+#[test]
+fn a_text_prepared_twice_has_its_own_dates_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE TABLE n (d date, k int)").unwrap();
+    let sql = "INSERT INTO n VALUES ('2/1/2026', $1)";
+    for other in ["b", ""] {
+        s.query("TRUNCATE n; SET datestyle = 'iso, mdy'").unwrap();
+        ext(&mut s, "a", sql, &[Some("1")]).unwrap();
+        s.query("SET datestyle = 'iso, dmy'").unwrap();
+        for _ in 0..8 {
+            ext(&mut s, other, sql, &[Some("2")]).unwrap();
+            ext(&mut s, "a", "", &[Some("1")]).unwrap();
+        }
+        assert_eq!(one(&mut s, "SELECT count(*) FROM n WHERE d = CASE k WHEN 1 THEN date '2026-02-01' ELSE date '2026-01-02' END"), Some(Value::Int8(17)), "beside {other:?}");
+        s.query("DEALLOCATE ALL").unwrap();
+    }
+}
+
 /// A text that differs in every query makes few plans to keep, not one each; a text that comes again finds its plan again soon, and
 /// one that comes in between keeps its own.
 #[test]

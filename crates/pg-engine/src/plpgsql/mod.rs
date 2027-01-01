@@ -2271,6 +2271,7 @@ fn run_trigger(
     it.push_var("tg_when", DataType::Text, text(t.when));
     it.push_var("tg_level", DataType::Text, text(t.level));
     it.push_var("tg_op", DataType::Text, text(t.op));
+    it.fired_on = t.table.oid;
     it.push_var("tg_relid", DataType::Oid, Value::Oid(t.table.oid));
     it.push_var("tg_relname", DataType::Name, text(&t.table.name));
     it.push_var("tg_table_name", DataType::Name, text(&t.table.name));
@@ -2565,12 +2566,11 @@ struct Interp<'c, 'a> {
     /// planned under (`plan_fingerprint`): a loop's statements look theirs up here, not by
     /// formatting `compile_generic`'s key each time.
     memo: RefCell<HashMap<usize, (u64, Rc<Compiled>)>>,
-    /// A DO block's plans with a literal read by the clock or a setting, by `PLANS`' key: the next block reads it for itself, if its
-    /// text is the same too.
-    of_this_run: RefCell<HashMap<String, Rc<Compiled>>>,
     fn_name: String,
     /// The routine's OID (PG_ROUTINE_OID); 0 for a DO block.
     fn_oid: u32,
+    /// Of a trigger's run, the table: each has the function compiled for itself.
+    fired_on: u32,
     /// The call's input collation (`fn_input_collation`): the collation of the collatable
     /// variables declared without one.
     fn_coll: Option<String>,
@@ -2713,9 +2713,9 @@ impl<'c, 'a> Interp<'c, 'a> {
             routine: routine.clone(),
             do_plans: RefCell::new(HashMap::new()),
             memo: RefCell::new(HashMap::new()),
-            of_this_run: RefCell::new(HashMap::new()),
             fn_name: fn_name.to_string(),
             fn_oid: 0,
+            fired_on: 0,
             fn_coll: None,
             frame: usize::MAX,
             vars: Vec::new(),
@@ -2930,7 +2930,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             #[cfg(debug_assertions)]
             if self.with_plans(e.id, |p| p.custom) == 1 {
                 let text = self.lexed(e.id, &e.text)?;
-                if let Compiled::Query { plan: own, .. } = self.bind_text_as(&text, targets, true, true)? {
+                if let Compiled::Query { plan: own, .. } = self.bind_text_as(e.id, &text, targets, true, true)? {
                     assert!(self.same_as_generic(&own, plan), "custom plan of {:?}", e.text);
                 }
             }
@@ -2943,7 +2943,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             format!("SELECT {}", e.text)
         };
         let text = self.lexed(e.id, &text)?;
-        let custom = self.bind_text_as(&text, targets, true, true)?;
+        let custom = self.bind_text_as(e.id, &text, targets, true, true)?;
         let mut before = None;
         if let Compiled::Query { plan: own, .. } = &custom {
             before = Some(count(self.plan_cost(own, true)));
@@ -3052,7 +3052,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let body = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            self.routine.text.key.hash(&mut h);
+            (&self.routine.text.key, self.fired_on).hash(&mut h);
             h.finish()
         };
         let key = (self.fn_oid, body, id);
@@ -3130,7 +3130,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         // (A function that replaced itself runs on beside the new one. And one compiled again may be under another setting.)
         (&self.routine.text.key, self.conflict).hash(&mut h);
         self.cx().search_path.hash(&mut h);
-        (id, stmt, targets).hash(&mut h);
+        (id, stmt, targets, self.fired_on).hash(&mut h);
         for v in &self.vars {
             (&v.ty, &v.coll, v.declared_domain()).hash(&mut h);
             if let DataType::Row(row) = &v.ty {
@@ -3190,9 +3190,6 @@ impl<'c, 'a> Interp<'c, 'a> {
         if keep && let Some(c) = PLANS.with(|p| p.borrow().get(&key).filter(|c| c.reusable()).cloned()) {
             return Ok(c);
         }
-        if keep && let Some(c) = self.of_this_run.borrow().get(&key).filter(|c| c.reusable()) {
-            return Ok(c.clone());
-        }
         let text = if stmt {
             e.text.clone()
         } else {
@@ -3200,12 +3197,13 @@ impl<'c, 'a> Interp<'c, 'a> {
         };
         let text = self.lexed(e.id, &text)?;
         let by_session = crate::types::datetime::read_by_session();
-        let c = Rc::new(self.bind_text(&text, targets, true)?);
+        let c = Rc::new(self.bind_text(e.id, &text, targets, true)?);
         if !keep {
             return Ok(c);
         }
-        if self.fn_name == "inline_code_block" && crate::types::datetime::read_by_session() != by_session {
-            self.of_this_run.borrow_mut().insert(key, c.clone());
+        // (With a literal read by the clock or a setting it is this function's, or this run's of a DO block (`PlPlans::literals`), not
+        // another's with the same text.)
+        if crate::types::datetime::read_by_session() != by_session {
             return Ok(c);
         }
         PLANS.with(|p| {
@@ -3251,17 +3249,19 @@ impl<'c, 'a> Interp<'c, 'a> {
     /// Bind `text` (standard literals: see `lexed`).
     fn bind_text(
         &self,
+        id: usize,
         text: &str,
         targets: Option<&[DataType]>,
         with_vars: bool,
     ) -> Result<Compiled> {
-        self.bind_text_as(text, targets, with_vars, false)
+        self.bind_text_as(id, text, targets, with_vars, false)
     }
 
-    /// `bind_text`; `consts`: the variables are their current values, as constants (a
+    /// `bind_text` of expression or statement `id`; `consts`: the variables are their current values, as constants (a
     /// custom plan).
     fn bind_text_as(
         &self,
+        id: usize,
         text: &str,
         targets: Option<&[DataType]>,
         with_vars: bool,
@@ -3286,7 +3286,23 @@ impl<'c, 'a> Interp<'c, 'a> {
             lvl.params = self.values_as_constants();
             lvl.inline_args = true;
         }
-        bind_node(&mut b, *node, targets)
+        // (Analyzed anew, as RevalidateCachedQuery does, over another catalog or path: its literals too.)
+        let analyzed = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            cx.catalog().version.hash(&mut h);
+            cx.search_path.hash(&mut h);
+            h.finish()
+        };
+        let literals = self.with_plans(id, |p| p.literals.clone()).filter(|(a, _)| *a == analyzed).map(|(_, f)| f);
+        b.read_literals_as(literals.as_deref());
+        let by_session = crate::types::datetime::read_by_session();
+        let c = bind_node(&mut b, *node, targets)?;
+        if literals.is_none() && crate::types::datetime::read_by_session() != by_session {
+            let fmt = crate::types::text::FormatCtx { names: None, ..cx.fmt().clone() };
+            self.with_plans(id, |p| p.literals = Some((analyzed, Arc::new(fmt))));
+        }
+        Ok(c)
     }
 
     /// Run a bound query with the current variable values.
