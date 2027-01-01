@@ -6102,6 +6102,13 @@ impl Store {
         )?)
     }
 
+    /// Domains added while nothing issued certificates wait for one now.
+    pub fn await_certificates(&self) -> Result<()> {
+        self.execute("UPDATE domains SET tls = 'pending' WHERE kind = 'custom' AND tls = 'none'", ())?;
+        self.execute("UPDATE status_domains SET tls = 'pending' WHERE tls = 'none'", ())?;
+        Ok(())
+    }
+
     /// Every active custom domain's hostname (what the edge holds certificates for).
     pub fn active_custom_domains(&self) -> Result<Vec<String>> {
         Ok(self.db.query("SELECT hostname FROM domains WHERE kind = 'custom' AND status = 'active' UNION SELECT hostname FROM status_domains WHERE status = 'active' ORDER BY hostname", (), |r| r.get(0))?)

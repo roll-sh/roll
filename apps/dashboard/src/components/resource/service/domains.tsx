@@ -264,7 +264,10 @@ function stateOf(d: Domain): { tone?: "online" | "starting" | "failed"; says: st
     return { tone: "starting", says: waitsFor(records) };
   }
   if (d.tls === "failed") return { tone: "failed", says: "No certificate" };
-  if (d.status === "issuing" || d.tls === "pending") return { tone: "starting", says: "Getting its certificate" };
+  if (d.status === "issuing" || d.tls === "pending") {
+    const { records } = recordsOf(d);
+    return { tone: "starting", says: records.every((r) => r.state === "found") ? "Getting its certificate" : waitsFor(records) };
+  }
   return { tone: "online", says: d.redirect_to ? `Sends visitors to ${d.redirect_to}` : "Works" };
 }
 
@@ -345,6 +348,7 @@ function Waiting({ desk, d, looking }: { desk: Desk; d: Domain; looking: Looking
 function Working({ desk, env, d, looking }: { desk: Desk; env: Env; d: Domain; looking: Looking }) {
   const { app, rights } = desk;
   const service = app.service.value!;
+  const unseen = recordsOf(d).records.filter((r) => r.state !== "found");
   // Only to one that serves the app itself: no chains, and none to one that's sent here.
   const others = env.domains.filter((o) => o !== d && o.status === "active" && !o.redirect_to && !o.hostname.startsWith("*."));
   const sent = env.domains.some((o) => o.redirect_to === d.hostname);
@@ -359,9 +363,17 @@ function Working({ desk, env, d, looking }: { desk: Desk; env: Env; d: Domain; l
   };
   return (
     <>
+      {unseen.length > 0 && (
+        <>
+          <p>
+            Where {zoneOf(d.hostname)}'s DNS is, {toDo(unseen)}. Its certificate waits for that.{unseen.some((r) => r.type === "TXT") && " Where that's Cloudflare, the TXT isn't needed."}
+          </p>
+          <Records of={unseen} />
+        </>
+      )}
       {d.tls === "pending" && (
         <div className="ap-looks" role="status">
-          <span>{d.tls_error ? sentence(d.tls_error) : "Found. Its certificate takes a minute or two."}</span>
+          <span>{unseen.length ? "roll goes on looking by itself. It takes a minute or two." : d.tls_error ? sentence(d.tls_error) : "Found. Its certificate takes a minute or two."}</span>
           <button type="button" className="sk-button" disabled={looking.busy} onClick={() => void looking.look()}>
             <RefreshCw />
             Look now

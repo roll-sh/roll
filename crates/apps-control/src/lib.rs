@@ -7269,9 +7269,31 @@ impl Apps {
             // The provider didn't answer: still pending, saying why; checked again later.
             Err(e) => (TlsStatus::Pending, Some(format!("{e:#}"))),
         };
+        let error = match tls == TlsStatus::Pending && error.is_none() {
+            true => self.not_pointed_here(host).await,
+            false => error,
+        };
         let (h, err) = (host.to_string(), error.clone());
         self.db(move |s| s.set_domain_tls(&h, tls, err.as_deref())).await.ok()?;
         Some((tls, error))
+    }
+
+    /// What keeps a hostname's certificate waiting, where its provider issues one only once the
+    /// name leads to the shared target: the TXT record proves whose it is, and can be there long
+    /// before the CNAME. `None`: it leads there (or the target is the environment's own).
+    async fn not_pointed_here(&self, host: &str) -> Option<String> {
+        let target = self.cfg.cname_target.clone()?;
+        let cnames = self.deps.resolver.cname(host).await;
+        if cnames.contains(&target) {
+            return None;
+        }
+        let addresses = self.deps.resolver.addresses(host).await;
+        // An apex's ALIAS answers with the target's own addresses.
+        if !addresses.is_empty() && self.deps.resolver.addresses(&target).await.iter().any(|a| addresses.contains(a)) {
+            return None;
+        }
+        let seen = crate::model::DnsSeen { cnames, txts: vec![String::new()], host_txts: Vec::new(), addresses };
+        Some(crate::model::domain_diagnosis(host, &target, &crate::model::challenge_name(host), "", &seen, true))
     }
 
     /// A custom domain's certificate state, from whatever issues it (the edge's reports).
@@ -8548,10 +8570,7 @@ impl ResolvedVars {
 /// An apex (`example.com`, `example.co.uk`) can't hold a CNAME: it proves itself with the TXT
 /// challenge. Anything deeper is a CNAME.
 fn record_for(host: &str) -> &'static str {
-    let labels = host.split('.').count();
-    let second_level = ["co", "com", "org", "net", "ac", "gov", "edu"];
-    let apex = labels == 2 || (labels == 3 && second_level.contains(&host.split('.').nth(1).unwrap_or("")));
-    if apex { "txt" } else { "cname" }
+    if crate::model::is_apex(host) { "txt" } else { "cname" }
 }
 
 pub fn volume_name(service: &str, env: &str) -> String {

@@ -100,6 +100,16 @@ it("tells which DNS record is missing or wrong out of the server's one sentence"
     { type: "CNAME", name: "api.acme.example", value: "up.roll.site" },
     { type: "TXT", name: "_roll-challenge.api.acme.example", value: "rlv_1" },
   ]);
+  // The top of a domain: its certificate's provider wants a TXT record of its own, also once roll knows whose it is.
+  const top = (status: string, error: string | null, tls: string) =>
+    recordsOf({ hostname: "acme.example", kind: "custom", status, record: "both", target: "up.roll.site", token: "rlv_1", error, tls, tls_error: tls === "pending" ? "no TXT _cf-custom-hostname.acme.example with 7a88-1 seen yet: acme.example can't have a CNAME, so its certificate needs this record too" : null } as unknown as Domain).records;
+  expect(top("pending", null, "pending").map((r) => r.name)).toEqual(["acme.example", "_roll-challenge.acme.example", "_cf-custom-hostname.acme.example"]);
+  expect(toDo(top("pending", "no TXT _roll-challenge.acme.example with the token yet; and acme.example has no CNAME to up.roll.site yet", "pending"))).toBe("add the ALIAS and both TXT records");
+  expect(top("active", null, "pending").map((r) => r.state)).toEqual(["found", "found", "missing"]);
+  expect(top("active", null, "issued").map((r) => r.state)).toEqual(["found", "found"]);
+  // Proved by the TXT alone, the CNAME not there yet.
+  const late = recordsOf({ hostname: "api.acme.example", kind: "custom", status: "active", record: "both", target: "up.roll.site", token: "rlv_1", error: null, tls: "pending", tls_error: "api.acme.example has no CNAME to up.roll.site yet (a new record can take a few minutes to show)" } as unknown as Domain);
+  expect(late.records.map((r) => r.state)).toEqual(["missing", "found"]);
 });
 
 it("goes further back after a rollback, and calls it what it went back to", () => {

@@ -170,7 +170,11 @@ impl DomainTls for SaasTls {
     async fn ensure(&self, host: &str) -> anyhow::Result<Option<(TlsStatus, Option<String>)>> {
         use roll_edge::saas::HostnameCert;
         Ok(Some(match self.0.ensure(host).await? {
-            HostnameCert::Pending(why) => (TlsStatus::Pending, why),
+            // Only an apex needs the record: any other name has its CNAME.
+            HostnameCert::Pending(p) => match p.proof.filter(|_| apps_control::model::is_apex(host)) {
+                Some((name, value)) if p.why.is_none() => (TlsStatus::Pending, Some(apps_control::model::proof_missing(&name, &value, host))),
+                _ => (TlsStatus::Pending, p.why),
+            },
             HostnameCert::Issued => (TlsStatus::Issued, None),
             HostnameCert::Failed(why) => (TlsStatus::Failed, Some(why)),
         }))
