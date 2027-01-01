@@ -382,7 +382,9 @@ impl Routine {
 }
 
 /// What the types a routine declares were, by their places in its text, under the catalog, role and search path they were resolved with.
-/// (In PostgreSQL the compile resolves them, and a composite one's columns are looked up again once they are others.)
+/// (In PostgreSQL the compile resolves them, and a composite one's columns are looked up again once they are others.) All three are
+/// needed: a version belongs to one catalog in the whole process, also after a rollback (`Catalog::bump`), and two paths are equal
+/// whoever's they are, so the role says who may use their schemas.
 #[derive(Default)]
 struct DeclaredTypes {
     under: Option<(u64, u32, crate::catalog::names::SearchPath)>,
@@ -4602,9 +4604,12 @@ impl<'c, 'a> Interp<'c, 'a> {
                                 "RETURN NEXT must have a parameter",
                             ));
                         }
+                        // (A lone composite one is the row itself, of NULLs then: exec_stmt_return_next.)
+                        let lone = self.out_slots.len() == 1;
                         self.out_slots
                             .iter()
-                            .map(|&s| self.vars[s].value.clone())
+                            .map(|&s| &self.vars[s].value)
+                            .map(|v| if lone { v.clone() } else { self.passed(v) })
                             .collect()
                     }
                     Some(e) => {

@@ -49,3 +49,76 @@ p:user
 NULL
 -- CALL
 
+> CREATE FUNCTION rn(n int) RETURNS TABLE(c pair, k int) LANGUAGE plpgsql AS 'BEGIN FOR i IN 1..n LOOP k := i; RETURN NEXT; END LOOP; c.a := 5; RETURN NEXT; c := NULL; RETURN NEXT; END'
+-- CREATE FUNCTION
+
+> SELECT c, k, num_nulls(c) FROM rn(2)
+c:user | k:int4 | num_nulls:int4
+(5,) | 2 | 0
+NULL | 1 | 1
+NULL | 2 | 1
+NULL | 2 | 1
+-- SELECT 4
+
+> CREATE FUNCTION rs(OUT c pair) RETURNS SETOF pair LANGUAGE plpgsql AS 'BEGIN RETURN NEXT; c.b := ''b''; RETURN NEXT; END'
+-- CREATE FUNCTION
+
+> SELECT count(*), count(r) FROM (SELECT rs()) x(r)
+count:int8 | count:int8
+2 | 2
+-- SELECT 1
+
+> CREATE FUNCTION l1(OUT c pair) LANGUAGE plpgsql AS 'BEGIN NULL; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION l2(OUT c pair) RETURNS SETOF pair LANGUAGE plpgsql AS 'BEGIN RETURN NEXT; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION l3(OUT c pair, OUT n int) LANGUAGE plpgsql AS 'BEGIN NULL; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION l4(OUT c pair, OUT n int) RETURNS SETOF record LANGUAGE plpgsql AS 'BEGIN RETURN NEXT; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION l5() RETURNS TABLE(c pair) LANGUAGE plpgsql AS 'BEGIN RETURN NEXT; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION l6() RETURNS SETOF pair LANGUAGE plpgsql AS 'DECLARE p pair; BEGIN RETURN NEXT p; RETURN NEXT NULL; END'
+-- CREATE FUNCTION
+
+> SELECT 'l1', num_nulls(l1()), l1()
+?column?:text | num_nulls:int4 | l1:user
+l1 | 1 | NULL
+-- SELECT 1
+
+> SELECT 'l1 from', x, num_nulls(x) FROM l1() x
+?column?:text | x:user | num_nulls:int4
+l1 from | (,) | 0
+-- SELECT 1
+
+> SELECT 'l2', num_nulls(r), r FROM (SELECT l2()) x(r)
+?column?:text | num_nulls:int4 | r:user
+l2 | 0 | (,)
+-- SELECT 1
+
+> SELECT 'l3', c, num_nulls(c) FROM l3()
+?column?:text | c:user | num_nulls:int4
+l3 | NULL | 1
+-- SELECT 1
+
+> SELECT 'l4', c, num_nulls(c) FROM l4()
+?column?:text | c:user | num_nulls:int4
+l4 | NULL | 1
+-- SELECT 1
+
+> SELECT 'l5', num_nulls(r), r FROM (SELECT l5()) x(r)
+?column?:text | num_nulls:int4 | r:user
+l5 | 0 | (,)
+-- SELECT 1
+
+> SELECT 'l6', num_nulls(r), r FROM (SELECT l6()) x(r)
+?column?:text | num_nulls:int4 | r:user
+l6 | 0 | (,)
+l6 | 0 | (,)
+-- SELECT 2
+
