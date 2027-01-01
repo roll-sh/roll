@@ -752,20 +752,28 @@ serve connections. One call of a function isn't divided. `max_execution_time` an
 
 **Many at once** (`budget::cores`). A statement that has run for 5 ms needs a place to go on, and a node has as many as
 processors. It has it until it gives its thread back; then the next goes in: of the owner whose databases had the least
-(for their plan) since anybody waits, of that owner's database that had the least, and there who has waited longest. So
-a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
+(for their plan) since anybody waits, of that owner's database that had the least, and there who began first, though a command stands behind
+those that began while it computed, and four times as long: so many small ones are over one after the other, and a long one doesn't keep them waiting. So
+a thousand statements of one customer have the time of one customer, and one customer alone has all of it. An account's own statements
+share its turns: twelve that wait don't have twelve shares, or whoever opens the most connections would have the most of a node.
 
 The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
 else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
 in use for 2 ms stays empty until its thread has done whatever else was ready, so a point read waits for the statements
-that compute, not for those that want to. If that thread is in a long call meanwhile, another one that sleeps is asked after
+that compute, not for those that want to. Where the node is full, all that was ready takes long, and then the places have as long
+in a row, up to 50 ms, one slice of 5 ms after the other: what needs a place has up to about half of a full node's
+time, and less the longer everything else takes (about a quarter where that is 40 ms), but not only what is left of it. If that thread is in a long call meanwhile, another one that sleeps is asked after
 20 ms, and after 200 ms the next has the place whatever the threads do. (A thread of its own sees to that. It begins with the
 first place that somebody waits for, stays, and sleeps without a timer while none is on its way.) (That is for a place on its way. Whoever has one keeps it for as
 long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not
 only statements.
 
+All of this goes by what a command's thread computed, not by what passed meanwhile (`budget::computed`): where the processors are short others are
+on them in between, or a container's limit stops everybody, and a command of one millisecond would count as thirty.
+
 These first 5 ms count for that quarter, and not for where the owner stands in the line: everybody has them, and with them counted
-somebody whose other connections do small commands all the time would wait for a place without end.
+somebody whose other connections do small commands all the time would wait for a place without end. A command that waits though it computed less
+is let go within 50 ms once its owner had less than that quarter again, or those that come then would pass it.
 
 **Nobody waits without end** (`budget::cores::PATIENCE`). However much an owner had, they have a turn once six rounds have passed them
 by, a round being as many turns as owners wait, and so has each of an owner's databases among these. With 100 owners who all want to

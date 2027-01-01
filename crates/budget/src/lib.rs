@@ -5,6 +5,7 @@
 //! don't keep the others out (docs/databases/README.md, "What a node gives away").
 
 pub mod body;
+pub mod computed;
 pub mod cores;
 pub mod counts;
 pub mod free;
