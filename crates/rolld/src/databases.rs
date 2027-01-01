@@ -328,11 +328,11 @@ impl Databases {
             control.paid_by(Box::new(move |id| {
                 let Some(project) = ws.home_of(kind, id).map_err(|e| e.to_string())? else { return Ok(None) };
                 let Some(account) = account_of(&ws, &project)? else { return Ok(None) };
-                let plan = match &plans {
-                    Some(b) => Some(b.terms_of(&account).map_err(|e| e.to_string())?.plan.id),
-                    None => for_all.clone().filter(|_| !own.has(&account)),
+                let percent = match &plans {
+                    Some(b) => percent_of(Some(&b.terms_of(&account).map_err(|e| e.to_string())?.plan.id)),
+                    None => own.percent(&account, for_all.as_deref()),
                 };
-                Ok(Some(tenant_control::Payer { account, percent: percent_of(plan.as_deref()) }))
+                Ok(Some(tenant_control::Payer { account, percent }))
             }));
             let ws = workspace.clone();
             control.payers(Box::new(move || {
@@ -599,8 +599,10 @@ impl Own {
         }
     }
 
-    fn has(&self, account: &str) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(account).is_some_and(|until| *until > Instant::now())
+    /// How much `account` has of what one may have of a node, where every other has `plan`'s part.
+    fn percent(&self, account: &str, plan: Option<&str>) -> u8 {
+        let own = self.0.lock().unwrap_or_else(|e| e.into_inner()).get(account).is_some_and(|until| *until > Instant::now());
+        percent_of(plan.filter(|_| !own))
     }
 }
 
@@ -748,6 +750,20 @@ mod tests {
         assert!(all.enter(ip("2001:db8::ffff:1")).is_some());
         drop(held);
         assert!(all.0.lock().unwrap().is_empty());
+    }
+
+    /// Without billing every account has the setting's part of a node, but roll's own once somebody heard that they are, for as long as
+    /// that's so. Without the setting all have the whole.
+    #[test]
+    fn a_free_accounts_part_is_a_quarter_and_rolls_own_is_whole() {
+        let own = Own::default();
+        assert_eq!((own.percent("usr_ada", Some("free")), own.percent("usr_root", Some("free")), own.percent("usr_ada", None)), (25, 25, 100));
+        own.heard("usr_ada", false);
+        own.heard("usr_root", true);
+        assert_eq!((own.percent("usr_ada", Some("free")), own.percent("usr_root", Some("free"))), (25, 100));
+        own.heard("usr_root", false);
+        assert_eq!(own.percent("usr_root", Some("free")), 25);
+        assert!(own.0.lock().unwrap().is_empty());
     }
 
     /// Both products' worst case beside everything else rolld runs, on the fleet's nodes and larger ones.
