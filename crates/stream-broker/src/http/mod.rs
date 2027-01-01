@@ -154,12 +154,12 @@ async fn route_to_owner(State(api): S, req: axum::extract::Request, next: axum::
     let b = api.b.clone();
     fleet
         .cluster
-        .dispatch(&crate::fleet::key(&stream.id), req, move |req, guard| async move {
+        .dispatch_waiting_with(&crate::fleet::key(&stream.id), req, move |req, guard| async move {
             if !b.wait_serving(&stream, guard.epoch(), std::time::Instant::now() + crate::fleet::RIDE_OUT).await {
                 return roll_cluster::unavailable(std::time::Duration::from_millis(500));
             }
             let lease = crate::fleet::Lease::new(guard, stream);
-            held(next.run(req).await, lease)
+            held(roll_cluster::ran(next.run(req).await), lease)
         })
         .await
 }

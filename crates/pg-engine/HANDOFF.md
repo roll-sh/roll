@@ -51707,4 +51707,6 @@ OPEN: where the answer depends on 18.6's plan, which ours doesn't have: the join
 
 A WITH RECURSIVE that only the check after a wait reads is computed whole. PostgreSQL 18.6 can stop it after its first rows there and then leave out a row that matches.
 
+After a wait, an IN over a function in FROM that takes the row's own column, `v IN (SELECT a FROM f(t.k) a)`, is worked out for the row as it is now. PostgreSQL 18.6 goes by the function's earlier rows, and so changes a row that no longer meets the condition; written as an EXISTS, over VALUES or a table, or as a plain comparison, it leaves the row as we do. With the function in the select list (`IN (SELECT f(t.k))`) ours still goes by the earlier rows.
+
 `ddl_scenarios/<file>.known` has the scenarios that ours answers otherwise than 18.6, with our answer: a scenario there fails when it gives a third answer, and when it gives 18.6's without being taken out.

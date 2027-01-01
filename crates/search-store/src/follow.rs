@@ -415,7 +415,8 @@ impl Store {
                 break;
             }
             let start = progress.next(i, src);
-            let listed = w.node_listing(&src.node, listings).await?;
+            // From there on, with the marker of the run after the range's: it's past every file of it.
+            let listed = w.node_listing(&src.node, start, listings).await?;
             let present = |f: u64| listed.files.binary_search(&f).is_ok();
             // What to read of this range, and how far the cursor may move over what isn't there.
             let mut take: Vec<u64> = Vec::new();

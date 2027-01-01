@@ -2547,7 +2547,8 @@ fn sparse_bitmap_sums_over_hash_join() {
 }
 
 /// The batches of a sparse bitmap's rows look at the deadline (and a cancel) after each part: a
-/// few rows with many matches each would otherwise run to their end.
+/// few rows with many matches each would otherwise run to their end. (Rows far apart: those side
+/// by side are read from the first to the last, not each by its key.)
 #[test]
 fn sparse_bitmap_join_times_out() {
     on_session_thread(|| {
@@ -2557,7 +2558,7 @@ fn sparse_bitmap_join_times_out() {
         let engine = open_tenth(dir.path());
         let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
         s.query(
-            "CREATE TABLE t (id int, d int, k int, v numeric(15,2)); INSERT INTO t SELECT i, i, i % 5, 1.25 FROM generate_series(1, 100000) i; \
+            "CREATE TABLE t (id int, d int, k int, v numeric(15,2)); INSERT INTO t SELECT i, i::int8 * 7919 % 100000, i % 5, 1.25 FROM generate_series(1, 100000) i; \
              CREATE INDEX t_d ON t (d); CREATE TABLE f (k int, n numeric(8,2)); INSERT INTO f SELECT i % 5, i FROM generate_series(1, 20) i",
         ).unwrap();
         s.query("VACUUM (ANALYZE) t").unwrap();
@@ -4524,6 +4525,59 @@ fn bitmap_rechecks_over_column_blocks_inner() {
     assert_eq!(out(&mut s, whole), expected, "the table after an UPDATE whose targets a bitmap found");
     if std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1") {
         assert!(RECHECK_COLS.load(Relaxed) > fetched, "the rechecks' rows made of some columns");
+    }
+}
+
+#[test]
+fn bitmap_over_more_entries_than_read_at_once() {
+    on_session_thread(bitmap_over_more_entries_inner);
+}
+
+/// A bitmap index scan over more entries than it reads at once (`scan::ENTRIES_AT_ONCE`): the rows a sequential scan gives, in its
+/// order; over random keys, few keys, NULLs, several ranges some of which are longer, a key read from out of line, a prefix's
+/// range, and with rows this transaction wrote, moved and deleted.
+fn bitmap_over_more_entries_inner() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE TABLE bm (id int PRIMARY KEY, r text, few int, big text); ALTER TABLE bm ALTER big SET STORAGE EXTERNAL; \
+         INSERT INTO bm SELECT i, md5(i::text), CASE WHEN i % 11 > 0 THEN i % 5 END, CASE WHEN i % 200 = 0 THEN repeat(md5(i::text), 70) ELSE 's' || i END FROM generate_series(1, 30000) i; \
+         CREATE INDEX bm_r ON bm (r); CREATE INDEX bm_few ON bm (few); CREATE INDEX bm_big ON bm (left(big, 9)); CREATE INDEX bm_two ON bm (few, r DESC)",
+    )
+    .unwrap();
+    s.query("VACUUM ANALYZE bm").unwrap();
+    let queries = [
+        "SELECT id, few FROM bm WHERE r > '7'",
+        "SELECT count(*), sum(id), md5(string_agg(big, '')) FROM bm WHERE r > '1'",
+        "SELECT id FROM bm WHERE few >= 0",
+        "SELECT count(*), sum(id) FROM bm WHERE few IS NULL OR r < '5'",
+        "SELECT id FROM bm WHERE few IN (1, 3, 4, 99) AND r > '05'",
+        "SELECT count(*), sum(length(big)) FROM bm WHERE left(big, 9) >= '0' AND few < 3",
+        "SELECT count(*), sum(id) FROM bm WHERE few = 2 AND r < 'e'",
+    ];
+    let run = |s: &mut Session, bitmap: bool| -> Vec<Vec<String>> {
+        s.query(&format!("SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_seqscan = {}; SET enable_bitmapscan = {bitmap}", !bitmap)).unwrap();
+        let mut all = Vec::new();
+        for q in queries {
+            let plan = out(s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+            assert_eq!(plan.contains("Bitmap Heap Scan"), bitmap, "{q}\n{plan}");
+            all.push(out(s, q));
+        }
+        all
+    };
+    for change in [
+        "BEGIN",
+        "INSERT INTO bm SELECT i, md5(i::text), i % 5, 'n' || i FROM generate_series(30001, 31000) i; \
+         UPDATE bm SET r = 'f' || r, few = 1 WHERE id % 17 = 0; UPDATE bm SET big = repeat('0', 5000) WHERE id % 333 = 0; DELETE FROM bm WHERE id % 23 = 0",
+        "COMMIT",
+    ] {
+        s.query(change).unwrap();
+        let (want, got) = (run(&mut s, false), run(&mut s, true));
+        for ((q, want), got) in queries.iter().zip(&want).zip(&got) {
+            assert!(want == got, "after {change}: {q}: {} rows, {} by the bitmap", want.len(), got.len());
+        }
+        assert!(want[0].len() > 9000, "{}", want[0].len());
     }
 }
 

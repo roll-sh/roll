@@ -429,7 +429,7 @@ pub async fn route(State(control): State<Arc<Control>>, req: Request, next: Next
         _ => return next.run(req).await,
     };
     match project {
-        Ok(Some(id)) => cluster.dispatch_waiting(&key(&id), req, move |req| next.run(req)).await,
+        Ok(Some(id)) => cluster.dispatch_waiting(&key(&id), req, move |req| async move { roll_cluster::ran(next.run(req).await) }).await,
         // (It says so itself, here.)
         _ => next.run(req).await,
     }

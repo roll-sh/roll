@@ -398,8 +398,11 @@ async fn every_request_for_a_repo_runs_on_its_owner() {
         assert_eq!(net.ok(i, "GET", base, None).await["name"], "api");
         let tree = net.ok(i, "GET", &format!("{base}/tree/main/"), None).await;
         assert!(tree["entries"].as_array().unwrap().len() >= 2, "{tree}");
-        let (s, _) = net.req(i, "GET", &format!("{base}/blob/main/n0.txt"), None).await;
+        let (s, text) = net.req(i, "GET", &format!("{base}/blob/main/n0.txt"), None).await;
         assert_eq!(s, StatusCode::OK);
+        // Its size is known through every node, before any of it is read.
+        let head = net.http.head(format!("{}{base}/blob/main/n0.txt", net.nodes[i].url)).send().await.unwrap();
+        assert!(head.status().is_success() && head.headers()["content-length"].to_str().unwrap() != "0", "{head:?} {text}");
     }
     // Changes, threads and work items by id, each step through another node.
     let c = net.ok(p, "POST", &format!("{base}/changes"), Some(json!({ "title": "c", "message": "c", "files": { "c.txt": { "content": "c\n" } } }))).await;
@@ -682,6 +685,46 @@ async fn a_small_request_waits_out_a_handoff_that_waits_for_a_long_one() {
     let (status, body) = tokio::time::timeout(Duration::from_secs(10), small).await.expect("it goes on").unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
     drain.await.unwrap();
+}
+
+/// A repo moves while long files of it are being sent, however slowly they're taken: they're all there by then. Whoever reads on gets
+/// the whole file, and hears that it broke off where the node is gone before that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_repo_moves_while_its_files_are_being_sent() {
+    const LONG: usize = 30 << 20;
+    let net = net_with("sends", 2, Arc::new(|c| c.cluster.as_mut().unwrap().handoff_timeout = Duration::from_secs(15))).await;
+    let repo_id = net.repo(0, "api").await;
+    let base = "/v1/code/repos/acme/api";
+    net.ok(0, "POST", &format!("{base}/land"), Some(json!({ "message": "long", "files": { "long.txt": { "content": "x".repeat(LONG) } } }))).await;
+    let o = net.owner(&repo_id).unwrap();
+    // One asks the owner, two the other node.
+    let mut reads = Vec::new();
+    for node in [o, 1 - o, 1 - o] {
+        let mut r = reqwest::Client::new().get(format!("{}{base}/blob/main/long.txt", net.nodes[node].url)).send().await.unwrap();
+        assert_eq!((r.status().as_u16(), r.content_length()), (200, Some(LONG as u64)));
+        let first = r.chunk().await.unwrap().unwrap().len();
+        reads.push((r, first));
+    }
+    let drain = tokio::spawn({
+        let cluster = net.nodes[o].cluster().clone();
+        async move { cluster.drain(Duration::from_secs(20)).await }
+    });
+    until("the repo is the other node's", Duration::from_secs(10), || net.owner(&repo_id) == Some(1 - o)).await;
+    assert!(!drain.is_finished(), "the node stays for what it's sending");
+    let rest = async |(mut r, mut n): (reqwest::Response, usize)| -> Result<usize, reqwest::Error> {
+        while let Some(c) = r.chunk().await? {
+            n += c.len();
+        }
+        Ok(n)
+    };
+    let last = reads.pop().unwrap();
+    for read in reads {
+        assert_eq!(rest(read).await.unwrap(), LONG);
+    }
+    net.nodes[o].kill();
+    assert!(rest(last).await.is_err(), "never a short file that looks whole");
+    drain.await.unwrap();
+    assert_eq!(net.nodes[o].cluster().stats().handoff_failures, 0);
 }
 
 /// Kill the owner while landings keep coming through the other nodes: after its lease expires

@@ -486,7 +486,7 @@ impl Control {
                         continue;
                     }
                     match c.collect_garbage(every).await {
-                        Ok((archives, st)) => tracing::info!(archives, deleted = st.deleted, bytes = st.deleted_bytes, pending = st.unreferenced - st.deleted, "nosql storage gc"),
+                        Ok((archives, st)) => tracing::info!(archives, deleted = st.deleted, bytes = st.deleted_bytes, kept_by_old = st.kept_by_old, kept_by_old_bytes = st.kept_by_old_bytes, pending = st.unreferenced - st.deleted, "nosql storage gc"),
                         Err(e) => tracing::warn!(error = %e, "nosql storage gc failed"),
                     }
                 }

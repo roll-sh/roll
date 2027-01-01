@@ -303,7 +303,11 @@ nosql/db/<db>/sst/<table-id>/<sst-id>.index   SSTable index, filter and statisti
 
 A manifest lists, per table, its SSTables (with the owning database's key prefix, so a branch
 can reference its parent's objects) and the commit log frames to replay. A garbage collector
-deletes objects that no manifest, including retained history, references.
+deletes objects that no manifest, including retained history, references. Of a node's log it also
+keeps what comes after a manifest's `after_seq`, which the manifest doesn't list yet: every
+manifest's, or with `ROLL_NOSQL_GC_OLD_LOG=true` only a current one's. Nothing looks for log after an
+older version's or a snapshot's position. Without the setting, what only those keep is counted and
+logged at each pass.
 
 **Point-in-time restore.** Older manifest versions and segments are kept for
 `history_retention` (default 7 days). Every frame carries its wall-clock time. To restore to T,

@@ -211,7 +211,7 @@ impl Code {
             }
         };
         // The allow-list for credentials, from the same head (never the change's).
-        if let Ok(Some(f)) = self.store.read_file(repo, h, roll_auth::credentials::ALLOW_FILE).await
+        if let Some(f) = self.store.read_file_within(repo, h, roll_auth::credentials::ALLOW_FILE, crate::secret_leaks::MAX_FILE).await.ok().and_then(code_store::Within::file)
             && f.mode == code_store::Mode::Regular
         {
             s.secrets_allow = roll_auth::credentials::Allow::parse(&String::from_utf8_lossy(&f.data));

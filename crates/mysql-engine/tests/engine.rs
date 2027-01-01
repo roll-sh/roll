@@ -1108,6 +1108,66 @@ async fn long_lists_find_what_short_ones_do() {
     }
 }
 
+/// The values of a DISTINCT and the rows of a window that are more than a statement may keep in memory: the answers are those of
+/// one that may keep them all.
+#[tokio::test]
+async fn distinct_values_and_windows_need_no_more_memory_than_there_is() {
+    let (small, large) = (Server::with(|o| (o.statement_memory, o.statement_most) = (64 << 10, 1 << 20)).await, Server::start().await);
+    let (mut a, mut b) = (small.connect(Some("test")).await, large.connect(Some("test")).await);
+    for c in [&mut a, &mut b] {
+        c.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, n INT, r DOUBLE, s VARCHAR(60) COLLATE utf8mb4_0900_ai_ci, at TIMESTAMP)").await;
+        c.run("SET cte_max_recursion_depth = 20000, time_zone = '+00:00', group_concat_max_len = 15000").await;
+        // (The hours in which the clocks of Berlin go back are in it.)
+        let rows = "WITH RECURSIVE q AS (SELECT 0 n UNION ALL SELECT n + 1 FROM q WHERE n < 5999) SELECT n, n % 5, IF(n % 40 = 0, NULL, n * 7919 % 4500), n * 7919 % 4501 / 7, \
+                    CONCAT(IF(n % 3, 'someone.', 'SomeOne.'), n * 31 % 4999, '@example.com'), TIMESTAMP '2024-10-26 00:00:00' + INTERVAL n * 20 SECOND FROM q";
+        assert_eq!(c.run(&format!("INSERT INTO t {rows}")).await, "ok 6000");
+        c.run("SET time_zone = 'Europe/Berlin'").await;
+    }
+    let windows = |over: &str, of: &str| format!("SELECT COUNT(*), BIT_XOR(CRC32(CONCAT_WS(',', id, {}))), MAX(a), MAX(b) FROM (SELECT id, {of} FROM t WINDOW w AS ({over})) x", if of.contains(" c") { "a, b, c" } else { "a, b" });
+    let mut asked: Vec<String> = [
+        "SELECT COUNT(DISTINCT s), COUNT(DISTINCT id), COUNT(DISTINCT n, g), SUM(DISTINCT n), AVG(DISTINCT n), SUM(DISTINCT r), COUNT(*) FROM t",
+        "SELECT g, COUNT(DISTINCT s), SUM(DISTINCT n), COUNT(n), MAX(DISTINCT s) FROM t GROUP BY g ORDER BY g",
+        "SELECT g, id % 3 k, COUNT(DISTINCT s), COUNT(DISTINCT n) FROM t GROUP BY g, k WITH ROLLUP",
+        "SELECT id % 2000 k, COUNT(DISTINCT s), COUNT(DISTINCT n) FROM t GROUP BY k ORDER BY k",
+        "SELECT MD5(GROUP_CONCAT(DISTINCT s)), MD5(GROUP_CONCAT(DISTINCT s, g ORDER BY n DESC, id SEPARATOR '')), MD5(GROUP_CONCAT(s ORDER BY n, id)), MD5(GROUP_CONCAT(DISTINCT n)) FROM t",
+        "SELECT g, MD5(GROUP_CONCAT(DISTINCT LEFT(s, 12))) FROM t GROUP BY g ORDER BY g; SHOW WARNINGS",
+        // (Each group has fewer rows than it looks at by itself.)
+        "SET group_concat_max_len = 200; SELECT id % 20 k, MD5(GROUP_CONCAT(s ORDER BY n DESC, id)), MD5(GROUP_CONCAT(DISTINCT s, n ORDER BY s, id)), COUNT(*) FROM t GROUP BY k ORDER BY k",
+    ].map(str::to_string).into();
+    for (over, of) in [
+        ("ORDER BY id", "SUM(n) OVER w a, AVG(r) OVER w b, MIN(s) OVER w c"),
+        ("ORDER BY n", "SUM(id) OVER w a, COUNT(n) OVER w b, LAST_VALUE(n) OVER w c"),
+        ("ORDER BY n DESC", "RANK() OVER w a, DENSE_RANK() OVER w b, CUME_DIST() OVER w c"),
+        ("ORDER BY id", "ROW_NUMBER() OVER w a, NTILE(7) OVER w b, PERCENT_RANK() OVER w c"),
+        ("ORDER BY id", "LAG(s, 3, 'none') OVER w a, LEAD(n, 2500) OVER w b, NTH_VALUE(s, 9) OVER w c"),
+        ("", "SUM(n) OVER w a, COUNT(*) OVER w b, MAX(s) OVER w c"),
+        ("PARTITION BY id < 4500", "SUM(n) OVER w a, COUNT(*) OVER w b, FIRST_VALUE(g) OVER w c"),
+        ("ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING", "SUM(n) OVER w a, MIN(s) OVER w b, FIRST_VALUE(n) OVER w c"),
+        ("ORDER BY id ROWS BETWEEN 5 FOLLOWING AND 7 FOLLOWING", "SUM(n) OVER w a, COUNT(*) OVER w b, LAST_VALUE(s) OVER w c"),
+        ("ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 4 PRECEDING", "SUM(n) OVER w a, COUNT(*) OVER w b"),
+        ("ORDER BY n RANGE BETWEEN 9 PRECEDING AND 5 FOLLOWING", "SUM(id) OVER w a, COUNT(*) OVER w b, FIRST_VALUE(n) OVER w c"),
+        ("ORDER BY n DESC RANGE BETWEEN 9 PRECEDING AND 5 PRECEDING", "SUM(id) OVER w a, COUNT(*) OVER w b, NTH_VALUE(n, 2) OVER w c"),
+        ("ORDER BY at RANGE BETWEEN INTERVAL 10 MINUTE PRECEDING AND INTERVAL 1 MINUTE FOLLOWING", "SUM(id) OVER w a, COUNT(*) OVER w b, FIRST_VALUE(id) OVER w c"),
+        ("ORDER BY n RANGE BETWEEN UNBOUNDED PRECEDING AND 100 FOLLOWING", "SUM(id) OVER w a, COUNT(*) OVER w b"),
+    ] {
+        asked.push(windows(over, of));
+    }
+    let mut wrong = Vec::new();
+    for sql in asked {
+        let (x, y) = (a.run(&sql).await, b.run(&sql).await);
+        if x != y || y.contains(" SQL syntax") || y.starts_with("1235 ") {
+            wrong.push(format!("{sql}\n{}\n---\n{}", x.chars().take(300).collect::<String>(), y.chars().take(300).collect::<String>()));
+        }
+        assert_eq!((small.work.used(), large.work.used()), ((0, 0), (0, 0)), "{sql}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    // A long frame that moves is much work for each row. It ends when its time is over.
+    let began = std::time::Instant::now();
+    let moves = "SELECT MAX(a) FROM (SELECT SUM(n) OVER (ORDER BY id ROWS 3000 PRECEDING) a FROM t) x";
+    assert!(a.run(&format!("SET max_execution_time = 200; {moves}")).await.starts_with("ok 0\n3024 "));
+    assert!(began.elapsed() < std::time::Duration::from_secs(5) && small.work.used() == (0, 0));
+}
+
 /// Many rows in many partitions, and many in one: what doesn't fit in memory is on disk.
 #[tokio::test]
 async fn windows_over_more_rows_than_fit_in_memory() {

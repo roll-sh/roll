@@ -29,6 +29,8 @@ const STRANGERS_BY: Duration = Duration::from_secs(20);
 /// A batch goes on until its answers take so much together, and without a valid token so much.
 const ANSWERS: usize = 64 << 20;
 const STRANGERS_ANSWERS: usize = 8 << 20;
+/// One call reads so much for its answer at most. (Without a valid token, what its request's answers may still take.)
+pub(crate) const ANSWER: usize = 64 << 20;
 /// So long one waits for room once it's here.
 const WAITS: Duration = Duration::from_secs(5);
 
@@ -48,6 +50,11 @@ pub(crate) struct Kept {
 impl Kept {
     pub(crate) fn answers(&self) -> Answers {
         Answers::new(if self.known { ANSWERS } else { STRANGERS_ANSWERS })
+    }
+
+    /// The most that the next call reads for its answer.
+    pub(crate) fn most(&self, answers: &Answers) -> usize {
+        if self.known { ANSWER } else { answers.left().min(ANSWER) }
     }
 
     /// An answer that takes `n` is there. (It has its memory already, so it waits for nobody: the next request finds less.)
@@ -87,11 +94,15 @@ impl std::fmt::Display for Unread {
 
 /// Whose requests count together; `None` for those of nobody roll code knows.
 pub(crate) fn account(caller: &crate::Result<Caller>) -> Option<Who> {
+    caller.as_ref().ok().and_then(who)
+}
+
+pub(crate) fn who(caller: &Caller) -> Option<Who> {
     let id = match caller {
-        Ok(Caller::Admin) => "admin".to_string(),
-        Ok(Caller::Owner { id, .. }) => format!("owner:{id}"),
-        Ok(Caller::App { id, .. }) => format!("app:{id}"),
-        Ok(Caller::Anonymous) | Err(_) => return None,
+        Caller::Admin => "admin".to_string(),
+        Caller::Owner { id, .. } => format!("owner:{id}"),
+        Caller::App { id, .. } => format!("app:{id}"),
+        Caller::Anonymous => return None,
     };
     Some(Who::new(&id, &id))
 }

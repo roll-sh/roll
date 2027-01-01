@@ -632,6 +632,54 @@ fn unput_bytes(b: &[u8], p: &mut usize, flip: u8) -> Option<Vec<u8>> {
     }
 }
 
+/// The numeric a key has at `pos` (`put_numeric`), moved past it: equal to the one stored, its
+/// display scale the smallest that holds it. None: another value's key, or one of more digits
+/// than are worth making.
+pub fn decode_numeric_key(b: &[u8], pos: &mut usize, desc: bool) -> Option<Value> {
+    let flip = if desc { 0xFF } else { 0 };
+    let first = *b.get(*pos)?;
+    if first == 0x00 || first == 0xFF {
+        *pos += 1;
+        return Some(Value::Null);
+    }
+    let mut p = *pos + 1;
+    let n = match first ^ flip {
+        NUM_NAN => Numeric::NaN,
+        NUM_POS_INF => Numeric::PosInf,
+        NUM_NEG_INF => Numeric::NegInf,
+        NUM_ZERO => Numeric::zero(),
+        tag @ (NUM_POS | NUM_NEG) => {
+            let flip = if tag == NUM_NEG { !flip } else { flip };
+            let e: [u8; 4] = b.get(p..p + 4)?.try_into().ok()?;
+            let exp = (u32::from_be_bytes(e.map(|x| x ^ flip)) ^ (1 << 31)) as i32;
+            p += 4;
+            // (Its digits without trailing zeros, each one more than it is; a 0 ends them.)
+            let mut digits = String::new();
+            loop {
+                let d = *b.get(p)? ^ flip;
+                p += 1;
+                match d {
+                    0 => break,
+                    1..=10 => digits.push((b'0' + d - 1) as char),
+                    _ => return None,
+                }
+            }
+            let scale = digits.len() as i64 - 1 - exp as i64;
+            if digits.is_empty() || !(-1000..=20_000).contains(&scale) {
+                return None;
+            }
+            digits.extend(std::iter::repeat_n('0', (-scale).max(0) as usize));
+            let whole: Numeric = digits.parse().ok()?;
+            let Numeric::Finite { int, .. } = whole else { return None };
+            let n = Numeric::from_parts(int, scale.max(0) as u32);
+            if tag == NUM_NEG { n.neg() } else { n }
+        }
+        _ => return None,
+    };
+    *pos = p;
+    Some(Value::numeric(n))
+}
+
 pub fn decode_index_value(
     b: &[u8],
     pos: &mut usize,
@@ -751,6 +799,26 @@ mod tests {
         let mut b = enc(&Value::text("ab"));
         b.extend(enc(&Value::text("")));
         assert!(a < b);
+    }
+
+    #[test]
+    fn numeric_keys_give_an_equal_number_back() {
+        let of = |s: &str| Value::numeric(s.parse().unwrap());
+        let mut all: Vec<Value> = ["0", "0.00", "1", "-1", "10", "1000000", "-1000", "1.50", "-1.50", "0.001", "-0.00012300", "123456789012345678901234567890.123456789", "99999999999999999999999999999999999999999999", "1e30", "-1e-30"].map(of).to_vec();
+        all.extend([Numeric::NaN, Numeric::PosInf, Numeric::NegInf].map(Value::numeric));
+        for v in &all {
+            for desc in [false, true] {
+                let mut k = Vec::new();
+                encode_value(&mut k, v, desc);
+                let end = k.len();
+                encode_value(&mut k, &Value::Int4(7), desc);
+                let mut at = 0;
+                let back = decode_numeric_key(&k, &mut at, desc).unwrap();
+                assert_eq!((back.cmp_total(v), at), (Ordering::Equal, end), "{v:?}, {desc}");
+                assert!((0..end).all(|n| decode_numeric_key(&k[..n], &mut 0, desc).is_none()), "{v:?} cut short");
+            }
+        }
+        assert!(decode_numeric_key(&enc(&Value::Int4(7)), &mut 0, false).is_none());
     }
 
     #[test]

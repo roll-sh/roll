@@ -1289,6 +1289,42 @@ pub struct DeferredFk {
 /// a transaction's and most unique keys' locks), so taking one allocates nothing.
 pub type LockKey = smallvec::SmallVec<[u8; 24]>;
 
+/// Rows held back in the order they came (`TxnState::hold_rows`), their keys and values back to back in `data`.
+#[derive(Default)]
+struct HeldRows {
+    data: Vec<u8>,
+    /// Each row's offset, and its key's and value's lengths.
+    rows: Vec<(usize, usize, usize)>,
+    /// Those before this one have gone in.
+    from: usize,
+}
+
+impl HeldRows {
+    /// A row whose value is `head` then `rest`.
+    fn push(&mut self, key: &[u8], head: &[u8], rest: &[u8]) {
+        self.rows.push((self.data.len(), key.len(), head.len() + rest.len()));
+        self.data.extend_from_slice(key);
+        self.data.extend_from_slice(head);
+        self.data.extend_from_slice(rest);
+    }
+
+    fn first(&self) -> Option<(&[u8], &[u8])> {
+        let &(at, k, v) = self.rows.get(self.from)?;
+        Some(self.data[at..at + k + v].split_at(k))
+    }
+
+    /// The first row has gone in. (After the last one the room is there for the next rows, unless one was very wide.)
+    fn pop(&mut self) {
+        self.from += 1;
+        if self.from >= self.rows.len() {
+            self.from = 0;
+            self.rows.clear();
+            self.data.clear();
+            self.data.shrink_to(1 << 20);
+        }
+    }
+}
+
 /// A heavyweight lock a transaction holds: its key and mode.
 pub type HeldLock = (LockKey, LockMode);
 
@@ -1603,7 +1639,7 @@ pub struct TxnState {
     loading: Option<Box<Loading>>,
     /// A COPY's rows held until its multi-insert batch is placed in the heap's model
     /// (`hold_rows`): its table and the rows' keys and stored bytes, without their TIDs.
-    held: Option<(u32, Vec<(Vec<u8>, Vec<u8>)>)>,
+    held: Option<(u32, HeldRows)>,
     /// What DDL that read the newest committed rows left for the rest of the transaction,
     /// and the snapshot a DDL statement doing that set aside (`DdlReads`). (One box: a
     /// transaction's drop tests one pointer.)
@@ -3291,7 +3327,7 @@ impl TxnState {
             && key_table(&key) == *t
             && crate::storage::toast::is_row_key(&key)
         {
-            rows.push((key, value));
+            rows.push(&key, &[], &value);
             return Ok(());
         }
         if let Some(l) = &mut self.loading
@@ -3336,6 +3372,15 @@ impl TxnState {
     pub(crate) fn put_fresh_parts_measured(
         &mut self, key: &[u8], head: &[u8], rest: &[u8], measured: Option<(usize, u64)>,
     ) -> Result<()> {
+        if !self.read_only
+            && self.savepoints.is_empty()
+            && let Some((t, rows)) = &mut self.held
+            && key_table(key) == *t
+            && crate::storage::toast::is_row_key(key)
+        {
+            rows.push(key, head, rest);
+            return Ok(());
+        }
         if !self.read_only
             && self.savepoints.is_empty()
             && self.held.is_none()
@@ -3471,38 +3516,49 @@ impl TxnState {
     /// stored and then stamped (`sizing::stamp_tids`). Nothing reads them meanwhile (COPY's
     /// multi-insert rule, no unique or exclusion check: the caller sees to it).
     pub fn hold_rows(&mut self, table: u32) {
-        self.held = Some((table, Vec::new()));
+        self.held = Some((table, HeldRows::default()));
     }
 
     /// The held rows stored under `keys` (in the order they were held) go in with `tids`.
     /// Rows held under other keys (none, when the batch is the one held) stay held.
     pub fn store_held_rows(&mut self, keys: &[Vec<u8>], tids: &[(u32, u16)]) -> Result<()> {
-        let Some((t, rows)) = self.held.take() else {
+        let Some((t, mut rows)) = self.held.take() else {
             return Ok(());
         };
-        let mut rows = rows.into_iter().peekable();
         let mut r = Ok(());
+        let mut head = Vec::with_capacity(31);
         for (k, tid) in keys.iter().zip(tids) {
-            if rows.peek().is_some_and(|(hk, _)| hk == k) {
-                let (hk, bytes) = rows.next().expect("peeked");
-                r = crate::exec::scan::with_tid(&bytes, *tid).and_then(|b| self.put_fresh(hk, b));
+            if let Some((hk, bytes)) = rows.first()
+                && hk == k.as_slice()
+            {
+                r = self.put_held(hk, bytes, *tid, &mut head);
+                rows.pop();
                 if r.is_err() {
                     break;
                 }
             }
         }
-        let rest: Vec<_> = rows.collect();
-        self.held = Some((t, rest));
+        self.held = Some((t, rows));
         r
+    }
+
+    /// A row held as `bytes` goes in under `key` with its TID (`exec::scan::with_tid`'s bytes, in two parts).
+    fn put_held(&mut self, key: &[u8], bytes: &[u8], tid: (u32, u16), head: &mut Vec<u8>) -> Result<()> {
+        let (xmin, rest) = crate::exec::scan::tid_header(bytes, tid, head)?;
+        let measured = self.loading.as_ref().filter(|l| key_table(key) == l.table).and_then(|l| {
+            crate::storage::row::stored_tuple_len(rest, &l.types, &l.virt).map(|len| (len, xmin))
+        });
+        self.put_fresh_parts_measured(key, head, rest, measured)
     }
 
     /// Rows are held no longer: those still held go in as they are (without TIDs).
     pub fn end_hold(&mut self) -> Result<()> {
-        let Some((_, rows)) = self.held.take() else {
+        let Some((_, mut rows)) = self.held.take() else {
             return Ok(());
         };
-        for (k, v) in rows {
-            self.put_fresh(k, v)?;
+        while let Some((k, v)) = rows.first() {
+            self.put_fresh(k.to_vec(), v.to_vec())?;
+            rows.pop();
         }
         Ok(())
     }

@@ -20,7 +20,7 @@
 //! shipper skips past what's there instead of overwriting a log another owner may replay.
 
 use crate::codec::{Reader, put_bytes, put_uvarint};
-use crate::manifest::{SegRef, TableId, segment_key, segment_seq};
+use crate::manifest::{SegRef, TableId, log_prefix, segment_key, segment_seq};
 use anyhow::{Result, bail};
 use bytes::{BufMut, Bytes};
 use parking_lot::Mutex;
@@ -216,8 +216,11 @@ impl Shipper {
     /// Start a node's shipper and its background flush loop.
     pub async fn start(node: impl Into<String>, objects: Objects, cfg: LogConfig) -> Result<Arc<Self>> {
         let node = node.into();
-        let existing = objects.list(&format!("nosql/log/{node}/")).await?;
-        let next = existing.iter().filter_map(|(k, _)| segment_seq(k)).max().map_or(1, |s| s + 1);
+        let asked = std::time::Instant::now();
+        let last = last_segment(&objects, &node).await?;
+        let (segment, ms) = (last.number.unwrap_or(0), asked.elapsed().as_millis() as u64);
+        tracing::info!(node, segment, pages = last.pages, ms, "nosql log: found its end");
+        let next = segment + 1;
         let (stored, _) = watch::channel(0);
         let me = Arc::new(Self {
             node,
@@ -385,8 +388,7 @@ impl Shipper {
                 Ok(Some(_)) => break,
                 Ok(None) => {
                     // Taken by another process running as this node: continue after its segments.
-                    let existing = self.objects.list(&format!("nosql/log/{}/", self.node)).await.unwrap_or_default();
-                    let next = existing.iter().filter_map(|(k, _)| segment_seq(k)).max().unwrap_or(seq).max(seq) + 1;
+                    let next = last_segment(&self.objects, &self.node).await.ok().and_then(|l| l.number).unwrap_or(seq).max(seq) + 1;
                     self.next_seq.fetch_max(next + 1, Ordering::SeqCst);
                     tracing::warn!(key, next, "nosql log segment number already taken by another process with this node id; skipping past it");
                     seq = next;
@@ -422,6 +424,11 @@ impl Shipper {
         self.stored.send_replace(p.generation);
         Ok(())
     }
+}
+
+/// The number of the newest segment in `node`'s log.
+async fn last_segment(objects: &Objects, node: &str) -> Result<pg_storage::Highest> {
+    objects.highest(&log_prefix(node), |n| segment_key(node, n), segment_seq).await
 }
 
 /// Fetch and decode one segment.

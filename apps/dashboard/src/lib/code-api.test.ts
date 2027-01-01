@@ -130,6 +130,23 @@ describe("responses", () => {
     expect(await createCodeApi("http://api").claim("acme/web", "a")).toBeNull();
   });
 
+  it("asks for a raw blob again when the server is busy, twice at most", async () => {
+    vi.useFakeTimers();
+    let busy = 1;
+    const calls = mockFetch(() => (busy-- > 0 ? json(503, { error: "busy" }, { "retry-after": "1" }) : new Response(new Uint8Array([1]), { status: 200 })));
+    const api = createCodeApi("http://api");
+    const file = api.blob("acme/web", "main", "long.bin");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect((await file)!.bytes).toEqual(new Uint8Array([1]));
+    busy = 9;
+    calls.length = 0;
+    const none = expect(api.blob("acme/web", "main", "long.bin")).rejects.toMatchObject({ status: 503 });
+    await vi.advanceTimersByTimeAsync(5000);
+    await none;
+    expect(calls.length).toBe(3);
+    vi.useRealTimers();
+  });
+
   it("reads raw blobs with the changeset header, null on 404", async () => {
     mockFetch((url) =>
       url.includes("missing") ? new Response(null, { status: 404 }) : new Response(new Uint8Array([0, 1, 2]), { status: 200, headers: { "x-roll-changeset": "cs_abc" } }),

@@ -329,13 +329,28 @@ impl Block {
     async fn values(&mut self, cx: &mut Cx<'_>, exprs: &[plan::Expr], row: &[Value]) -> Result<Row> {
         let mut out = Vec::with_capacity(exprs.len());
         for e in exprs {
-            out.push(self.ask(cx, Ask::Value(e), row).await?);
+            out.push(match as_it_is(e, row) {
+                Some(v) => v,
+                None => self.ask(cx, Ask::Value(e), row).await?,
+            });
         }
         Ok(out)
     }
 
     pub async fn value(&mut self, cx: &mut Cx<'_>, e: &plan::Expr, row: &[Value]) -> Result<Value> {
-        self.ask(cx, Ask::Value(e), row).await
+        match as_it_is(e, row) {
+            Some(v) => Ok(v),
+            None => self.ask(cx, Ask::Value(e), row).await,
+        }
+    }
+}
+
+/// A column of the row or a constant: nothing is computed for it, and nothing can stop it or be noted.
+fn as_it_is(e: &plan::Expr, row: &[Value]) -> Option<Value> {
+    match &e.kind {
+        plan::ExprKind::Slot(n) => Some(row[*n].clone()),
+        plan::ExprKind::Const(v) => Some(v.clone()),
+        _ => None,
     }
 }
 
@@ -507,6 +522,8 @@ impl Cursor {
                             }
                             args.push(its);
                         }
+                        // (A long text may be sorted in it, and plain columns were taken without a turn.)
+                        cx.turn().await?;
                         groups.add(key, args, aggregates, cx.env).await?;
                     }
                 }
@@ -673,7 +690,7 @@ impl Cursor {
                     bytes += exprs.len() * size_of::<Value>();
                     let mut its = work::Together::default();
                     for e in exprs {
-                        let v = block.ask(cx, Ask::Value(e), &r).await?;
+                        let v = block.value(cx, e, &r).await?;
                         let size = its.passes(&v);
                         if size > 0 {
                             charge.add(size)?;
