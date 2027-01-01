@@ -1158,6 +1158,19 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Orgs (docs/orgs.md): each has a roll code owner of its name, and roll code reads what a
     // person reaches of their orgs on every request.
     workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone(), packages: packages_slot.clone() }));
+    if let Some(b) = &billing {
+        workspace.set_affiliate_rules(std::sync::Arc::new(billing::AffiliateRules(b.clone())));
+        // Who pays for an org changed: its machines are held to that one's plan and spend cap now,
+        // not at billing's next pass.
+        let (b, on) = (b.clone(), tokio::runtime::Handle::current());
+        workspace.on_event(Box::new(move |e| {
+            if e.action.starts_with("org.affiliate") && e.detail["as"] == "parent" {
+                let (b, org) = (b.clone(), e.project.clone());
+                on.spawn(async move { b.sync_account(&org, false).await });
+            }
+            Ok(())
+        }));
+    }
     if let Some(c) = &code {
         c.code.set_org_reach(std::sync::Arc::new(workspace::OrgReach { workspace: workspace.clone(), accounts: people.accounts.clone() }));
         // A repo's import shows on every canvas it's on as it goes (docs/workspace.md,

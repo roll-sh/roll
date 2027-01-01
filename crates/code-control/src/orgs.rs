@@ -89,6 +89,13 @@ pub trait OrgReach: Send + Sync {
         Ok(OrgPeople::default())
     }
 
+    /// The orgs the one whose roll code owner is `code_owner` is affiliated with, for its page
+    /// (docs/orgs.md, "Affiliated organisations"): those it shows to everyone, and for `viewer` (a
+    /// person's roll code owner) also those they may know of.
+    fn affiliations(&self, _code_owner: &str, _viewer: Option<&str>) -> std::result::Result<Affiliations, String> {
+        Ok(Affiliations::default())
+    }
+
     /// Whether the org whose roll code owner is `code_owner` lets its members' own machines work
     /// on its repos (the org's setting, default on; docs/code/agents.md, "Agents in roll code");
     /// `None` for an owner that's no org's. Asked on every grant and every use of one.
@@ -121,6 +128,25 @@ pub struct OrgRefusal {
     pub status: u16,
     pub code: String,
     pub message: String,
+}
+
+/// The orgs an org is affiliated with, as its page shows them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Affiliations {
+    /// The one it's affiliated with.
+    pub parent: Option<AffiliatedOrg>,
+    /// Those affiliated with it, by name.
+    pub orgs: Vec<AffiliatedOrg>,
+}
+
+/// An org on another's page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffiliatedOrg {
+    /// Its roll code owner (`own_…`).
+    pub code_owner: String,
+    pub members: u64,
+    /// Everyone sees it there; `false`: only this viewer and others who may know.
+    pub public: bool,
 }
 
 /// An org's people, as its page shows them.

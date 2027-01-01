@@ -18,6 +18,7 @@
 //!
 //! [`api::router`] serves it under `/v1/workspace`.
 
+pub mod affiliations;
 pub mod api;
 pub mod belongs;
 pub mod elevation;
@@ -35,6 +36,7 @@ pub use leaving::{Leaving, Way};
 pub use groups::{Counts, Group, GroupMember, GroupOp, GroupRole};
 pub use members::{Actor, HomeRow, Homed, Invite, Member, MemberEvent, MyInvite, People, Person, TrustBasis};
 pub use shortcuts::{Shortcut, ShortcutOrg};
+pub use affiliations::{AffiliateAccess, AffiliateChange, AffiliateRules, AffiliateSide, AffiliateTerms, Affiliated, Affiliation, AffiliationAsk, AffiliationChanged, ShownAffiliation};
 pub use orgs::{Namespace, Org, OrgChange, OrgGroup, OrgInvite, OrgMember, OrgOwners, OrgReach, OrgRole, OrgVia};
 
 use code_sql::{Db, OptionalExtension, Target, params};
@@ -389,6 +391,7 @@ pub struct Workspace {
     owners: std::sync::OnceLock<std::sync::Arc<dyn Owners>>,
     people: std::sync::OnceLock<std::sync::Arc<dyn People>>,
     org_owners: std::sync::OnceLock<std::sync::Arc<dyn OrgOwners>>,
+    affiliate_rules: std::sync::OnceLock<std::sync::Arc<dyn AffiliateRules>>,
     /// roll-access's grants as they are now, for an invite's inviter at accept time.
     grants: std::sync::OnceLock<std::sync::Arc<dyn roll_auth::Grants>>,
     web_url: std::sync::OnceLock<String>,
@@ -435,6 +438,7 @@ impl Workspace {
         db.ensure_schema(groups::SCHEMA)?;
         db.ensure_schema(events::SCHEMA)?;
         db.ensure_schema(orgs::SCHEMA)?;
+        db.ensure_schema(affiliations::SCHEMA)?;
         db.ensure_schema(shortcuts::SCHEMA)?;
         // The live feed's sequence and resources' provisioning (docs/workspace.md, "The live feed").
         feed::migrate(&db)?;
@@ -468,7 +472,7 @@ impl Workspace {
         })?;
         // Members came after owners: every project's maker is its owner.
         db.migrate("workspace-members", members::migrate)?;
-        let ws = Workspace { db, before_delete: Default::default(), asks_home: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), org_owners: Default::default(), grants: Default::default(), web_url: Default::default(), not_yet: Default::default(), trial: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default(), streams: Default::default(), hub: feed::Hub::new(), feed_key: Default::default(), sessions: Default::default(), probes: Default::default() };
+        let ws = Workspace { db, before_delete: Default::default(), asks_home: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), org_owners: Default::default(), affiliate_rules: Default::default(), grants: Default::default(), web_url: Default::default(), not_yet: Default::default(), trial: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default(), streams: Default::default(), hub: feed::Hub::new(), feed_key: Default::default(), sessions: Default::default(), probes: Default::default() };
         // The cursors' key, made now where this node may write (a read region's comes from its home).
         let _ = ws.feed_key();
         Ok(ws)

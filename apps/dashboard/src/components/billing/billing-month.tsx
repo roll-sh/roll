@@ -1,7 +1,7 @@
 import { Moon } from "lucide-react";
 import { useState } from "react";
 import { billingApi, formatUsd, type BillingOwner, type BillingSummary, type StatementLine } from "@/lib/billing-api";
-import { isInternal, monthName, monthView, nameOf, nanos, ratio, usdOf, type MonthView } from "@/lib/billing-view";
+import { isInternal, monthName, monthView, nameOf, nanos, orgSaid, ratio, usdOf, type MonthView } from "@/lib/billing-view";
 import { useAction } from "../use-action";
 import { btn, ErrorNote, input, primary } from "../ui";
 
@@ -28,6 +28,7 @@ const dayOf = (ms: number) => new Date(ms).toLocaleDateString("en-US", { month: 
 export function ThisMonth({ summary, now }: { summary: BillingSummary; now: number }) {
   const v = monthView(summary, now);
   const free = summary.plan === "free";
+  if (summary.paid_for) return <PaidMonth summary={summary} v={v} />;
   if (isInternal(summary)) return <InternalMonth summary={summary} v={v} />;
   return (
     <Card id="month" title={monthName(summary.period)} aside={`${Math.round(v.through * 100)}% through · ends ${dayOf(v.ends)}`}>
@@ -65,6 +66,25 @@ function InternalMonth({ summary, v }: { summary: BillingSummary; v: MonthView }
         </div>
         <dl className="mt-6 grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
           <Figure label="Due" value={formatUsd("0")} hint="never charged" />
+          <Figure label={`Projected by ${dayOf(v.ends)}`} value={`≈ ${formatUsd(usdOf(v.projected))}`} hint="at list price" />
+        </dl>
+      </div>
+    </Card>
+  );
+}
+
+/** The month of an org another one pays for: what it used, and nothing due. */
+function PaidMonth({ summary, v }: { summary: BillingSummary; v: MonthView }) {
+  const payer = summary.paid_by;
+  return (
+    <Card id="month" title={monthName(summary.period)} aside={`${Math.round(v.through * 100)}% through · ends ${dayOf(v.ends)}`}>
+      <div>
+        <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+          <span className="text-[34px] leading-10 font-[560] tracking-[-0.045em] tabular-nums">{formatUsd(summary.usage_usd)}</span>
+          <span className="text-[13.5px] text-muted">used at list price, on {payer ? `${orgSaid(payer)}'s` : "another organisation's"} bill</span>
+        </div>
+        <dl className="mt-6 grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
+          <Figure label="Due" value={formatUsd("0")} hint={payer ? `${orgSaid(payer)} pays` : "paid for"} />
           <Figure label={`Projected by ${dayOf(v.ends)}`} value={`≈ ${formatUsd(usdOf(v.projected))}`} hint="at list price" />
         </dl>
       </div>

@@ -146,6 +146,37 @@ pub trait Directory: Send + Sync {
     fn internal(&self, _account: &str) -> Result<Option<Internal>, String> {
         Ok(None)
     }
+    /// The orgs that paid for org `account`, and when (docs/orgs.md, "Affiliated organisations"),
+    /// oldest first; the one with no end does now. Asked every time, never cached.
+    fn payers(&self, _account: &str) -> Result<Vec<Paid>, String> {
+        Ok(Vec::new())
+    }
+    /// The orgs `account` pays for now.
+    fn pays_for(&self, _account: &str) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    /// An org's name and display name.
+    fn names(&self, _org: &str) -> Result<Option<(String, String)>, String> {
+        Ok(None)
+    }
+    /// Whether `user` may know that `payer` and `org` are affiliated.
+    fn knows(&self, _user: &str, _payer: &str, _org: &str) -> Result<bool, String> {
+        Ok(true)
+    }
+}
+
+/// A time one org paid for another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paid {
+    pub payer: String,
+    pub since: i64,
+    pub until: Option<i64>,
+}
+
+impl Paid {
+    fn at(&self, ms: i64) -> bool {
+        self.since <= ms && self.until.is_none_or(|u| u > ms)
+    }
 }
 
 /// Why an account is roll's own: on the `internal` plan, never charged and held to no plan.
@@ -357,6 +388,8 @@ impl Billing {
         db.add_column("billing_settled", "ci_free_nanos", "INTEGER")?;
         db.add_column("billing_usage", "asleep_gb_ms", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("billing_settled", "asleep_free_gb", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("billing_usage", "org", "TEXT NOT NULL DEFAULT ''")?;
+        db.add_column("billing_floors", "org", "TEXT NOT NULL DEFAULT ''")?;
         let machines = cfg.machines.clone();
         let prices = cfg.prices;
         let b = Arc::new(Billing {
@@ -422,9 +455,47 @@ impl Billing {
         }
     }
 
-    /// Account `account`'s terms now (its row, or `free`'s without one).
+    fn payers(&self, account: &str) -> Result<Vec<Paid>> {
+        if kind_of(account) != "org" {
+            return Ok(Vec::new());
+        }
+        self.dir.payers(account).map_err(Error::Upstream)
+    }
+
+    /// The account that pays for `account` now: itself, or the org it's affiliated with when that
+    /// one pays (docs/orgs.md). Its plan, limits and spend cap are that one's then. A directory
+    /// that can't answer is an error, never "itself": an org that's paid for would be held to
+    /// `free`.
+    pub fn payer(&self, account: &str) -> Result<String> {
+        Ok(self.payers(account)?.into_iter().find(|p| p.until.is_none()).map_or_else(|| account.to_string(), |p| p.payer))
+    }
+
+    /// The row of whoever pays for `account` now.
+    fn paying(&self, account: &str) -> Result<store::AccountRow> {
+        self.account_or_free(&self.payer(account)?)
+    }
+
+    /// Account `account`'s terms now: those of whoever pays for it (its row, or `free`'s without
+    /// one).
     pub fn terms_of(&self, account: &str) -> Result<Terms> {
-        Ok(self.terms(&self.account_or_free(account)?))
+        Ok(self.terms(&self.paying(account)?))
+    }
+
+    /// Why another org can't start paying for `account`: it has a plan or a bill of its own.
+    pub fn bars_paying_for(&self, account: &str) -> Result<Option<String>> {
+        let a = self.account_or_free(account)?;
+        Ok(if a.past_due_since.is_some() {
+            Some("has an unpaid invoice: it's paid first".into())
+        } else if a.stripe_subscription.is_some() || a.plan != "free" {
+            Some("has a plan of its own: cancel it in its billing first".into())
+        } else {
+            None
+        })
+    }
+
+    /// How many orgs may be affiliated with `account`, by the plan it's on.
+    pub fn affiliated_orgs(&self, account: &str) -> Result<u32> {
+        Ok(self.terms_of(account)?.plan.affiliated_orgs)
     }
 
     /// The machines quotas account `account` is held to now (`free`'s without a row).
@@ -434,7 +505,7 @@ impl Billing {
 
     /// [`Billing::terms_of`] and [`Billing::quotas_of`] in one read.
     pub fn limits_of(&self, account: &str) -> Result<(Terms, Quotas)> {
-        let a = self.account_or_free(account)?;
+        let a = self.paying(account)?;
         let terms = self.terms(&a);
         let quotas = self.quotas(&a, &terms, self.now());
         Ok((terms, quotas))
@@ -569,7 +640,7 @@ impl Billing {
         if kind_of(account) == "other" {
             return Ok(());
         }
-        let a = self.account_or_free(account)?;
+        let a = self.paying(account)?;
         let t = self.terms(&a);
         let period = period_of(self.now());
         let s = self.db.read(|c| self.standing_in(c, &a, &t, &period))?;
@@ -588,10 +659,10 @@ impl Billing {
         if kind_of(account) == "other" {
             return Ok(());
         }
-        let a = self.account_or_free(account)?;
+        let a = self.paying(account)?;
         let t = self.terms(&a);
         let period = period_of(self.now());
-        let (s, used) = self.db.read(|c| Ok::<_, Error>((self.standing_in(c, &a, &t, &period)?, store::ci_total(c, account, &period)?)))?;
+        let (s, used) = self.db.read(|c| Ok::<_, Error>((self.standing_in(c, &a, &t, &period)?, store::ci_total(c, &a.id, &period)?)))?;
         if s.capped {
             return Err(Error::SpendCap(account.to_string()));
         }
@@ -613,9 +684,10 @@ impl Billing {
         if kind_of(account) == "other" {
             return Ok(None);
         }
-        let t = self.terms_of(account)?;
+        let a = self.paying(account)?;
+        let t = self.terms(&a);
         let period = period_of(self.now());
-        let used = self.db.read(|c| store::ci_total(c, account, &period))? + unreported;
+        let used = self.db.read(|c| store::ci_total(c, &a.id, &period))? + unreported;
         Ok(Some(ci::Month { free_minutes: t.plan.ci.free_minutes, vcpus: t.plan.ci.vcpus, used_minutes: ci::minutes(used), stops: t.stops() }))
     }
 
@@ -628,10 +700,29 @@ impl Billing {
         Ok(self.terms_of(account)?.plan.ci.vcpus)
     }
 
+    /// Each item with whom it's charged to: who paid for its account when it was used.
+    fn charged<'a>(&self, items: &'a [Usage]) -> Result<Vec<store::Item<'a>>> {
+        let mut of: BTreeMap<&str, Vec<Paid>> = BTreeMap::new();
+        let mut out = Vec::with_capacity(items.len());
+        for u in items {
+            if !of.contains_key(u.account.as_str()) {
+                of.insert(&u.account, self.payers(&u.account)?);
+            }
+            let payer = of[u.account.as_str()].iter().find(|p| p.at(u.at_ms));
+            out.push(store::Item {
+                usage: u,
+                account: payer.map_or_else(|| u.account.clone(), |p| p.payer.clone()),
+                org: payer.map_or("", |_| u.account.as_str()),
+            });
+        }
+        Ok(out)
+    }
+
     /// Record pushed usage (each item once by key), then bring new accounts' quotas into line.
     pub async fn record(&self, items: &[Usage]) -> Result<()> {
         let (now, open) = (self.now(), period_of(self.now()));
-        let made = self.db.write(|c| store::record(c, items, &open, now))?;
+        let items = self.charged(items)?;
+        let made = self.db.write(|c| store::record(c, &items, &open, now))?;
         for a in made {
             self.sync_account(&a, false).await;
         }
@@ -667,12 +758,13 @@ impl Billing {
             let page = feed.page(&after).await.map_err(Error::Upstream)?;
             let (now, open) = (self.now(), period_of(self.now()));
             let product = feed.product();
+            let items = self.charged(&page.items)?;
             let made = self.db.write(|c| {
                 // Another node moved the cursor meanwhile: this page is already in.
                 if store::cursor(c, product)? != after {
                     return Ok(Vec::new());
                 }
-                let made = store::record(c, &page.items, &open, now)?;
+                let made = store::record(c, &items, &open, now)?;
                 store::set_cursor(c, product, &page.next, now)?;
                 Ok::<_, Error>(made)
             })?;
@@ -696,6 +788,22 @@ impl Billing {
         }
     }
 
+    /// [`Billing::sync_account`], for it and every org it pays for: they're on its plan and cap.
+    pub async fn sync_with_paid(&self, id: &str) {
+        self.sync_account(id, false).await;
+        if kind_of(id) != "org" {
+            return;
+        }
+        match self.dir.pays_for(id) {
+            Ok(orgs) => {
+                for o in orgs {
+                    self.sync_account(&o, false).await;
+                }
+            }
+            Err(e) => tracing::warn!(account = id, error = %e, "billing: asking which orgs an account pays for"),
+        }
+    }
+
     async fn try_sync(&self, id: &str, force: bool) -> Result<()> {
         let Some(m) = self.cfg.machines.clone() else {
             return Ok(());
@@ -704,8 +812,13 @@ impl Billing {
         let Some(a) = self.db.read(|c| store::account(c, id))? else {
             return Ok(());
         };
-        let t = self.terms(&a);
-        let q = self.quotas(&a, &t, now);
+        // Whoever pays for it decides; what was pushed and done to its machines is its own row's.
+        let p = match self.payer(id)? {
+            p if p == a.id => a.clone(),
+            p => self.account_or_free(&p)?,
+        };
+        let t = self.terms(&p);
+        let q = self.quotas(&p, &t, now);
         let json = serde_json::to_string(&q).unwrap_or_default();
         if force || a.pushed.as_deref() != Some(json.as_str()) {
             m.set_quotas(id, &q)
@@ -721,7 +834,7 @@ impl Billing {
         let period = period_of(now);
         let capped = self
             .db
-            .read(|c| self.standing_in(c, &a, &t, &period))?
+            .read(|c| self.standing_in(c, &p, &t, &period))?
             .capped;
         if capped != a.suspended {
             if capped {
@@ -746,7 +859,10 @@ impl Billing {
                 )
             })?;
         }
-        if t.internal.is_none() && self.past_due_over(&a, now) && !a.fell_back {
+        if p.id != a.id && a.fell_back && !self.past_due_over(&p, now) {
+            self.db.write(|c| c.execute("UPDATE billing_accounts SET fell_back = 0, updated_at = ? WHERE id = ?", code_sql::params![now, id]))?;
+        }
+        if t.internal.is_none() && self.past_due_over(&p, now) && !a.fell_back {
             // Free's limits are pushed above; what's awake past them sleeps (nothing is deleted),
             // and wakes again within them.
             if !capped {
@@ -818,7 +934,8 @@ impl Billing {
         let due = self.db.read(|c| store::unsettled(c, &ripe))?;
         for (account, period) in due {
             // The terms are read first: whether it's roll's own is the directory's, not this write's.
-            let t = self.terms_of(&account)?;
+            // What's on an account is its own to settle, whoever pays for it now.
+            let t = self.terms(&self.account_or_free(&account)?);
             self.db.write(|c| {
                 if store::settled(c, &account, &period)?.is_some() {
                     return Ok(());
@@ -866,14 +983,82 @@ impl Billing {
         Ok(())
     }
 
-    /// A period's statement (`period`: `YYYY-MM`), exact to the nano-dollar.
+    /// What `account` used a day over the last 30, at list price less what's free: what others paid
+    /// for too.
     pub fn days(&self, account: &str) -> Result<Value> {
         let first = self.now().div_euclid(DAY_MS) - (DAYS - 1);
         let t = self.terms(&self.account_or_free(account)?);
-        let days = self.db.read(|c| store::days(c, account, first * DAY_MS, DAYS as usize, t.free()))?;
+        let mut days = self.db.read(|c| store::days(c, account, None, first * DAY_MS, DAYS as usize, t.free()))?;
+        for payer in self.ever_paid(account)? {
+            let t = self.terms(&self.account_or_free(&payer)?);
+            let theirs = self.db.read(|c| store::days(c, &payer, Some(account), first * DAY_MS, DAYS as usize, t.free()))?;
+            days.iter_mut().zip(theirs).for_each(|(d, n)| *d += n);
+        }
         Ok(json!({ "account": account, "start": first, "usd": days.into_iter().map(usd).collect::<Vec<_>>() }))
     }
 
+    /// Every org that paid for `account` at some time, each once.
+    fn ever_paid(&self, account: &str) -> Result<std::collections::BTreeSet<String>> {
+        Ok(self.payers(account)?.into_iter().map(|p| p.payer).collect())
+    }
+
+    /// What `account` used in `period` that others paid for: its own lines of theirs, and nothing
+    /// else of theirs.
+    fn paid_lines(&self, account: &str, period: &str) -> Result<Vec<Line>> {
+        let mut out = Vec::new();
+        for payer in self.ever_paid(account)? {
+            let t = self.terms(&self.account_or_free(&payer)?);
+            let lines = self.db.read(|c| {
+                let free = store::settled(c, &payer, period)?.map_or(t.free(), |s| s.free);
+                Ok::<_, Error>(store::lines(c, &payer, period, free)?)
+            })?;
+            out.extend(lines.into_iter().filter(|l| l.org == account));
+        }
+        Ok(out)
+    }
+
+    /// An org as billing names it beside another's.
+    fn named(&self, org: &str) -> Result<Value> {
+        let (name, display_name) = self.dir.names(org).map_err(Error::Upstream)?.map_or((None, None), |(n, d)| (Some(n), Some(d)));
+        Ok(json!({ "account": org, "name": name, "display_name": display_name }))
+    }
+
+    /// What each org used of `lines`, `account`'s in a period: its own, then the orgs it pays for,
+    /// by what they used. Empty when it pays for nobody. One that `viewer` may not know of is
+    /// counted without its name.
+    fn by_org(&self, account: &str, lines: &[Line], viewer: Option<&str>) -> Result<Vec<Value>> {
+        if kind_of(account) != "org" {
+            return Ok(Vec::new());
+        }
+        let mut of: BTreeMap<String, Nanos> = self.dir.pays_for(account).map_err(Error::Upstream)?.into_iter().map(|o| (o, 0)).collect();
+        for l in lines.iter().filter(|l| !l.org.is_empty()) {
+            *of.entry(l.org.clone()).or_default() += l.amount_nanos;
+        }
+        if of.is_empty() {
+            return Ok(Vec::new());
+        }
+        let own: Nanos = lines.iter().filter(|l| l.org.is_empty()).map(|l| l.amount_nanos).sum();
+        let mut out = vec![(own, self.named(account)?)];
+        let mut hidden = None;
+        let mut orgs: Vec<(String, Nanos)> = of.into_iter().collect();
+        orgs.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        for (org, nanos) in orgs {
+            match viewer {
+                Some(v) if !self.dir.knows(v, account, &org).map_err(Error::Upstream)? => *hidden.get_or_insert(0) += nanos,
+                _ => out.push((nanos, self.named(&org)?)),
+            }
+        }
+        if let Some(n) = hidden {
+            out.push((n, json!({ "account": null, "name": null, "display_name": null })));
+        }
+        Ok(out.into_iter().map(|(n, mut v)| {
+            v["usage_usd"] = json!(usd(n));
+            v
+        }).collect())
+    }
+
+    /// A period's statement (`period`: `YYYY-MM`), exact to the nano-dollar. What another org paid
+    /// for is on it too, apart from what the account pays.
     pub fn statement(&self, account: &str, period: &str) -> Result<Value> {
         if parse_period(period).is_none() {
             return Err(Error::BadRequest(format!(
@@ -896,6 +1081,9 @@ impl Billing {
             Some(s) => (s.plan.clone(), s.price_nanos, s.included_nanos, s.cap_nanos),
             None => (t.plan.id.clone(), t.price, t.included, t.cap),
         };
+        let paid = self.paid_lines(account, period)?;
+        let paid_nanos: Nanos = paid.iter().map(|l| l.amount_nanos).sum();
+        let orgs = self.by_org(account, &lines, None)?;
         let usage: Nanos = lines.iter().map(|l| l.amount_nanos).sum();
         let asleep_free: Nanos = lines.iter().map(|l| l.free_nanos).sum();
         let applied = settled
@@ -912,10 +1100,14 @@ impl Billing {
             "period": period,
             "plan": plan,
             "state": settled.as_ref().map_or("open", |_| "settled"),
-            "lines": lines.iter().map(|l| json!({
+            // `org`: whose it is, when this account pays for another's. `paid`: another org paid.
+            "lines": lines.iter().map(|l| (l, false)).chain(paid.iter().map(|l| (l, true))).map(|(l, paid)| json!({
                 "product": l.product, "resource": l.resource, "description": l.description,
                 "quantity": l.quantity, "unit": l.unit, "amount_usd": usd(l.amount_nanos), "free_usd": usd(l.free_nanos),
+                "org": Some(&l.org).filter(|o| !paid && !o.is_empty()), "paid": paid,
             })).collect::<Vec<_>>(),
+            "orgs": orgs,
+            "paid_usd": usd(paid_nanos),
             "asleep_free_gb": plan_free.asleep_gb,
             "asleep_free_usd": usd(asleep_free),
             "usage_usd": usd(usage),
@@ -931,20 +1123,33 @@ impl Billing {
         }))
     }
 
-    /// Where an account stands this month: its plan, included usage, usage so far and cap. What
-    /// an org's members read.
+    /// Where an account stands this month: its plan, included usage, usage so far and cap.
     pub fn summary(&self, account: &str) -> Result<Value> {
+        self.summary_for(account, None)
+    }
+
+    /// [`Billing::summary`] as `viewer` reads it, one of the account's people: an org it's
+    /// affiliated with that they may not know of isn't named.
+    pub fn summary_for(&self, account: &str, viewer: Option<&str>) -> Result<Value> {
         let now = self.now();
         let period = period_of(now);
+        let payer = self.payer(account)?;
+        if payer != account {
+            return self.paid_summary(account, &payer, &period, viewer);
+        }
         let a = self.account_or_free(account)?;
         let t = self.terms(&a);
-        let (s, ci) = self.db.read(|c| {
+        let (s, ci, lines) = self.db.read(|c| {
             Ok::<_, Error>((
                 self.standing_in(c, &a, &t, &period)?,
                 store::ci_total(c, account, &period)?,
+                store::lines(c, account, &period, t.free())?,
             ))
         })?;
         Ok(json!({
+            "paid_for": false,
+            "paid_by": null,
+            "orgs": self.by_org(account, &lines, viewer)?,
             "account": account,
             "kind": kind_of(account),
             "plan": t.plan.id,
@@ -974,6 +1179,56 @@ impl Billing {
         }))
     }
 
+    /// [`Billing::summary_for`] an org another pays for: that one's plan, and only what this one
+    /// used. Nothing it pays, and nothing of the other's bill.
+    fn paid_summary(&self, account: &str, payer: &str, period: &str, viewer: Option<&str>) -> Result<Value> {
+        let a = self.account_or_free(payer)?;
+        let t = self.terms(&a);
+        let own = self.terms(&self.account_or_free(account)?);
+        let (s, mut lines) = self.db.read(|c| Ok::<_, Error>((self.standing_in(c, &a, &t, period)?, store::lines(c, account, period, own.free())?)))?;
+        lines.extend(self.paid_lines(account, period)?);
+        let usage: Nanos = lines.iter().map(|l| l.amount_nanos).sum();
+        let ci: f64 = lines.iter().filter(|l| l.product == ci::PRODUCT && l.amount_nanos > 0).map(|l| l.quantity).sum();
+        let known = viewer.map_or(Ok(true), |v| self.dir.knows(v, payer, account)).map_err(Error::Upstream)?;
+        Ok(json!({
+            "paid_for": true,
+            "paid_by": if known { self.named(payer)? } else { Value::Null },
+            "orgs": [],
+            "account": account,
+            "kind": kind_of(account),
+            "plan": t.plan.id,
+            "plan_name": t.plan.name,
+            "price_usd": usd(0),
+            "included_usd": usd(0),
+            "asleep_free_gb": t.asleep_free_gb,
+            "period": period,
+            "usage_usd": usd(usage),
+            "included_applied_usd": usd(0),
+            "overage_usd": usd(0),
+            "cap_usd": null,
+            "cap_default": true,
+            "capped": s.capped,
+            "subscribed": false,
+            "past_due_since": null,
+            "on_free_limits": t.internal.is_none() && self.past_due_over(&a, self.now()),
+            "big_vms": a.big_vms || t.internal.is_some(),
+            "custom": false,
+            "internal": t.internal.map(Internal::as_str),
+            "internal_mark": null,
+            "ci": { "free_minutes": t.plan.ci.free_minutes, "used_minutes": ci.round() as i64, "vcpus": t.plan.ci.vcpus },
+        }))
+    }
+
+    /// Refuse what only who pays for `account` does.
+    fn pays_itself(&self, account: &str, what: &str) -> Result<()> {
+        let payer = self.payer(account)?;
+        if payer == account {
+            return Ok(());
+        }
+        let name = self.dir.names(&payer).map_err(Error::Upstream)?.map_or(payer, |(n, _)| n);
+        Err(Error::Conflict(format!("{name} pays for this organisation, so {what}")))
+    }
+
     /// Every account (the operator's).
     pub fn list(&self) -> Result<Value> {
         let all = self.db.read(store::accounts)?;
@@ -986,6 +1241,7 @@ impl Billing {
     /// The monthly overage cap past the included usage: an amount, or `None` for the plan's
     /// default (twice its price). `free` has none: it stops at its included usage.
     pub async fn set_cap(&self, account: &str, cap: Option<Nanos>) -> Result<Value> {
+        self.pays_itself(account, "its spend cap counts")?;
         self.not_internal(account, "has no spend cap")?;
         let now = self.now();
         let plans = &self.cfg.plans;
@@ -1007,7 +1263,7 @@ impl Billing {
             )?;
             Ok(())
         })?;
-        self.sync_account(account, false).await;
+        self.sync_with_paid(account).await;
         self.summary(account)
     }
 
@@ -1163,13 +1419,13 @@ impl Billing {
         if let Some(i) = internal {
             tracing::info!(account, internal = ?i, "billing: the operator set whether an account is roll's own");
         }
-        self.sync_account(account, false).await;
+        self.sync_with_paid(account).await;
         self.summary(account)
     }
 
     /// roll's own account is never charged: nothing to buy, no cap to set.
     fn not_internal(&self, account: &str, what: &str) -> Result<()> {
-        match self.terms_of(account)?.internal {
+        match self.terms(&self.account_or_free(account)?).internal {
             Some(_) => Err(Error::Conflict(format!(
                 "{account} is roll's own (internal): it's free and never charged, so it {what}"
             ))),
@@ -1216,6 +1472,7 @@ impl Billing {
 
     /// A Stripe Checkout session for a paid plan's subscription: its URL.
     pub async fn checkout(&self, account: &str, plan: &str, page: &str) -> Result<Value> {
+        self.pays_itself(account, "it's on that one's plan")?;
         self.not_internal(account, "has no plan to buy")?;
         let p = self
             .cfg
@@ -1267,6 +1524,7 @@ impl Billing {
             .and_then(|a| a.stripe_customer)
             .is_none()
         {
+            self.pays_itself(account, "it has nothing to pay")?;
             self.not_internal(account, "has nothing to pay")?;
         }
         let customer = self.customer_for(account).await?;
@@ -1354,7 +1612,7 @@ impl Billing {
             Ok::<_, Error>(Some(account))
         })?;
         if let Some(a) = touched {
-            self.sync_account(&a, false).await;
+            self.sync_with_paid(&a).await;
         }
         Ok(())
     }

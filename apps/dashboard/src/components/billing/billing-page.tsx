@@ -6,7 +6,7 @@ import { useSession } from "@/lib/accounts-session";
 import { useSigninHref } from "@/lib/signin-href";
 import { billingApi, formatUsd, type BillingOwner, type BillingSummary, type CheckoutPlan, type Plan, type PlansAndPrices, type Statement } from "@/lib/billing-api";
 import { refreshBilling } from "@/lib/billing-summary";
-import { ciMinutes, graceLeft, hasStatement, INTERNAL_WHY, isInternal, monthsBefore, planLabel, planRows } from "@/lib/billing-view";
+import { ciMinutes, graceLeft, hasStatement, INTERNAL_WHY, isInternal, monthsBefore, orgSaid, planLabel, planRows } from "@/lib/billing-view";
 import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
 import { ApiError } from "@/lib/roll-api";
 import { useAction } from "../code/shared";
@@ -14,7 +14,7 @@ import { Portrait } from "../repo/avatar";
 import { LoadFailed } from "../loading";
 import { btn, Connecting, EmptyPanel, ErrorNote, LoadError } from "../ui";
 import { Card, SpendCap, ThisMonth } from "./billing-month";
-import { SpendBreakdown, SpendDays } from "./billing-spend";
+import { SpendBreakdown, SpendByOrg, SpendDays } from "./billing-spend";
 import { useMachineNames } from "./machine-names";
 import { Statements } from "./billing-statements";
 import { ComparePlans } from "./compare-plans";
@@ -172,6 +172,8 @@ function Ready({
   const name = org ? org.display_name || org.name : "Your account";
   // roll's own: free, never charged, nothing to buy or cap. Its usage and statements still show.
   const internal = isInternal(summary);
+  // Another org pays: nothing to buy, pay or cap here.
+  const paidFor = summary.paid_for;
 
   return (
     <Frame
@@ -185,10 +187,11 @@ function Ready({
           {summary.subscribed ? `You're on ${summary.plan_name} now.` : "Payment taken. The plan changes here as soon as Stripe tells roll, usually within seconds."}
         </p>
       )}
-      {!internal && <States summary={summary} now={now} manages={manages} onPortal={portal} />}
+      {!internal && !paidFor && <States summary={summary} now={now} manages={manages} onPortal={portal} />}
       <div className="grid items-start gap-x-16 gap-y-12 lg:grid-cols-12">
         <div className="flex min-w-0 flex-col gap-12 lg:col-span-8">
           <ThisMonth summary={summary} now={now} />
+          <SpendByOrg summary={summary} />
           <SpendDays owner={owner} account={summary.account} />
           {manages ? (
             <>
@@ -208,7 +211,9 @@ function Ready({
           )}
         </div>
         <div className="flex min-w-0 flex-col gap-12 lg:col-span-4">
-          {internal ? (
+          {paidFor ? (
+            <PaidPlanCard name={name} summary={summary} manages={manages} org={org?.name} />
+          ) : internal ? (
             <InternalPlanCard summary={summary} />
           ) : (
             <>
@@ -219,7 +224,7 @@ function Ready({
         </div>
       </div>
       <ErrorNote error={error} />
-      {!internal && (
+      {!internal && !paidFor && (
         <div className="mt-12">
           <ComparePlans plans={plans.plans} summary={summary} manages={manages} busy={busy} onCheckout={checkout} onPortal={portal} />
         </div>
@@ -288,6 +293,31 @@ function PlanCard({ plan, summary, manages, busy, onPortal }: { plan: Plan | und
               </button>
             )}
           </div>
+        )}
+      </div>
+    </Card>
+  );
+}
+
+/** The plan of an org another one pays for (docs/orgs.md, "Affiliated organisations"): that one's. */
+function PaidPlanCard({ name, summary, manages, org }: { name: string; summary: BillingSummary; manages: boolean; org?: string }) {
+  const payer = summary.paid_by;
+  const who = payer ? orgSaid(payer) : "another organisation";
+  return (
+    <Card title="Plan">
+      <div>
+        <div className="flex items-center gap-3">
+          {payer?.name && <Portrait name={payer.name} size={28} org />}
+          <span className="min-w-0 truncate text-[20px] font-[560] tracking-[-0.035em]">{payer ? `${who} pays` : "Paid for"}</span>
+        </div>
+        <p className="mt-2 text-[12.5px] leading-relaxed text-pretty text-muted">
+          {name} is affiliated with {who} and on its {summary.plan_name} plan. The plan&apos;s limits, its included usage and its spend cap are shared by everything {payer ? who : "it"} pays for.
+        </p>
+        {summary.capped && <p className="mt-2 text-[12.5px] leading-relaxed text-danger">The spend cap is reached, so machines are asleep. Nothing is deleted. {payer ? `${who}'s owners and admins` : "Whoever pays"} can raise it.</p>}
+        {manages && payer && org && (
+          <Link href={`/${org}?tab=settings#affiliated`} className={`${btn} mt-4`}>
+            How they&apos;re affiliated
+          </Link>
         )}
       </div>
     </Card>

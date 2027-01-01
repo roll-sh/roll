@@ -15,6 +15,10 @@
 //! their own role apart (`direct`), so a group never takes or lowers what a person was given, and
 //! every write that changes a linked group's people, or a link, settles their memberships in the
 //! same transaction ([`follow_group`]).
+//!
+//! An org affiliated with another (docs/orgs.md, "Affiliated organisations";
+//! [`crate::affiliations`]) may have the other's people in the same way: that org is one more of
+//! the ways somebody is in ([`vias`]).
 
 use crate::members::{self, Actor, hash_token, normal_email, out_since, random, record};
 use crate::{Error, Refusal, Result, Scope, Workspace, load, name_free, owner_of};
@@ -129,7 +133,7 @@ impl OrgRole {
         }
     }
 
-    fn stored(s: &str) -> OrgRole {
+    pub(crate) fn stored(s: &str) -> OrgRole {
         OrgRole::parse(s).unwrap_or(OrgRole::Member)
     }
 }
@@ -181,17 +185,28 @@ pub struct OrgMember {
     pub public: bool,
     /// They're a member themselves (invited, or the org's maker), not only through `via`.
     pub direct: bool,
-    /// The linked groups that make them a member, with the role each gives.
+    /// What else makes them a member, with the role each gives: linked groups, and the org this
+    /// one is affiliated with.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub via: Vec<OrgVia>,
 }
 
-/// A linked group that makes a person a member.
+/// What makes a person a member besides themselves: a linked group (`group`), or being in the org
+/// this one is affiliated with (`org`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OrgVia {
-    pub group: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
     pub name: String,
     pub role: OrgRole,
+}
+
+impl OrgVia {
+    fn of_group(group: String, name: String, role: &str) -> OrgVia {
+        OrgVia { group: Some(group), org: None, name, role: OrgRole::stored(role).min(OrgRole::Admin) }
+    }
 }
 
 /// A SCIM group linked to an org: its people are members with `role`.
@@ -321,7 +336,7 @@ fn check_base(value: &str, allowed: &[&str], what: &str) -> Result<()> {
     if allowed.contains(&value) { Ok(()) } else { Err(Error::BadRequest(format!("{what} is one of {}", allowed.join(", ")))) }
 }
 
-fn no_org(r: &str) -> Error {
+pub(crate) fn no_org(r: &str) -> Error {
     Error::NotFound(format!("no org {r}"))
 }
 
@@ -346,7 +361,7 @@ fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<Org> {
 }
 
 /// An org by its id, its name, or a name it had: `(id, the name it has now when `r` is an old one)`.
-fn locate(c: &Conn<'_>, r: &str) -> Result<Option<(String, Option<String>)>> {
+pub(crate) fn locate(c: &Conn<'_>, r: &str) -> Result<Option<(String, Option<String>)>> {
     if r.starts_with(roles::ORG_PREFIX) {
         return Ok(c.query_row("SELECT id FROM orgs WHERE id = ?", [r], |x| x.get::<_, String>(0)).optional()?.map(|id| (id, None)));
     }
@@ -367,7 +382,7 @@ pub(crate) fn role_in(c: &Conn<'_>, org: &str, user: &str) -> Result<Option<OrgR
 
 /// The org `r` names, if `scope` sees it (a person who isn't in it gets a 404, as if it didn't
 /// exist). An old name answers [`Error::Moved`] to those who see the org.
-fn org_for(c: &Conn<'_>, scope: Scope<'_>, r: &str) -> Result<String> {
+pub(crate) fn org_for(c: &Conn<'_>, scope: Scope<'_>, r: &str) -> Result<String> {
     let Some((id, moved)) = locate(c, r)? else { return Err(no_org(r)) };
     if let Scope::Member(user) = scope
         && role_in(c, &id, user)?.is_none()
@@ -422,15 +437,17 @@ fn direct_of(role: &str, direct: Option<&str>) -> Option<OrgRole> {
     }
 }
 
-/// The linked groups that make `user` a member of `org`, highest role first. A stored `owner` (a
-/// hand edit) reads as `admin`: a group never makes an owner.
+/// What makes `user` a member of `org` besides themselves, highest role first: linked groups (a
+/// stored `owner`, a hand edit, reads as `admin`: a group never makes an owner), and the org it's
+/// affiliated with, where its people have access.
 fn vias(c: &Conn<'_>, org: &str, user: &str) -> Result<Vec<OrgVia>> {
     let rows: Vec<(String, String, String)> = c.query(
         "SELECT og.group_id, g.name, og.role FROM org_groups og JOIN groups g ON g.id = og.group_id JOIN group_members gm ON gm.group_id = og.group_id WHERE og.org_id = ? AND gm.user_id = ? ORDER BY g.name, og.group_id",
         [org, user],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let mut out: Vec<OrgVia> = rows.into_iter().map(|(group, name, role)| OrgVia { group, name, role: OrgRole::stored(&role).min(OrgRole::Admin) }).collect();
+    let mut out: Vec<OrgVia> = rows.into_iter().map(|(group, name, role)| OrgVia::of_group(group, name, &role)).collect();
+    out.extend(crate::affiliations::through_parent(c, org, user)?.map(|(id, name, role)| OrgVia { group: None, org: Some(id), name, role }));
     out.sort_by_key(|v| std::cmp::Reverse(v.role));
     Ok(out)
 }
@@ -442,12 +459,12 @@ enum Settled {
     Joined(OrgRole),
     Left(OrgRole),
     Changed(OrgRole, OrgRole),
-    /// A group would have made them a member, but the org or the person is at a limit.
+    /// A group, or the org it's affiliated with, would have made them a member, but the org or the person is at a limit.
     Skipped,
 }
 
-/// Make `user`'s row in `org` say what their own role and their linked groups give now: the
-/// higher of the two, their own kept apart. Only the row changes; the caller records events.
+/// Make `user`'s row in `org` say what their own role and what else makes them a member
+/// ([`vias`]) give now: the higher of the two, their own kept apart. Only the row changes; the caller records events.
 fn settle(c: &Conn<'_>, now: i64, org: &str, user: &str, added_by: &str) -> Result<Settled> {
     let row: Option<(String, Option<String>)> = c.query_row("SELECT role, direct FROM org_members WHERE org_id = ? AND user_id = ?", [org, user], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let direct = row.as_ref().and_then(|(r, d)| direct_of(r, d.as_deref()));
@@ -481,23 +498,53 @@ fn settle(c: &Conn<'_>, now: i64, org: &str, user: &str, added_by: &str) -> Resu
     })
 }
 
-/// Settle `user`'s membership of `org` after a change to `group` (its people, or its link) and
-/// record what changed: a join, a role, or a leave through the org's own leave path (`org.remove`
-/// and `org.lost`, as a removal).
-fn settle_for_group(c: &Conn<'_>, now: i64, org: &str, user: &str, actor: &Actor, group: &str) -> Result<()> {
+/// What changed somebody's membership besides themselves and the org's people.
+#[derive(Clone, Copy)]
+pub(crate) enum Through<'a> {
+    /// A linked group's people, or its link.
+    Group(&'a str),
+    /// The people of the org this one is affiliated with, or what their link gives them.
+    Parent(&'a str),
+}
+
+impl Through<'_> {
+    /// `detail` with what it was through, as `group` or `parent` ([`out_since`] reads which).
+    fn noted(self, mut detail: Value) -> Value {
+        match self {
+            Through::Group(g) => detail["group"] = json!(g),
+            Through::Parent(o) => detail["parent"] = json!(o),
+        }
+        detail
+    }
+}
+
+/// Settle `user`'s membership of `org` after a change to what it's `through`, and record what
+/// changed: a join, a role, or a leave through the org's own leave path (`org.remove` and
+/// `org.lost`, as a removal). The orgs affiliated with `org` follow.
+pub(crate) fn settle_for(c: &Conn<'_>, now: i64, org: &str, user: &str, actor: &Actor, through: Through<'_>) -> Result<()> {
     match settle(c, now, org, user, &actor.id)? {
-        Settled::Same => Ok(()),
-        Settled::Joined(r) => record(c, now, "org.join", org, actor, Some(user), json!({ "role": r, "group": group })),
-        Settled::Skipped => record(c, now, "org.join_skipped", org, actor, Some(user), json!({ "group": group, "why": format!("an org has at most {MEMBERS_MAX} members, and a person is in at most {ORGS_MAX} orgs") })),
+        Settled::Same => return Ok(()),
+        Settled::Skipped => return record(c, now, "org.join_skipped", org, actor, Some(user), through.noted(json!({ "why": format!("an org has at most {MEMBERS_MAX} members, and a person is in at most {ORGS_MAX} orgs") }))),
+        Settled::Joined(r) => record(c, now, "org.join", org, actor, Some(user), through.noted(json!({ "role": r })))?,
         Settled::Left(old) => {
-            record(c, now, "org.remove", org, actor, Some(user), json!({ "role": old, "group": group, "why": "no longer in a linked group" }))?;
+            let why = match through {
+                Through::Group(_) => "no longer in a linked group",
+                Through::Parent(_) => "no longer in it through the org it's affiliated with",
+            };
+            record(c, now, "org.remove", org, actor, Some(user), through.noted(json!({ "role": old, "why": why })))?;
             crate::shortcuts::forget_org(c, user, org)?;
-            lost(c, now, org, actor, user)
+            lost(c, now, org, actor, user)?;
         }
         Settled::Changed(old, new) => {
-            record(c, now, "org.role", org, actor, Some(user), json!({ "old": old, "new": new, "group": group }))?;
-            if new < old { lost(c, now, org, actor, user) } else { Ok(()) }
+            record(c, now, "org.role", org, actor, Some(user), through.noted(json!({ "old": old, "new": new })))?;
+            if new < old {
+                lost(c, now, org, actor, user)?;
+            }
         }
+    }
+    match through {
+        Through::Group(_) => crate::affiliations::follow(c, now, actor, org, user),
+        Through::Parent(_) => Ok(()),
     }
 }
 
@@ -507,7 +554,7 @@ pub(crate) fn follow_group(c: &Conn<'_>, now: i64, actor: &Actor, group: &str, u
     let orgs: Vec<String> = c.query("SELECT org_id FROM org_groups WHERE group_id = ? ORDER BY org_id", [group], |r| r.get(0))?;
     for org in &orgs {
         for u in users {
-            settle_for_group(c, now, org, u, actor, group)?;
+            settle_for(c, now, org, u, actor, Through::Group(group))?;
         }
     }
     Ok(())
@@ -525,7 +572,7 @@ pub(crate) fn drop_group_links(c: &Conn<'_>, now: i64, actor: &Actor, group: &st
     for org in &orgs {
         record(c, now, "org.group_unlink", org, actor, None, json!({ "group": group, "why": "the group was deleted" }))?;
         for u in &users {
-            settle_for_group(c, now, org, u, actor, group)?;
+            settle_for(c, now, org, u, actor, Through::Group(group))?;
         }
     }
     Ok(())
@@ -639,6 +686,12 @@ impl Workspace {
     /// members until someone is invited. Its roll code owner is made first, and removed again if
     /// the org can't be written.
     pub fn create_org(&self, actor: &Actor, maker: Option<&str>, name: &str, display_name: Option<&str>) -> Result<Org> {
+        self.make_org(actor, maker, true, name, display_name, |_, _, _| Ok(()))
+    }
+
+    /// [`Workspace::create_org`], with `maker` its owner only when `maker_owns`, and `then` run in
+    /// the write that makes it (with the moment and its id).
+    pub(crate) fn make_org(&self, actor: &Actor, maker: Option<&str>, maker_owns: bool, name: &str, display_name: Option<&str>, then: impl Fn(&Conn<'_>, i64, &str) -> Result<()>) -> Result<Org> {
         let name = check_name(name)?;
         let display = check_display(display_name.unwrap_or(""))?;
         let display = if display.is_empty() { name.clone() } else { display };
@@ -671,10 +724,11 @@ impl Workspace {
                 "INSERT INTO orgs (id, name, display_name, code_owner, base_repo, base_project, created_by, created_at) VALUES (?, ?, ?, ?, 'read', 'viewer', ?, ?)",
                 params![id, name, display, code_owner, actor.id, now],
             )?;
-            if let Some(u) = maker {
+            if let Some(u) = maker.filter(|_| maker_owns) {
                 c.execute("INSERT INTO org_members (org_id, user_id, role, added_by, added_at) VALUES (?, ?, 'owner', ?, ?)", params![id, u, u, now])?;
             }
             record(c, now, "org.create", &id, actor, maker, json!({ "name": name, "code_owner": code_owner }))?;
+            then(c, now, &id)?;
             load_org(c, &id, maker)
         });
         if made.is_err()
@@ -788,6 +842,7 @@ impl Workspace {
             if !projects.is_empty() {
                 return Err(not_empty(format!("project{} {}", if projects.len() == 1 { "" } else { "s" }, projects.join(", "))));
             }
+            crate::affiliations::forget_deleted(c, now, actor, &id)?;
             let members: Vec<String> = c.query("SELECT user_id FROM org_members WHERE org_id = ?", [id.as_str()], |r| r.get(0))?;
             for m in &members {
                 record(c, now, "org.lost", &id, actor, Some(m), json!({ "projects": [id] }))?;
@@ -821,7 +876,13 @@ impl Workspace {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
             for (user, group, name, role) in links {
-                via.entry(user).or_default().push(OrgVia { group, name, role: OrgRole::stored(&role).min(OrgRole::Admin) });
+                via.entry(user).or_default().push(OrgVia::of_group(group, name, &role));
+            }
+            for (user, org, name, role) in crate::affiliations::all_through_parent(c, &id, actor.user.as_deref())? {
+                via.entry(user).or_default().push(OrgVia { group: None, org: Some(org), name, role });
+            }
+            for v in via.values_mut() {
+                v.sort_by_key(|v| std::cmp::Reverse(v.role));
             }
             Ok::<_, Error>((id, rows, via))
         })?;
@@ -941,7 +1002,7 @@ impl Workspace {
             record(c, now, "org.group_link", &id, actor, None, json!({ "group": group, "name": g.name, "role": role, "old": old }))?;
             let users: Vec<String> = c.query("SELECT user_id FROM group_members WHERE group_id = ? ORDER BY user_id", [group], |r| r.get(0))?;
             for u in &users {
-                settle_for_group(c, now, &id, u, actor, group)?;
+                settle_for(c, now, &id, u, actor, Through::Group(group))?;
             }
             Ok(())
         })?;
@@ -964,7 +1025,7 @@ impl Workspace {
             record(c, now, "org.group_unlink", &id, actor, None, json!({ "group": group }))?;
             let users: Vec<String> = c.query("SELECT user_id FROM group_members WHERE group_id = ? ORDER BY user_id", [group], |r| r.get(0))?;
             for u in &users {
-                settle_for_group(c, now, &id, u, actor, group)?;
+                settle_for(c, now, &id, u, actor, Through::Group(group))?;
             }
             Ok(())
         })?;
@@ -974,7 +1035,7 @@ impl Workspace {
 
     /// The org's owners who can sign in now (looked up before a write: accounts are another
     /// database's).
-    fn signing_org_owners(&self, org: &str) -> Result<HashSet<String>> {
+    pub(crate) fn signing_org_owners(&self, org: &str) -> Result<HashSet<String>> {
         let owners: Vec<String> = self.db.read(|c| Ok::<_, Error>(c.query("SELECT user_id FROM org_members WHERE org_id = ? AND role = 'owner'", [org], |r| r.get(0))?))?;
         Ok(owners.into_iter().filter(|o| self.person(o).is_some()).collect())
     }
@@ -990,10 +1051,12 @@ impl Workspace {
             if !actor.may_grant(&id, old.rules_role(), None) || !actor.may_grant(&id, role.rules_role(), None) {
                 return Err(Error::Forbidden(format!("you can't change an org {} into an {}: it's more than your own role gives", old.as_str(), role.as_str())));
             }
-            if old == OrgRole::Owner && role != OrgRole::Owner {
+            // Their own role; a linked group, or the org it's affiliated with, may keep them
+            // higher (settle takes the higher one).
+            let stays_owner = vias(c, &id, user)?.first().is_some_and(|v| v.role == OrgRole::Owner);
+            if old == OrgRole::Owner && role != OrgRole::Owner && !stays_owner {
                 keeps_an_owner(c, &id, user, &signing)?;
             }
-            // Their own role; a linked group may keep them higher (settle takes the higher one).
             c.execute("UPDATE org_members SET direct = ? WHERE org_id = ? AND user_id = ?", [role.as_str(), id.as_str(), user])?;
             settle(c, now, &id, user, &actor.id)?;
             let new = role_in(c, &id, user)?.unwrap_or(role);
@@ -1001,7 +1064,7 @@ impl Workspace {
             if new < old {
                 lost(c, now, &id, actor, user)?;
             }
-            Ok(())
+            crate::affiliations::follow(c, now, actor, &id, user)
         })?;
         self.run_events();
         self.org_member_now(&id, user, true)
@@ -1021,7 +1084,10 @@ impl Workspace {
                 return Err(Error::Forbidden(format!("you can't remove an org {}: it's more than your own role gives", old.as_str())));
             }
             if let Some(v) = vias(c, &id, user)?.first() {
-                return Err(Error::Managed(format!("in through {}, a group from your identity provider: take them out of it there, or unlink the group", v.name)));
+                return Err(Error::Managed(match &v.org {
+                    Some(_) => format!("in through {}, the org this one is affiliated with: take them out there, or change who in {} has access here", v.name, v.name),
+                    None => format!("in through {}, a group from your identity provider: take them out of it there, or unlink the group", v.name),
+                }));
             }
             if old == OrgRole::Owner {
                 keeps_an_owner(c, &id, user, &signing)?;
@@ -1035,7 +1101,8 @@ impl Workspace {
                 record(c, now, "org.invite_revoke", &id, actor, Some(user), json!({ "invite": invite, "why": "its person's membership ended" }))?;
             }
             crate::shortcuts::forget_org(c, user, &id)?;
-            lost(c, now, &id, actor, user)
+            lost(c, now, &id, actor, user)?;
+            crate::affiliations::follow(c, now, actor, &id, user)
         })?;
         self.run_events();
         Ok(())
@@ -1254,13 +1321,14 @@ impl Workspace {
                 if direct_of(r, d.as_deref()).is_some() {
                     return Err(Error::Conflict("you're in this org already: an admin changes your role".into()));
                 }
-                // In through a group until now: the invite's role is their own from here on.
+                // In through a group (or the org it's affiliated with) until now: the invite's role is their own from here on.
                 c.execute("UPDATE org_members SET direct = ? WHERE org_id = ? AND user_id = ?", [p.role.as_str(), p.org.as_str(), user])?;
                 let before = OrgRole::stored(r);
                 settle(c, now, &p.org, user, &p.created_by)?;
                 c.execute("UPDATE org_invites SET state = 'used', used_by = ?, used_at = ? WHERE id = ?", params![user, now, p.id])?;
                 let after = role_in(c, &p.org, user)?.unwrap_or(before);
                 record(c, now, "org.accept", &p.org, &actor, Some(user), json!({ "invite": p.id, "role": p.role, "old": before, "new": after }))?;
+                crate::affiliations::follow(c, now, &actor, &p.org, user)?;
                 return Ok(p.org);
             }
             let members: i64 = c.query_row("SELECT COUNT(*) FROM org_members WHERE org_id = ?", [p.org.as_str()], |r| r.get(0))?;
@@ -1271,6 +1339,7 @@ impl Workspace {
             c.execute("INSERT INTO org_members (org_id, user_id, role, added_by, added_at) VALUES (?, ?, ?, ?, ?)", params![p.org, user, p.role, p.created_by, now])?;
             c.execute("UPDATE org_invites SET state = 'used', used_by = ?, used_at = ? WHERE id = ?", params![user, now, p.id])?;
             record(c, now, "org.accept", &p.org, &actor, Some(user), json!({ "invite": p.id, "role": p.role }))?;
+            crate::affiliations::follow(c, now, &actor, &p.org, user)?;
             Ok(p.org)
         })?;
         self.run_events();

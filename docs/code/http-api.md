@@ -135,7 +135,11 @@ GET /v1/code/owners/{owner}/profile?year=YYYY&day=N → {
   people?: {count: number, items: Owner[]},
                                     // an org only (absent for a person): how many members it has, and the
                                     // members named to this caller, owners first, then by name, 100 at most
+  affiliated?: {parent: AffiliatedOrg | null, orgs: AffiliatedOrg[]},
+                                    // an org only (docs/orgs.md, "Affiliated organisations"): what's public,
+                                    // and for its own people also what isn't
 }
+AffiliatedOrg = {name: string, display_name: string, bio: string | null, repos_count: number, members_count: number, public: boolean}
 RepoCount = {repo: string | null, count: number}   // most first, then by name; repo is "owner/name"
 PUT    /v1/code/owners/{owner}/follow → 204       the caller follows the owner; again is the same
 DELETE /v1/code/owners/{owner}/follow → 204       and stops; not following is the same

@@ -4129,6 +4129,7 @@ previews and packages are listed once those products are on.
 | `workspace_list_orgs` | The orgs the caller is in: their role, the base repo permission and project role, the member count (docs/orgs.md). | `GET /v1/orgs` |
 | `workspace_get_org` | One org by name or id: its settings and the caller's role in it. | `GET /v1/orgs/{org}` |
 | `workspace_list_org_members` | Who is in an org: handle, role (member, admin, owner), who added them and when. | `GET /v1/orgs/{org}/members` |
+| `workspace_list_affiliated_orgs` | The org this one is affiliated with and the orgs affiliated with it (docs/orgs.md), each with what the link does: shown publicly, the parent pays, and who of the parent's people are in it. What's asked and not answered, for its owners and admins. | `GET /v1/orgs/{org}/affiliated` |
 | `workspace_get_org_billing` | Where an org's billing stands this month: plan, included usage, usage so far, overage, spend cap, past due. | `GET /v1/orgs/{org}/billing` |
 | `workspace_get_org_billing_days` | What an org used on each of the last 30 days, at list prices: a total a day. | `GET /v1/orgs/{org}/billing/days` |
 | `workspace_get_org_statement` | An org's statement for a month: lines per product and resource at list prices, included applied, overage, what's due. | `GET /v1/orgs/{org}/billing/statements/{period}` |
