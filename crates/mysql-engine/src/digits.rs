@@ -162,7 +162,9 @@ pub fn settled(f: &From, subqueries: &[Subquery]) -> Settled {
     let mut keys: BTreeSet<(usize, bool)> = BTreeSet::new();
     loop {
         let (mut items, mut on) = (vec![], f.filter.iter().collect());
-        f.tree.iter().for_each(|t| drop(in_sight(f, t, &asked, &out, &mut items, &mut on)));
+        if let Some(t) = &f.tree {
+            in_sight(f, t, &asked, &out, &mut items, &mut on);
+        }
         let before = (out.of.len(), out.slots.len());
         for (slot, to) in on.into_iter().flat_map(equal_to) {
             let is_known = is_constant(to, subqueries) || to.slots().iter().all(|s| out.slots.contains(s)) && !to.any(&mut |e| matches!(e.kind, ExprKind::Outer(..) | ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. }));
