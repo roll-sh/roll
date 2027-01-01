@@ -112,7 +112,8 @@ Re-audit after large changes, and add a line here when you leave a path untested
     - `unload_during_a_compaction_keeps_a_consistent_manifest` (5 timings)
     - `failed_sstable_uploads_keep_data_and_the_database`
     - `failed_manifest_writes_are_retried_and_ddl_survives_a_crash`
-    - `garbage_collection_ages_candidates_and_keeps_unlisted_log_segments`
+    - `garbage_collection_ages_candidates_and_keeps_unlisted_log_segments` (what a pass leaves of the
+      log for every state a database can go back to: `src/tests/history.rs`)
     - `bulk_ingest_swaps_atomically_and_survives_a_crash`
     - `maintenance_flushes_memtables_by_flush_period`
   - Failure injection is a `#[cfg(test)]` `failpoint` module in `lib.rs`, hooked into manifest

@@ -9,11 +9,11 @@ use crate::manifest;
 use crate::store::{Store, StoreConfig};
 use std::time::Duration;
 
-const T1: TableId = TableId(0x1111);
-const T2: TableId = TableId(0x2222);
+pub(super) const T1: TableId = TableId(0x1111);
+pub(super) const T2: TableId = TableId(0x2222);
 const NOW: i64 = 2_000_000;
 
-async fn store(objects: &crate::Objects, node: &str, clock: &Arc<TestClock>) -> Arc<Store> {
+pub(super) async fn store(objects: &crate::Objects, node: &str, clock: &Arc<TestClock>) -> Arc<Store> {
     Store::start(
         objects.clone(),
         StoreConfig {
@@ -32,11 +32,11 @@ async fn store(objects: &crate::Objects, node: &str, clock: &Arc<TestClock>) -> 
     .unwrap()
 }
 
-async fn put(db: &Database, t: TableId, k: u32, c: u32, v: &str, ts: i64) {
+pub(super) async fn put(db: &Database, t: TableId, k: u32, c: u32, v: &str, ts: i64) {
     db.get_table(t).unwrap().apply(PartitionUpdate::new(key(k)).with_row(row(c, ts, v))).await.unwrap();
 }
 
-async fn get(db: &Database, t: TableId, k: u32) -> Vec<(u32, String)> {
+pub(super) async fn get(db: &Database, t: TableId, k: u32) -> Vec<(u32, String)> {
     let table = db.get_table(t).unwrap();
     match read(&table, key(k), NOW).await {
         Some(p) => p.rows.iter().map(|r| (u32::from_be_bytes(r.clustering.get(0).unwrap()[..].try_into().unwrap()), value(r, 1).unwrap_or_default())).collect(),
@@ -44,7 +44,7 @@ async fn get(db: &Database, t: TableId, k: u32) -> Vec<(u32, String)> {
     }
 }
 
-async fn attach(db: &Database) {
+pub(super) async fn attach(db: &Database) {
     db.table(T1, TableOptions::default()).await.unwrap();
     db.table(T2, TableOptions::default()).await.unwrap();
 }
@@ -1243,7 +1243,7 @@ async fn a_history_copy_that_fails_keeps_the_database() {
 }
 
 /// Waits until `held` has as many writes as it should.
-async fn came(held: &crate::failpoint::Held, n: usize) {
+pub(super) async fn came(held: &crate::failpoint::Held, n: usize) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while held.count() < n {
             tokio::time::sleep(Duration::from_millis(5)).await;

@@ -10,7 +10,7 @@
 
 use crate::cache::{BlockCache, CacheConfig};
 use crate::db::{Database, DbConfig};
-use crate::gc::{self, GcStats};
+use crate::gc::{self, GcStats, LogKept};
 use crate::log::{LogConfig, Shipper};
 use crate::memory::{MemoryStats, MemtableBudget};
 use crate::manifest::{self, BaseLog, Login, Manifest, Origin, SegRef, TableEntry, TableId};
@@ -60,6 +60,8 @@ pub struct StoreConfig {
     /// Decoded blocks one compaction reads ahead, over all its inputs.
     pub compaction_read_bytes: u64,
     pub auto_compaction: bool,
+    /// What of the log garbage collection keeps.
+    pub log_kept: LogKept,
     pub clock: Option<Clock>,
 }
 
@@ -79,6 +81,7 @@ impl Default for StoreConfig {
             compaction_concurrency: 2,
             compaction_read_bytes: 16 << 20,
             auto_compaction: true,
+            log_kept: LogKept::default(),
             clock: None,
         }
     }
@@ -495,7 +498,7 @@ impl Store {
     }
 
     pub async fn collect_garbage(&self, min_age: Duration) -> Result<GcStats> {
-        gc::collect_garbage(self.objects(), min_age, || self.now_ms()).await
+        gc::collect_garbage(self.objects(), min_age, || self.now_ms(), self.cfg.log_kept).await
     }
 
     /// One maintenance pass (the background loop runs this every `maintenance_interval`).
