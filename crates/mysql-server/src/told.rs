@@ -90,7 +90,7 @@ impl Slow {
         let kind = if t.longest < LONG_STEP { &self.rest } else { &self.held };
         let Some(left_out) = kind.may_say(Instant::now()) else { return };
         let ms = |d: Duration| d.as_millis() as u64;
-        tracing::info!(db, id, what, ms = ms(t.all), place_ms = ms(t.place), computed_ms = ms(t.computed), commit_ms = ms(t.commit), memory_ms = ms(t.memory), ready_ms = ms(t.ready), other_ms = ms(t.other()), held_ms = ms(t.longest), left_out, "mysql: a command was slow");
+        tracing::info!(db, id, what, ms = ms(t.all), place_ms = ms(t.place), computed_ms = ms(t.computed), commit_ms = ms(t.commit), memory_ms = ms(t.memory), ready_ms = ms(t.ready), other_ms = ms(t.other()), held_ms = ms(t.longest), busy_in = if t.piece_in.is_empty() { "other" } else { t.piece_in }, busy_ms = ms(t.piece), left_out, "mysql: a command was slow");
     }
 }
 
