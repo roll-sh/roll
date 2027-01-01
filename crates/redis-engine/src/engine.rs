@@ -585,7 +585,17 @@ impl Engine {
     }
 
     pub fn used_memory(&self) -> usize {
-        self.dbs.iter().map(|d| d.used_bytes()).sum::<usize>() + self.overhead + self.scripting.memory() + self.scripting.functions_memory()
+        self.keys_memory() + self.scripts_hold()
+    }
+
+    /// What the keys take, and what's kept beside them.
+    fn keys_memory(&self) -> usize {
+        self.dbs.iter().map(|d| d.used_bytes()).sum::<usize>() + self.overhead
+    }
+
+    /// What scripts and functions have in Lua.
+    fn scripts_hold(&self) -> usize {
+        self.scripting.memory() + self.scripting.functions_memory()
     }
 
     pub fn total_keys(&self) -> usize {
@@ -1537,7 +1547,9 @@ impl Engine {
         if all > 0 && more > all && !self.replica {
             return false;
         }
-        let max = all - more.min(all);
+        // (What a script holds for itself, or has left behind, is no reason to refuse a step, or for keys to go for it.)
+        let held = if more > 0 { self.scripts_hold() } else { 0 };
+        let max = all - more.min(all) + held;
         // (A replica holds what its primary holds, and removes nothing but what that one does: as with
         // `replica-ignore-maxmemory yes`, here whatever that says.)
         if all == 0 || self.replica || self.used_memory() <= max {
@@ -1570,11 +1582,11 @@ impl Engine {
         self.used_memory() <= max
     }
 
-    /// Whether the database takes an eighth more than it may. So far a script or a transaction that began within the limit goes on,
+    /// Whether the keys take an eighth more than they may. So far a script or a transaction that began within the limit goes on,
     /// as nothing is to stop it half way.
     pub fn is_over(&self) -> bool {
         let max = self.cfg.maxmemory as usize;
-        max > 0 && !self.replica && self.used_memory() > max + max / 8
+        max > 0 && !self.replica && self.keys_memory() > max + max / 8
     }
 
     fn pick_victim(&mut self, now: i64) -> Option<(u16, Str)> {
