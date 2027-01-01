@@ -313,8 +313,9 @@ pub(crate) struct ProcRow {
     instance: u64,
     /// None: it had been dropped.
     function: Option<Arc<Function>>,
-    /// Its privileges are in the row too: all of the database's as they were when it last was the row.
-    acls: RefCell<crate::catalog::onwrite::OnWrite<Vec<crate::catalog::acl::ObjAcl>>>,
+    /// Its privileges are in the row too; and which the database's were, all of them, when these were last found the same.
+    acl: Option<crate::catalog::acl::Acl>,
+    acls: RefCell<crate::catalog::onwrite::Seen<Vec<crate::catalog::acl::ObjAcl>>>,
 }
 
 impl ProcRow {
@@ -322,7 +323,8 @@ impl ProcRow {
         ctx.with_catalog(|c| ProcRow {
             instance: ctx.sess.db.instance,
             function: c.functions.get(&oid).cloned(),
-            acls: RefCell::new(c.acls.clone()),
+            acl: Self::privileges(c, oid).cloned(),
+            acls: RefCell::new(c.acls.seen()),
         })
     }
 
@@ -335,20 +337,23 @@ impl ProcRow {
                     (None, None) => true,
                     _ => false,
                 };
-                same && (self.acls.borrow().is(&c.acls) || self.same_privileges(c, oid))
+                same && (c.acls.is_seen(&self.acls.borrow()) || self.same_privileges(c, oid))
             })
     }
 
     /// The database's privileges are others: whether the function's are.
     #[cold]
     fn same_privileges(&self, c: &crate::catalog::Catalog, oid: u32) -> bool {
-        let class = crate::catalog::acl::ObjKind::Function.class_oid();
-        let of = |acls: &[crate::catalog::acl::ObjAcl]| acls.iter().find(|a| a.class == class && a.oid == oid).map(|a| a.acl.clone());
-        let same = of(&self.acls.borrow()) == of(&c.acls);
+        let same = Self::privileges(c, oid) == self.acl.as_ref();
         if same {
-            *self.acls.borrow_mut() = c.acls.clone();
+            *self.acls.borrow_mut() = c.acls.seen();
         }
         same
+    }
+
+    fn privileges(c: &crate::catalog::Catalog, oid: u32) -> Option<&crate::catalog::acl::Acl> {
+        let class = crate::catalog::acl::ObjKind::Function.class_oid();
+        c.acls.iter().find(|a| a.class == class && a.oid == oid).map(|a| &a.acl)
     }
 }
 
