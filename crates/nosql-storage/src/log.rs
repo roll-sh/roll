@@ -287,8 +287,15 @@ impl Shipper {
 
     /// [`Shipper::append`] with the payload in pieces.
     pub fn append_parts(&self, db: &str, lsn: u64, at_ms: i64, parts: &[&[u8]]) -> u64 {
+        self.append_now(db, lsn, || at_ms, parts)
+    }
+
+    /// [`Shipper::append_parts`] at the moment it gets its place: no frame is from before one that's in
+    /// front of it or in an earlier segment, whoever's.
+    pub(crate) fn append_now(&self, db: &str, lsn: u64, now: impl FnOnce() -> i64, parts: &[&[u8]]) -> u64 {
         let (generation, big) = {
             let mut p = self.pending.lock();
+            let at_ms = now();
             put_frame_parts(&mut p.data, db, lsn, at_ms, parts);
             let e = p.dbs.entry(db.to_string()).or_insert((lsn, lsn, at_ms));
             e.0 = e.0.min(lsn);
@@ -435,9 +442,13 @@ async fn last_segment(objects: &Objects, node: &str) -> Result<pg_storage::Highe
 pub async fn read_segment(objects: &Objects, node: &str, seq: u64) -> Result<Option<Vec<Frame>>> {
     let key = segment_key(node, seq);
     let Some(data) = objects.get(&key).await? else { return Ok(None) };
-    let raw = tokio::task::spawn_blocking(move || zstd::stream::decode_all(&data[..])).await?.map_err(|e| anyhow::anyhow!("corrupt segment {key}: {e}"))?;
-    let raw = Bytes::from(raw);
-    Ok(Some(frames(&raw).map_err(|e| anyhow::anyhow!("segment {}: {e}", segment_key(node, seq)))?))
+    decode_segment(&key, data).await?.map(Some)
+}
+
+/// The frames of the segment stored as `key`. The inner error: it's damaged.
+pub(crate) async fn decode_segment(key: &str, data: Bytes) -> Result<Result<Vec<Frame>>> {
+    let raw = tokio::task::spawn_blocking(move || zstd::stream::decode_all(&data[..])).await?;
+    Ok(raw.map_err(|e| anyhow::anyhow!("corrupt segment {key}: {e}")).and_then(|raw| frames(&Bytes::from(raw)).map_err(|e| anyhow::anyhow!("segment {key}: {e}"))))
 }
 
 #[cfg(test)]

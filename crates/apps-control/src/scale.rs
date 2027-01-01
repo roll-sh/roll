@@ -134,7 +134,8 @@ impl Apps {
     pub(crate) fn followable(&self, project: &str, kind: roll_workspace::Kind, r#ref: &str, noun: &str) -> std::result::Result<(), String> {
         let ws = self.deps.workspace.as_ref().ok_or("no workspace on this node")?;
         let p = ws.get(roll_workspace::Scope::All, project).map_err(|e| format!("its project: {e}"))?;
-        if !p.resources.iter().any(|r| r.kind == kind && r.r#ref == r#ref) {
+        let refs = ws.kept_as(kind, r#ref);
+        if !p.resources.iter().any(|r| r.kind == kind && refs.contains(&r.r#ref)) {
             return Err(format!("{noun} {ref} isn't on this service's project"));
         }
         if !ws.trusts(&p, kind, r#ref) {

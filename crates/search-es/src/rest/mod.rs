@@ -872,7 +872,7 @@ pub(crate) fn can_block_in_place() -> bool {
 /// `.await` there would hand this request's limit to the next one on the thread.
 async fn dispatch_off_reactor(ctx: &Ctx<'_>) -> EsResult<Reply> {
     if (runs_searches(ctx.api) || runs_by_query(ctx.api) || runs_bulk(ctx.api)) && can_block_in_place() {
-        return tokio::task::block_in_place(|| {
+        return steps::aside(|| {
             // Registered on the thread the search runs on (the task is thread-bound).
             let _task = crate::tasks::RequestTask::start(ctx);
             let _bound = runs_searches(ctx.api).then(|| crate::search::bound_request(ctx.cluster)).flatten();

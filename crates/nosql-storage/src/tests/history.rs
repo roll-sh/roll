@@ -4,7 +4,7 @@ use super::persist::{T1, T2, attach, get, put, store};
 use super::*;
 use crate::db::DbConfig;
 use crate::gc::{GcStats, LogKept, collect_garbage};
-use crate::manifest;
+use crate::manifest::{self, Login};
 use crate::store::Store;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -16,7 +16,7 @@ const HOUR: Duration = Duration::from_secs(3600);
 
 type Rows = Vec<Vec<(u32, String)>>;
 
-async fn rows(db: &crate::db::Database) -> Rows {
+async fn rows_of(db: &crate::db::Database) -> Rows {
     let mut out = Vec::new();
     for t in [T1, T2] {
         for k in 0..KEYS {
@@ -31,7 +31,7 @@ async fn found(s: &Arc<Store>, db: &str, at: Option<i64>) -> Option<Rows> {
     s.branch(db, "looked-at", at).await.ok()?;
     let copy = s.open("looked-at", DbConfig::default()).await.unwrap_or_else(|e| panic!("{db} at {at:?}: {e:#}"));
     attach(&copy).await;
-    let r = rows(&copy).await;
+    let r = rows_of(&copy).await;
     drop(copy);
     assert!(s.abandon("looked-at").await);
     s.delete_database("looked-at").await.unwrap();
@@ -173,7 +173,7 @@ async fn every_kept_state_outlives_the_log_only_old_positions_keep() {
         for id in &dbs {
             let db = s.open(id, cfg).await.unwrap();
             attach(&db).await;
-            assert_eq!(Some(rows(&db).await), before[&(id.clone(), None)], "seed {seed}: {id} opened");
+            assert_eq!(Some(rows_of(&db).await), before[&(id.clone(), None)], "seed {seed}: {id} opened");
         }
     }
     assert!(gone > 50 && looked > 300, "{gone} segments went, {looked} states were looked at");
@@ -221,9 +221,15 @@ async fn a_restore_under_way_while_the_log_is_cleared_has_its_rows() {
         let db = other.open(&id, DbConfig::default()).await.unwrap();
         attach(&db).await;
         assert_eq!(get(&db, T1, 0).await.iter().map(|(c, _)| *c).collect::<Vec<_>>(), (0..=10).collect::<Vec<_>>(), "killed: {killed}");
-        if !killed {
-            assert_eq!(found(&other, &archive, None).await.unwrap()[0].len(), 20, "the state it replaced");
-        }
+        assert_eq!(found(&other, &archive, None).await.unwrap()[0].len(), 20, "the state it replaced, killed: {killed}");
+        // And from there to a later moment, which nobody had listed when it was killed.
+        drop(db);
+        other.restore_at(&id, 2_155_000, None).await.unwrap();
+        let db = other.open(&id, DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        put(&db, T1, 0, 30, "goes on", 1).await;
+        other.shipper.flush().await.unwrap();
+        assert_eq!(get(&db, T1, 0).await.iter().map(|(c, _)| *c).collect::<Vec<_>>(), (0..=15).chain([30]).collect::<Vec<_>>(), "killed: {killed}");
     }
 }
 
@@ -295,4 +301,400 @@ async fn a_log_that_begins_again_is_found() {
     let db = s.open("hist-again", cfg).await.unwrap();
     attach(&db).await;
     assert_eq!(get(&db, T1, 0).await, [(0, "before".to_string()), (1, "after".to_string())]);
+}
+
+/// Columns 0 to 5 of `hist-damaged`, ten seconds apart from 2000 s, a segment each, the first three in
+/// its manifest; `between` its fourth and fifth there's one of another database. Then the server was
+/// killed, and the segment `damaged` (as many before the last) can't be read.
+async fn with_damage(objects: &crate::Objects, clock: &Arc<TestClock>, damaged: u64) -> Arc<Store> {
+    let s = store(objects, "n1", clock).await;
+    let db = s.open("hist-damaged", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    let other = s.open("hist-between", DbConfig::default()).await.unwrap();
+    attach(&other).await;
+    for i in 0..6u32 {
+        clock.set_s(2_000 + i as i64 * 10);
+        put(&db, T1, 0, i, "x", 1).await;
+        s.shipper.flush().await.unwrap();
+        if i == 2 {
+            db.flush().await.unwrap();
+        }
+        if i == 3 {
+            put(&other, T1, 0, i, "x", 1).await;
+            s.shipper.flush().await.unwrap();
+        }
+    }
+    let key = manifest::segment_key("n1", s.shipper.last_seq() - damaged);
+    drop((db, other, s));
+    objects.put(&key, Bytes::from_static(b"damaged")).await.unwrap();
+    let s = store(objects, "n2", clock).await;
+    assert!(s.open("hist-damaged", DbConfig::default()).await.is_err());
+    clock.set_s(3_000);
+    s
+}
+
+fn columns(r: Option<Rows>) -> Option<Vec<u32>> {
+    Some(r?[0].iter().map(|(c, _)| *c).collect())
+}
+
+/// A database that can't be opened, because a piece of its log is damaged, can still be put back to
+/// any moment before that. One after it is refused, now and later, and nothing is written: it'd lack
+/// rows and nobody would know.
+#[tokio::test]
+async fn a_database_with_damaged_log_is_put_back_to_before_the_damage() {
+    let id = "hist-damaged";
+    // (The fifth column's segment, and the last one: what was after it nobody knows.)
+    for (damaged, whole) in [(1, 2_030), (0, 2_040)] {
+        let objects = pg_storage::pages::counted().0;
+        let clock = TestClock::new(1_000_000);
+        let s = with_damage(&objects, &clock, damaged).await;
+        let refused = async |id: &str, at: Option<i64>| {
+            let before = objects.list("nosql/db/").await.unwrap();
+            let e = match at {
+                Some(t) if !id.contains('.') => s.restore_at(id, t * 1000, None).await.unwrap_err(),
+                _ => s.branch(id, "hist-refused", at.map(|t| t * 1000)).await.unwrap_err(),
+            };
+            assert!(e.to_string().contains(&format!("whole is from {whole} ")), "{e:#}");
+            assert_eq!(objects.list("nosql/db/").await.unwrap(), before, "nothing is written");
+        };
+        for at in [whole + 1, 2_055, 2_999] {
+            refused(id, Some(at)).await;
+        }
+        let archive = s.restore_at(id, 2_025_000, None).await.unwrap().unwrap();
+        passes(&objects, &clock, LogKept::Current).await;
+        passes(&objects, &clock, LogKept::Current).await;
+        let all: Vec<u32> = (0..=(whole as u32 - 2_000) / 10).collect();
+        assert_eq!(columns(found(&s, id, None).await), Some(vec![0, 1, 2]));
+        assert_eq!(columns(found(&s, &archive, Some(whole * 1000)).await), Some(all.clone()));
+        refused(&archive, None).await;
+        refused(&archive, Some(2_055)).await;
+        // What's written since is whole again. The stretch before stays as it is.
+        let now = clock.0.load(Ordering::SeqCst) / 1000;
+        let db = s.open(id, DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        put(&db, T1, 0, 9, "x", 1).await;
+        db.flush().await.unwrap();
+        drop(db);
+        clock.set_s(now + 10);
+        assert_eq!(columns(found(&s, id, Some((now + 5) * 1000)).await), Some(vec![0, 1, 2, 9]));
+        refused(id, Some(2_055)).await;
+        s.restore_at(id, whole * 1000, None).await.unwrap();
+        assert_eq!(columns(found(&s, id, None).await), Some(all));
+    }
+}
+
+/// A database that was put back, or made as a branch, and then only read has every moment since then,
+/// until the write that's lost. What its log had before isn't what it's sent back to.
+#[tokio::test]
+async fn damage_after_a_quiet_time_leaves_the_quiet_time() {
+    for (branch, beside) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("branch: {branch}, beside: {beside}");
+        let objects = pg_storage::pages::counted().0;
+        let clock = TestClock::new(1_000_000);
+        let s = store(&objects, "n1", &clock).await;
+        let db = s.open("hist-first", DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        for i in 0..3u32 {
+            clock.set_s(2_000 + i as i64 * 10);
+            put(&db, T1, 0, i, "x", 1).await;
+            s.shipper.flush().await.unwrap();
+        }
+        drop(db);
+        clock.set_s(3_000);
+        let id = if branch { "hist-second" } else { "hist-first" };
+        match branch {
+            true => s.branch("hist-first", id, Some(2_015_000)).await.unwrap(),
+            false => drop(s.restore_at(id, 2_015_000, None).await.unwrap()),
+        }
+        let db = s.open(id, DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        // Somebody else on the server goes on writing.
+        if beside {
+            clock.set_s(6_000);
+            let other = s.open("hist-beside", DbConfig::default()).await.unwrap();
+            attach(&other).await;
+            put(&other, T1, 0, 0, "x", 1).await;
+            s.shipper.flush().await.unwrap();
+        }
+        clock.set_s(7_000);
+        put(&db, T1, 0, 9, "lost", 1).await;
+        s.shipper.flush().await.unwrap();
+        let key = manifest::segment_key("n1", s.shipper.last_seq());
+        drop((db, s));
+        objects.put(&key, Bytes::from_static(b"damaged")).await.unwrap();
+        clock.set_s(8_000);
+        let s = store(&objects, "n2", &clock).await;
+        let whole = if beside { 6_000 } else { 3_000 };
+        let e = s.restore_at(id, 7_001_000, None).await.unwrap_err();
+        assert!(e.to_string().contains(&format!("whole is from {whole} ")), "{case}: {e:#}");
+        s.restore_at(id, whole * 1000, None).await.unwrap_or_else(|e| panic!("{case}: {e:#}"));
+        assert_eq!(columns(found(&s, id, None).await), Some(vec![0, 1]), "{case}");
+    }
+}
+
+/// A new login for a database whose server is gone changes nothing about which of its states are whole.
+#[tokio::test]
+async fn a_new_login_after_the_damage_makes_nothing_whole() {
+    let objects = pg_storage::pages::counted().0;
+    let clock = TestClock::new(1_000_000);
+    let s = with_damage(&objects, &clock, 1).await;
+    clock.set_s(5_000);
+    s.sign_in_with("hist-damaged", Login { role: "admin".into(), hash: "h".into(), own: true }).await.unwrap();
+    for at in [2_055, 4_000, 5_000] {
+        let e = s.restore_at("hist-damaged", at * 1000, None).await.unwrap_err();
+        assert!(e.to_string().contains("whole is from 2030 "), "{at}: {e:#}");
+    }
+    s.restore_at("hist-damaged", 2_030_000, None).await.unwrap();
+    assert_eq!(columns(found(&s, "hist-damaged", None).await), Some(vec![0, 1, 2, 3]));
+}
+
+/// Damage in a segment that had nothing of the database takes no moment from it.
+#[tokio::test]
+async fn damage_that_had_nothing_of_a_database_takes_nothing_from_it() {
+    let objects = pg_storage::pages::counted().0;
+    let clock = TestClock::new(1_000_000);
+    let s = with_damage(&objects, &clock, 2).await;
+    let archive = s.restore_at("hist-damaged", 2_055_000, None).await.unwrap().unwrap();
+    for id in ["hist-damaged", &archive] {
+        assert_eq!(columns(found(&s, id, None).await), Some((0..6).collect()), "{id}");
+    }
+}
+
+/// A manifest may list a segment that was stored while it was being written, past its own `next_lsn`.
+/// The archive has its row, and the state from before doesn't get it back.
+#[tokio::test]
+async fn a_segment_past_the_manifests_own_end_is_archived_and_not_replayed() {
+    let objects = pg_storage::pages::counted().0;
+    let clock = TestClock::new(1_000_000);
+    let s = store(&objects, "n1", &clock).await;
+    let db = s.open("hist-past", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    for i in 0..3u32 {
+        clock.set_s(2_000 + i as i64 * 10);
+        put(&db, T1, 0, i, "x", 1).await;
+        s.shipper.flush().await.unwrap();
+    }
+    db.write_manifest(false).await.unwrap();
+    drop((db, s));
+    let mut m = manifest::read_manifest(&objects, "hist-past").await.unwrap().unwrap();
+    m.next_lsn = m.segments.iter().map(|s| s.last_lsn).max().unwrap();
+    objects.put(&manifest::manifest_key("hist-past"), Bytes::from(serde_json::to_vec(&m).unwrap())).await.unwrap();
+    let s = store(&objects, "n2", &clock).await;
+    let archive = s.restore_at("hist-past", 2_015_000, None).await.unwrap().unwrap();
+    assert_eq!(columns(found(&s, "hist-past", None).await), Some(vec![0, 1]));
+    assert_eq!(columns(found(&s, &archive, None).await), Some(vec![0, 1, 2]));
+    let db = s.open("hist-past", DbConfig::default()).await.unwrap();
+    attach(&db).await;
+    assert_eq!(get(&db, T1, 0).await.iter().map(|(c, _)| *c).collect::<Vec<_>>(), [0, 1]);
+}
+
+/// The stored manifest `key` as a server from before `logged_ms` would have written it.
+async fn as_an_older_server(objects: &crate::Objects, key: &str) {
+    let mut m: serde_json::Value = serde_json::from_slice(&objects.get(key).await.unwrap().unwrap()).unwrap();
+    m.as_object_mut().unwrap().remove("logged_ms");
+    objects.put(key, Bytes::from(m.to_string())).await.unwrap();
+}
+
+/// Writes, and everything that rewrites a manifest without one: flushes, unloads, logins, resets,
+/// restores and openings, on servers that come and go, some of them older ones, with quiet times in
+/// between. Then the server is
+/// killed, a piece of its log is damaged, and what rewrites a manifest goes on. Whatever moment the
+/// database is put back to afterwards, it has the rows it had at that moment, or it's refused.
+#[tokio::test]
+async fn no_state_lacks_a_row_without_saying_so() {
+    let (mut same, mut refused, mut later) = (0, 0, 0);
+    for seed in 0..60u64 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let objects = pg_storage::pages::counted().0;
+        let clock = TestClock::new(1_000_000);
+        let mut at = 2_000;
+        let (mut server, id) = (0, "hist-main");
+        let login = || Login { role: "admin".into(), hash: "h".into(), own: false };
+        let mut s = store(&objects, "n0", &clock).await;
+        attach(&s.open("hist-parent", DbConfig::default()).await.unwrap()).await;
+        let steps = rng.gen_range(10..60);
+        // The second table is made somewhere on the way.
+        let both = rng.gen_range(0..steps);
+        s.open(id, DbConfig::default()).await.unwrap().table(T1, TableOptions::default()).await.unwrap();
+        for op in 0..steps {
+            at += if rng.gen_bool(0.1) { rng.gen_range(600..90_000) } else { rng.gen_range(1..20) };
+            // (Within the second, since the moment that's named is a whole one.)
+            clock.0.store(at * 1000 + rng.gen_range(0..900), Ordering::SeqCst);
+            let back = (at - rng.gen_range(0..3_000).min(at - 2_000)) * 1000;
+            // Towards the end the log and the tables are written out in every order.
+            let what = if op + 8 > steps { [0, 0, 11, 15, 15, 18, 19, 21][rng.gen_range(0..8)] } else { rng.gen_range(0..28) };
+            match what {
+                0..=9 => {
+                    let db = s.open(id, DbConfig::default()).await.unwrap();
+                    db.table(T1, TableOptions::default()).await.unwrap();
+                    if op >= both {
+                        db.table(T2, TableOptions::default()).await.unwrap();
+                    }
+                    // (A moment of its own: one that a manifest is from as well can't be told apart.)
+                    clock.0.fetch_add(1, Ordering::SeqCst);
+                    put(&db, if op < both || rng.gen_bool(0.7) { T1 } else { T2 }, rng.gen_range(0..KEYS), rng.gen_range(0..8), &format!("{op}"), op).await;
+                }
+                10..=12 => {
+                    let db = s.open("hist-parent", DbConfig::default()).await.unwrap();
+                    attach(&db).await;
+                    clock.0.fetch_add(1, Ordering::SeqCst);
+                    put(&db, T1, 0, 1, "parent", op).await;
+                    s.shipper.flush().await.unwrap();
+                }
+                13..=17 => s.shipper.flush().await.unwrap(),
+                18 => s.open(id, DbConfig::default()).await.unwrap().flush().await.unwrap(),
+                19 => s.write_manifests(false).await.unwrap(),
+                20 => drop(s.unload(id).await.unwrap()),
+                21 => s.sign_in_with(id, login()).await.unwrap(),
+                22 => drop(s.restore_at(id, back, None).await),
+                23 => s.rebranch("hist-parent", id, None, None, None).await.unwrap(),
+                24 => drop(s.open(id, DbConfig::default()).await.unwrap()),
+                25 => {
+                    s.unload(id).await.unwrap();
+                    as_an_older_server(&objects, &manifest::manifest_key(id)).await;
+                }
+                _ => {
+                    // The next server; this one is killed, or unloads what it has.
+                    if rng.gen_bool(0.5) {
+                        s.unload(id).await.unwrap();
+                        s.unload("hist-parent").await.unwrap();
+                    }
+                    server += 1;
+                    s = store(&objects, &format!("n{}", server % 2), &clock).await;
+                }
+            }
+        }
+        // What nobody stored is lost with the server, and no damage.
+        drop(s);
+        // Each of its manifests may be an older server's.
+        if rng.gen_bool(0.3) {
+            let versions = manifest::list_versions(&objects, id).await.unwrap().into_iter().map(|(_, key)| key);
+            for key in versions.chain([manifest::manifest_key(id)]) {
+                if rng.gen_bool(0.5) {
+                    as_an_older_server(&objects, &key).await;
+                }
+            }
+        }
+        at += 1_000;
+        clock.set_s(at);
+        let other = store(&objects, "other", &clock).await;
+        let mut moments: BTreeSet<i64> = (0..40).map(|_| rng.gen_range(2_000_000..at * 1000)).collect();
+        // Around the last writes, where it matters.
+        moments.extend((0..40).map(|_| rng.gen_range((at - 1_200).max(2_000) * 1000..(at - 990) * 1000)));
+        moments.insert(at * 1000 - 1);
+        let mut before = BTreeMap::new();
+        for t in moments {
+            before.insert(t, found(&other, id, Some(t)).await);
+        }
+
+        // The damage: after the manifest, or there's nothing that only the log has.
+        let m = manifest::read_manifest(&objects, id).await.unwrap().unwrap();
+        let Some(node) = &m.node else { continue };
+        let after: Vec<String> = objects.list_after(&manifest::log_prefix(node), &manifest::segment_key(node, m.after_seq)).await.unwrap().into_iter().map(|(k, _)| k).collect();
+        if after.is_empty() {
+            continue;
+        }
+        later += 1;
+        for _ in 0..rng.gen_range(1..3) {
+            objects.put(&after[rng.gen_range(0..after.len())], Bytes::from_static(b"damaged")).await.unwrap();
+        }
+        // It's tried, and somebody gives it a login, before it's put back.
+        for _ in 0..rng.gen_range(0..4) {
+            at += rng.gen_range(1..500);
+            clock.set_s(at);
+            match rng.gen_bool(0.5) {
+                true => other.sign_in_with(id, login()).await.unwrap(),
+                false => {
+                    if other.open(id, DbConfig::default()).await.is_ok() {
+                        other.unload(id).await.unwrap();
+                    }
+                }
+            }
+        }
+        // To where it goes, twice: what a restore noted has to hold for the next.
+        for round in 0..2 {
+            for (t, rows) in &before {
+                let on = store(&objects, "asks", &clock).await;
+                match on.branch(id, "looked-at", Some(*t)).await {
+                    Err(e) => {
+                        assert!(e.to_string().contains("that is whole") || e.to_string().contains("older than") || round == 0, "seed {seed}, {t}: {e:#}");
+                        refused += 1;
+                        // The moment that's named is one that works.
+                        let told = e.to_string();
+                        if let Some(named) = told.split("whole is from ").nth(1).and_then(|t| t.split(' ').next()) {
+                            let named: i64 = named.parse().unwrap();
+                            assert!(named * 1000 < *t, "seed {seed}, {t}: {told}");
+                            on.branch(id, "named", Some(named * 1000)).await.unwrap_or_else(|e| panic!("seed {seed}, {t}: {told}, but then: {e:#}"));
+                            on.delete_database("named").await.unwrap();
+                        }
+                    }
+                    Ok(()) => {
+                        let got = match on.open("looked-at", DbConfig::default()).await {
+                            Ok(db) => {
+                                attach(&db).await;
+                                Some(rows_of(&db).await)
+                            }
+                            // (Straight from the damaged one, as long as nobody put it back: it says so.)
+                            Err(_) => None,
+                        };
+                        assert!(got.is_some() || round == 0, "seed {seed}, {t}: it can't be opened");
+                        if let Some(got) = got {
+                            assert_eq!(&Some(got), rows, "seed {seed}, {t}, round {round}");
+                            same += 1;
+                        }
+                        on.abandon("looked-at").await;
+                        on.delete_database("looked-at").await.unwrap();
+                    }
+                }
+            }
+            at += 10;
+            clock.set_s(at);
+            let mut put_back = false;
+            for t in before.keys() {
+                if other.restore_at(id, *t, None).await.is_ok() {
+                    put_back = true;
+                    break;
+                }
+            }
+            if !put_back {
+                break;
+            }
+        }
+    }
+    assert!(same > 300 && refused > 100 && later > 10, "{same} moments have their rows, {refused} are refused, {later} logs were damaged");
+}
+
+/// A branch that read its parent before both passes isn't written after them: it could list what went.
+#[tokio::test]
+async fn a_branch_that_took_longer_than_the_passes_is_refused() {
+    for again in [false, true] {
+        let (parent, id) = (format!("hist-slow-{again}"), "hist-slow-branch");
+        let objects = pg_storage::pages::counted().0;
+        let clock = TestClock::new(1_000_000);
+        let s = store(&objects, "n1", &clock).await;
+        let db = s.open(&parent, DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        if again {
+            s.branch(&parent, id, None).await.unwrap();
+        }
+        put(&db, T1, 0, 1, "x", 1).await;
+        let there = manifest::read_manifest(&objects, id).await.unwrap();
+        let branch = {
+            let (s, parent) = (s.clone(), parent.clone());
+            move || {
+                let (s, parent) = (s.clone(), parent.clone());
+                async move { if again { s.rebranch(&parent, id, None, None, None).await } else { s.branch(&parent, id, None).await } }
+            }
+        };
+        let held = crate::failpoint::hold(&format!("source:{parent}"));
+        let slow = tokio::spawn(branch());
+        super::persist::came(&held, 1).await;
+        passes(&objects, &clock, LogKept::Current).await;
+        held.let_all();
+        let e = slow.await.unwrap().unwrap_err();
+        assert!(e.is::<pg_storage::Passing>() && e.to_string().contains("try again"), "{e:#}");
+        assert_eq!(manifest::read_manifest(&objects, id).await.unwrap(), there, "as it was");
+        branch().await.unwrap();
+        assert_eq!(found(&s, id, None).await.unwrap()[0], [(1, "x".to_string())]);
+    }
 }

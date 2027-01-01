@@ -39,8 +39,7 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// `f` waits: the runtime's thread is handed back meanwhile, so that `/healthz`, the supervisor's
 /// signals and what needs no policy go on however many requests wait.
 fn waiting<T>(f: impl FnOnce() -> T) -> T {
-    use tokio::runtime::{Handle, RuntimeFlavor};
-    if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) { tokio::task::block_in_place(f) } else { f() }
+    steps::aside(f)
 }
 
 impl Kept {

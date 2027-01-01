@@ -1,0 +1,13 @@
+[package]
+name = "steps"
+description = "How long a task keeps its thread of the runtime at a stretch, and long work that doesn't keep others from theirs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "time"] }

@@ -11,9 +11,9 @@ use super::sort::Sorter;
 use super::spill::{Parts, Run};
 use super::work::{Budget, Charge};
 use super::{BATCH, Cx, as_it_is, one_key, row_key};
-use crate::plan::{Aggregate, Expr, Order};
+use crate::plan::{Aggregate, Expr, ExprKind, Order};
 use crate::typing;
-use mysql_types::agg::State;
+use mysql_types::agg::{Kinds, State};
 use mysql_types::compare::order;
 use mysql_types::{Env, Kind, Result, Row, Type, Value};
 use std::cmp::Ordering;
@@ -83,6 +83,11 @@ impl Grouping {
             g.groups.push((0, vec![], aggregates.iter().map(Collected::new).collect()));
         }
         g
+    }
+
+    /// Without GROUP BY: so many rows, of which every aggregate asks no more than that ([`counts`]).
+    pub fn add_rows(&mut self, rows: u64) {
+        self.groups[0].2.iter_mut().filter_map(|c| c.state.as_mut()).for_each(|s| s.add_rows(rows));
     }
 
     /// A row without GROUP BY whose values the aggregates take where they stand in it. `false`: one of them needs more than that,
@@ -313,6 +318,16 @@ impl Grouping {
         }
         Ok(groups)
     }
+}
+
+/// It is the number of rows: `COUNT(*)`, or of a constant or a column that is never NULL.
+pub fn counts(a: &Aggregate) -> bool {
+    let never_null = |e: &Expr| match &e.kind {
+        ExprKind::Const(v) => !v.is_null(),
+        ExprKind::Slot(_) => !e.nullable,
+        _ => false,
+    };
+    a.func.as_ref().is_some_and(|f| f.0.kind == Kinds::Count) && !a.distinct && a.args.iter().all(never_null)
 }
 
 /// A number that this file put into a row.
