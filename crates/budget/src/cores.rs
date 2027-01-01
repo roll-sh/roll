@@ -12,12 +12,16 @@
 //! begins where the last one stood who was let in: they haven't saved up anything, or ten who come back at once would keep
 //! everybody else waiting. What they had too much stays.
 //!
+//! **Nobody waits without end** ([`PATIENCE`]). However much an owner had, they have a turn once that many rounds have passed them by, a round being as
+//! many turns as owners wait; and so has each of an owner's databases among these. In a database who came first is first.
+//!
 //! What runs counts from when it was let in, or whoever asks for many places at once would have all before the first one's time is
 //! known.
 //!
 //! **Small work needs none.** The first [`FREE`] of a command run at once, unless its owner had more than a quarter of a
 //! core lately ([`HEAVY`]): or many short statements would get around it. While nobody else asks for anything ([`ALONE`])
-//! they may.
+//! they may. And as it is granted to everybody it doesn't count where its owner stands in the line: or somebody whose other
+//! connections do small commands all the time, more than their part of the cores comes to, would wait for a place without end.
 //!
 //! **Nobody stops for a place while having one** that it doesn't compute with: as many of those as there are places, and nobody
 //! would go on. A command has one place at most. If it wants one for another thread ([`Runs::beside`]) it gives back its own
@@ -85,6 +89,9 @@ const PIECE: (f64, f64) = (7_000.0, 150_000.0);
 const REST: Duration = Duration::from_millis(50);
 /// Less than this is nothing.
 const NOTHING: f32 = 100.0;
+/// Who was passed by for so many rounds is next. With 100 owners, two places and turns of 5 ms and [`ROUND`] that's 2.8 s. (With less somebody whose
+/// pieces are long would get much more than their share by this.)
+const PATIENCE: u64 = 8;
 
 /// What a command does in so much is counted by the clock on the wall: the processor's takes longer to read.
 const EXACT: Duration = Duration::from_millis(1);
@@ -102,6 +109,12 @@ struct Had {
 }
 
 impl Had {
+    /// So much of it, at the beginning of a command, needed no place.
+    fn add_with(&self, granted: Duration, more: Duration, now: Instant) {
+        self.all.fetch_add(more.saturating_sub(granted).as_micros() as u64, Relaxed);
+        self.lately.add(more, now);
+    }
+
     fn add(&self, more: Duration, now: Instant) {
         self.all.fetch_add(more.as_micros() as u64, Relaxed);
         self.lately.add(more, now);
@@ -203,6 +216,32 @@ impl Line {
 /// they wait, also without this node's lock ([`Had::add`]): so what is here is never too much, and only whoever comes first has to be
 /// looked at. ([`State::again`] is for what makes it less.)
 type Asking = BTreeSet<(At, u64, Arc<str>)>;
+
+/// The same by since which turn they wait: the last one they had, or when they came.
+#[derive(Default)]
+struct Passed {
+    /// So many turns were given.
+    turns: u64,
+    since: BTreeSet<(u64, Arc<str>)>,
+}
+
+impl Passed {
+    /// It waits from now on.
+    fn comes(&mut self, name: &Arc<str>) -> u64 {
+        self.since.insert((self.turns, name.clone()));
+        self.turns
+    }
+
+    fn goes(&mut self, since: u64, name: &Arc<str>) {
+        self.since.remove(&(since, name.clone()));
+    }
+
+    /// Who has waited for too long.
+    fn overdue(&self) -> Option<Arc<str>> {
+        let (since, name) = self.since.first()?;
+        (self.turns - since >= PATIENCE * self.since.len() as u64).then(|| name.clone())
+    }
+}
 
 #[derive(Clone, Copy)]
 struct At(f64);
@@ -315,6 +354,7 @@ struct State {
     owners: HashMap<Arc<str>, Owner>,
     /// Those of them who wait, and how many ever began to.
     asking: Asking,
+    passed_by: Passed,
     came: u64,
     /// Where the last owner stood who was let in from those who waited.
     last: f64,
@@ -345,7 +385,9 @@ struct Owner {
     databases: HashMap<Arc<str>, Database>,
     /// Those that wait, and where it is itself in the node's.
     asking: Asking,
+    passed_by: Passed,
     asks: Option<(At, u64)>,
+    since: u64,
     /// Where the last of its databases stood.
     last: f64,
 }
@@ -355,8 +397,9 @@ struct Database {
     /// Connections and the like.
     users: usize,
     waiting: VecDeque<Arc<Ask>>,
-    /// Where it is in its owner's `asking`.
+    /// Where it is in its owner's `asking` and `passed_by`.
     asks: Option<(At, u64)>,
+    since: u64,
 }
 
 /// Somebody waits for a place.
@@ -374,7 +417,7 @@ impl Cores {
     pub fn new(places: usize) -> Arc<Cores> {
         let (places, now) = (places.max(1), Instant::now());
         LazyLock::force(&EPOCH);
-        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], passing: VecDeque::new(), passed: now, numbers: 0, watched: false, waiting: 0, wanted: now, let_in: now, longest: (0.0, now), owners: HashMap::new(), asking: Asking::new(), came: 0, last: 0.0, held: 0, calm: now, short: false, era: 0, gone: HashSet::new(), sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
+        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], passing: VecDeque::new(), passed: now, numbers: 0, watched: false, waiting: 0, wanted: now, let_in: now, longest: (0.0, now), owners: HashMap::new(), asking: Asking::new(), passed_by: Passed::default(), came: 0, last: 0.0, held: 0, calm: now, short: false, era: 0, gone: HashSet::new(), sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
     }
 
     fn alone(&self, now: Instant) -> bool {
@@ -395,11 +438,11 @@ impl Cores {
     pub fn runs(self: &Arc<Self>, who: &Who) -> Arc<Runs> {
         let mut state = self.state.lock();
         let last = state.last;
-        let owner = state.owners.entry(who.owner.clone()).or_insert_with(|| Owner { line: Line::new(last), percent: who.percent, databases: HashMap::new(), asking: Asking::new(), asks: None, last: 0.0 });
+        let owner = state.owners.entry(who.owner.clone()).or_insert_with(|| Owner { line: Line::new(last), percent: who.percent, databases: HashMap::new(), asking: Asking::new(), passed_by: Passed::default(), asks: None, since: 0, last: 0.0 });
         // (What it had until now was for the plan before.)
         owner.line.look(owner.percent);
         owner.percent = who.percent;
-        let database = owner.databases.entry(who.database.clone()).or_insert_with(|| Database { line: Line::new(owner.last), users: 0, waiting: VecDeque::new(), asks: None });
+        let database = owner.databases.entry(who.database.clone()).or_insert_with(|| Database { line: Line::new(owner.last), users: 0, waiting: VecDeque::new(), asks: None, since: 0 });
         database.users += 1;
         let had = [owner.line.had.clone(), database.line.had.clone()];
         // (With another plan what runs counts for more or less.)
@@ -458,7 +501,7 @@ impl Cores {
         let ask = Arc::new(Ask(Mutex::new(Asked::Waits(waker()))));
         state.came += 1;
         let came = state.came;
-        let State { owners, asking, .. } = &mut *state;
+        let State { owners, asking, passed_by, .. } = &mut *state;
         let owner = owners.get_mut(&who.owner).expect("as before");
         let database = owner.databases.get_mut(&who.database).expect("as before");
         database.waiting.push_back(ask.clone());
@@ -466,11 +509,13 @@ impl Cores {
             let at = At(database.line.stands_now(100, now));
             database.asks = Some((at, came));
             owner.asking.insert((at, came, who.database.clone()));
+            database.since = owner.passed_by.comes(&who.database);
         }
         if owner.asks.is_none() {
             let at = At(owner.line.stands_now(owner.percent, now));
             owner.asks = Some((at, came));
             asking.insert((at, came, who.owner.clone()));
+            owner.since = passed_by.comes(&who.owner);
         }
         if state.waiting == 0 {
             state.wanted = now;
@@ -687,8 +732,8 @@ impl State {
         }
     }
 
-    /// Whose turn it is of those who wait: the owner and the database.
-    fn first(&mut self, now: Instant) -> Option<(Arc<str>, Arc<str>)> {
+    /// Whose turn it is of those who wait: the owner and the database, and for each whether that is because they have waited for too long.
+    fn first(&mut self, now: Instant) -> Option<[(Arc<str>, bool); 2]> {
         // (Never less than before: the clock was looked at before the lock was taken, and with many threads that may be 70 ms ago. Then
         // whoever has a place would stand further in front than what is kept in order says.)
         let keeps = |asks: &mut Option<(At, u64)>, at: f64| {
@@ -696,17 +741,23 @@ impl State {
             asks.0 = asks.0.max(At(at));
             asks.0.0
         };
-        let State { owners, asking, .. } = self;
-        let name = least(asking, |n| {
-            let o = owners.get_mut(n).expect("who waits is there");
-            keeps(&mut o.asks, o.line.stands_now(o.percent, now))
-        })?;
-        let Owner { asking, databases, .. } = owners.get_mut(&name)?;
-        let database = least(asking, |n| {
-            let d = databases.get_mut(n).expect("who waits is there");
-            keeps(&mut d.asks, d.line.stands_now(100, now))
-        })?;
-        Some((name, database))
+        let State { owners, asking, passed_by, .. } = self;
+        let owner = match passed_by.overdue() {
+            Some(name) => (name, true),
+            None => (least(asking, |n| {
+                let o = owners.get_mut(n).expect("who waits is there");
+                keeps(&mut o.asks, o.line.stands_now(o.percent, now))
+            })?, false),
+        };
+        let Owner { asking, passed_by, databases, .. } = owners.get_mut(&owner.0)?;
+        let database = match passed_by.overdue() {
+            Some(name) => (name, true),
+            None => (least(asking, |n| {
+                let d = databases.get_mut(n).expect("who waits is there");
+                keeps(&mut d.asks, d.line.stands_now(100, now))
+            })?, false),
+        };
+        Some([owner, database])
     }
 
     /// `who` may stand further in front than before, if they wait: what runs and isn't counted yet was in it, and is over, or counts
@@ -727,17 +778,17 @@ impl State {
         }
     }
 
-    /// Whether these, who are the first of those who wait, had less than `who`, by `slice` at least.
-    fn is_next(&mut self, who: &Who, owner: &str, database: &str, slice: f64, now: Instant) -> bool {
+    /// Whether these, who are the first of those who wait, had less than `who`, by `slice` at least, or have waited for too long.
+    fn is_next(&mut self, who: &Who, [(owner, o_overdue), (database, d_overdue)]: &[(Arc<str>, bool); 2], slice: f64, now: Instant) -> bool {
         let (last, era) = (self.last, self.era);
         let mut of = |owner: &str| self.owners.get_mut(owner).map_or(0.0, |o| o.line.stands_in(o.percent, last, era, now));
-        if owner != &*who.owner {
-            return of(owner) + slice < of(&who.owner);
+        if *owner != who.owner {
+            return *o_overdue || of(owner) + slice < of(&who.owner);
         }
         let Some(o) = self.owners.get_mut(owner) else { return false };
         let last = o.last;
         let mut of = |database: &str| o.databases.get_mut(database).map_or(0.0, |d| d.line.stands_in(100, last, era, now));
-        database != &*who.database && of(database) + slice < of(&who.database)
+        *database != who.database && (*d_overdue || of(database) + slice < of(&who.database))
     }
 
     /// A place of `who` isn't counted since `was`, and from here on since `from`.
@@ -775,7 +826,7 @@ impl State {
 
     /// A place for whoever's turn it is of those who wait.
     fn grant(&mut self, turn: Instant, now: Instant) {
-        let Some((name, database)) = self.first(now) else { return };
+        let Some([(name, _), (database, _)]) = self.first(now) else { return };
         let Some(ask) = self.owners.get_mut(&name).and_then(|o| o.databases.get_mut(&database)).and_then(|d| d.waiting.pop_front()) else { return };
         // (Only here: whoever takes a free place may have had much more than those who come next.)
         if let Some((at, of_database)) = self.goes(&name, &database, now)
@@ -783,11 +834,24 @@ impl State {
         {
             (self.last, o.last) = (self.last.max(at), o.last.max(of_database));
         }
+        self.had_a_turn(&name, &database);
         self.one_less(&name, &database, now);
         self.let_in = now;
         // (Who goes takes its place in the queue along, under the same lock: this one is there.)
         if let Asked::Waits(waker) = std::mem::replace(&mut *ask.0.lock(), Asked::Has(Place { turn, since: now, counted: Some(now) })) {
             waker.wake();
+        }
+    }
+
+    /// A turn is given to these, who stand in the line for the next one from here on, if more of theirs wait.
+    fn had_a_turn(&mut self, owner: &Arc<str>, database: &Arc<str>) {
+        let Some(o) = self.owners.get_mut(owner) else { return };
+        for (passed_by, since, name) in [(&mut self.passed_by, Some(&mut o.since), owner), (&mut o.passed_by, o.databases.get_mut(database).map(|d| &mut d.since), database)] {
+            passed_by.turns += 1;
+            if let Some(since) = since {
+                passed_by.goes(*since, name);
+                *since = passed_by.comes(name);
+            }
         }
     }
 
@@ -803,11 +867,13 @@ impl State {
             && let Some((at, came)) = d.asks.take()
         {
             o.asking.remove(&(at, came, database.clone()));
+            o.passed_by.goes(d.since, database);
         }
         if o.asking.is_empty()
             && let Some((at, came)) = o.asks.take()
         {
             self.asking.remove(&(at, came, owner.clone()));
+            self.passed_by.goes(o.since, owner);
         }
     }
 
@@ -983,11 +1049,12 @@ impl Runs {
         }
     }
 
-    /// The same for so little that nobody has to take turns for it: it counts, but its owner doesn't count as being there, unless they did
-    /// much of it.
+    /// The same for so little that nobody has to take turns for it: unless they did much of it, its owner doesn't count as being there, and it doesn't count
+    /// where they stand in the line.
     pub fn did(&self, worked: Duration) {
         let now = Instant::now();
-        self.add(worked, now);
+        let granted = if self.is_heavy_at(now) { Duration::ZERO } else { worked };
+        self.had.iter().for_each(|h| h.add_with(granted, worked, now));
         if self.had[0].lately.get(now) >= HEAVY {
             self.asks();
         }
@@ -1064,9 +1131,10 @@ impl Runs {
     fn count(&self, now: &mut Now, at: Instant) {
         if let Some(since) = now.since.take() {
             let worked = at.saturating_duration_since(since);
+            let granted = if now.place.is_none() { FREE.saturating_sub(now.used) } else { Duration::ZERO };
             now.used += worked;
             now.took.computed += worked;
-            self.add(worked, at);
+            self.had.iter().for_each(|h| h.add_with(granted, worked, at));
             now.work += now.clock.map_or(worked, |c| thread_clock().saturating_sub(c)).saturating_sub(now.apart);
         }
     }
@@ -1225,6 +1293,10 @@ impl Runs {
             if let Some(ask) = now.ask.take() {
                 self.cores.forget(&self.who, &ask);
             }
+            // (It never had one, and waited for it all the same.)
+            if let Some(asked) = now.asked.take() {
+                now.took.place += asked.elapsed();
+            }
             return true;
         }
         // It does nothing but wait for a place beside, or take the one that it was given.
@@ -1289,8 +1361,8 @@ impl Runs {
     /// its place back to whoever asks, and asks again: that shares by turns, and not by what each of them had.)
     pub fn yields(&self, slice: Duration) -> bool {
         let (now, mut state) = (Instant::now(), self.cores.state.lock());
-        let Some((owner, database)) = state.first(now) else { return false };
-        state.is_next(&self.who, &owner, &database, slice.as_micros() as f64, now)
+        let Some(next) = state.first(now) else { return false };
+        state.is_next(&self.who, &next, slice.as_micros() as f64, now)
     }
 
     /// A place for work on another thread, which is counted until it's dropped. A command that asks gives back its own.
@@ -2070,6 +2142,40 @@ mod tests {
         assert!(small(&much).await);
     }
 
+    /// Many databases of one owner that each do a little do much: it counts for their turn from the moment that they need places.
+    #[test]
+    fn many_little_things_count_once_they_are_much() {
+        let cores = Cores::new(1);
+        let [little, much] = ["a", "b"].map(|o| (0..20).map(|d| cores.runs(&who(o, &format!("{o}{d}")))).collect::<Vec<_>>());
+        let had = |of: &[Arc<Runs>]| of[0].had[0].all.load(Relaxed);
+        // (Nobody is heavy who is the only one there.)
+        [&little[0], &much[0]].iter().for_each(|r| r.asks());
+        little.iter().for_each(|r| r.did(MS / 2));
+        assert_eq!(had(&little), 0);
+        (0..50).for_each(|_| much.iter().for_each(|r| r.did(MS / 2)));
+        // (500 ms at once, of which the first 72 are granted.)
+        assert!((400_000..=430_000).contains(&had(&much)), "{}", had(&much));
+    }
+
+    /// Who is ended while they wait for a place waited for that, also in the middle of a commit: nothing else says why it took so long.
+    #[tokio::test]
+    async fn a_wait_for_a_place_that_never_came_is_one() {
+        let cores = Cores::new(1);
+        let (runs, other) = (cores.runs(&who("a", "a")), cores.runs(&who("b", "b")));
+        let _place = other.beside().await;
+        let command = std::pin::pin!(async {
+            compute(6);
+            runs.waits_for(For::Commit, tokio::time::sleep(5 * MS)).await;
+        });
+        let ends = async {
+            tokio::time::sleep(200 * MS).await;
+            runs.end();
+        };
+        tokio::join!(Timed::new(&runs, None, Gate::new(&runs, command)), ends);
+        let took = runs.took();
+        assert!(took.place >= 150 * MS && took.commit < 50 * MS, "{took:?}");
+    }
+
     /// Whoever is to end does so at once, and a place that nobody wants any more goes to the next.
     #[tokio::test]
     async fn who_is_to_end_or_leaves_keeps_nobody_waiting() {
@@ -2307,8 +2413,9 @@ mod tests {
             let waiting = |o: &Owner| o.databases.values().filter(|d| !d.waiting.is_empty()).count();
             assert_eq!(state.waiting, waits.len());
             assert_eq!(state.asking.len(), state.owners.values().filter(|o| waiting(o) > 0).count());
-            assert!(state.owners.values().all(|o| o.asking.len() == waiting(o) && o.asks.is_some() == (waiting(o) > 0)));
-            let Some((name, database)) = state.first(now) else {
+            assert!(state.owners.values().all(|o| o.asking.len() == waiting(o) && o.passed_by.since.len() == waiting(o) && o.asks.is_some() == (waiting(o) > 0)));
+            assert_eq!(state.passed_by.since.len(), state.asking.len());
+            let Some([(name, o_overdue), (database, d_overdue)]) = state.first(now) else {
                 assert_eq!(state.waiting, 0);
                 continue;
             };
@@ -2317,11 +2424,11 @@ mod tests {
             let at = |o: &mut Owner| o.line.stands_now(o.percent, now);
             let mine = at(state.owners.get_mut(&name).unwrap());
             for o in state.owners.values_mut().filter(|o| waiting(o) > 0) {
-                assert!(mine <= at(o) + near, "{mine}, and somebody stands at {}", at(o));
+                assert!(o_overdue || mine <= at(o) + near, "{mine}, and somebody stands at {}", at(o));
             }
             let o = state.owners.get_mut(&name).unwrap();
             let mine = o.databases.get_mut(&database).unwrap().line.stands_now(100, now);
-            assert!(o.databases.values_mut().filter(|d| !d.waiting.is_empty()).all(|d| mine <= d.line.stands_now(100, now) + near));
+            assert!(d_overdue || o.databases.values_mut().filter(|d| !d.waiting.is_empty()).all(|d| mine <= d.line.stands_now(100, now) + near));
         }
     }
 
@@ -2334,7 +2441,7 @@ mod tests {
         let ask = |r: &Arc<Runs>| cores.enter(r.who(), Some(Instant::now()), || Waker::noop().clone());
         let Ok(place) = ask(&a) else { panic!("it's free") };
         let Ok(_other) = ask(&c) else { panic!("it's free") };
-        let next = || cores.state.lock().first(Instant::now()).unwrap().0.to_string();
+        let next = || cores.state.lock().first(Instant::now()).unwrap()[0].0.to_string();
         // `a` waits with another connection beside the one that has a place.
         let _waits = [ask(&a), ask(&b)].map(|r| r.err().expect("both are taken"));
         b.add(Duration::from_millis(20), Instant::now());
@@ -2397,6 +2504,97 @@ mod tests {
         assert!(longest.iter().zip(since).all(|(l, s)| *l <= most && 3_000 - s <= most), "{longest:?}");
         let (least, largest) = (had.iter().min().unwrap(), had.iter().max().unwrap());
         assert!(largest - least <= 30, "the large one had {} ms, the others {least} to {largest}", had[0]);
+    }
+
+    /// One place, thirty owners who always have somebody waiting for it, and one with twenty connections: nineteen of them do small commands all the time,
+    /// an eighth of a core together, and the twentieth has something longer to do, piece by piece. What the small ones do mustn't keep it from its
+    /// turn: it has one about as often as the others.
+    #[test]
+    fn small_commands_dont_keep_who_waits_from_a_turn() {
+        const OTHERS: usize = 30;
+        let cores = Cores::new(1);
+        let whos: Vec<Who> = (0..OTHERS).map(|i| who(&format!("o{i}"), "d")).chain([who("many", "d")]).collect();
+        let runs: Vec<_> = whos.iter().map(|w| cores.runs(w)).collect();
+        let small = cores.runs(&whos[OTHERS]);
+        let (mut waits, mut has) = (VecDeque::new(), None);
+        for (k, w) in whos.iter().enumerate() {
+            match cores.enter(w, Some(Instant::now()), || Waker::noop().clone()) {
+                Ok(place) => has = Some((k, place)),
+                Err(ask) => waits.push_back((k, ask)),
+            }
+        }
+        // (For how many choices each has waited.)
+        let (mut since, mut waited) = ([0; OTHERS + 1], vec![vec![]; OTHERS + 1]);
+        for n in 1..=2_000 {
+            let (k, place): (usize, Place) = has.take().unwrap();
+            let (piece, now) = (4 * MS, Instant::now());
+            // Each piece is four milliseconds long, and of these half a one is what the small commands do beside it.
+            let mut command = Now { since: Some(now - piece / 8), ..Now::default() };
+            small.count(&mut command, now);
+            runs[k].add(piece, now);
+            cores.leave(&whos[k], Place { turn: now, ..place }, now);
+            while !cores.state.lock().passing.is_empty() {
+                std::thread::sleep(MS / 10);
+            }
+            let at = waits.iter().position(|(_, a): &(usize, Arc<Ask>)| matches!(&*a.0.lock(), Asked::Has(_))).expect("somebody is next");
+            let (next, ask) = waits.remove(at).unwrap();
+            let Asked::Has(place) = *ask.0.lock() else { unreachable!() };
+            has = Some((next, place));
+            waited[next].push(n - since[next]);
+            since[next] = n;
+            let Err(ask) = cores.enter(&whos[k], Some(Instant::now()), || Waker::noop().clone()) else { panic!("it is taken") };
+            waits.push_back((k, ask));
+        }
+        let longest: Vec<usize> = waited.iter().zip(since).map(|(w, s)| w.iter().copied().max().unwrap_or(0).max(2_000 - s)).collect();
+        let middle = { let mut l = longest.clone(); l.sort_unstable(); l[l.len() / 2] };
+        println!("the longest wait, in turns of others: {} for the one beside small commands, {middle} for the middle one; turns: {} and {}", longest[OTHERS], waited[OTHERS].len(), waited[0].len());
+        assert!(longest[OTHERS] <= 2 * middle, "{longest:?}");
+    }
+
+    /// Nobody waits without end, whatever they had and however it's counted: of 100 owners on two places one is counted far more than it does, and of its ten
+    /// databases one more still. Each owner has a turn within [`PATIENCE`] rounds of all who wait, and in them each database and each statement.
+    #[test]
+    fn whoever_waits_has_a_turn_within_so_many_rounds() {
+        const OWNERS: usize = 100;
+        const DATABASES: usize = 10;
+        let cores = Cores::new(2);
+        let much = || (0..DATABASES).map(|d| who("much", &format!("d{d}")));
+        let whos: Vec<Who> = (1..OWNERS).map(|i| who(&format!("o{i}"), "d")).chain(much()).chain(much()).collect();
+        let runs: Vec<_> = whos.iter().map(|w| cores.runs(w)).collect();
+        let (mut waits, mut has) = (VecDeque::new(), VecDeque::new());
+        for (k, w) in whos.iter().enumerate() {
+            match cores.enter(w, Some(Instant::now()), || Waker::noop().clone()) {
+                Ok(place) => has.push_back((k, place)),
+                Err(ask) => waits.push_back((k, ask)),
+            }
+        }
+        // The turns of the one with much: when, and whose.
+        let (mut last, mut longest, mut of) = (0, 0, vec![0; DATABASES]);
+        for n in 1..=100_000 {
+            let (k, place): (usize, Place) = has.pop_front().unwrap();
+            let now = Instant::now();
+            runs[k].add(5 * MS, now);
+            // (Of its databases the first is counted so much at each turn, and its owner with it.)
+            runs[OWNERS - 1].add(20 * MS, now);
+            cores.state.lock().held -= 1;
+            cores.state.lock().counted(&whos[k], place.counted, None);
+            cores.state.lock().grant(now, now);
+            let at = waits.iter().position(|(_, a): &(usize, Arc<Ask>)| matches!(&*a.0.lock(), Asked::Has(_))).expect("somebody is next");
+            let (next, ask) = waits.remove(at).unwrap();
+            let Asked::Has(place) = *ask.0.lock() else { unreachable!() };
+            has.push_back((next, place));
+            if next >= OWNERS - 1 {
+                (longest, last) = (longest.max(n - last), n);
+                of[(next - (OWNERS - 1)) % DATABASES] += 1;
+            }
+            let Err(ask) = cores.enter(&whos[k], Some(now), || Waker::noop().clone()) else { panic!("both are taken") };
+            waits.push_back((k, ask));
+        }
+        println!("the longest wait of an owner who is counted much, in turns of others: {longest}; its databases' turns: {of:?}");
+        let rounds = PATIENCE as usize;
+        assert!(longest.max(100_000 - last) <= rounds * OWNERS + 2, "{longest}");
+        let turns: usize = of.iter().sum();
+        assert!(of.iter().all(|t| *t >= turns / (rounds * DATABASES) - 1), "{of:?}");
     }
 
     /// As many may wait as a node has connections: who is next is found at once all the same. (When all of them were looked at, one
