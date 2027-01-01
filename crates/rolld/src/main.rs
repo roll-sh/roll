@@ -28,6 +28,8 @@ mod homes;
 mod isolation;
 mod last_flush;
 mod listen;
+#[cfg(test)]
+mod local_storage;
 mod cache;
 mod logs;
 mod nosql;
