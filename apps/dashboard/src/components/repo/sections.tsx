@@ -6,7 +6,6 @@ import type { ChangesetSummary, Repo } from "@/lib/code-api";
 import { authorName, firstLine, shortId } from "@/lib/code-names";
 import type { DirectoryData, Doc } from "@/lib/repo-read";
 import { formatCount } from "@/lib/format-count";
-import { ROLL_API } from "@/lib/roll-api";
 import { ago } from "@/lib/time";
 import { Author } from "./author";
 import { Portrait } from "./avatar";
@@ -121,9 +120,6 @@ export function readmeTarget(root: HTMLElement, hash: string): HTMLElement | nul
   return root.querySelector<HTMLElement>(`[id="user-content-${CSS.escape(id)}"]`);
 }
 
-/** A picture of the repo's own that didn't load is asked for once more: the server may have been sending as many files as it can. */
-const AGAIN_MS = 2000;
-
 /** A README (or any markdown file), rendered by the API and styled by `.markdown`. */
 export function Readme({ doc, name, bare = false, flat = false }: { doc: Doc; name?: string; bare?: boolean; flat?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -138,30 +134,6 @@ export function Readme({ doc, name, bare = false, flat = false }: { doc: Doc; na
     go();
     window.addEventListener("hashchange", go);
     return () => window.removeEventListener("hashchange", go);
-  }, [doc.html]);
-  useEffect(() => {
-    const root = ref.current;
-    if (!root) return;
-    const tried = new WeakSet<HTMLImageElement>();
-    const timers = new Set<ReturnType<typeof setTimeout>>();
-    const again = (img: HTMLImageElement) => {
-      if (tried.has(img) || !img.src.startsWith(`${new URL(ROLL_API).origin}/v1/code/repos/`)) return;
-      tried.add(img);
-      const t = setTimeout(() => {
-        timers.delete(t);
-        // (Its own address once more: a browser asks again for one that failed.)
-        img.setAttribute("src", img.src);
-      }, AGAIN_MS);
-      timers.add(t);
-    };
-    const onError = (e: Event) => e.target instanceof HTMLImageElement && again(e.target);
-    root.addEventListener("error", onError, true);
-    // One the server's page already failed to load says so before this is listening.
-    for (const img of root.querySelectorAll("img")) if (img.complete && !img.naturalWidth && img.src) again(img);
-    return () => {
-      root.removeEventListener("error", onError, true);
-      for (const t of timers) clearTimeout(t);
-    };
   }, [doc.html]);
   // A click on the README's own `#install`: its heading, with `#install` in the address.
   const onClick = (e: MouseEvent<HTMLDivElement>) => {
