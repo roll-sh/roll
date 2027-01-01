@@ -793,3 +793,69 @@ async fn a_history_that_did_not_get_shorter_after_all_is_not_told() {
         assert_eq!(own, log.stored_bytes("kv/a").await.unwrap().0);
     }
 }
+
+const fn hours(n: u64) -> Duration {
+    Duration::from_secs(n * 3600)
+}
+
+/// A pass whose first list takes nine hours. What `meanwhile` does is done before it reads any manifest.
+async fn a_pass_of_nine_hours(slow: &Arc<Bucket>, log: &Arc<Log>, meanwhile: impl Future<Output = ()>) {
+    slow.hold(Some("dblog/seg"));
+    let pass = tokio::spawn({
+        let log = log.clone();
+        async move { log.collect_garbage().await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    meanwhile.await;
+    later(hours(9));
+    slow.hold(None);
+    pass.await.unwrap();
+}
+
+/// The quarantine counts from when something was found unneeded, and not from when the pass began that found it: whoever began to read it
+/// before has as long as ever.
+#[tokio::test]
+async fn the_quarantine_is_whole_however_long_a_pass_takes() {
+    let b = Bucket::new(41, Faults::default());
+    let slow = b.another();
+    let (one, two) = (node("n1", &b, hours(10)).await, start("n2", slow.objects(), LogConfig { quarantine: hours(10), ..quick() }).await);
+    one.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = one.open("kv/a").await.unwrap().tenant;
+    for i in 0..5 {
+        say(&t, &i.to_string()).await;
+    }
+    one.flush().await.unwrap();
+    let there = count(&one, "dblog/seg/").await;
+    assert!(there > 0);
+    a_pass_of_nine_hours(&slow, &two, async {
+        layer(&one, &t, 5).await;
+        t.close().await.unwrap();
+    })
+    .await;
+    later(hours(1));
+    two.collect_garbage().await.unwrap();
+    assert!(count(&one, "dblog/seg/").await >= there, "they weren't needed any more for an hour");
+    later(hours(9));
+    two.collect_garbage().await.unwrap();
+    assert_eq!(count(&one, "dblog/seg/").await, 0);
+}
+
+/// The same for history whose time is over.
+#[tokio::test]
+async fn history_that_a_long_pass_cuts_waits_as_long_as_any() {
+    let b = Bucket::new(42, Faults::default());
+    let slow = b.another();
+    let (one, two) = (node("n1", &b, hours(10)).await, start("n2", slow.objects(), LogConfig { quarantine: hours(10), ..quick() }).await);
+    asleep_with_history(&one).await;
+    two.collect_garbage().await.unwrap();
+    later(hours(6));
+    let layers = async || one.objects().list("dblog/t/kv/a/o/").await.unwrap().len();
+    assert_eq!(layers().await, 2);
+    a_pass_of_nine_hours(&slow, &two, async {}).await;
+    later(hours(1));
+    two.collect_garbage().await.unwrap();
+    assert_eq!(layers().await, 2, "its manifest let go of one an hour ago");
+    later(hours(10));
+    two.collect_garbage().await.unwrap();
+    assert_eq!(layers().await, 1);
+}

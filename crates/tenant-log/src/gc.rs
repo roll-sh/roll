@@ -25,6 +25,12 @@ const AT_ONCE: usize = 64;
 /// meet it when it goes on, whatever its clocks say then. One that an index covers it has met.
 const FENCES: i64 = 30;
 
+/// When the quarantine begins of what a pass finds now. Not when the pass began: what somebody let go of before it read their
+/// manifest would go that much earlier. (`now`: when it began. Without a quarantine it goes in the same pass.)
+fn found(now: i64, quarantine: i64) -> i64 {
+    if quarantine == 0 { now } else { now.max(now_ms()) }
+}
+
 /// Sorted, so that a pass that changes nothing writes nothing.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Book {
@@ -112,7 +118,7 @@ impl Side {
             !r.is_empty()
         });
         if !new.is_empty() {
-            self.unneeded.entry(now).or_default().extend(&new);
+            self.unneeded.entry(found(now, quarantine)).or_default().extend(&new);
         }
         let later = self.unneeded.split_off(&(now - quarantine / 2 + 1));
         for (since, r) in std::mem::replace(&mut self.unneeded, later) {
@@ -787,7 +793,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             }
             let young = listed.iter().any(|(k, _)| made_ms(k).is_some_and(|at| at > old) && !needs.contains(k));
             for (k, _) in listed.into_iter().filter(|(k, _)| made_ms(k).is_some_and(|at| at <= old) && !needs.contains(k)) {
-                book.drop(k, now);
+                book.drop(k, found(now, quarantine));
             }
             if young {
                 book.look(&id, now + quarantine.max(1), true);
@@ -796,7 +802,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         // An owner that writes to a log sees to its history itself when it next stores a state.
         if m.run.is_none() && m.expires_ms().is_some_and(|at| at <= now) && m.trim(now) {
             for k in std::mem::take(&mut m.dropped) {
-                book.drop(k, now);
+                book.drop(k, found(now, quarantine));
             }
             m.made = (tuning().random)();
             shorter.push((id.clone(), m.clone(), version));
