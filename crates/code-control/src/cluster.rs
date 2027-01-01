@@ -1129,7 +1129,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_request_whose_machine_was_asked_goes_on_without_its_key() {
         let cluster = tokio::task::spawn_blocking(|| {
-            let mut cfg = ClusterConfig::for_tests("a", "http://127.0.0.1:1", "secret");
+            let mut cfg = ClusterConfig::for_tests("a", "http://127.0.0.1:1", "a secret of more than sixteen bytes");
             cfg.handoff_timeout = Duration::from_secs(9);
             Cluster::join(Box::new(roll_cluster::Memory::solo()), cfg).unwrap()
         })
