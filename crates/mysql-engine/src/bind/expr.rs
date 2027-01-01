@@ -538,7 +538,7 @@ impl Binder<'_> {
             Some(DefaultValue::Text { .. }) => crate::dml::text_default(c, &ty, &mut env)?,
             Some(DefaultValue::Expr(_)) => return Err(Error::new(3773, "DEFAULT function cannot be used with default value expressions").into()),
             Some(DefaultValue::Null | DefaultValue::Now(_)) => Value::Null,
-            None if c.nullable => Value::Null,
+            None if c.generated.is_some() && c.nullable => Value::Null,
             None => return Err(Error::new(1364, format!("Field '{}' doesn't have a default value", c.name)).into()),
         };
         Ok(typing::of(ExprKind::Const(value), ty, true))
