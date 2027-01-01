@@ -129,6 +129,8 @@ struct Held {
     in_use: HashMap<Arc<str>, (usize, usize, Who)>,
     /// By owner: what small holds have of the node beyond what is open to their owner ([`Budget::little`]).
     little: HashMap<Arc<str>, usize>,
+    /// All of that.
+    littles: usize,
     /// How many of each database are [`Stays`], whether they wait just now or try once more.
     middle: HashMap<Arc<str>, usize>,
     /// Who can give it up, by database.
@@ -568,16 +570,18 @@ impl Budget {
         self.free.iter().for_each(|f| f.goes(n));
         if little > 0 {
             *h.little.entry(who.owner.clone()).or_default() += little;
+            h.littles += little;
         }
         Ok(little)
     }
 
     /// Whether `n` gets in though their owner holds too much for that: `all` of the hold is next to nothing. Such holds go up to seven
     /// eighths of the node (the rest is for owners who hold next to nothing), and an owner has no more of them there than sixteen, and what
-    /// is kept for who must get in ([`Who::beyond`]).
+    /// is kept for who must get in ([`Who::beyond`]). Where others leave less of the node than its share, all of them together have no more than [`FLOOR`].
     fn is_little(&self, h: &Held, who: &Who, n: usize, all: usize) -> bool {
         let theirs = h.little.get(&who.owner).copied().unwrap_or(0);
-        self.little && all <= self.small && h.all.node + n <= self.share.node / 8 * 7 && theirs + n <= self.small * 16 + who.beyond
+        let most = if self.node(h.all.node) < self.share.node { FLOOR } else { usize::MAX };
+        self.little && h.littles + n <= most && all <= self.small && h.all.node + n <= self.share.node / 8 * 7 && theirs + n <= self.small * 16 + who.beyond
     }
 
     /// Whether `n` more would be within the bounds, if `h` were what is held.
@@ -664,6 +668,7 @@ impl Budget {
         let mut h = self.held.lock();
         h.uncount(who, n, spare);
         self.free.iter().for_each(|f| f.comes_back(n));
+        h.littles -= little;
         if little > 0 && let Some(theirs) = h.little.get_mut(&who.owner) {
             *theirs -= little;
             if *theirs == 0 {
@@ -961,7 +966,7 @@ mod tests {
     fn nothing_is_left(b: &Budget) -> bool {
         let h = b.held.lock();
         [&h.all, &h.spare, &h.stay].iter().all(|c| c.node == 0 && c.owners.is_empty() && c.databases.is_empty())
-            && h.little.is_empty() && h.spared.is_empty() && h.in_use.is_empty() && h.middle.is_empty() && h.waiting.is_empty()
+            && h.little.is_empty() && h.littles == 0 && h.spared.is_empty() && h.in_use.is_empty() && h.middle.is_empty() && h.waiting.is_empty()
     }
 
     /// A node of 400 MB in all for this budget, of which others leave so much free as `left` says.
@@ -987,7 +992,8 @@ mod tests {
         left.store(0, std::sync::atomic::Ordering::Relaxed);
         tokio::time::sleep(SOON).await;
         assert_eq!(b.take(&c, 10 * MB).unwrap_err(), Full::Node);
-        let small: Vec<Hold> = (0..50).map(|n| b.take(&Who::new(&format!("s{n}"), "s"), 500 << 10).unwrap()).collect();
+        let small: Vec<Hold> = (0..300).map_while(|n| b.take(&Who::new(&format!("s{n}"), &format!("s{n}")), 500 << 10).ok()).collect();
+        assert_eq!(small.len(), (64 << 10) / 500, "but not without end");
         drop(small);
         // What comes back can be had again. Others leave more: then there is more, up to the budget's own bounds.
         drop(first);
