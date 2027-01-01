@@ -71,6 +71,23 @@ async fn force_push_to_main_lands_instead_of_rewriting() {
     assert_eq!(msgs, ["b", "a", "initial"]);
 }
 
+/// A push sends what's new, also if the default branch has gone on since its clone was made and nothing names what that has any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_from_an_older_main_sends_only_its_own() {
+    let r = setup().await;
+    let w = r.w();
+    let old = r.home.join("old");
+    (0..5).for_each(|i| drop(r.commit(&w, &format!("{i}.txt"), "x\n", "before")));
+    r.git(&w, &["push", "-q", "origin", "main"]);
+    r.git(&r.home, &["clone", "-q", &r.url, "old"]);
+    (5..8).for_each(|i| drop(r.commit(&w, &format!("{i}.txt"), "x\n", "after")));
+    r.git(&w, &["push", "-q", "origin", "main"]);
+    r.commit(&old, "own.txt", "own\n", "own");
+    let out = git_raw(&r.home, &old, &["push", "--progress", "origin", "main:refs/heads/own"]);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success() && said.contains("Total 3 "), "a commit, its folder and its file: {said}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tags_branches_and_merge_commits() {
     let r = setup().await;

@@ -534,6 +534,11 @@ pub fn free_memory() -> Option<(usize, usize)> {
     memory().map(|(free, now)| (free as usize, now as usize))
 }
 
+/// Bytes the whole machine has for whoever needs them, by its kernel (`MemAvailable`), whatever a container's limit says.
+pub fn available_memory() -> Option<u64> {
+    field(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemAvailable").map(|kb| kb << 10)
+}
+
 /// Bytes of its own process `pid` holds: what the kernel can't take back. The pages of its program are files', which count as free
 /// ([`memory`]), and the next build has its own. Where the kernel doesn't tell them apart: all it holds.
 pub fn own_memory(pid: u32) -> Option<u64> {

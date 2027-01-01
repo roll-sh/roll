@@ -108,6 +108,8 @@ void luaD_throw (lua_State *L, int errcode) {
 }
 
 
+extern int roll_room (void);
+
 int luaD_rawrunprotected (lua_State *L, Pfunc f, void *ud) {
   struct lua_longjmp lj;
   lj.status = 0;
@@ -368,6 +370,7 @@ int luaD_poscall (lua_State *L, StkId firstResult) {
 ** function position.
 */ 
 void luaD_call (lua_State *L, StkId func, int nResults) {
+  if (!roll_room()) luaD_throw(L, LUA_ERRERR);  /* roll: the thread's stack has an end (glue.c) */
   if (++L->nCcalls >= LUAI_MAXCCALLS) {
     if (L->nCcalls == LUAI_MAXCCALLS)
       luaG_runerror(L, "C stack overflow");

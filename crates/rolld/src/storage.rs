@@ -20,6 +20,8 @@ use crate::Args;
 /// roll storage on this node, its listeners bound.
 pub struct Storage {
     pub node: Arc<StorageNode>,
+    /// The gateway's cache of blobs, which this node keeps whoever owns the metadata.
+    pub cache: Option<Arc<s3_server::BlobCache>>,
     listeners: Option<(tokio::net::TcpListener, tokio::net::TcpListener)>,
 }
 
@@ -197,6 +199,7 @@ pub async fn start(args: &StorageOpts, home: &Path, storage: &StorageConfig, clu
     let api_cfg = s3_api::Config { public_url: args.storage_api_public_url.clone(), spool_dir: scfg.spool_dir.clone(), ..Default::default() };
     // One hot-object cache for every store this node opens: it's keyed by blob.
     let cache = s3_server::Server::cache(&scfg);
+    let kept = cache.clone();
     let admin = args.s3_access_key.clone().zip(args.s3_secret_key.clone());
     let url = api_url.clone();
     let open: s3_server::cluster::Open = Arc::new(move |store: Arc<s3_store::Store>| {
@@ -219,7 +222,7 @@ pub async fn start(args: &StorageOpts, home: &Path, storage: &StorageConfig, clu
     ncfg.single = single;
     let node = StorageNode::start(cluster, backend.clone(), ncfg, open).await?;
     info!(s3 = %args.s3, api = %args.storage_api, url = api_url, storage = %backend.describe(), single, "storage (S3 API and developer API) listening");
-    Ok(Storage { node, listeners: Some((listener, api_listener)) })
+    Ok(Storage { node, cache: kept, listeners: Some((listener, api_listener)) })
 }
 
 #[cfg(test)]

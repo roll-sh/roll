@@ -934,3 +934,42 @@ async fn what_a_branch_let_go_of_waits_though_its_parent_was_deleted_long_ago() 
     }
     assert_eq!(log.objects().list("dblog/t/").await.unwrap(), []);
 }
+
+/// Storage refuses to delete one object, over and over. That is its own affair: what else is garbage goes, and passes end well.
+#[tokio::test]
+async fn an_object_that_cannot_be_deleted_holds_nobody_else_up() {
+    let b = Bucket::new(47, Faults::default());
+    let log = node("n", &b, Duration::ZERO).await;
+    let mut open = Vec::new();
+    for id in ["kv/a", "kv/b"] {
+        log.create(id, state(0, &[]), Duration::ZERO).await.unwrap();
+        open.push(log.open(id).await.unwrap().tenant);
+    }
+    let there = async |key: &String| log.objects().exists(key).await.unwrap();
+    let mut old = Vec::new();
+    for t in &open {
+        say(t, "one").await;
+        old.push(layer(&log, t, 1).await);
+    }
+    *b.undeletable.lock() = Some(old[0].clone());
+    let mut more = 1;
+    for round in 0..4 {
+        more += 1;
+        for t in &open {
+            say(t, "more").await;
+            old.push(layer(&log, t, more).await);
+        }
+        log.flush().await.unwrap();
+        // (The first that meets it may say so. It's in the book then.)
+        let first = log.collect_garbage().await;
+        assert!(round == 0 || first.is_ok(), "round {round}: {first:?}");
+        log.collect_garbage().await.unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+        log.collect_garbage().await.unwrap();
+        for (i, key) in old.iter().enumerate().take(old.len() - 2) {
+            assert_eq!(there(key).await, i == 0, "round {round}: object {i}");
+        }
+    }
+    *b.undeletable.lock() = None;
+    log.collect_garbage().await.unwrap();
+    assert!(!there(&old[0]).await, "it was forgotten meanwhile");
+}

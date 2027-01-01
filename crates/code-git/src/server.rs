@@ -307,7 +307,9 @@ async fn get_handler(
             caps.push_str(&format!(" symref=HEAD:{h}"));
         }
         caps.push_str(&format!(" object-format=sha1 agent={}", s.config.agent));
-        advertise_v0(&mut b, &refs, &caps, upload);
+        // (A push goes on without them: it only sends more.)
+        let passed = if upload { Vec::new() } else { s.backend.passed(&repo).await.unwrap_or_default() };
+        advertise_v0(&mut b, &refs, &passed, &caps, upload);
     }
     let ct = if upload { "application/x-git-upload-pack-advertisement" } else { "application/x-git-receive-pack-advertisement" };
     // (It may wait for memory: not with its place to start.)
@@ -320,7 +322,7 @@ async fn get_handler(
     }
 }
 
-fn advertise_v0(b: &mut BytesMut, refs: &RefList, caps: &str, upload: bool) {
+fn advertise_v0(b: &mut BytesMut, refs: &RefList, passed: &[ObjectId], caps: &str, upload: bool) {
     let mut lines: Vec<(ObjectId, String)> = Vec::new();
     if upload && let Some(oid) = refs.head_oid() {
         lines.push((oid, "HEAD".into()));
@@ -333,6 +335,7 @@ fn advertise_v0(b: &mut BytesMut, refs: &RefList, caps: &str, upload: bool) {
             lines.push((p, format!("{}^{{}}", r.name)));
         }
     }
+    lines.extend(passed.iter().map(|id| (*id, ".have".into())));
     if lines.is_empty() {
         lines.push((ObjectId::ZERO, "capabilities^{}".into()));
     }
@@ -865,14 +868,17 @@ async fn plan(
     lease: &Arc<Lease>,
     who: &Who,
 ) -> Result<(Vec<ObjectId>, Charge), UploadError> {
-    let until = tokio::time::Instant::now() + s.config.memory_wait;
+    let came = tokio::time::Instant::now();
+    let until = came + s.config.memory_wait;
     let asked = asked(repo, &f.req);
-    let long = s.planning.takes_long(asked);
+    // (Nobody asks for what's being planned already: it's waited for. If it can't be told now, planning it says why.)
+    let long = s.planning.takes_long(asked) || !s.planning.is_under_way(repo, &f.req) && s.backend.takes_long(repo, &f.req).await.unwrap_or(false);
     let enter = || s.budget.gate().plans.enter_for(who, plans_of(who), until, long);
+    let whole = f.req.haves.is_empty() && f.req.client_shallow.is_empty();
     let make = |place: Place| {
         let (s, repo, req) = (s.clone(), repo.to_string(), f.req.clone());
         async move {
-            let cost = Cost::new(s.config.plans, s.budget.lease(), place, req.haves.is_empty() && req.client_shallow.is_empty());
+            let cost = Cost::new(s.config.plans, s.budget.lease(), place, whole);
             let mut kept = Kept { s: s.clone(), asked, large: cost.large(), quick: false };
             if long {
                 cost.is_long();
@@ -891,7 +897,13 @@ async fn plan(
         }
         .boxed()
     };
-    let made = s.planning.plan(repo, &f.req, who, enter, make).await?;
+    let made = s.planning.plan(repo, &f.req, who, enter, make).await.map_err(|e| match e {
+        Unplanned::Busy if long => {
+            tracing::info!(repo, waited_ms = came.elapsed().as_millis() as u64, "a large fetch found no place to be planned in");
+            UploadError::Git(crate::cost::come_again(whole))
+        }
+        e => e.into(),
+    })?;
     let plan = &made.plan;
     let charge = Charge::new(lease, plan.objects.len() as u64 * PLANNED_OBJECT_BYTES).await.map_err(UploadError::Memory)?;
     let mut objects = plan.objects.clone();

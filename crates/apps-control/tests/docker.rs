@@ -1242,8 +1242,9 @@ async fn a_template_answers_a_linked_service_on_docker(template: &str, image: &s
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(logs(env.clone()).await.contains("old user app was dropped"), "{}", logs(env.clone()).await);
-        let worker = docker(&["ps", "-q", "--filter", &format!("label=sh.roll.apps={cid}")]).await.unwrap();
-        let worker = worker.lines().next().expect("the worker runs").to_string();
+        // (Its instance: a scan of its image may run beside it, and has its label.)
+        let worker = docker(&["ps", "--format", "{{.Names}}", "--filter", &format!("label=sh.roll.apps={cid}")]).await.unwrap();
+        let worker = worker.lines().find(|n| n.contains("-production-")).expect("the worker runs").to_string();
         let as_ = |u: String| {
             let worker = worker.clone();
             async move { docker(&["exec", "-e", &format!("U={u}"), &worker, "sh", "-c", read]).await.map(|o| o.contains("read=42")).unwrap_or(false) }

@@ -748,6 +748,29 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         false => None,
     };
 
+    // Which product holds how much of the node's memory, by what each counts itself.
+    let mut memory = databases.as_ref().map(|d| d.holds()).unwrap_or_default();
+    let holds = &mut memory.held;
+    let weak = std::sync::Arc::downgrade(&room);
+    holds.push(("requests", Box::new(move || Some(weak.upgrade()?.held() as u64))));
+    if let Some(s) = &streams {
+        let weak = std::sync::Arc::downgrade(&s.broker);
+        holds.push(("streams", Box::new(move || Some(weak.upgrade()?.tail_budget.used() as u64))));
+    }
+    if let Some(n) = &nosql {
+        let weak = std::sync::Arc::downgrade(&n.control);
+        holds.push(("nosql", Box::new(move || weak.upgrade().map(|c| { let m = c.storage.memory_stats(); m.memtable_bytes + m.cache_memory_bytes + m.sstable_index_bytes + m.log_pending_bytes }))));
+    }
+    if let Some(cache) = storage_svc.as_ref().and_then(|s| s.cache.as_ref()) {
+        let weak = std::sync::Arc::downgrade(cache);
+        holds.push(("storage_cache", Box::new(move || Some(weak.upgrade()?.stats().memory_bytes))));
+    }
+    if let Some(s) = &search {
+        let weak = std::sync::Arc::downgrade(&s.control);
+        holds.push(("search", Box::new(move || Some(weak.upgrade()?.node.held_bytes()))));
+    }
+    logs::watch_memory(cluster.node_id().to_string(), memory);
+
     // Workspace projects: always on (docs/workspace.md); roll apps places its services there.
     let workspace = workspace::open(&args, &home)?;
     workspace.not_yet(workspace::not_yet(on));

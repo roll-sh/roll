@@ -2261,8 +2261,9 @@ impl Session {
         });
         let keep_unplanned = self.infer_params && !cursor;
         let defer_procs = self.defer_procs;
-        // (Analyzed anew, as RevalidateCachedQuery does when something it reads or the path has changed: its literals too.)
-        if p.bound.lock().as_ref().is_some_and(|(v, sp, ..)| *v != version || *sp != path) {
+        // (Analyzed anew, as RevalidateCachedQuery does when something it reads or the schemas of the path have changed: its literals too.)
+        let others = |sp: &crate::catalog::names::RawPath| *sp != path && self.txn.as_ref().unwrap().borrow().with_catalog(|cat| cat.path_identity(sp) != cat.path_identity(&path));
+        if p.bound.lock().as_ref().is_some_and(|(v, sp, ..)| *v != version || others(sp)) {
             p.plans.lock().literals = None;
         }
         let literals = p.plans.lock().literals.clone();

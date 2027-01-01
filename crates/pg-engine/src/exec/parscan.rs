@@ -55,6 +55,15 @@ pub fn pipelined() -> u64 {
 /// Postgres's parallel workers come from): a scan gets what is left of it.
 static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The scans with workers: the thread that reads one only waits for them, and needs no CPU beside them.
+static LED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many CPUs scans' workers and the statements beside the caller's need, `running` statements running.
+pub(super) fn busy_beside(running: usize) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    running.saturating_sub(1 + LED.load(Relaxed)) + ACTIVE.load(Relaxed)
+}
+
 /// Take up to `want` workers of a pool of `pool` (how many it got).
 fn reserve(want: usize, pool: usize) -> usize {
     use std::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -5000,8 +5009,12 @@ pub fn split_keys(lo: &[u8], hi: &[u8], n: usize) -> Vec<Vec<u8>> {
 
 impl ParScan {
     /// Read the chunks `scans` (consecutive key ranges, in order) with up to `workers`
-    /// threads of a pool of `pool` (None: none could start).
-    pub fn start(scans: Vec<Source>, workers: usize, pool: usize, d: Decode) -> Option<ParScan> {
+    /// threads of a pool of `pool` (None: none could start), or on this thread where it has no helpers (`parallel_part::helpers`).
+    pub fn start(scans: Vec<Source>, workers: usize, pool: usize, d: Decode, ctx: &super::ExecCtx) -> Option<ParScan> {
+        let workers = super::parallel_part::helpers(workers, ctx);
+        if workers == 0 {
+            return Some(ParScan::start_inline(scans, d));
+        }
         let reserved = reserve(workers, pool);
         let workers = reserved;
         let (tx, rx) = channel::<Job>();
@@ -5055,6 +5068,7 @@ impl ParScan {
         };
         let ahead = workers.len() * AHEAD + 1;
         p.workers = workers;
+        LED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for _ in 0..ahead {
             p.hand_out();
         }
@@ -5362,6 +5376,9 @@ impl Drop for ParScan {
         self.pending.clear();
         self.jobs = None;
         self.tail = None;
+        if !self.workers.is_empty() {
+            LED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         for w in self.workers.drain(..) {
             let _ = w.join();
             ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);

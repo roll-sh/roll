@@ -1,0 +1,63 @@
+> create domain od_n as int not null
+-- CREATE DOMAIN
+
+> create domain od_p as int check (value > 0)
+-- CREATE DOMAIN
+
+> create table od(id int, v od_n, w od_p)
+-- CREATE TABLE
+
+> insert into od select g, g, g from generate_series(1, 6) g
+-- INSERT 0 6
+
+> create function od_f() returns trigger language plpgsql as $$ declare r record; begin
+>   case old.id when 1 then select new.* into r; return r; when 2 then return row(new.id, new.v, new.w); when 3 then return old; when 4 then return row(1); when 5 then return row('x'::text, 1, 1); else return null; end case; end $$
+-- CREATE FUNCTION
+
+> create trigger t before delete on od for each row execute function od_f()
+-- CREATE TRIGGER
+
+> delete from od where id = 1 returning *
+id:int4 | v:int4 | w:int4
+1 | 1 | 1
+-- DELETE 1
+
+> delete from od where id = 2 returning *
+id:int4 | v:int4 | w:int4
+2 | 2 | 2
+-- DELETE 1
+
+> delete from od where id = 3 returning *
+id:int4 | v:int4 | w:int4
+3 | 3 | 3
+-- DELETE 1
+
+> delete from od where id = 4
+ERROR 42804: returned row structure does not match the structure of the triggering table
+DETAIL: Number of returned columns (1) does not match expected column count (3).
+CONTEXT: PL/pgSQL function od_f() during function exit
+
+> delete from od where id = 5
+ERROR 42804: returned row structure does not match the structure of the triggering table
+DETAIL: Returned type text does not match expected type integer in column "id" (position 1).
+CONTEXT: PL/pgSQL function od_f() during function exit
+
+> delete from od where id = 6
+-- DELETE 0
+
+> select id from od order by id
+id:int4
+4
+5
+6
+-- SELECT 3
+
+> drop table od
+-- DROP TABLE
+
+> drop function od_f
+-- DROP FUNCTION
+
+> drop domain od_n, od_p
+-- DROP DOMAIN
+

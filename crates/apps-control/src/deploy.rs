@@ -4660,6 +4660,11 @@ impl Apps {
                 self.logs.sink(format!("env:{service}/{env}"), Stream::System).line("deploys resumed: they were held after a move of roll's own, which nobody had rolled back. Pushes made meanwhile weren't deployed: push again, or deploy");
                 self.changed(&service);
             }
+            let resources = self.deps.resources.clone();
+            match self.db(move |s| s.renew_branch_records(|kind, kept| resources.branch_record(kind, kept))).await {
+                Ok(by_kind) => by_kind.into_iter().for_each(|(kind, rows)| info!(kind, rows, "apps: branches' records renewed")),
+                Err(e) => warn!(error = %e, "apps: branches' records couldn't be renewed"),
+            }
             self.expire_logs_pass(&services, now).await;
             self.build_cache_pass(&services, now).await;
             self.layer_cache_pass(&services, now).await;

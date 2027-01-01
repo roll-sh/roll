@@ -2167,12 +2167,17 @@ impl Node {
     /// wait for room rather than take it from a cluster in use.
     pub fn wake_fits(&self, resident: u64) -> bool {
         let Some(budget) = self.cfg.memory_budget else { return true };
-        let loaded: Vec<Arc<Loaded>> = self.clusters.read().values().filter_map(|s| s.get().cloned()).collect();
-        if loaded.is_empty() {
+        if !self.clusters.read().values().any(|s| s.get().is_some()) {
             return true;
         }
+        self.held_bytes().saturating_add(resident.max(WAKE_ROOM)) <= budget
+    }
+
+    /// What is counted against the node's memory budget now: what loaded clusters hold, their merges, requests and caches, and the embedder.
+    pub fn held_bytes(&self) -> u64 {
+        let loaded: Vec<Arc<Loaded>> = self.clusters.read().values().filter_map(|s| s.get().cloned()).collect();
         let held: u64 = loaded.iter().map(|l| persist::resident_bytes(&l.cluster) + persist::merge_bytes(&l.cluster)).sum::<u64>() + self.cfg.embedder.as_ref().map_or(0, |e| e.resident_bytes());
-        held.saturating_add(self.request_memory.used()).saturating_add(self.cache_memory.used()).saturating_add(resident.max(WAKE_ROOM)) <= budget
+        held.saturating_add(self.request_memory.used()).saturating_add(self.cache_memory.used())
     }
 
     /// Unloads a cluster unless requests are in flight: commits its shards, detaches them from

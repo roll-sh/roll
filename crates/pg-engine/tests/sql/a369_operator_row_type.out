@@ -1,0 +1,162 @@
+> create extension hstore
+-- CREATE EXTENSION
+
+> create table ot(id int, v varchar(6))
+-- CREATE TABLE
+
+> create table og(k int, id int, v varchar(6))
+-- CREATE TABLE
+
+> alter table og drop column k
+-- ALTER TABLE
+
+> create function ot_how(how int, t text, rel text) returns setof text language plpgsql as $$
+> declare body text; r text; n int := 0; bodies text[] := array['return new #= hstore(''v'', ''hs'');', 'return (new #= hstore(tg_argv[0], ''arg''));', 'return (select new #= hstore(''v'', ''hs''));', 'return (new #= hstore(''v'', ''hs'')) #= hstore(''id'', ''7'');', 'return new #= null::hstore;',
+>   'return case when new.id > 0 then new #= hstore(''v'', ''hs'') else new end;', 'return coalesce(new #= hstore(''v'', ''hs''), new);', 'return (new #= hstore(''v'', ''hs''))::REL;', 'new := new #= hstore(''v'', ''hs''); return new;', 'r := new #= hstore(''v'', ''hs''); return r;', 'w := new #= hstore(''v'', ''hs''); return w;',
+>   'new.v := (new #= hstore(''v'', ''f'')).v; return new;', 'if (new #= hstore(''v'', ''q'')) is distinct from new then new.v := ''d''; end if; return new;', 'return jsonb_populate_record(new, ''{"v": "js"}'');', 'return populate_record(new, hstore(''v'', ''pr''));', 'return new #= hstore(''v'', ''much too long'');'];
+> begin foreach body in array bodies loop n := n + 1;
+>   execute format('create function ot_f() returns trigger language plpgsql as %L', 'declare r record; w ' || rel || '; begin ' || replace(body, 'REL', rel) || ' end');
+>   execute format('create trigger t %s on %s for each row execute function ot_f(''v'')', t, rel);
+>   begin execute format(case when t like '%insert' then 'insert into %s values (1, ''a'') returning %1$s::text' when t like '%update' then 'update %s set id = 3 returning %1$s::text' else 'delete from %s returning %1$s::text' end, rel) into r; return next n || ' ' || coalesce(r, 'NULL');
+>   exception when others then return next n || ' ' || sqlstate || ' ' || sqlerrm; end;
+>   execute 'drop function ot_f() cascade'; execute 'truncate ' || rel; execute 'insert into ' || rel || ' values (1, ''z'')';
+> end loop; end $$
+-- CREATE FUNCTION
+
+> set client_min_messages = warning
+-- SET
+
+> insert into ot values (1, 'z')
+-- INSERT 0 1
+
+> insert into og values (1, 'z')
+-- INSERT 0 1
+
+> select ot_how(1, t, rel) from (values ('before insert', 'ot'), ('before update', 'ot'), ('before insert', 'og'), ('before update', 'og')) x(t, rel)
+ot_how:text
+1 (1,hs)
+1 (1,hs)
+1 (3,hs)
+1 (3,hs)
+10 (1,hs)
+10 (1,hs)
+10 (3,hs)
+10 (3,hs)
+11 (1,hs)
+11 (1,hs)
+11 (3,hs)
+11 (3,hs)
+12 (1,f)
+12 (1,f)
+12 (3,f)
+12 (3,f)
+13 (1,d)
+13 (1,d)
+13 (3,d)
+13 (3,d)
+14 (1,js)
+14 (1,js)
+14 (3,js)
+14 (3,js)
+15 (1,pr)
+15 (1,pr)
+15 (3,pr)
+15 (3,pr)
+16 22001 value too long for type character varying(6)
+16 22001 value too long for type character varying(6)
+16 22001 value too long for type character varying(6)
+16 22001 value too long for type character varying(6)
+2 (1,arg)
+2 (1,arg)
+2 (3,arg)
+2 (3,arg)
+3 (1,hs)
+3 (1,hs)
+3 (3,hs)
+3 (3,hs)
+4 (7,hs)
+4 (7,hs)
+4 (7,hs)
+4 (7,hs)
+5 (1,a)
+5 (1,a)
+5 (3,z)
+5 (3,z)
+6 (1,hs)
+6 (1,hs)
+6 (3,hs)
+6 (3,hs)
+7 (1,hs)
+7 (1,hs)
+7 (3,hs)
+7 (3,hs)
+8 (1,hs)
+8 (1,hs)
+8 (3,hs)
+8 (3,hs)
+9 (1,hs)
+9 (1,hs)
+9 (3,hs)
+9 (3,hs)
+-- SELECT 64
+
+> reset client_min_messages
+-- RESET
+
+> select pg_typeof(m #= hstore('v', 'x')), (m #= hstore('v', 'x')).v, (m #= hstore('v', 'x')).*, to_jsonb(m #= hstore('v', 'x')) from og m
+pg_typeof:regtype | v:varchar | id:int4 | v:varchar | to_jsonb:jsonb
+og | x | 1 | x | {"v": "x", "id": 1}
+-- SELECT 1
+
+> create view ov as select m #= hstore('v', 'x') as q from ot m
+-- CREATE VIEW
+
+> select (q).v from ov
+v:varchar
+x
+-- SELECT 1
+
+> select pg_get_viewdef('ov'::regclass)
+pg_get_viewdef:text
+ SELECT (m.* #= hstore('v'::text, 'x'::text)) AS q
+   FROM ot m;
+-- SELECT 1
+
+> create table oc as select m #= hstore('v', 'x') as q from ot m
+-- SELECT 1
+
+> select (q).id, pg_typeof(q) from oc
+id:int4 | pg_typeof:regtype
+1 | ot
+-- SELECT 1
+
+> insert into ot select (m #= hstore('id', '9')).* from ot m returning *
+id:int4 | v:varchar
+9 | z
+-- INSERT 0 1
+
+> select row(1, 2) #= hstore('f1', '3')
+?column?:record
+(3,2)
+-- SELECT 1
+
+> select null::ot #= hstore('v', 'x')
+?column?:user
+(,x)
+-- SELECT 1
+
+> drop table oc
+-- DROP TABLE
+
+> drop view ov
+-- DROP VIEW
+
+> drop function ot_how
+-- DROP FUNCTION
+
+> drop table ot, og
+-- DROP TABLE
+
+> drop extension hstore
+-- DROP EXTENSION
+

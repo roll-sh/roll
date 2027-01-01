@@ -31,6 +31,8 @@ pub struct Mem {
     pub read_ms: std::sync::atomic::AtomicU64,
     /// Whole histories are plans that take long.
     pub whole_is_long: std::sync::atomic::AtomicBool,
+    /// And that's known before it's planned.
+    pub known_long: std::sync::atomic::AtomicBool,
     /// Commits read a line at a time, all together.
     pub in_lines: std::sync::atomic::AtomicUsize,
     /// Objects read one by one.
@@ -126,6 +128,10 @@ impl GitBackend for Mem {
         let plan = code_git::walk::plan_fetch(self, repo, req, cost).await?;
         self.plans.lock().unwrap().push(plan.objects.len());
         Ok(plan)
+    }
+
+    async fn takes_long(&self, _: &str, req: &FetchRequest) -> GitResult<bool> {
+        Ok(req.depth.is_none() && self.known_long.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     async fn compact_entries(

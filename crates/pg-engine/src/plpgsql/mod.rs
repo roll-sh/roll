@@ -38,8 +38,8 @@ thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
     static PLANS: RefCell<HashMap<String, Rc<Compiled>>> = RefCell::new(HashMap::new());
     /// `Interp::compile_generic`'s plans of functions' expressions: by (database instance,
-    /// function, expression), with their `plan_fingerprint`.
-    static FN_PLANS: RefCell<HashMap<(u64, u32, usize), (u64, Rc<Compiled>)>> = RefCell::new(HashMap::new());
+    /// function, a trigger's table, expression), with their `plan_fingerprint`.
+    static FN_PLANS: RefCell<HashMap<(u64, u32, u32, usize), (u64, Rc<Compiled>)>> = RefCell::new(HashMap::new());
 }
 
 /// DISCARD PLANS and ALL: this session's functions plan what they run again, their literals read by the settings of then.
@@ -2377,7 +2377,10 @@ fn run_trigger(
                         )));
                     }
                 }
-                it.check_fields(&row_ty, &Value::Record(r.clone()))?;
+                // (Of what a DELETE's trigger returns nothing is stored.)
+                if t.op != "DELETE" {
+                    it.check_fields(&row_ty, &Value::Record(r.clone()))?;
+                }
             }
             if n == width {
                 return Ok(Some(r.to_vec()));
@@ -3117,7 +3120,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let fp = self.plan_fingerprint(e.id, stmt, targets);
         // (A function's expressions by its oid across calls: its body and options are the
         // catalog version's, which the fingerprint has. A DO block's for its run.)
-        let shared = (self.fn_oid != 0).then(|| (self.cx().sess.db.instance, self.fn_oid, e.id));
+        let shared = (self.fn_oid != 0).then(|| (self.cx().sess.db.instance, self.fn_oid, self.fired_on, e.id));
         // (Nor while the statement's snapshot doesn't read every index: a plan kept from one
         // that does would read nothing through an index this one can't, and one made now
         // would leave an index out where later snapshots can use it. Plans here are the
@@ -3319,7 +3322,8 @@ impl<'c, 'a> Interp<'c, 'a> {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             cx.catalog().version.hash(&mut h);
-            cx.search_path.hash(&mut h);
+            // (The schemas: `"$user", public` is `public` to whoever has none.)
+            cx.catalog().path_identity(&cx.search_path).hash(&mut h);
             h.finish()
         };
         let literals = self.with_plans(id, |p| p.literals.clone()).filter(|(a, _)| *a == analyzed).map(|(_, f)| f);
@@ -4050,7 +4054,29 @@ impl<'c, 'a> Interp<'c, 'a> {
                 } else {
                     p.ty.clone()
                 };
-                self.store(&p, v, &vty)?;
+                // (Without a row it becomes NULL as a whole, exec_move_row: no domain has a say, its fields' or its own.)
+                // (Nor has a field's where the value is of that domain already, as a LEFT JOIN's NULL of a column is: it isn't converted.)
+                // (A variable of a domain over the composite is asked about as a whole.)
+                let as_is = match (&self.vars[p.slot].domain, &p.ty, &v) {
+                    (Some(d), DataType::Row(rt), Value::Record(items)) if have_row && !d.fields.is_empty() && d.oid == rt.oid => {
+                        let cx = self.cx();
+                        let of = cx.catalog().row_field_domains(rt);
+                        let declared = |i: usize| of.as_ref().and_then(|d| d.get(i).copied().flatten());
+                        for (i, field) in &d.fields {
+                            if declared(*i).is_none() || cols.get(*i).and_then(|c| c.domain) != declared(*i) {
+                                field.check(items.get(*i).unwrap_or(&Value::Null), &cx)?;
+                            }
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                let domain = if have_row && !as_is { None } else { self.vars[p.slot].domain.take() };
+                let stored = self.store(&p, v, &vty);
+                if domain.is_some() {
+                    self.vars[p.slot].domain = domain;
+                }
+                stored?;
                 self.reshaped(&p, Some(cols.len()));
                 return Ok(());
             }
@@ -4396,6 +4422,10 @@ impl<'c, 'a> Interp<'c, 'a> {
                 sess.portal_ran();
                 let _portal = sess.still_uses();
                 let shape = Shape::of(&cols);
+                // (exec_for_query: without a row its variables are NULL, a composite one a row of them.)
+                if !any {
+                    self.assign_row(targets, None, &shape)?;
+                }
                 for row in rows {
                     self.assign_row(targets, Some(row), &shape)?;
                     let f = self.stmts(body)?;
@@ -6146,8 +6176,13 @@ fn bind_simple(
         let Some(v) = rt.val.as_deref() else {
             return Ok(None);
         };
-        if matches!(v.node.as_ref(), Some(NodeEnum::ColumnRef(c)) if c.fields.iter().any(|f| matches!(f.node, Some(NodeEnum::AStar(_)))))
-        {
+        // (`new.*` and `(f(x)).*` are as many columns as the row has.)
+        let star = |n: &Node| matches!(n.node, Some(NodeEnum::AStar(_)));
+        if match v.node.as_ref() {
+            Some(NodeEnum::ColumnRef(c)) => c.fields.iter().any(star),
+            Some(NodeEnum::AIndirection(i)) => i.indirection.iter().any(star),
+            _ => false,
+        } {
             return Ok(None);
         }
         let e = b.bind_scalar(v, crate::sql::binder::Clause::Select)?;

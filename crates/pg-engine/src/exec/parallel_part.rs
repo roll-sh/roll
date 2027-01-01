@@ -203,6 +203,35 @@ pub struct Gather {
     pub seq_scans: Arc<[(u32, bool, bool)]>,
 }
 
+/// Whether the running statement's scans may have helper threads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Help {
+    /// Its Gathers weren't asked for: a function's statement, a cursor's.
+    #[default]
+    Unasked,
+    No,
+    Yes,
+}
+
+static ALWAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For tests of what the threads do: every scan that can have them has them, whatever it costs and however busy the server is.
+pub fn always_help(on: bool) {
+    ALWAYS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The threads a scan starts of the `workers` it could have: all, or none (it reads the same way on its own). None where the
+/// statement's plan has no workers, whose scans threads cost up to three times the CPU for little time; and none where the
+/// statements that run now need the CPUs: with eight clients on eight, each query takes up to twice as long with them.
+pub fn helpers(workers: usize, ctx: &ExecCtx) -> usize {
+    if workers == 0 || ALWAYS.load(std::sync::atomic::Ordering::Relaxed) {
+        return workers;
+    }
+    // (The statement's own thread only waits for them, as other statements' do.)
+    let free = || super::parscan::busy_beside(ctx.sess.cluster.statements_running()) + workers <= crate::catalog::pmap::cores();
+    if ctx.help.get() != Help::No && free() { workers } else { 0 }
+}
+
 /// The statement's Gathers (none for a plan no Gather can be part of: `may_gather`'s
 /// bound over the relations it reads, `rels`, saves building its EXPLAIN tree).
 pub fn gathers(plan: &Arc<Plan>, rels: &[(u32, crate::txn::locks::LockMode)], ctx: &ExecCtx) -> Vec<Gather> {
@@ -412,6 +441,7 @@ pub fn start<'a>(
         *counted = gathers.iter().map(|g| g.workers as i64).sum();
     }
     let launched = launch(gathers, ctx);
+    ctx.help.set(if launched.as_ref().is_some_and(|l| l.any) { Help::Yes } else { Help::No });
     let exclusive = if alone && !plan.writes() { worker_parts(gathers, launched.as_ref(), ctx) } else { Vec::new() };
     prepare(gathers, &exclusive, ctx);
     launched
@@ -436,6 +466,8 @@ pub struct Launched<'a> {
     cluster: Arc<dyn crate::session::state::Cluster>,
     leader: i32,
     pids: Vec<i32>,
+    /// Whether a Gather got any.
+    any: bool,
     /// The workers' counts of the parts' sequential scans, until they exit (`count_scans`).
     _scans: WorkerScans<'a>,
 }
@@ -519,7 +551,7 @@ pub fn launch<'a>(gathers: &[Gather], ctx: &ExecCtx<'a>) -> Option<Launched<'a>>
     }
     super::pgstat::count_parallel_workers(ctx, planned as i64, pids.len() as i64);
     let scans = count_scans(gathers, &each, ctx);
-    Some(Launched { cluster, leader: ctx.sess.pid, pids, _scans: scans })
+    Some(Launched { cluster, leader: ctx.sess.pid, pids, any: each.iter().any(|n| *n > 0), _scans: scans })
 }
 
 impl Drop for Launched<'_> {
