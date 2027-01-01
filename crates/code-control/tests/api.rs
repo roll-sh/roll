@@ -874,6 +874,22 @@ async fn an_orgs_roles_reach_its_repos_per_request_and_a_repo_moves_in() {
     assert_eq!((s, to.as_deref()), (StatusCode::MOVED_PERMANENTLY, Some("/v1/code/repos/acme-inc/notes")));
 }
 
+/// What keeps an org's name (docs/orgs.md, "Names"): code in a repo or a bot, never an empty repo.
+#[tokio::test]
+async fn an_owner_is_in_use_with_code_or_a_bot() {
+    let a = app(None);
+    a.repo("acme", "web").await;
+    a.repo("beta", "web").await;
+    let id = |name: &str| a.code.db.owner(name).unwrap().unwrap().id;
+    let (acme, beta) = (id("acme"), id("beta"));
+    assert!(!a.code.owner_in_use(&acme).unwrap());
+    a.ok("POST", "/v1/code/repos/acme/web/land", Some(json!({ "message": "init", "files": { "README.md": { "content": "# web\n" } } }))).await;
+    assert!(a.code.owner_in_use(&acme).unwrap());
+    assert!(!a.code.owner_in_use(&beta).unwrap());
+    a.bot("beta", "rev", &[], None).await;
+    assert!(a.code.owner_in_use(&beta).unwrap());
+}
+
 /// roll's own names (`roll`, `rollsh`, `roll-sh`) are reserved for everyone but the operator, whose
 /// org takes one and leads the others to it.
 #[tokio::test]

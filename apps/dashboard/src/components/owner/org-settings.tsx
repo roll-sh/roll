@@ -524,6 +524,14 @@ function Rename({ org }: { org: Org }) {
   const { busy, error, run } = useAction(async () => {});
   return (
     <Section id="rename" title="Rename" lead={`${site}/${org.name} and its repositories' old addresses redirect to the new name. ${org.name} stays yours for 90 days; after that somebody else can take it.`}>
+      {org.name_free_at !== undefined && (
+        <p role="status" className="mb-3 rounded-xl border border-line bg-panel px-4 py-3 text-[13px] leading-relaxed text-muted">
+          <span className="text-fg">
+            {org.name} comes free on {new Date(org.name_free_at).toLocaleDateString("en-GB", { day: "numeric", month: "long" })}.
+          </span>{" "}
+          Nothing is in the organisation. A repository with code, an app or a database in it, or a plan, keeps the name.
+        </p>
+      )}
       <form
         className="flex flex-wrap items-start gap-2 rounded-xl border border-line bg-panel p-4"
         onSubmit={(e) => {
