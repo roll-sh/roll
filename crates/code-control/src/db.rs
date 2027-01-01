@@ -669,6 +669,9 @@ pub(crate) fn change_events_in(c: &code_sql::Conn<'_>, change_id: &str, events: 
 const COLUMNS: &[(&str, &str, &str)] = &[
     // Gateway keys from before a person's own keys (docs/code/gateway.md, "Your model access").
     ("agent_gateway_keys", "created_by", "TEXT"),
+    // Gateway keys from before a person's gateway could be used in an org they run.
+    ("agent_gateway_keys", "org_id", "TEXT"),
+    ("bot_gateway_clients", "gateway_id", "TEXT"),
     // CI records from before a log said why it stops short, and a run why it was free as a kind.
     ("ci_runs", "log_short_why", "TEXT"),
     ("ci_runs", "free_kind", "TEXT"),
@@ -932,6 +935,7 @@ impl Db {
             crate::agents::endpoint_refs::SCHEMA,
             crate::agents::gateway::SCHEMA,
             crate::agents::gateway_links::SCHEMA,
+            crate::agents::gateway_share::SCHEMA,
             crate::agents::gateway_people::SCHEMA,
             crate::agents::automations::SCHEMA,
             crate::agents::linear::SCHEMA,

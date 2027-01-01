@@ -1557,7 +1557,7 @@ machine (laptops, servers and sandboxes), at any time. Wire: `agent-proto/src/en
 **The rule** (it replaced "API keys and base URLs come only from `config.toml` or a sandbox's
 sealed env"): the owner may set endpoints and keys from roll, and a key is sealed end to end to the
 daemon that uses it, so roll's relay only ever holds ciphertext, in memory, while forwarding it;
-it never stores, logs or returns a key. Nothing is shared across owners (an org's own pool, bots.md "The org's pool", is its members' accounts on its own machine): an endpoint is
+it never stores, logs or returns a key. Nothing is shared across owners (an org's own pool, bots.md "The org's pool", is its members' accounts on its own machine; a person's gateway may run the organizations they run, with keys and never a sign-in, gateway.md "In an organization"): an endpoint is
 the owner's own, set on the owner's own machines, and a sandbox is one owner's machine.
 
 - **An endpoint** (`EndpointSpec`): an id (the client's, `[a-z0-9_-]`), a name, a kind, a base URL

@@ -2746,6 +2746,24 @@ accounts and keys are the ones they added or made (`added_by`, `created_by`, set
 person asking); whoever manages the gateway acts on anyone's. 404 no plan; 409 the host is gone; a
 daemon's failure as for members.
 
+A person's gateway in the organizations they run (docs/code/gateway.md, "In an organization"). Whoever
+manages `{owner}`: signed in, never an agent token.
+
+GET /v1/code/agents/{owner}/gateway/shares → {shares: [{org: {id, name}, sandboxes, since, active,
+       machines: [{id, name, joined, error}], bots}], orgs: [{id, name, uses: {id, name} | null}]}
+       The organizations on it, and the others the person runs: `uses` is whose gateway one is on
+       already (its own id: its own). `active: false` while it can't stand. `since` in milliseconds.
+PUT /v1/code/agents/{owner}/gateway/shares/{org} {sandboxes?: bool = true} → as GET
+       That organization's bots, and its sandboxes, run on it. 400 `{owner}` is an organization;
+       403 the person doesn't run `{org}`; 404 no plan; 409 it has a gateway of its own or another
+       person's, or this roll serves no public addresses.
+DELETE /v1/code/agents/{owner}/gateway/shares/{org} → 204
+       Its keys are refused at once. 204 too when there was nothing.
+GET /v1/code/agents/{owner}/gateway/shared → null | {from: {id, name}, sandboxes, since, machines,
+       bots, providers: [{provider, ready}]}
+       The organization's side: whose it runs on, and never an account.
+DELETE /v1/code/agents/{owner}/gateway/shared → 204
+
 GET /v1/code/agents/{owner}/gateway/me → GatewayMe {owner, person, name, role: owner|admin|member,
        manages, host, seal_key?, signins, live, url?, accounts, others: [{provider, state}], keys,
        keys_seen, usage?: {from, to, tokens, requests, cost_micros, api_key_cost_micros,

@@ -22,6 +22,7 @@ import { GatewayRows, type GatewayPart } from "./section";
 import { message, Problem, smallBtn, useGatewayPlan, usePoll, type GatewayState } from "./shared";
 import { ConnectPane, MemberLimits } from "./keys";
 import { GuestAccess } from "./guests";
+import { OrgModelAccess, OrgShares, useShares, useSharing } from "./sharing";
 import { OverviewPane, UsagePane } from "./panes";
 import { closeGatewayPopup, openGatewayMe, setGatewayTab, useGatewayPopup, type GatewayTab } from "./popup-state";
 
@@ -63,6 +64,7 @@ const NAV: { tab: GatewayTab; label: string }[] = [
   { tab: "usage", label: "Usage" },
   { tab: "accounts", label: "Accounts" },
   { tab: "machines", label: "Machines and people" },
+  { tab: "orgs", label: "Organizations" },
   { tab: "connect", label: "Connect" },
   { tab: "log", label: "Request log" },
   { tab: "settings", label: "Settings" },
@@ -79,7 +81,7 @@ export interface GatewayView extends GatewayState {
 
 function GatewayPopup({ tab }: { tab: GatewayTab }) {
   const g = useGatewayPlan();
-  const { client, owner } = useAgents();
+  const { client, owner, services } = useAgents();
   const one = useOneClick();
   const manage = useGatewayManage();
   const host = g.host;
@@ -106,14 +108,18 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
   const hostName = host?.name ?? "its computer";
   const view: GatewayView = { ...g, gw, live, status, hostName };
   const plan = g.plan;
+  // A person's gateway in the organizations they run; an organization without one on somebody's.
+  const shares = useShares(services?.gateway, owner, !!plan);
+  const { sharing, reload: readSharing } = useSharing(services?.gateway, owner, plan === null);
+  const tabs = NAV.filter((n) => n.tab !== "orgs" || shares.any);
   const machines = (plan?.members ?? []).length;
   const keys = (g.info?.clients ?? []).filter((c) => c.public).length;
   const accounts = (g.info?.accounts ?? []).length;
-  const count: Partial<Record<GatewayTab, number>> = { accounts, machines: machines + keys };
+  const count: Partial<Record<GatewayTab, number>> = { accounts, machines: machines + keys, orgs: shares.all?.shares.length };
   const run = g.info?.run;
-  const state = !host ? "Its computer is gone" : !reachable(host) ? "Offline" : !g.info ? "Not set up" : run?.state === "running" ? "Running" : run?.state === "failed" ? "Can't start" : "Stopped";
-  const dot = state === "Running" ? "bg-ok" : state === "Can't start" || state === "Its computer is gone" ? "bg-danger" : "bg-faint";
-  const meta = [
+  const state = !plan ? (sharing?.shared ? "Shared" : plan === null ? "Not set up" : "Loading") : !host ? "Its computer is gone" : !reachable(host) ? "Offline" : !g.info ? "Not set up" : run?.state === "running" ? "Running" : run?.state === "failed" ? "Can't start" : "Stopped";
+  const dot = state === "Running" || state === "Shared" ? "bg-ok" : state === "Can't start" || state === "Its computer is gone" ? "bg-danger" : "bg-faint";
+  const meta = !plan ? [] : [
     `on ${hostName}`,
     `${accounts} account${accounts === 1 ? "" : "s"}`,
     [machines && `${machines} machine${machines === 1 ? "" : "s"}`, keys && `${keys} key${keys === 1 ? "" : "s"}`].filter(Boolean).join(", ") || "no machines yet",
@@ -168,9 +174,9 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
         </button>
       </header>
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-        <nav className="flex shrink-0 flex-col border-line max-md:border-b md:w-56 md:border-r">
+        {plan !== null && <nav className="flex shrink-0 flex-col border-line max-md:border-b md:w-56 md:border-r">
           <div role="tablist" aria-label="Model gateway" aria-orientation="vertical" className="flex gap-0.5 overflow-x-auto p-2 md:flex-col md:p-3">
-            {NAV.map((n) => (
+            {tabs.map((n) => (
               <button
                 key={n.tab}
                 type="button"
@@ -191,8 +197,8 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
           </div>
           {/* THE NOTICE, once, where it's always in sight. */}
           <p className="mt-auto hidden px-5 pb-5 text-[11.5px] leading-snug text-subtle md:block">Requests go out from {hostName}: providers see its network and IP address.</p>
-        </nav>
-        <section id="gw-pane" role="tabpanel" aria-labelledby={`gw-tab-${tab}`} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+        </nav>}
+        <section id="gw-pane" {...(plan === null ? {} : { role: "tabpanel", "aria-labelledby": `gw-tab-${tab}` })} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
           <div className="space-y-2 px-4 pt-4 sm:px-6 sm:pt-5 empty:hidden">
             <ManageLine />
             {tab === "overview" && <UpdateGatewayLine host={host} />}
@@ -202,7 +208,16 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
           {plan === undefined ? (
             <div className="p-6"><Connecting shape="lines" rows={3} label="Loading the gateway…" /></div>
           ) : plan === null ? (
-            <NoGateway onSetup={() => one.start()} />
+            sharing?.shared && services?.gateway ? (
+              <OrgModelAccess gw={services.gateway} owner={owner} sharing={sharing} onChanged={readSharing} className="m-4 sm:m-6" />
+            ) : (
+              <>
+                {services?.gateway && <OrgModelAccess gw={services.gateway} owner={owner} sharing={sharing} onChanged={readSharing} className="m-4 mb-0 sm:m-6 sm:mb-0" />}
+                <NoGateway own={!!sharing?.mine} onSetup={() => one.start()} />
+              </>
+            )
+          ) : tab === "orgs" ? (
+            services?.gateway && <OrgShares gw={services.gateway} owner={owner} shares={shares} onLimits={() => setTab("machines")} />
           ) : ROWS[tab] ? (
             <div className="px-1 pb-4 sm:px-3">
               {tab === "machines" && <GuestAccess view={view} />}
@@ -224,18 +239,19 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
               {tab === "connect" && <ConnectPane view={view} onGuests={() => setTab("machines")} />}
             </div>
           )}
-          <p className="px-4 pb-4 text-[11.5px] leading-snug text-subtle md:hidden">Requests go out from {hostName}: providers see its network and IP address.</p>
+          {plan && <p className="px-4 pb-4 text-[11.5px] leading-snug text-subtle md:hidden">Requests go out from {hostName}: providers see its network and IP address.</p>}
         </section>
       </div>
     </div>
   );
 }
 
-function NoGateway({ onSetup }: { onSetup: () => void }) {
+/** `own`: using the person's own is offered above it, so a second one is the quiet way. */
+function NoGateway({ own, onSetup }: { own: boolean; onSetup: () => void }) {
   return (
     <div className="grid place-items-center px-6 py-16 text-center">
       <ProviderMarks className="mb-4 gap-3 [&>svg]:size-5" />
-      <p className="text-[14px] font-medium">There's no gateway yet</p>
+      <p className="text-[14px] font-medium">{own ? "Or set up a separate one" : "There's no gateway yet"}</p>
       <p className="mt-1 max-w-sm text-[12.5px] text-muted">Set up model access and every machine of yours reaches its models through one computer.</p>
       <button type="button" onClick={onSetup} className={cn(smallBtn, "mt-4")}>
         Set up model access

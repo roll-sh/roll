@@ -19,6 +19,7 @@ mod gateway_alerts;
 pub(crate) mod gateway_links;
 pub mod gateway_me;
 pub(crate) mod gateway_people;
+pub(crate) mod gateway_share;
 pub mod public;
 mod code;
 pub mod endpoint_refs;

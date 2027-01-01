@@ -1862,6 +1862,95 @@ async fn a_command_without_room_stays_where_it_is() {
     assert_eq!(sent.await.unwrap(), (StatusCode::OK, json!({ "type": "ok" })));
 }
 
+/// Ana runs acme, for every node.
+struct RunsAcme(String, String);
+
+impl code_control::OrgReach for RunsAcme {
+    fn orgs(&self, _: &str) -> Result<code_control::Orgs, String> {
+        Ok(code_control::Orgs::default())
+    }
+    fn orgs_of_owner(&self, owner: &str) -> Result<code_control::Orgs, String> {
+        let access = code_control::OrgAccess { repos: Some(code_control::RepoPermission::Admin), manages: true };
+        Ok(code_control::Orgs(Arc::new((owner == self.0).then(|| (self.1.clone(), access)).into_iter().collect())))
+    }
+}
+
+/// A person's gateway used in an org they run, with the two linked to different nodes: the org's
+/// node has the person's machine make the key through the node that machine is linked to, and turning
+/// it on or off reaches the org's machines the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_shared_gateways_key_is_made_across_nodes() {
+    use agent_proto::{Command, DaemonFrame, GatewayClient, IssuedClient, RelayFrame, Reply, SealedSecret};
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let net = net_with("gateway-share", 2, Arc::new(|c: &mut Config| c.gateway_public_url = Some("http://gateway.localhost".into()))).await;
+    let mut ids = BTreeMap::new();
+    for (name, kind) in [("ana", "user"), ("acme", "org")] {
+        net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": name, "kind": kind }))).await;
+        ids.insert(name, net.nodes[0].code.owner_or_404(name).unwrap().id);
+    }
+    for n in &net.nodes {
+        n.code.set_org_reach(Arc::new(RunsAcme(ids["ana"].clone(), ids["acme"].clone())));
+    }
+    // Ana's machines on one node, acme's on the other.
+    let mut made = BTreeMap::new();
+    for (at, name) in [(0, "ana"), (1, "acme")] {
+        let m = net.ok(at, "POST", &format!("/v1/code/agents/{name}/machines"), Some(json!({ "name": format!("{name}-box") }))).await;
+        made.insert(name, (m["machine"]["id"].as_str().unwrap().to_string(), m["token"].as_str().unwrap().to_string()));
+    }
+    let lease = |name: &str| format!("agents:{}", ids[name]);
+    if net.owner(&lease("ana")) == net.owner(&lease("acme")) {
+        let o = net.owner(&lease("acme")).unwrap();
+        assert!(net.nodes[o].cluster().handoff(&lease("acme")));
+        until("acme's agents moved", Duration::from_secs(20), || net.owner(&lease("acme")).is_some_and(|n| n != o)).await;
+    }
+    let sandbox = made["acme"].0.clone();
+    let db = net.nodes[0].code.db.sql();
+    db.execute("UPDATE agent_machines SET sandbox = ? WHERE id = ?", code_sql::params![json!({ "size": "small", "status": "running" }).to_string(), sandbox]).unwrap();
+    let hello = |seal: &str| {
+        let claude = agent_proto::ProviderInfo { installed: true, ..agent_proto::ProviderInfo::new(agent_proto::ProviderId::claude(), "Claude Code".into(), Default::default()) };
+        let info = agent_proto::MachineInfo { hostname: "box".into(), os: "linux".into(), arch: "x86_64".into(), version: "0".into(), home: "/".into(), file_attachments: false, providers: vec![claude], settings: None, seal_key: Some(seal.repeat(43)), pool: None, features: agent_proto::feature::all() };
+        Message::text(serde_json::to_string(&DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info }).unwrap())
+    };
+    let (mut host, _) = agent_link(&net.nodes[0].url, &made["ana"].1).await.expect("linked");
+    let (mut member, _) = agent_link(&net.nodes[0].url, &made["acme"].1).await.expect("linked");
+    host.send(hello("H")).await.unwrap();
+    member.send(hello("M")).await.unwrap();
+    until("the sandbox said its seal key", Duration::from_secs(10), || {
+        code_control::agents::store::machine(net.nodes[0].code.db.sql(), &sandbox).unwrap().unwrap().info.is_some_and(|i| i.seal_key.is_some())
+    })
+    .await;
+
+    async fn next(ws: &mut Ws) -> (String, Command) {
+        loop {
+            match agent_recv(ws).await {
+                Ok(RelayFrame::Command { id, command, .. }) => return (id, *command),
+                Ok(_) => {}
+                Err(e) => panic!("the link closed: {e:?}"),
+            }
+        }
+    }
+    let answer = |id: String, result: Reply| Message::text(serde_json::to_string(&DaemonFrame::Reply { id, result }).unwrap());
+    net.ok(0, "PUT", "/v1/code/agents/ana/gateway", Some(json!({ "host": made["ana"].0, "acknowledged_at": 1 }))).await;
+    net.ok(0, "PUT", "/v1/code/agents/ana/gateway/shares/acme", Some(json!({}))).await;
+    let (id, c) = next(&mut host).await;
+    assert!(matches!(&c, Command::GatewayClientIssue { seal_key, .. } if *seal_key == "M".repeat(43)), "{c:?}");
+    let sealed = SealedSecret { v: 1, epk: "E".repeat(43), nonce: "N".repeat(16), ct: "C".repeat(48) };
+    let client = GatewayClient { id: "gwc_1".into(), name: "acme-box".into(), ..Default::default() };
+    host.send(answer(id, Reply::GatewayClient(IssuedClient { client, sealed, key_hash: Some("a".repeat(64)) }))).await.unwrap();
+    let (id, c) = next(&mut member).await;
+    assert!(matches!(&c, Command::EndpointSet { endpoint, .. } if endpoint.base_url.starts_with("http://ana-")), "{c:?}");
+    member.send(answer(id, Reply::Ok)).await.unwrap();
+
+    let gone = net.req(1, "DELETE", "/v1/code/agents/ana/gateway/shares/acme", None).await;
+    assert_eq!(gone.0, StatusCode::NO_CONTENT, "{gone:?}");
+    let (id, c) = next(&mut host).await;
+    assert!(matches!(&c, Command::GatewayClientRevoke { client } if client == "gwc_1"), "{c:?}");
+    host.send(answer(id, Reply::Ok)).await.unwrap();
+    let (_, c) = next(&mut member).await;
+    assert!(matches!(&c, Command::EndpointRemove { .. }), "{c:?}");
+}
+
 /// A call to a model through the gateway's public address may wait minutes for its answer. It
 /// doesn't hold a handoff: it's told to try again, and the owner's other requests go on. Two such
 /// calls held one for 30 s each and undid a deploy (2026-12-27).
