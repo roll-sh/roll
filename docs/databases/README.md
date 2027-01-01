@@ -224,7 +224,9 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
 - **Garbage collection** reads notes: who stops needing an object says so in the log first. A pass
   looks at tenants that changed or are open, never at those that sleep.
   What it can't be sure of it leaves alone: [garbage.md](garbage.md) is for whoever hears of that.
-- **Branch and restore** copy a manifest at a position: no data is copied. History is kept for the
+- **Branch and restore** copy a manifest at a position: no data is copied. What the log has between that manifest and the moment is put in
+  order by the first open, which the control plane does itself in the background (`tenant-control/src/restoring.rs`): the catalog has a
+  mark for it, written with the swap or the branch, that any open takes away and every node looks for every ten seconds. History is kept for the
   tenant's retention.
 
 ### What a node gives away
@@ -368,24 +370,24 @@ node. The account's plan gives it a quarter of the owner's column (`free`), half
 than one database may have. A database that no account pays for, such as the operator's, is its own owner.
 
 **The bytes and the workers are for a large node; rolld sizes them by its memory** (`rolld/src/databases.rs`, `Room`): both
-products together may hold up to two fifths of it, whatever clients ask. Beside what is in the table roll mysql has a
+products together may hold up to 42% of it, whatever clients ask. Beside what is in the table roll mysql has a
 32nd of the memory (128 MB to 1 GB) to write tables in: flushes, merges and large transactions wait for their part of it.
 
-| Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Bytes in them: node, owner, database | Each cache (pages, blocks, unflushed commits) | roll mysql, sessions asleep apart: node, owner, database | … asleep |
+| Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Bytes in them: node, owner, database | Each cache (roll sqlite's pages and its unflushed commits, roll mysql's blocks and its) | roll mysql, sessions asleep apart: node, owner, database | … asleep |
 | --- | --- | --- | --- | --- | --- | --- |
 | 4 GB (the fleet's `t4g.medium`, `c7g.large`) | 316, 158, 128 MB | 59, 14 | 475, 272, 272 MB | 79 MB | 237, 96, 96 MB | 59 MB |
 | 8 GB | 666, 333, 166 MB | 125, 31 | 1,000, 500, 272 MB | 166 MB | 500, 125, 96 MB | 125 MB |
 | 16 GB | 1,024, 512, 256 MB | 250, 62 | 2,000, 1,000, 272 MB | 256 MB | 1,000, 250, 125 MB | 250 MB |
 
-**What is left, and what gives way first.** With everything above in use at once, 38% of a node of 8 GB is theirs (35% of 16 GB), and
-40% while uploads hang (work that takes over 5 seconds makes room for others, up to half as much again); rolld's test `what_a_node_gives_away_fits_it` holds that under 40%. The rest, 5 GB of 8, is for rolld's other products, the
+**What is left, and what gives way first.** With everything above in use at once, 40% of a node of 8 GB is theirs (36% of 16 GB), and
+42% while uploads hang (work that takes over 5 seconds makes room for others, up to half as much again); rolld's test `what_a_node_gives_away_fits_it` holds that under 42%. The rest, 5 GB of 8, is for rolld's other products, the
 tenant log (one for both products: 64 MB on its way, and 64 MB kept for flushes and closings), the kernel and its cache of files. Nothing reserves it: the bounds
 are on what the two databases take, not on what others do. When it gets tight, in this order:
 
 1. **Work goes to disk**: a statement's sorts and groups and a transaction's changes, once a quarter of their database's part is
    left. That is slower, and nothing fails.
-2. **Work waits**: loads for their turn to write tables, commits of a database that is far behind with that, requests for room for
-   a larger answer.
+2. **Work waits**: loads for their turn to write tables, commits of a database that is far behind with that (in roll sqlite also while
+   commits that aren't in layers yet fill their part: of it an owner has half, and a database 64 MB at most), requests for room for a larger answer.
 3. **Work is refused, before it begins**: `busy` in roll sqlite, error 1041 in roll mysql. Only the one that asks, and those who hold
    most first.
 4. **The kernel ends a process**, if all of that was not enough: a worker of roll sqlite before rolld (`oom_score_adj`). Its
@@ -399,7 +401,7 @@ free, and keeps back
 
 - **room for a second rolld**: 1 GB, or what this one holds of its own (without its program's file) and 64 MB if that's more, and what the budgets give away when nothing is free: 128 MB for roll mysql, 64 for roll sqlite. The supervisor asks for just that before it starts a release beside this one, so the databases are never in its way.
   While the next one runs beside it it's what that one still lacks of 1 GB, and 256 MB. For the next one itself, while the one before leaves, and where no supervisor is, it's 256 MB;
-- **what never asks**: the caches, sleeping sessions, the log, and what writes tables, up to their bounds. That is work that frees memory, so it mustn't wait for any.
+- **what never asks**: the caches, roll sqlite's commits in memory, sleeping sessions, the log, and what writes tables, up to their bounds. That is work that frees memory, so it mustn't wait for any.
 
 It goes by the instance's memory or the container's limit, whichever leaves less. The files' cache counts as free, but for what isn't on disk yet. It's read when somebody asks for memory, ten times a second at most, and never
 otherwise. What is left then is the node's bound for everybody: statements go to disk earlier, who waits hears within 50 ms of memory that others gave back, and who fits goes past one who doesn't.
@@ -408,7 +410,7 @@ Small statements get in all the same, 64 MB of them, and as much is never taken 
 **A worker holds what is counted for it, and asks before it takes more** (`sqlite-worker/src/worker/memory.rs`). It begins with 8 MB, what one of a small database takes. SQLite's heap, the pages it keeps, large requests
 and large rows all count. When that isn't enough it says so to rolld, which answers at its next look at the worker, within 5 ms: with at least twice as much if that is there, else with what is needed, else with no. So
 nothing is promised that isn't taken off what's free. On a node of 4 GB of the fleet that is
-little: from some 40 small databases in use at a time down to 8, which there is always room for. It depends on what rolld and the dashboard hold: 1,270 to 1,610 MB as means of six hours on 1 January 2027, and
+little: from some 35 small databases in use at a time down to 8, which there is always room for. It depends on what rolld and the dashboard hold: 1,270 to 1,610 MB as means of six hours on 1 January 2027, and
 up to 2,580 in a release, which leaves room for the 8 alone (reckoned, with 350 MB for the system, which nobody has measured). One more database waits for up to 5 s then, and is told to try again; nobody who is
 there is sent away for it. Large answers are in rolld's own part and don't need any of it.
 
@@ -509,6 +511,8 @@ rolld writes these metrics once a minute (namespace `RollCloud`, dimension `serv
   own plan left them some. It's 0 when it was one account alone. Sorts that go to disk earlier because the node has little left aren't in it: they're slower, and nobody waits. The fleet grows by it ("More than three nodes hold").
 - **`GarbageStoppedHours`**: for how long something hasn't been collected ([garbage.md](garbage.md)). A pass that
   failed because of storage counts from its first failure, so only a day of it is worth waking anybody for.
+- **`Restoring`** and **`RestoringMinutes`**: how many restored databases aren't ready yet, and how long the one has waited that has waited longest. A minute is ordinary.
+  After an hour something is wrong with it: its id is in the log, in "getting a restored database ready failed" or "restored databases still aren't ready".
 - **What roll mysql told its clients** in the last minute, on this node (where roll mysql is on, as all that follow):
   `MysqlNoPlace` (1040, too many connections), `MysqlNoMemory` (1041) and `MysqlFailed` (1105 and 1030: the database or its users
   couldn't be read just now, storage failed under a statement, or what should never happen did). What a client raises itself, with
@@ -541,7 +545,8 @@ a break, with `db`, the connection's `id`, `what` it was (`query`, `execute`, `s
 its time went: `place_ms` it waited for its account's turn on the node's cores, `computed_ms`, `commit_ms` until its commit was stored (and there was room
 for it among what isn't in tables yet), `memory_ms` until there was memory for it,
 `ready_ms` it was woken and no thread came to it, or no processor came to its thread, and `other_ms` for the rest (a lock, the disk, a client that reads slowly, or that it
-went on after a rest). `held_ms` is its longest step, without what it did aside. Never what it asked. A node writes 30 a minute of those that
+went on after a rest). `held_ms` is its longest step, without what it did aside, and `busy_in` the
+operator of its plan (`scan`, `sort`, `hash join`, …, or `other` outside of them) that worked longest without a pause or another one, `busy_ms`. Never what it asked. A node writes 30 a minute of those that
 held a thread and 30 of the others, and then how many it left out (`left_out`). What the line doesn't say:
 
 - **The time begins when the command is first looked at.** If it lay on the socket because something held the thread, that is in none of
@@ -871,7 +876,11 @@ roll's own accounts have no limit, with billing and without: an admin's, the org
   database closes; while it is open, what it has grown by since then counts.
 - **All of it together** (history, and the trash) may be ten times as much stored, three times on the free plan. Past that
   **new databases and branches are refused** until some of it is over, and nothing else: no write, no restore. What is in
-  the trash stays for all of its days, and history for as long as it was set to.
+  the trash stays for all of its days, and history for as long as it was set to. The refusal says what helps at once: less history
+  (`history_days`), a database deleted for good, or a larger plan.
+  - **A free account gets there with one import that nearly fills it** if its rows come in random order of their key (UUIDs, say): what
+    each part of it replaced is history for a while. 500 MB stored came to 1.6 GB like that, and with rows in order to about 1 GB. Such
+    an account makes no new branch until its history has aged, or is set shorter.
 - **At twice that, nothing is written** (`HARD`; decided 2026-12-27: 6 times the storage on the free plan, 20 times on the
   paid ones). That a database doesn't grow is no bound for its history: what is updated in place makes it too. SQLite answers
   `SQLITE_READONLY`, MySQL 1290, both with what helps. Reads, dumps, restores, deleting databases and all settings go on,
@@ -975,6 +984,8 @@ costs nothing for it.
 
 - **What**: queries, rows read, rows written, commits, wakes, working time, and the bytes on its bill (above). While a database is open,
   what it grew by is an estimate, taken once a minute while it's used, and its next close says the number.
+- **A query over HTTP that is asked of the next owner** because its database moved (`run_on_owner`) is counted by both: as two queries, and
+  with the rows that the first had read.
 - **A database that sleeps** gets smaller while its history grows old. The collection of garbage says so (`Collected::shorter`),
   and its bill follows from that day on.
 - **Who paid**: the account when the day ended. A database that goes to another project is on that one's bill from that

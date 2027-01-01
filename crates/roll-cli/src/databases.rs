@@ -307,7 +307,12 @@ fn row(d: &Value) {
         Some(at) => format!("deleted {}", ago(at / 1000)),
         None => format!("used {}", when(&d["last_used_ms"])),
     };
-    println!("{:<24} {:<16} {:>10}  {used}{branch}", s(&d["name"]), s(&d["id"]), bytes(d["size_bytes"].as_f64().unwrap_or(0.0)));
+    let restoring = match (d["restoring_ms"].is_i64(), d["restoring_failed_ms"].as_i64()) {
+        (false, _) => String::new(),
+        (true, None) => "  being restored".into(),
+        (true, Some(at)) => format!("  being restored: that failed {}, and is tried again", ago(at / 1000)),
+    };
+    println!("{:<24} {:<16} {:>10}  {used}{branch}{restoring}", s(&d["name"]), s(&d["id"]), bytes(d["size_bytes"].as_f64().unwrap_or(0.0)));
 }
 
 /// What a client needs: the credential is in the answer only this once.
@@ -483,7 +488,12 @@ async fn shared(p: Product, api: &Api, as_json: bool, cmd: Shared) -> anyhow::Re
         Shared::Restore { db, at } => {
             let id = p.id(api, &db, false).await?;
             let v = api.post(&format!("{}/restore", p.one(&id)), json!({ "at_ms": moment(&at)? })).await?;
-            show(as_json, v, |v| println!("{} is as it was {}. What it held until now: roll {} undelete {}", s(&v["database"]["name"]), when(&v["restored_to_ms"]), p.name(), s(&v["previous"])))
+            show(as_json, v, |v| {
+                println!("{} is as it was {}. What it held until now: roll {} undelete {}", s(&v["database"]["name"]), when(&v["restored_to_ms"]), p.name(), s(&v["previous"]));
+                if v["database"]["restoring_ms"].is_i64() {
+                    println!("It's being got ready, which may take most of a minute: who connects before that waits, or is told to try again");
+                }
+            })
         }
         Shared::Usage { db, days } => {
             let id = p.id(api, &db, false).await?;

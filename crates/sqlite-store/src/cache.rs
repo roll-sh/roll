@@ -92,9 +92,9 @@ impl Pages {
         }
     }
 
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().owners.values().map(HashMap::len).sum::<usize>()).sum()
+    /// What all of them take.
+    pub fn bytes(&self) -> usize {
+        self.shards.iter().map(|s| { let s = s.lock(); s.slots.len() - s.free.len() }).sum::<usize>() * COST
     }
 }
 
@@ -144,13 +144,13 @@ mod tests {
             }
             c.put(2, p, 0, image(1), false);
         }
-        assert_eq!(c.len(), 10 * SHARDS);
+        assert_eq!(c.bytes(), COST * SHARDS * 10);
         assert_eq!(c.get(1, 5), Some((0, image(5))));
         c.put(1, 5, 9, image(50), true);
         assert_eq!(c.get(1, 5), Some((9, image(50))), "a newer image");
         c.truncate(2, 0);
         c.truncate(1, 5);
-        assert_eq!(c.len(), 5);
+        assert_eq!(c.bytes(), COST * 5);
         c.truncate(1, 0);
         assert!(c.shards.iter().all(|s| s.lock().slots.capacity() == 0), "nothing kept for nobody");
     }

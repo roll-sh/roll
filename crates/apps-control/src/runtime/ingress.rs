@@ -81,7 +81,7 @@ impl Ingress {
                     for attempt in 0..100u32 {
                         match tokio::net::UnixStream::connect(&socket).await {
                             Ok(mut up) => {
-                                let _ = tokio::io::copy_bidirectional(&mut caller, &mut up).await;
+                                let _ = roll_net::both_ways::both_ways(&mut caller, &mut up).await;
                                 return;
                             }
                             Err(_) if attempt < 99 => tokio::time::sleep(Duration::from_millis(20)).await,

@@ -2491,7 +2491,7 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   `docker.rs::a_restart_keeps_the_running_container`, frozen too);
   Fargate takes a task `list` found from another process (its newest RUNNING one, its private
   address; any other task of that name stops), so a sleep or a scale-in stops it as any other. If ECS doesn't
-  answer, the task is taken as it was listed, and looked at again later. Of the app's output around such a move, a few seconds can
+  answer within 5 s, the task is taken as it was listed, and looked at again later. Of the app's output around such a move, a few seconds can
   be missing from the environment's log or be in it twice (CloudWatch has all of it).
   Only a web service's or a worker's, of the deployment its label or tag names (a cron run's or
   a job's container is `…-run<n>`, never kept); a frozen one is kept asleep with nothing asked of

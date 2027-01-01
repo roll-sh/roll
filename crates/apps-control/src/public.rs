@@ -3007,7 +3007,7 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
             // The socket counts as a request in flight for as long as it's open.
             let _lease = lease;
             if let (Ok(a), Ok(b)) = tokio::join!(client_upgrade, upstream)
-                && let Ok((_, down)) = tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b)).await
+                && let Ok((_, down)) = roll_net::both_ways::both_ways(&mut TokioIo::new(a), &mut TokioIo::new(b)).await
             {
                 live2.meter.lock().request(code_sql::now_ms(), began.elapsed().as_secs_f64() * 1000.0, 101, down);
                 access.write(101, began, down, &instance, &request_id, cold, waited_ms);

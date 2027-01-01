@@ -10,7 +10,7 @@ use roll_cluster::Cluster;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tenant_log::{At, Log};
@@ -41,7 +41,7 @@ pub trait Engine: Send + Sync + 'static {
         self.is_open(id)
     }
     /// Open `d` and let it go again as after a request: what a node that died left in its log is put
-    /// in order.
+    /// in order. [`Error::Elsewhere`] and [`Error::Moving`]: it's another node's by now, or soon.
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>>;
     /// What database `id` may do from now on, if it's open here. One that is opened asks [`Control::room`].
     fn room(&self, _id: &str, _room: Room) {}
@@ -140,7 +140,11 @@ pub struct Control {
     tight: Mutex<HashMap<String, Instant>>,
     /// One of them closed, and what was counted is written in a moment.
     flushes: AtomicBool,
-    me: Weak<Self>,
+    /// Those that are got ready on this node just now (`restoring.rs`).
+    pub(crate) preparing: Mutex<HashSet<String>>,
+    /// When those that wait for it for long were last named in the log (Unix ms).
+    pub(crate) named_ms: AtomicI64,
+    pub(crate) me: Weak<Self>,
 }
 
 /// What an account's databases may do, as it was last told.
@@ -201,7 +205,7 @@ impl Control {
             let asks = Together::new(AT_ONCE, move |accounts| of.upgrade().map(|c| c.ask_rooms(accounts)).unwrap_or_default());
             Self {
                 asks, catalog, log, usage, engine, region: region.to_string(), cluster: OnceLock::new(), on_branch: OnceLock::new(), on_purged: OnceLock::new(),
-                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), cuts: Mutex::new(Cuts::NOW), charges: OnceLock::new(), notify: OnceLock::new(), rooms: Mutex::default(), tight: Mutex::default(), flushes: AtomicBool::new(false), me: me.clone(),
+                in_project: OnceLock::new(), paid_by: OnceLock::new(), allowances: OnceLock::new(), payers: OnceLock::new(), cuts: Mutex::new(Cuts::NOW), charges: OnceLock::new(), notify: OnceLock::new(), rooms: Mutex::default(), tight: Mutex::default(), flushes: AtomicBool::new(false), preparing: Mutex::default(), named_ms: AtomicI64::new(0), me: me.clone(),
             }
         })
     }
@@ -581,6 +585,8 @@ impl Control {
             deleted_ms: None,
             purge_ms: None,
             history_ms: None,
+            restoring_ms: None,
+            restoring_failed_ms: None,
         }
     }
 
@@ -609,6 +615,7 @@ impl Control {
         b.parent_id = Some(d.id.clone());
         b.parent_at_ms = Some(at_ms.unwrap_or(b.created_ms));
         b.size_bytes = d.size_bytes;
+        b.restoring_ms = at_ms.map(|_| b.created_ms);
         let (tenant, keep) = (b.tenant.clone(), history(b.history_days));
         let id = b.id.clone();
         let copied = async {
@@ -627,6 +634,7 @@ impl Control {
             return Err(Error::Internal(anyhow::anyhow!("the branch couldn't go in its parent's project, so it wasn't made: {e}")));
         }
         self.made(&b)?;
+        self.prepare_soon(&b);
         Ok(b)
     }
 
@@ -662,7 +670,9 @@ impl Control {
         if !swapped? {
             return Err(Error::Busy(format!("{} was changed by another restore just now, or this one took too long: nothing was restored; look at it, then try again", d.name)));
         }
-        Ok((self.catalog.live(id)?, copy.id))
+        let d = self.catalog.live(id)?;
+        self.prepare_soon(&d);
+        Ok((d, copy.id))
     }
 
     /// The oldest moment `d` can be restored to.
@@ -802,6 +812,7 @@ impl Control {
 /// the other: they share the log whose garbage they collect.
 pub fn spawn_housekeeping(controls: Vec<Arc<Control>>) {
     let controls: Vec<Weak<Control>> = controls.iter().map(Arc::downgrade).collect();
+    crate::restoring::spawn(controls.clone());
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(3600)).await;

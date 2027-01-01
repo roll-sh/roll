@@ -153,11 +153,13 @@ async fn a_restore_goes_on_without_its_client() {
     let opened = n.stream(token, &Value::Null, "BEGIN IMMEDIATE").await;
     let req = Request::post(format!("{one}/restore")).body(Body::from(json!({ "at_ms": then }).to_string())).unwrap();
     let mut asked = Box::pin(sqlite_control::api::router(n.sqlite.clone()).oneshot(req));
+    let was = n.sqlite.control.catalog.live(id).unwrap().tenant;
     // It is polled once, and its client leaves.
     assert!(futures::FutureExt::now_or_never(&mut asked).is_none());
     drop(asked);
     let done = async {
-        while n.ok("GET", "/v1/sqlite/databases?deleted=true", Value::Null).await[0]["name"] != "a-before-restore" || n.sqlite.engine.open_now() > 0 {
+        // (It is opened again by itself then, with what was restored.)
+        while n.sqlite.control.catalog.live(id).is_ok_and(|d| d.tenant == was || d.restoring_ms.is_some()) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };

@@ -224,7 +224,7 @@ impl Allowance {
             return Ok(());
         }
         if held.all_bytes >= l.all_bytes() {
-            return refuse(format!("this account's roll {product} databases store {} with their history and the deleted ones, which count for some days more: {has} room for {} with those", size(held.all_bytes), size(l.all_bytes())));
+            return refuse(format!("this account's roll {product} databases store {} with their history and the deleted ones, which count for some days more: {has} room for {} with those. Keep less history (a database's `history_days`) or delete a database for good: both help at once{or}", size(held.all_bytes), size(l.all_bytes())));
         }
         if held.stored_bytes >= l.stored_bytes {
             return refuse(format!("{} {} in roll {product}, and this account's databases there store {}: delete what isn't needed{or}", if l.for_all { "an account may store".into() } else { format!("the {plan} plan stores") }, size(l.stored_bytes), size(held.stored_bytes)));
@@ -514,7 +514,7 @@ mod tests {
         let ids: Vec<String> = (0..PART + 100).map(|i| format!("sq-{i}")).collect();
         let row = |id: &String| Database {
             id: id.clone(), name: id.clone(), region: "local".into(), tenant: format!("sqlite/{id}"), parent_id: None, parent_at_ms: None, history_days: 7, protected: false,
-            size_bytes: 0, created_ms: 1, last_used_ms: None, deleted_ms: None, purge_ms: None, history_ms: None,
+            size_bytes: 0, created_ms: 1, last_used_ms: None, deleted_ms: None, purge_ms: None, history_ms: None, restoring_ms: None, restoring_failed_ms: None,
         };
         c.sql().write(|c| ids[1..].iter().try_for_each(|id| crate::catalog::insert(c, &row(id)))).unwrap();
         let did = |ids: &[String], u: crate::Used| {

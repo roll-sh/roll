@@ -103,7 +103,7 @@ impl Links {
                 let target = target.clone();
                 tokio::spawn(async move {
                     if let Ok(mut up) = tokio::net::TcpStream::connect(&target).await {
-                        let _ = tokio::io::copy_bidirectional(&mut caller, &mut up).await;
+                        let _ = roll_net::both_ways::both_ways(&mut caller, &mut up).await;
                     }
                 });
             }

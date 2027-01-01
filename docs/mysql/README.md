@@ -1170,7 +1170,9 @@ and what is left is another number: 1e10 becomes `10000000`.
 **A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with.
 Each rule was taken from a table of 8.4.13's answers, 20,000 changes in all (`tests/compat/sql/{session,types,query,review}`):
 
-- **A text read as a number.** Of a TEXT or BLOB column anything goes, and is the number it begins with, or 0. Of any other column,
+- **A text read as a number.** Of a TEXT or BLOB column anything goes, and is the number it begins with, or 0: in a comparison, a list, a
+  calculation. (Not yet where it stands among numbers in GREATEST, in an IF beside a BIT column, with `|` and `<<`, or as a length, a position or an interval,
+  `LEFT(s, x)`: what is no number is refused there. And a DECIMAL column that is looked up by a TEXT finds its rows here, where MySQL says 1366.) Of any other column,
   and of a text that was computed, what is no number from beginning to end is refused. (8.4.13 takes some words of a VARCHAR for 0, by
   their length: of four bytes in a column of more than 255 bytes, `'blue'` for one, and of two in a VARCHAR(63). That isn't copied.)
   What COALESCE chose, and a query that stands beside a number by itself, are never refused.

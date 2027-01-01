@@ -463,6 +463,32 @@ pub enum Written {
     Unsure,
 }
 
+impl Op {
+    /// For a node's log: which kind it is, and nothing of what it does.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Op::One => "one row",
+            Op::Nothing => "nothing",
+            Op::Scan(_) => "scan",
+            Op::Rows { .. } => "rows",
+            Op::JsonTable { .. } => "json table",
+            Op::Derived { .. } => "derived table",
+            Op::Filter { .. } => "filter",
+            Op::NestedLoop { .. } => "nested loop",
+            Op::HashJoin { .. } => "hash join",
+            Op::Aggregate { .. } => "aggregate",
+            Op::Window { .. } => "window",
+            Op::Project { .. } => "project",
+            Op::Distinct { .. } => "distinct",
+            Op::Sort { .. } => "sort",
+            Op::Limit { .. } => "limit",
+            Op::Set { .. } => "set operation",
+            Op::Recursive { .. } => "recursive query",
+            Op::Working { .. } => "working table",
+        }
+    }
+}
+
 /// The columns of a query that a row gets when it is written, not when it is read.
 pub struct Late {
     pub columns: Vec<(usize, Expr)>,

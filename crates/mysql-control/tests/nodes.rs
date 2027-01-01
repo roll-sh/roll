@@ -1105,6 +1105,62 @@ async fn a_query_that_takes_too_long_isnt_told_that_it_was_interrupted() {
     assert!(!stored || status.is_success() || said["code"] == "uncertain", "the row is stored, and the answer was {status} {said}");
 }
 
+/// Queries over HTTP that come while their database goes from node to node are answered by whoever has it then: nobody is told that it moves.
+/// And none is done twice for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queries_go_after_a_database_that_moves() {
+    let (_w, all, id, _) = pair("mysql_queries_follow").await;
+    let over = Arc::new(AtomicBool::new(false));
+    let asks: Vec<_> = (0..4)
+        .map(|who: i64| {
+            // (By either node, two that write and two that read.)
+            let (m, over, path) = (&all[who as usize % 2], over.clone(), format!("/v1/mysql/databases/{id}/query"));
+            let node = m.node.clone();
+            m.runtime.as_ref().unwrap().spawn(async move {
+                let (mut stored, mut unsure, mut n) = (Vec::new(), Vec::new(), 0);
+                while !over.load(SeqCst) {
+                    n += 1;
+                    let row = who * 1_000_000 + n;
+                    let sql = if who < 2 { format!("INSERT INTO t VALUES ({row})") } else { "SELECT COUNT(*) FROM t".into() };
+                    let (status, said) = node.call("POST", &path, serde_json::json!({ "sql": sql, "read_only": who == 3 })).await;
+                    match status.is_success() {
+                        true if who < 2 => stored.push(row),
+                        true => {}
+                        // (A commit that was on its way: that can't be known.)
+                        false => {
+                            assert!(who < 2 && said["code"] == "uncertain", "{sql}: {status} {said}");
+                            unsure.push(row);
+                        }
+                    }
+                }
+                (stored, unsure, n)
+            })
+        })
+        .collect();
+    let mut moves = 0;
+    for _ in 0..8 {
+        // (Time for the next one to take it, often the same node again, where it belongs: a client only hears of it if nobody has it for as
+        // long as a lease lasts.)
+        sleep(MS * 900).await;
+        moves += i32::from(all.iter().any(|m| m.cluster.handoff(&lease(&id))));
+    }
+    sleep(MS * 300).await;
+    over.store(true, SeqCst);
+    let (mut stored, mut unsure, mut asked) = (Vec::new(), Vec::new(), 0);
+    for a in asks {
+        let (s, u, n) = timeout(MS * 30_000, a).await.expect("an answer").unwrap();
+        stored.extend(s);
+        unsure.extend(u);
+        asked += n;
+    }
+    let there = all[0].node.console(&id, "SELECT a FROM t ORDER BY a").await;
+    let there: Vec<i64> = there.as_array().unwrap().iter().map(|r| r[0].as_i64().unwrap()).collect();
+    println!("{asked} queries while it was handed over {moves} times, {} rows stored, {} unsure", stored.len(), unsure.len());
+    assert!(moves >= 4, "it was handed over only {moves} times");
+    assert!(stored.iter().all(|r| there.binary_search(r).is_ok()), "one that was acknowledged isn't there");
+    assert!(there.iter().all(|r| stored.contains(r) || unsure.contains(r)), "one is there that nobody heard of");
+}
+
 // -- connections that only pass through a node
 
 /// A node that leaves, and through which a client of another node's database is connected.

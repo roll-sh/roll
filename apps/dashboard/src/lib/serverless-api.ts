@@ -19,6 +19,10 @@ export interface ServerlessDb {
   history_days: number;
   /** How far back it goes now, if less: its account stores as much with history as its plan gives. */
   history_ms?: number | null;
+  /** Since when it's been got ready, after it was restored or made as a branch of an earlier moment. Null: it is. */
+  restoring_ms?: number | null;
+  /** When that last failed. It's tried again. */
+  restoring_failed_ms?: number | null;
   /** Only its project's admins change it. */
   protected: boolean;
   /** Its data when it was last used. */

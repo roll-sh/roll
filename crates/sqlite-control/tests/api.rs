@@ -398,6 +398,55 @@ async fn a_restore_nobody_can_tell_the_outcome_of_loses_nothing() {
     }
 }
 
+/// A restored database and a branch of an earlier moment are got ready before anybody uses them, and say so until then: also when the node
+/// that made them is gone, and when storage is away for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_restored_gets_ready_by_itself() {
+    let shared = common::Shared::new("sqlite_ready");
+    let n = shared.node("a").await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let id = d["id"].as_str().unwrap();
+    let one = format!("/v1/sqlite/databases/{id}");
+    n.ok("POST", &format!("{one}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (1)" }] })).await;
+    let then = now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    n.ok("POST", &format!("{one}/query"), json!({ "sql": "INSERT INTO t VALUES (2)" })).await;
+    let state = async |n: &Node, id: &str| {
+        let d = n.ok("GET", &format!("/v1/sqlite/databases/{id}"), Value::Null).await;
+        (d["restoring_ms"].is_i64(), d["restoring_failed_ms"].is_i64())
+    };
+    let ready = async |n: &Node, id: &str| {
+        while state(n, id).await.0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let r = n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": then })).await;
+    assert!(r["database"]["restoring_ms"].is_i64(), "{r}");
+    let b = n.ok("POST", &format!("{one}/branches"), json!({ "at_ms": then })).await;
+    let now = n.ok("POST", &format!("{one}/branches"), json!({ "name": "now" })).await;
+    assert!(b["restoring_ms"].is_i64() && now["restoring_ms"].is_null(), "{b} {now}");
+    for id in [id, b["id"].as_str().unwrap()] {
+        tokio::time::timeout(std::time::Duration::from_secs(10), ready(&n, id)).await.expect("it gets ready");
+        assert!(n.sqlite.control.engine().is_open(id), "nobody opened it");
+        assert_eq!(count(&n, id).await, json!(1));
+    }
+    // Another is made just as its node ends: whoever looks next does it, once storage is there.
+    let catalog = n.sqlite.control.catalog.clone();
+    n.sqlite.control.engine().close(id).await.unwrap();
+    catalog.sql().execute("UPDATE databases SET restoring_ms = ?2 WHERE id = ?1", code_sql::params![id, now_ms()]).unwrap();
+    drop(n);
+    let n = shared.node("b").await;
+    shared.storage.away(true);
+    n.sqlite.control.prepare_due().await.unwrap();
+    assert_eq!(state(&n, id).await, (true, true));
+    shared.storage.away(false);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    catalog.sql().execute("UPDATE databases SET restoring_failed_ms = restoring_ms + 1 WHERE id = ?1", [id]).unwrap();
+    n.sqlite.control.prepare_due().await.unwrap();
+    assert_eq!(state(&n, id).await, (false, false));
+    assert_eq!(count(&n, id).await, json!(1));
+}
+
 /// Every stored byte is on one bill: a restored database's past is in the trash with it, and what is kept of a
 /// purged one is its branches' to pay, as the collection of garbage finds.
 #[tokio::test(flavor = "multi_thread")]
