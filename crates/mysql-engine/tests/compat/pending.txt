@@ -480,6 +480,11 @@ basic/prepared 46cc81b8 answer
 basic/prepared 5bab1194 columns
 basic/prepared a18fb9c1 answer
 basic/prepared ee737be3 columns
+basic/rows_without_a_value 09cbdd2f columns
+basic/rows_without_a_value 956e97d0 answer
+basic/rows_without_a_value d2e18cb7 columns
+basic/rows_without_a_value e65aa2b0 columns
+basic/rows_without_a_value e75aa443 columns
 basic/tables 7d9a78fe columns
 basic/temporary 203d42fc answer
 basic/temporary 7d9a78fe columns
