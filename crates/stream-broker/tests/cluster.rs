@@ -1548,8 +1548,7 @@ async fn chunks_replaced_at_the_last_moment_are_found() {
             Some(c)
         };
         let gone = &was[..if merged.is_some() { 2 } else { 1 }];
-        let firsts: Vec<i64> = gone.iter().map(|c| c.first).collect();
-        b.store.replace_chunks(&id, b.store.tenure(&id), &t.id, 0, &firsts, merged.as_slice(), 1).unwrap();
+        b.store.replace_chunks(&id, b.store.tenure(&id), &t.id, 0, gone, merged.as_slice(), 1).unwrap().expect("the chunks there are");
         for c in gone {
             b.objects.delete(&c.key).await.unwrap();
         }

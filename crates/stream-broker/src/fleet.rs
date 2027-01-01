@@ -455,6 +455,26 @@ impl Broker {
                 }
             }
         }
+        // All of it is read, and nobody writes yet: no aborted range goes past the end of its log.
+        let (me, st) = (self.clone(), s.clone());
+        blocking(move || {
+            for (topic, index) in me.store.aborted_past_end(&st.id)? {
+                if let Some(t) = st.topic_by_id(&topic)
+                    && let Some(p) = t.partition(index)
+                {
+                    me.log(&t, &p).map_err(|e| anyhow::anyhow!(e.message()))?;
+                }
+            }
+            for t in st.topics() {
+                for p in t.partitions() {
+                    if let Some(log) = p.loaded() {
+                        me.settle_aborted(&t, &p, &log)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await?;
         for (topic, index) in remote {
             if let Some(p) = s.topic_by_id(&topic).and_then(|t| t.partition(index)) {
                 p.remote_data.store(true, Ordering::Relaxed);
@@ -655,7 +675,7 @@ impl Broker {
         }
         let (b, id, index, start) = (self.clone(), t.id, p.index, log.log_start());
         // (Those below the start are gone, though their rows may still be there.)
-        let last = blocking(move || b.store.chunks(&id, index)).await?.pop().filter(|c| c.last >= start);
+        let last = blocking(move || b.store.chunks(&id, index)).await?.into_iter().max_by_key(|c| c.last).filter(|c| c.last >= start);
         match last {
             Some(c) if crate::config::is_compacted_key(&c.key) => {}
             Some(_) => return refused(format!("offsets {from} to {} are neither in chunks nor in the write-ahead log", to - 1)),
