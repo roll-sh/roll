@@ -2,6 +2,7 @@
 //! statement and hands its answers to a [`Sink`], as the protocol sends them.
 
 use async_trait::async_trait;
+use budget::cores::For;
 use mysql_types::{Error, Result, Type, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -432,7 +433,15 @@ impl Killer {
         }
         *self.0.waits_for.lock().unwrap() = Some(what);
         let _waits = Waits(self);
-        self.guard(f).await
+        let of_its_own = match what {
+            crate::MEMORY => Some(For::Memory),
+            crate::TURN => Some(For::Place),
+            _ => None,
+        };
+        match self.runs().zip(of_its_own) {
+            Some((runs, what)) => runs.waits_for(what, self.guard(f)).await,
+            None => self.guard(f).await,
+        }
     }
 
     /// `f`, or 1317 as soon as the statement is killed: for waits (locks, storage, the client).

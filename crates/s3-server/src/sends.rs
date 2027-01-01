@@ -137,10 +137,7 @@ fn few<'a>(rules: impl Iterator<Item = &'a ReplicationRule>) -> Result<(), Refus
 /// Do what may take a while, policies asked about many rules, without holding up what else this
 /// thread serves.
 fn apart<T>(f: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current() {
-        Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
-        _ => f(),
-    }
+    steps::aside(f)
 }
 
 /// From one bucket into another.

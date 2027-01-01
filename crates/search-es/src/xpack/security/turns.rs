@@ -21,7 +21,7 @@ async fn in_turn<T>(cluster: &Cluster, f: impl FnOnce() -> T) -> EsResult<T> {
         Some(t) => Some(t.turn().await.map_err(|s| EsError::too_many_requests("too many passwords are being checked, try again later").with_header("Retry-After", s.to_string()))?),
         None => None,
     };
-    Ok(if crate::rest::can_block_in_place() { tokio::task::block_in_place(f) } else { f() })
+    Ok(steps::aside(f))
 }
 
 pub(crate) async fn hash_password(cluster: &Cluster, password: &str) -> EsResult<String> {

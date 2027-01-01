@@ -363,6 +363,8 @@ pub struct Node<E: Engine> {
     pub(crate) disk: Arc<Scratch>,
     /// The node is stopping.
     pub(crate) stopping: CancellationToken,
+    /// Says which commands were slow.
+    pub(crate) slow: crate::told::Slow,
 }
 
 impl<E: Engine> Node<E> {
@@ -403,6 +405,7 @@ impl<E: Engine> Node<E> {
             owner: OnceLock::new(),
             loaded: Mutex::default(),
             stopping: CancellationToken::new(),
+            slow: Default::default(),
         })
     }
 

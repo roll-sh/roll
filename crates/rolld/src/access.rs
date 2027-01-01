@@ -387,7 +387,7 @@ pub fn open(args: &crate::Args, room: &Arc<budget::room::Room>, home: &std::path
         tracing::info!("the access audit log isn't chained or signed: it needs ROLL_SECRET_KEY");
     }
     let resolvers = resolvers(products, workspace.clone());
-    let access = tokio::task::block_in_place(|| Access::open(&target, pg, config, resolvers))?;
+    let access = steps::aside(|| Access::open(&target, pg, config, resolvers))?;
     // People's sessions are their memberships' grants (docs/members.md); a membership change goes
     // in the audit log, and a removal revokes the person's tokens confined to the project (D7).
     let _ = access.workspace.set(workspace.clone());

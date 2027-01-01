@@ -16,7 +16,7 @@ pub fn open(args: &crate::Args, home: &Path) -> anyhow::Result<Arc<roll_workspac
     };
     let pg = code_sql::PgOptions { max_connections: args.db_budget()?.workspace, ca: args.code.code_db_ca.clone(), ..Default::default() };
     // Opening blocks on the database.
-    Ok(Arc::new(tokio::task::block_in_place(|| roll_workspace::Workspace::open(&target, pg))?))
+    Ok(Arc::new(steps::aside(|| roll_workspace::Workspace::open(&target, pg))?))
 }
 
 /// The kinds of the products that aren't released and are off here ([`roll_workspace::Workspace::not_yet`]).

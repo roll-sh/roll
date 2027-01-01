@@ -10,7 +10,7 @@ use crate::resume::{Resume, Rest};
 use crate::socket::Link;
 use crate::told::tell;
 use budget::Full;
-use budget::cores::{Gate, Runs, Timed, waited};
+use budget::cores::{Gate, Runs, Timed, Took, waited};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use mysql_proto::auth;
@@ -80,6 +80,8 @@ struct Conn<E: Engine> {
     stamp: [u8; 16],
     /// Who pays was asked just now, at its login or by the node that handed it on: its first wake doesn't ask again.
     payer_known: bool,
+    /// What it does, or did last, for the node's log.
+    asks: &'static str,
     /// When it last did something: not when it asked whether it is still there.
     used: Instant,
 }
@@ -187,6 +189,7 @@ impl<E: Engine> Node<E> {
             // more than `conn`.
             let runs = conn.runs();
             let mut next = Timed::new(&runs, None, Box::pin(conn.begin())).await;
+            conn.slow(&runs.took());
             drop(runs);
             loop {
                 if !matches!(next, Next::Go) {
@@ -194,12 +197,17 @@ impl<E: Engine> Node<E> {
                 }
                 conn.entry.handle.idle(Some(conn.used));
                 let mut since = None;
-                let came = conn.idle(&mut since).await;
+                // (Going to sleep is work too, and no command's.)
+                let (came, longest) = steps::longest(std::pin::pin!(conn.idle(&mut since))).await;
+                conn.asks = "sleep";
+                conn.slow(&Took { longest, ..Took::default() });
                 conn.entry.handle.idle(None);
                 next = match came {
                     Next::Go => {
                         let runs = conn.runs();
-                        Timed::new(&runs, since, Box::pin(conn.command())).await
+                        let next = Timed::new(&runs, since, Box::pin(conn.command())).await;
+                        conn.slow(&runs.took());
+                        next
                     }
                     over => over,
                 };
@@ -251,13 +259,17 @@ impl<E: Engine> Node<E> {
             }
         };
         wire.input.get_mut().quiet = settings.net_read_timeout.max(Duration::from_secs(1));
-        Some(Box::new(Conn { life, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, payer_known, used: Instant::now() }))
+        Some(Box::new(Conn { life, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, payer_known, asks: "login", used: Instant::now() }))
     }
 }
 
 impl<E: Engine> Conn<E> {
     fn runs(&mut self) -> Arc<Runs> {
         self.wire.output.runs.get_or_insert_with(|| self.node.cfg.cores.runs(&self.entry.of.who())).clone()
+    }
+
+    fn slow(&self, took: &Took) {
+        self.node.slow.look(&self.db, self.entry.handle.id, self.asks, took);
     }
 
     async fn begin(&mut self) -> Next {
@@ -642,8 +654,16 @@ impl<E: Engine> Conn<E> {
         self.entry.of.questions.fetch_add(1, Ordering::Relaxed);
         self.wire.input.get_mut().run();
         let mut asks_nothing = false;
+        self.asks = "other";
         let r = match Command::decode(&payload, self.capabilities) {
             Ok(command) => {
+                self.asks = match &command {
+                    Command::Query(_) => "query",
+                    Command::Prepare(_) => "prepare",
+                    Command::Execute { .. } => "execute",
+                    Command::Fetch { .. } => "fetch",
+                    _ => "other",
+                };
                 asks_nothing = matches!(command, Command::Ping) || matches!(command, Command::Query(sql) if is_select_1(sql));
                 // The first three wait for a place on their own: who waits with a statement still listens. And who says goodbye
                 // holds locks that others may wait for. (Whatever else is added here needs a `Gate` of its own.)

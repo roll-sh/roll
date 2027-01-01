@@ -23,4 +23,5 @@ parking_lot.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 search-test-support.workspace = true

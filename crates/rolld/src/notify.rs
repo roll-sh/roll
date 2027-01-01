@@ -86,7 +86,7 @@ pub fn start(args: &crate::Args, home: &Path, workspace: Arc<Workspace>, account
     let db = match args.code.cluster.system_database.as_deref().filter(|u| !u.is_empty()) {
         Some(url) => {
             let pg = code_sql::PgOptions { max_connections: args.db_budget()?.notify, ca: args.code.code_db_ca.clone(), ..Default::default() };
-            tokio::task::block_in_place(|| code_sql::Db::connect(url, "notify", pg))?
+            steps::aside(|| code_sql::Db::connect(url, "notify", pg))?
         }
         None => code_sql::Db::open_sqlite(&home.join("notify.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 2 << 10 })?,
     };
@@ -96,7 +96,7 @@ pub fn start(args: &crate::Args, home: &Path, workspace: Arc<Workspace>, account
         on_call: OnCall::default(),
         allow_private: false,
     };
-    let notify = tokio::task::block_in_place(|| Notify::open(db, cfg, sealer(home, args.deployment_key())?, Arc::new(People { workspace, accounts }), Arc::new(Leader(cluster))).map_err(anyhow::Error::from))?;
+    let notify = steps::aside(|| Notify::open(db, cfg, sealer(home, args.deployment_key())?, Arc::new(People { workspace, accounts }), Arc::new(Leader(cluster))).map_err(anyhow::Error::from))?;
     // (A read region's replica writes nothing: the home sends.)
     if !crate::region::read_region(&args.region) {
         notify.spawn();

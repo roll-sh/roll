@@ -154,6 +154,13 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     checks without a Rust build. `pnpm dev:space` reports builds across worktrees, add
     `--target-dir <path>` for external caches. On APFS, `--compress` keeps libraries usable.
     Mixing toolchains in the same target duplicates artifacts.
+  - Nothing computes for more than about 10 ms on a runtime thread: what may (packing, hashing or parsing megabytes, SQLite over many
+    rows, a large import) goes into `steps::aside` (`crates/steps`: `block_in_place` where the runtime has several threads; a test
+    refuses a direct call) or onto a thread of its own (`spawn_blocking`), because what rests or is queued on that thread waits with
+    it, even while another one is idle.
+    With two threads, one of them held for 2 s, 51 of a hundred tasks that compute 5 ms and `yield_now` waited over a second, 63 when
+    they woke themselves instead, and none when the holder worked aside; a request that holds a thread says so (`held_ms`,
+    docs/cloud/README.md "Logs").
   - rolld runs the products in `ROLL_PRODUCTS` (`crates/rolld/src/products.rs` decides; the old
     `--no-*`/`--*-only` flags are shorthands). A product's new top-level API prefix goes in
     `Product::prefixes`: off products' 404s and the metrics read it. Access lines and EMF metrics

@@ -1838,6 +1838,7 @@ dependencies = [
  "http-body-util",
  "parking_lot",
  "rustix 1.1.5",
+ "steps",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2288,6 +2289,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "steps",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -2475,6 +2477,7 @@ dependencies = [
  "roll-tls",
  "rusqlite",
  "rustls-native-certs",
+ "steps",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6288,6 +6291,7 @@ dependencies = [
  "roll-edge",
  "serde",
  "serde_json",
+ "steps",
  "tempfile",
  "tenant-control",
  "tenant-log",
@@ -6326,6 +6330,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stacker",
+ "steps",
  "tempfile",
  "tenant-log",
  "thread-heap",
@@ -6382,6 +6387,7 @@ dependencies = [
  "roll-tls",
  "serde_json",
  "socket2 0.6.5",
+ "steps",
  "tempfile",
  "tenant-log",
  "thread-heap",
@@ -8903,6 +8909,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2 0.6.5",
+ "steps",
  "tokio",
  "tokio-rustls 0.26.6",
  "tracing",
@@ -9092,6 +9099,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "steps",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -9934,6 +9942,7 @@ dependencies = [
  "sqlite-control",
  "sqlite-store",
  "sqlite-worker",
+ "steps",
  "stream-broker",
  "tasks",
  "tempfile",
@@ -10511,6 +10520,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.10.7",
+ "steps",
  "tempfile",
  "tokio",
  "tower",
@@ -10899,6 +10909,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "socket2 0.6.5",
+ "steps",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
@@ -10992,6 +11003,7 @@ dependencies = [
  "search-painless",
  "search-store",
  "serde_json",
+ "steps",
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.6",
@@ -11777,6 +11789,13 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "steps"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
 
 [[package]]
 name = "storage-check"

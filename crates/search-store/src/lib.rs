@@ -62,6 +62,8 @@ pub use gc::GcStats;
 pub use keys::{LiveGen, SegmentId, SegmentKey, ShardId, ShardVersion, Version};
 pub use reset::{ResetOutcome, ResetTicket};
 pub use manifest::{BranchBase, ClusterState, FOLLOW_HOLD_MS, Follow, Reached, FollowState, INSTANCE_DATA_PREFIX, NO_OPS_PERFORMED, SegmentRef, ShardManifest, WalHead};
+#[doc(hidden)]
+pub use pg_storage::pages;
 pub use pg_storage::{Objects, StorageConfig};
 pub use wal::{ClusterWalStats, Lsn, PinningShard, ReplayStats, ShardWalStats, Wal, WalConfig, WalRecord, WalShard, WalSource, WalStats};
 
@@ -1166,6 +1168,45 @@ impl Store {
         m.wal = sources;
         self.put_manifest(&mut t, &cluster, &shard, m, Put::Next).await?;
         Ok(())
+    }
+
+    /// Let go of the WAL range of a shard that stays loaded, as [`Store::detach_shard`] does when its
+    /// cluster unloads: the new commit point names no range of this node any more, so the files of
+    /// everybody else here needn't wait for it. `latest` is the shard's commit point, with every
+    /// operation of it. What's returned attaches the shard again for its next write
+    /// ([`Store::attach_shard`]), also if the commit point couldn't be written: then
+    /// [`Store::let_go_rest`] does that later.
+    pub async fn let_go(&self, wal: WalShard, latest: ShardManifest) -> (ShardRecovery, anyhow::Result<bool>) {
+        let (cluster, shard) = (wal.cluster().to_string(), wal.shard_id().clone());
+        drop(wal);
+        let mut sources = {
+            let track = self.shard_track(&cluster, &shard);
+            let mut t = track.lock().await;
+            t.last = None;
+            t.wal.take().unwrap_or_else(|| latest.wal.clone())
+        };
+        // (What this node wrote is all in the commit point: nothing to read if it stays named.)
+        for s in sources.iter_mut().filter(|s| self.inner.wal.is_own_live(s, &cluster)) {
+            s.max_seq_no = Some(latest.local_checkpoint);
+        }
+        let mut rec = ShardRecovery { cluster, shard, manifest: Some(latest), sources, replayed: true, stats: ReplayStats::default() };
+        let r = self.let_go_rest(&mut rec).await;
+        (rec, r)
+    }
+
+    /// Write a commit point for a shard that isn't attached without the open ranges of this node that it
+    /// needs nothing of, if it names any. Returns whether it did.
+    pub async fn let_go_rest(&self, rec: &mut ShardRecovery) -> anyhow::Result<bool> {
+        let checkpoint = rec.checkpoint();
+        let (done, left): (Vec<WalSource>, Vec<WalSource>) =
+            rec.sources.iter().cloned().partition(|s| self.inner.wal.is_own_live(s, &rec.cluster) && s.max_seq_no.is_some_and(|x| x <= checkpoint));
+        let Some(mut m) = rec.manifest.clone().filter(|_| rec.replayed && !done.is_empty()) else { return Ok(false) };
+        m.wal = left.clone();
+        let track = self.shard_track(&rec.cluster, &rec.shard);
+        let mut t = track.lock().await;
+        rec.manifest = Some(self.put_manifest(&mut t, &rec.cluster, &rec.shard, m, Put::Next).await?);
+        rec.sources = left;
+        Ok(true)
     }
 
     // ---- cluster state ----

@@ -122,6 +122,8 @@ async fn give(io: &mut (impl AsyncWrite + Unpin)) {
     };
     let _ = tokio::time::timeout(Duration::from_secs(10), given).await;
 }
+/// So much takes some 10 ms to copy and sign: more doesn't keep the thread from others.
+const MUCH_TO_SIGN: usize = 8 << 20;
 /// More than [`Resume`] sends.
 const MAX_RESUME: usize = 100 << 20;
 
@@ -158,7 +160,9 @@ impl Seal {
         resume.send(&mut bytes).await?;
         let mut number = [0; 16];
         io.read_exact(&mut number).await?;
-        io.write_all(hmac::sign(&self.0, &Self::message(&number, me, node, resume.database(), &bytes)).as_ref()).await?;
+        let sign = || hmac::sign(&self.0, &Self::message(&number, me, node, resume.database(), &bytes));
+        let mac = if bytes.len() < MUCH_TO_SIGN { sign() } else { steps::computes_aside(sign) };
+        io.write_all(mac.as_ref()).await?;
         io.write_u16(len).await?;
         io.write_all(me.as_bytes()).await?;
         io.write_all(&bytes).await?;
@@ -182,7 +186,9 @@ impl Seal {
         }
         let mut bytes = len.to_le_bytes().to_vec();
         io.take(len.into()).read_to_end(&mut bytes).await?;
-        hmac::verify(&self.0, &Self::message(&number, &from, me, db, &bytes), &mac).map_err(|_| refused("it isn't this cluster's, or not for this connection, node and database"))?;
+        let verify = || hmac::verify(&self.0, &Self::message(&number, &from, me, db, &bytes), &mac);
+        let verified = if bytes.len() < MUCH_TO_SIGN { verify() } else { steps::computes_aside(verify) };
+        verified.map_err(|_| refused("it isn't this cluster's, or not for this connection, node and database"))?;
         let resume = Resume::receive(&mut &bytes[..]).await?;
         if resume.database() != db {
             return Err(refused("it is another database's"));

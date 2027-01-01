@@ -113,8 +113,16 @@ data (schema.org). A route takes it with `siteRoute` (`lib/product-route.ts`), s
 - `lib/questions.ts` is what roll is and what people ask, in answers that make sense on their own, because
   assistants quote them. The home page shows them (`#questions`). Every number in them comes from the same
   constant as on the rest of the site.
-- `public/sitemap.xml` and `public/llms.txt` are written from both by `site-pages.test.ts` (`-u`); the test
-  fails when they fall behind. `public/robots.txt` is by hand, and lets everyone read what's public.
+- Every page is there as Markdown too, for agents: at its address with `.md`, at its own address when a request
+  would rather have Markdown than HTML (`Accept`), and all of them in `/llms-full.txt`. `lib/site-text.ts` makes them from the
+  data the pages show, and `start.ts` answers with them.
+- A family of pages beside the products (`FAMILIES` in `lib/site-pages.ts`) brings its pages' titles and, in `TEXTS`
+  (`lib/site-text.ts`), what they say as text. Its pages are then in the sitemap, `llms.txt` and
+  `llms-full.txt`; a page without its text fails the test. Keep long text out of the family itself: that loads in the browser.
+- `public/sitemap.xml`, `public/llms.txt` and what agents look for by themselves (`public/.well-known/`: the skill
+  `SKILL.md` is, and where the MCP server says what it is) are written by `site-pages.test.ts` (`-u`); the test
+  fails when they fall behind. `public/robots.txt` is by hand, and lets everyone read what's public, assistants
+  and their crawlers by name.
 - `favicon.ico` and `apple-touch-icon.png` come from `pnpm --filter @roll/brand export`.
 
 ## The sign-in page

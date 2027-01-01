@@ -336,7 +336,7 @@ pub fn handle(code: Option<&code_control::Code>, args: &crate::code::CodeArgs, d
         cfg.held = crate::listen::held();
         let code_control::ClusterBackend::DynamoDb(d) = args.cluster.code_backend(r.backend) else { unreachable!("dynamodb") };
         // Joining blocks on the backend.
-        return Ok(tokio::task::block_in_place(|| Cluster::join(Box::new(roll_cluster::DynamoDb::connect(d)?), cfg))?);
+        return Ok(steps::aside(|| Cluster::join(Box::new(roll_cluster::DynamoDb::connect(d)?), cfg))?);
     }
     let id = r.node_id.unwrap_or_else(ClusterConfig::random_node_id);
     // Nothing is forwarded on one node; the secret only has to be valid.
