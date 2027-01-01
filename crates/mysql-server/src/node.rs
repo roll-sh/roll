@@ -426,7 +426,7 @@ impl<E: Engine> Node<E> {
                 memory: cfg.memory.clone(),
                 asleep: Budget::new(cfg.asleep),
                 cursors: Budget::new(Share { node: cfg.cursors.node / BLOCK, owner: cfg.cursors.owner / BLOCK, database: cfg.cursors.database / BLOCK }),
-                connections: Budget::new(cfg.connections),
+                connections: Budget::of_parts(cfg.connections, budget::counts::FEW),
             })),
             cfg,
             engine,

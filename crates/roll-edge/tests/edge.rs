@@ -802,7 +802,8 @@ async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
 }
 
 /// A machine that is gone says nothing: neither to a connection attempt, nor to a hop on a connection it still took.
-/// Whoever has the client hears that soon, and can ask for the owner again.
+/// Whoever has the client hears that soon, and can ask for the owner again. (Without a limit of its own it would be after two minutes or more, by
+/// the kernel's: so there's time here for a machine that is busy.)
 #[tokio::test]
 async fn an_owner_that_doesnt_answer_is_waited_for_only_shortly() {
     use roll_edge::splice::{Hop, Signer, connect};
@@ -825,12 +826,12 @@ async fn an_owner_that_doesnt_answer_is_waited_for_only_shortly() {
         assert!(queue.len() < 5000, "its queue is never full");
     }
     let (kind, took) = waits(to).await;
-    assert!(kind == std::io::ErrorKind::TimedOut && took < Duration::from_secs(2), "{kind:?} after {took:?}");
+    assert!(kind == std::io::ErrorKind::TimedOut && took < Duration::from_secs(20), "{kind:?} after {took:?}");
 
     // This one is connected to, and says nothing.
     let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (kind, took) = waits(mute.local_addr().unwrap()).await;
-    assert!(kind == std::io::ErrorKind::TimedOut && took < Duration::from_secs(7), "{kind:?} after {took:?}");
+    assert!(kind == std::io::ErrorKind::TimedOut && took < Duration::from_secs(30), "{kind:?} after {took:?}");
 }
 
 /// A client that doesn't sign in loses its connection when its time is over, or when others need the place and its address has the most

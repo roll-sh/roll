@@ -514,6 +514,8 @@ fn system_database_fields(node: &str, away: (u64, u64), had: &Opened, opened: &O
 pub struct DatabaseSignals {
     /// How long the oldest write has been waiting for object storage.
     pub store_wait: Duration,
+    /// For how long of the time since the last line somebody found no memory because the node was full, and not for their own plan's sake.
+    pub node_full: Duration,
     /// Since when some garbage isn't collected (Unix ms).
     pub garbage_stopped_ms: Option<i64>,
     /// Where roll mysql is on, with the worst of its commands since the last line.
@@ -528,6 +530,7 @@ impl DatabaseSignals {
         f.insert("service".into(), SERVICE.into());
         let mut all: Vec<(&str, &str, u64)> = vec![
             ("StoreWait", "Milliseconds", self.store_wait.as_millis() as u64),
+            ("DatabasesNodeFull", "Milliseconds", self.node_full.as_millis() as u64),
             ("GarbageStoppedHours", "Count", self.garbage_stopped_ms.map_or(0, |since| (now_ms - since).max(0) as u64 / 3_600_000)),
         ];
         if let Some((m, worst)) = &self.mysql {
@@ -1147,7 +1150,7 @@ mod tests {
     fn a_node_that_cant_store_and_garbage_that_stays_are_metrics() {
         let hour = 3_600_000;
         let l = |s: DatabaseSignals| line("INFO", "metrics", "databases", s.fields("n", 100 * hour, mysql_server::Told { no_memory: 5, ..Default::default() }));
-        let bad = l(DatabaseSignals { store_wait: Duration::from_secs(12), garbage_stopped_ms: Some(74 * hour), mysql: None });
+        let bad = l(DatabaseSignals { store_wait: Duration::from_secs(12), garbage_stopped_ms: Some(74 * hour), ..Default::default() });
         check_emf(&bad);
         assert_eq!((bad["StoreWait"].as_u64(), bad["GarbageStoppedHours"].as_i64()), (Some(12_000), Some(26)));
         let well = l(DatabaseSignals::default());
