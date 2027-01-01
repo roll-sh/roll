@@ -84,7 +84,7 @@ impl Binder<'_> {
                     // One that never had a value is a NULL once it is given one further to the left, and has the type that a
                     // parameter would have there until then.
                     None if let Some(c) = self.given_vars.get(&name) => Type::varchar(16_383, *c),
-                    None if self.has_params => match wanted {
+                    None if self.opened => match wanted {
                         Some(ty) if matches!(ty.kind, Kind::BigInt | Kind::Decimal | Kind::Double) => {
                             self.varying += 1;
                             let its = typing::of(ExprKind::UserVar(name), Type::varchar(65_532, self.types.env.collation), true);

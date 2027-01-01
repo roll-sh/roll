@@ -634,12 +634,11 @@ impl Cursor {
                 g.batch(aggregates, cx).await
             }
             (State::Scan(s), _) => {
-                s.enough = if plan::assign(s.conditions()) { 1 } else { usize::try_from(self.enough).unwrap_or(usize::MAX) };
+                s.enough = if s.is_single() { 1 } else { usize::try_from(self.enough).unwrap_or(usize::MAX) };
                 s.next(cx, block).await
             }
-            (State::Over(input, rest), Op::Filter { on, .. }) => {
-                // What it gives a variable is for the row that it let through: that one goes on before the next is looked at.
-                let enough = if plan::assign(on) { 1 } else { self.enough };
+            (State::Over(input, rest), Op::Filter { on, single, .. }) => {
+                let enough = if *single { 1 } else { self.enough };
                 loop {
                     if rest.len() == 0 {
                         let Some(rows) = input.next(cx, block).await? else { return Ok(None) };

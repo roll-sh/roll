@@ -935,18 +935,7 @@ fn reads_only(e: &Expr, slots: &BTreeSet<usize>) -> bool {
     e.slots().iter().all(|s| slots.contains(s))
 }
 
-/// What a condition gives a variable is for the row that it lets through, and a scan looks at many rows at once. So such a condition, one that
-/// reads the variable, and what is asked after them stand behind the scan. (One that locks its rows takes them one by one.)
 fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>, order: &[(usize, bool)]) -> Node {
-    let mut node = item_node_here(f, i, conditions, known, order);
-    if let Op::Scan(s) = &mut node.op && s.lock.is_none() && let Some(at) = crate::plan::goes_row_by_row(&s.filter) {
-        let last = Arc::make_mut(s).filter.split_off(at);
-        return filter(node, last);
-    }
-    node
-}
-
-fn item_node_here(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>, order: &[(usize, bool)]) -> Node {
     match &f.items[i] {
         Item::Derived { slots, query, lateral, shown } => {
             let (rows, cost) = (query.root.rows, query.root.cost);
@@ -1050,6 +1039,7 @@ fn item_node_here(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<us
                 reverse: c.reverse,
                 filter,
                 lock: *lock,
+                single: false,
             };
             Node { op: Op::Scan(Arc::new(scan)), rows: c.rows, cost: c.cost }
         }
@@ -1446,7 +1436,7 @@ pub fn filter(input: Node, on: Vec<Expr>) -> Node {
         return input;
     }
     let (rows, cost) = (input.rows * 0.33, input.cost + input.rows * 0.1);
-    Node { op: Op::Filter { input: Arc::new(input), on }, rows, cost }
+    Node { op: Op::Filter { input: Arc::new(input), on, single: false }, rows, cost }
 }
 
 pub fn project(input: Node, exprs: Vec<Expr>) -> Node {

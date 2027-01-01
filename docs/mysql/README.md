@@ -363,8 +363,8 @@ it stay until the connection ends (`wait_timeout`, 8 hours). Here the store ends
   and where rows, tables or names are locked (`FOR UPDATE`, `FOR SHARE`, `LOCK TABLES`, `GET_LOCK`): whoever asks
   for those counts on what they saw, and gets the error.
 - `BEGIN` alone holds nothing: the session sleeps and is still in it when it wakes.
-- A prepared statement that names a user variable keeps the database loaded while the variable isn't what it was at `PREPARE`, until
-  it is deallocated or the connection ends.
+- A prepared statement that names a user variable keeps the database loaded while the variable isn't of the type it had at `PREPARE`, until
+  it is deallocated or the connection ends: an idle one does after `wait_timeout`, 8 hours unless it is set, and a day at most.
 
 ## What a transaction sees
 
@@ -391,15 +391,16 @@ in `tests/compat/pending.txt`.
   there (`query/variables_row_by_row`). MySQL calls this deprecated and its order undefined: write window functions in new statements.
   - **Refused with 1235 where the answer is stored** (`INSERT … SELECT`, `REPLACE`, `CREATE TABLE … SELECT`), as MySQL's own answer hangs
     on how it goes about it: a variable that is given a value and read in one query with `GROUP BY` or an aggregate, or over an inner
-    join of tables; or given one in a window function, in `ORDER BY` or in the `ON` of an outer join, and read beside it. Put the groups
-    in a query of their own and count around it: `SELECT g, s, @n := @n + 1 FROM (SELECT g, SUM(x) s FROM t GROUP BY g) v ORDER BY s`.
-    (`FROM t, (SELECT @n := 0) v` is one row beside a table, and is taken.) So is an `UPDATE` whose `SET` reads what its condition gives, or
+    join of tables; or given one in a window function, in `ORDER BY` or in the `ON` of an outer join, and read beside it; or
+    given one in a condition with a subquery that reads a variable. Number the rows first, in a derived table with an `ORDER BY` of its own, and join
+    that: `… FROM t JOIN (SELECT id, @n := @n + 1 n FROM u, (SELECT @n := 0) i ORDER BY x) v USING (id)`, in `UPDATE … JOIN` too. Put groups in a
+    query of their own and count around it: `SELECT g, s, @n := @n + 1 FROM (SELECT g, SUM(x) s FROM t GROUP BY g) v ORDER BY s`. Or write a window
+    function. (`FROM t, (SELECT @n := 0) v` is one row beside a table, and is taken.) So is an `UPDATE` whose `SET` reads what its condition gives, or
     what it gives itself over a join. A plain `SELECT` of these shows an answer, which may be another one than MySQL's.
-  - **Not the same**: a condition that gives a variable a value which a subquery of the same condition reads. What a variable has after a
-    statement that failed, or after `DISTINCT`. The number of a variable that was a DECIMAL has its own digits in a text column, 30 at
+  - **Not the same**: what a variable has after a statement that failed, or after `DISTINCT`. The rows of a `SELECT` without `ORDER BY` come
+    in the order of the plan, and are counted in it. The number of a variable that was a DECIMAL has its own digits in a text column, 30 at
     most, where MySQL writes 30 after a sort or a group. A text that is added to a variable that was an integer, in a derived table, is
-    whole here and cut to the integer's width there. A BIGINT UNSIGNED past BIGINT in `COALESCE` or `GREATEST` is stored, and an error
-    (1292) there. A date that is given to a variable which was a DECIMAL or an integer, and calculated with, is an error (1292) in a
+    whole here and cut to the integer's width there. A date that is given to a variable which was a DECIMAL or an integer, and calculated with, is an error (1292) in a
     strict change, and the number that it begins with there. A prepared statement takes the types that its variables had at `PREPARE`
     until it is prepared again; MySQL takes them anew once its table was altered or truncated.
 - At `READ COMMITTED` a locking read, an `UPDATE` or a `DELETE` lets go of rows that don't fit its condition, also of

@@ -109,6 +109,11 @@ pub fn as_begun(v: Value, ty: &Type, env: &mut Env) -> Result<Value> {
         (Value::Null, _) => v,
         _ if ty.is_integer() => {
             let n = match &v {
+                // (An exact number past BIGINT is an error, for an unsigned one too.)
+                Value::Decimal(d) if d.abs() > Decimal::from(i64::MAX) => {
+                    env.strict(1292, format!("Truncated incorrect DECIMAL value: '{d}'"))?;
+                    if d.is_negative() { i64::MIN as i128 } else { i64::MAX as i128 }
+                }
                 Value::Bytes(b) => parse_int(b).0,
                 // (Cut, and no larger than a BIGINT: rounded it would be another one.)
                 Value::Real(r) => *r as i64 as i128,

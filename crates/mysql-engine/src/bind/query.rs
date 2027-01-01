@@ -274,11 +274,16 @@ impl Binder<'_> {
             out = self.select_in(s, order, limit, locking, true);
             b = self.blocks.pop().unwrap();
         }
-        out.map(|(root, columns, plain)| {
+        out.map(|(mut root, columns, plain)| {
+            // (Most statements give no variable a value, and stay as they are.)
+            if self.assigns {
+                root.row_by_row();
+            }
             let q = Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, otherwise: b.otherwise, rules: b.rules, ..Query::new(root, b.width, columns, b.subqueries.into()) };
-            // (Most statements give no variable a value.)
-            let out_of_order = if self.assigns { q.reads_out_of_order() } else { None };
-            (Query { out_of_order, ..q }.evaluated_last(), b.reads)
+            match self.assigns {
+                true => (Query { out_of_order: q.reads_out_of_order(), ..q }.evaluated_last(), b.reads),
+                false => (q, b.reads),
+            }
         })
     }
 
@@ -304,7 +309,7 @@ impl Binder<'_> {
 
         // (MySQL binds the select list before WHERE.)
         let given = self.given_vars.clone();
-        if s.filter.is_some() {
+        if s.filter.is_some() && self.opened {
             let mut listed = |e: &ast::Expr| {
                 if let ast::ExprKind::AssignUserVar { name, .. } = &e.kind {
                     self.given_vars.entry(name.name.to_lowercase()).or_insert(self.types.env.collation);

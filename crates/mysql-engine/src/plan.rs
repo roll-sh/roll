@@ -387,7 +387,8 @@ pub enum Op {
     /// A derived table, view or CTE, filling `slots`.
     /// `shown`: its rows are kept with the digits its columns show.
     Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool, shown: bool },
-    Filter { input: Arc<Node>, on: Vec<Expr> },
+    /// `single`: each row that passes goes on before the next is looked at ([`Node::row_by_row`]).
+    Filter { input: Arc<Node>, on: Vec<Expr>, single: bool },
     /// For each row of `left`, the rows of `right`, which may read the left row's slots (an index
     /// lookup, a lateral table). They are only read when the left row alone meets `first`.
     NestedLoop { left: Arc<Node>, right: Arc<Node>, kind: Join, first: Vec<Expr>, on: Vec<Expr> },
@@ -525,7 +526,7 @@ impl Query {
                     apart.extend(sorted);
                     input
                 }
-                Op::Filter { input, on } => {
+                Op::Filter { input, on, .. } => {
                     conditions.extend(on);
                     if matches!(input.op, Op::Aggregate { .. }) {
                         apart.extend(on);
@@ -559,8 +560,17 @@ impl Query {
                     }
                     if left.gives_one() { right } else { left }
                 }
+                Op::Scan(s) => {
+                    conditions.extend(&s.filter);
+                    break;
+                }
                 _ => break,
             };
+        }
+        // (A subquery of a condition may be made a join there, and then it reads what another row gave.)
+        let mut asks = |e: &Expr| matches!(&e.kind, ExprKind::Scalar(n) | ExprKind::Exists(n) | ExprKind::Quantified { query: n, .. } if self.subqueries[*n].varying);
+        if conditions.iter().any(|e| e.any(&mut asks)) && let Some(name) = variables(conditions.iter().copied(), true).first() {
+            return Some(name.to_string());
         }
         let given = variables(apart.iter().copied(), true);
         let others = listed.iter().filter(|e| !apart.iter().any(|a| std::ptr::eq(*a, *e)));
@@ -573,7 +583,7 @@ impl Query {
             let found = |on: &mut dyn Iterator<Item = &Expr>| variables(on, true).intersection(read).next().map(|n| n.to_string());
             match &n.op {
                 Op::Scan(s) => found(&mut s.filter.iter()),
-                Op::Filter { input, on } => found(&mut on.iter()).or_else(|| of(input, read)),
+                Op::Filter { input, on, .. } => found(&mut on.iter()).or_else(|| of(input, read)),
                 Op::Sort { input, by, .. } => found(&mut by.iter().map(|o| &o.expr)).or_else(|| of(input, read)),
                 Op::Limit { input, .. } => of(input, read),
                 Op::NestedLoop { left, right, first, on, .. } => found(&mut first.iter().chain(on)).or_else(|| of(left, read)).or_else(|| of(right, read)),
@@ -598,7 +608,7 @@ impl Query {
     pub fn is_storable(&self) -> Result<(), mysql_types::Error> {
         if let Some(name) = &self.out_of_order {
             return Err(mysql_types::Error::unsupported(format!(
-                "@{name} given a value and read in one query with a join, GROUP BY, a window or ORDER BY @{name} := ..., where the result is stored: write a window function, or give it the value in a query around that one"
+                "@{name} given a value and read in one query with a join, GROUP BY, a window, ORDER BY @{name} := ... or a subquery in its condition, where the result is stored: write a window function, or number the rows in a derived table with an ORDER BY of its own and join that"
             )));
         }
         fn of(n: &Node) -> Result<(), mysql_types::Error> {
@@ -615,15 +625,6 @@ impl Query {
         crate::walk::deeper(|| of(&self.root))?;
         self.subqueries.iter().try_for_each(|s| s.query.is_storable())
     }
-}
-
-/// The first of these conditions that gives a user variable a value, or reads one that another of them gives a value.
-pub fn goes_row_by_row(all: &[Expr]) -> Option<usize> {
-    if !assign(all) {
-        return None;
-    }
-    let given = variables(all, true);
-    all.iter().position(|c| assign(std::slice::from_ref(c)) || !variables([c], false).is_disjoint(&given))
 }
 
 /// One of them gives a user variable a value.
@@ -676,6 +677,38 @@ impl Node {
         Some((Node { op, rows: self.rows, cost: self.cost }, late))
     }
 
+    /// What a condition gives a variable is for the row that it lets through. So where one does, in a statement that gives any a value, the
+    /// rows go on one by one. A scan looks at many at once: such a condition, one that reads the variable, and what is asked after them stand
+    /// behind it. (One that locks its rows takes them singly.)
+    pub fn row_by_row(&mut self) {
+        let below = |n: &mut Arc<Node>| crate::walk::deeper(|| Arc::make_mut(n).row_by_row());
+        match &mut self.op {
+            Op::Scan(s) if assign(&s.filter) => {
+                let s = Arc::make_mut(s);
+                if s.lock.is_some() {
+                    s.single = true;
+                    return;
+                }
+                let given: BTreeSet<String> = variables(&s.filter, true).into_iter().map(String::from).collect();
+                let waits = |c: &Expr| assign(std::slice::from_ref(c)) || variables([c], false).iter().any(|n| given.contains(*n));
+                let on = s.filter.split_off(s.filter.iter().position(waits).expect("one assigns"));
+                let (rows, cost) = (self.rows, self.cost);
+                let scan = Node { op: Op::Scan(Arc::new(s.clone())), rows, cost };
+                self.op = Op::Filter { input: Arc::new(scan), on, single: true };
+            }
+            Op::Filter { input, on, single } => {
+                *single = assign(on);
+                below(input);
+            }
+            Op::Project { input, .. } | Op::Aggregate { input, .. } | Op::Window { input, .. } | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => below(input),
+            Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => {
+                below(left);
+                below(right);
+            }
+            _ => {}
+        }
+    }
+
     /// The columns of the answer that ORDER BY and DISTINCT look at.
     fn looks_at(&self) -> Vec<usize> {
         match &self.op {
@@ -688,7 +721,7 @@ impl Node {
 
     fn assigns(&self) -> bool {
         match &self.op {
-            Op::Filter { input, on } => assign(on) || input.assigns(),
+            Op::Filter { input, single, .. } => *single || input.assigns(),
             Op::Project { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } | Op::Distinct { input, .. } => input.assigns(),
             Op::NestedLoop { left, right, first, on, .. } => assign(first) || assign(on) || left.assigns() || right.assigns(),
             Op::HashJoin { left, right, on, .. } => assign(on) || left.assigns() || right.assigns(),
@@ -821,6 +854,8 @@ pub struct Scan {
     /// What is left to check of the row, before it leaves the scan.
     pub filter: Vec<Expr>,
     pub lock: Option<Lock>,
+    /// As [`Op::Filter`] has it.
+    pub single: bool,
 }
 
 #[derive(Clone, Debug)]

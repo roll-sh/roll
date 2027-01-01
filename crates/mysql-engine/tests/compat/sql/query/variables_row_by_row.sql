@@ -107,6 +107,27 @@ INSERT INTO w (k, id, a, b) SELECT 17, id, g, r FROM (SELECT id, g, @n := IF(@p 
 SELECT id, a, b FROM w ORDER BY k, id;
 DELETE FROM w;
 SELECT id, @c1 := @c1 + 1, @c2 := @c2 + x FROM (SELECT @c1 := 0, @c2 := 0) v, t ORDER BY x;
+-- Rows that are numbered first, in an order of their own, and then joined.
+CREATE TABLE r (id INT PRIMARY KEY, g INT, n INT);
+INSERT INTO r SELECT t.id, v.g, v.r FROM t JOIN (SELECT id, g, @j1 := @j1 + 1 r FROM t, (SELECT @j1 := 0) i ORDER BY x DESC) v ON v.id = t.id;
+SELECT * FROM r ORDER BY id;
+SET @n = 0, @p = NULL;
+UPDATE r JOIN (SELECT id, @n := IF(@p = g, @n + 1, 1) n, @p := g FROM t ORDER BY g, x) v ON v.id = r.id SET r.n = v.n;
+SELECT * FROM r ORDER BY id;
+SET @n = 0;
+UPDATE r, (SELECT id, @n := @n + 1 n FROM t ORDER BY x DESC) v SET r.n = v.n * 10 WHERE v.id = r.id AND v.n < 4;
+SELECT * FROM r ORDER BY id;
+REPLACE INTO r WITH v AS (SELECT id, g, @j2 := IFNULL(@j2, 0) + 1 n FROM t ORDER BY x) SELECT t.id, v.g, v.n FROM v JOIN t USING (id) JOIN n USING (id);
+SELECT * FROM r ORDER BY id;
+UPDATE r JOIN (SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY x) n FROM t) v USING (id) SET r.n = v.n;
+SELECT * FROM r ORDER BY id;
+DROP TABLE r;
+-- An exact number past BIGINT is none for a variable that was an integer.
+SET @big = 18446744073709551615, @o = 0;
+INSERT INTO w (k, id, a, b) SELECT 24, id, COALESCE(@big, x), @big := 18446744073709551615.0 FROM t;
+INSERT IGNORE INTO w (k, id, a, b) SELECT 25, id, @o, @o := u * 10000000000000000000.0 FROM t WHERE id < 4;
+SELECT id, a, b FROM w ORDER BY k, id;
+DELETE FROM w;
 -- A condition gives a variable a value for the row that it lets through.
 SELECT id, @c FROM n WHERE (@c := id) % 90 = 1 ORDER BY id;
 SELECT id, @w FROM n WHERE (@w := IFNULL(@w, 0) + 1) <= 3 ORDER BY id;

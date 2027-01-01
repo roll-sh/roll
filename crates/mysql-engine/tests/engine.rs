@@ -147,6 +147,7 @@ async fn a_variable_that_depends_on_the_plan_is_not_stored() {
         "SELECT id, @n, 0 FROM t ORDER BY (@n := x)",
         "SELECT t.id, @n, w.a FROM t LEFT JOIN w ON w.id = t.id AND (@n := t.id) > 1",
         "SELECT t.id, @n := @n + 1, 0 FROM t JOIN t u ON u.g = t.g",
+        "SELECT id, 0, 0 FROM t WHERE (@n := id) AND EXISTS (SELECT 1 FROM w WHERE w.id = @n)",
         "SELECT * FROM (SELECT g, @n := @n + SUM(x), 0 FROM t GROUP BY g) v",
     ] {
         for how in ["INSERT INTO w", "REPLACE INTO w", "CREATE TABLE c (id INT, a INT, b INT)"] {

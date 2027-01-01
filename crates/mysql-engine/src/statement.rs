@@ -440,7 +440,9 @@ impl Session {
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
                 b.anew = anew;
-                b.has_params |= opens;
+                if opens {
+                    b.open();
+                }
                 // (Whatever becomes of the text: see `bounds`.)
                 let bound = crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || roomy(self.text.0.len(), || what.bind(&mut b)));
                 match bound.unwrap_or_else(|e| Err(Fail::Error(e))) {

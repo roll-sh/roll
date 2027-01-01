@@ -288,7 +288,7 @@ impl Binder<'_> {
         // (The rows are found before the first is changed.)
         let given: Vec<&Expr> = set.iter().filter_map(|(_, _, g)| if let Given::Value(e) = g { Some(e) } else { None }).collect();
         if let Some(name) = query.gives_to(&given) {
-            return Err(Error::unsupported(format!("@{name} read in the SET of an UPDATE whose condition or order gives it a value, or that gives it one itself over a join: write the expression itself, or a window function in a query that is joined")).into());
+            return Err(Error::unsupported(format!("@{name} read in the SET of an UPDATE whose condition or order gives it a value, or that gives it one itself over a join: write a window function, or number the rows in a derived table with an ORDER BY of its own and join that")).into());
         }
         Ok(Target { tables, query, set })
     }
@@ -449,6 +449,10 @@ impl Binder<'_> {
         self.all_found()?;
         // Only how many there are counts here: each slot is a column.
         let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), strength: mysql_types::Coercibility::Ignorable, nullable: true, source: None, origin: Origin::Computed };
+        let mut root = root;
+        if self.assigns {
+            root.row_by_row();
+        }
         let query = Query::new(root, b.width, vec![column; b.width], b.subqueries.into());
         if let Some(t) = tables.iter().find(|t| self.reread.iter().any(|(id, _)| *id == t.table.id)) {
             return Err(reads_target(&t.table).into());
