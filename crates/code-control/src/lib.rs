@@ -685,6 +685,8 @@ pub struct Code {
     pub(crate) intake: intake::Intake,
     /// What `/v1/code/mcp`'s requests take.
     pub(crate) messages: mcp_room::Messages,
+    /// Pushes with too much for a delivery to read by itself.
+    pub(crate) large_pushes: github::push_scan::Line,
     /// Repos connected to other hosts: their mirrors, imports and reconcilers here.
     pub(crate) hosts: hosts::Hosts,
     /// roll secrets, once rolld plugged it in ([`Code::set_secret_env`]).
@@ -924,6 +926,7 @@ impl Code {
             github_listener: std::sync::OnceLock::new(),
             intake,
             messages,
+            large_pushes: Default::default(),
             hosts: hosts::Hosts::default(),
             secret_env: std::sync::OnceLock::new(),
             profile_secrets: parking_lot::RwLock::new(None),
