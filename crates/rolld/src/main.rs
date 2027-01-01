@@ -903,7 +903,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     billing::Started::run(&billing);
     // (Once it's known who is roll's own.)
     if let Some(a) = &apps {
-        a.apps.set_payers(std::sync::Arc::new(apps::Payers { workspace: workspace.clone(), orgs: billing_orgs.clone() }));
+        a.apps.set_payers(std::sync::Arc::new(apps::Payers { workspace: workspace.clone(), orgs: billing_orgs.clone(), billing: billing.clone() }));
     }
     // Notifications (docs/notifications.md): what's wrong, told where a person or an org chose.
     let notify = notify::start(&args, &home, workspace.clone(), accounts.clone(), cluster.clone())?;
@@ -1167,6 +1167,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }));
     workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone(), packages: packages_slot.clone() }));
     if let Some(b) = &billing {
+        workspace.set_org_use(std::sync::Arc::new(workspace::OrgUse { code: code.as_ref().map(|c| c.code.clone()), packages: packages_slot.clone(), billing: b.clone(), notify: notify.clone() }));
+        // (A read region's replica writes nothing.)
+        if !region::read_region(&args.region) {
+            workspace::sweep_unused_orgs(workspace.clone(), cluster.clone());
+        }
         workspace.set_affiliate_rules(std::sync::Arc::new(billing::AffiliateRules(b.clone())));
         // Who pays for an org changed: its machines are held to that one's plan and spend cap now,
         // not at billing's next pass.
@@ -2178,7 +2183,7 @@ where
             let (waited_s, unanswered) = (began.elapsed().as_secs(), asked.count());
             match unanswered {
                 0 => info!(waited_s, "only streams and reads are left; closing them"),
-                _ => tracing::warn!(waited_s, unanswered, "requests still in flight after the grace period; closing them"),
+                _ => tracing::warn!(waited_s, unanswered, requests = asked.longest(), "requests still in flight after the grace period; closing them"),
             }
             Ok(())
         }
@@ -2411,10 +2416,11 @@ async fn serve_api(listener: tokio::net::TcpListener, router: axum::Router, aske
     let drain = roll_edge::Drain::new();
     let listener = axum::serve::ListenerExt::tap_io(listen::Api::new(listener, drain.clone()), |_| {});
     let stopping = drain.clone();
-    let router = router.layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+    let router = router.layer(axum::middleware::from_fn(move |mut req: axum::extract::Request, next: axum::middleware::Next| {
         let (stopping, asked) = (stopping.clone(), asked.clone());
         async move {
             let held = asked.request(req.method());
+            req.extensions_mut().insert(held.route());
             let mut resp = next.run(req).await;
             roll_edge::http::close_with_answer(&stopping, &mut resp);
             let held = asked.answer(held, resp.status(), resp.headers());

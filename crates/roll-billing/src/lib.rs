@@ -108,6 +108,16 @@ impl Usage {
     }
 }
 
+/// What a meter has counted so far ([`Billing::meter`]).
+#[derive(Clone, Debug)]
+pub struct Metered {
+    /// `key` is the meter's, one for each thing and day; `quantity` and `amount_nanos` are all of it
+    /// so far, and only ever grow.
+    pub usage: Usage,
+    /// Whether what it grew by since last time goes on `usage.account`'s bill.
+    pub billed: bool,
+}
+
 /// A minimum charge shared by the items with the same `key`: when their quantities add up to
 /// less than `minimum`, the rest is charged at `rate` per unit, once, in the period the first of
 /// them fell in.
@@ -150,6 +160,11 @@ pub trait Directory: Send + Sync {
     /// ([`Internal`]), or `None` for a customer's. Asked every time, never cached.
     fn internal(&self, _account: &str) -> Result<Option<Internal>, String> {
         Ok(None)
+    }
+    /// The person whose free month `account` is on while it has no plan: themselves, or who made the
+    /// org. `None`: it has one of its own.
+    fn maker(&self, account: &str) -> Result<Option<String>, String> {
+        Ok((kind_of(account) == "person").then(|| account.to_string()))
     }
     /// The orgs that paid for org `account`, and when (docs/orgs.md, "Affiliated organisations"),
     /// oldest first; the one with no end does now. Asked every time, never cached.
@@ -302,6 +317,8 @@ pub struct Config {
 }
 
 pub const DAY_MS: i64 = 86_400_000;
+/// How long a meter's last word is kept ([`Billing::meter`]): its days are said for two after.
+const METERS_KEPT_MS: i64 = 30 * DAY_MS;
 /// Into a month, how long a plan that was paid the month before counts as paid: Stripe makes the new
 /// month's invoice as it begins and takes the payment about an hour later. One that fails ends it
 /// at once.
@@ -358,9 +375,17 @@ pub struct Terms {
     pub cap: Option<Nanos>,
     /// roll's own account, and why: never charged, never capped, no plan limits.
     pub internal: Option<Internal>,
+    /// On `free`, the same person's other accounts on it ([`Billing::free_with`]): what they use
+    /// comes out of the same free month.
+    pub with: Vec<String>,
 }
 
 impl Terms {
+    /// `account` and those it shares its free month with.
+    fn together<'a>(&'a self, account: &'a str) -> Vec<&'a str> {
+        std::iter::once(account).chain(self.with.iter().map(String::as_str)).collect()
+    }
+
     /// The plan stops at what it includes (`free`): its CI stops at its free minutes too.
     fn stops(&self) -> bool {
         self.internal.is_none() && self.plan.cap == CapDefault::Included
@@ -386,6 +411,8 @@ impl Terms {
 #[derive(Clone, Debug)]
 pub struct Standing {
     pub usage: Nanos,
+    /// What the same person's other accounts on `free` used of the month they share.
+    pub elsewhere: Nanos,
     pub included_applied: Nanos,
     pub overage: Nanos,
     pub capped: bool,
@@ -401,9 +428,10 @@ impl Billing {
         db.ensure_schema(store::SCHEMA)?;
         db.add_column("billing_accounts", "internal", "INTEGER")?;
         db.add_column("billing_accounts", "ci_vcpus", "INTEGER")?;
-        for c in ["ended_subscription", "payment_method"] {
+        for c in ["ended_subscription", "payment_method", "person"] {
             db.add_column("billing_accounts", c, "TEXT")?;
         }
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS billing_accounts_person ON billing_accounts (person);")?;
         db.add_column("billing_settled", "ci_free_nanos", "INTEGER")?;
         db.add_column("billing_usage", "asleep_gb_ms", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("billing_settled", "asleep_free_gb", "INTEGER NOT NULL DEFAULT 0")?;
@@ -548,6 +576,7 @@ impl Billing {
                 asleep_free_gb: 0,
                 cap: None,
                 internal: Some(why),
+                with: Vec::new(),
             };
         }
         let mut plan = self
@@ -573,6 +602,7 @@ impl Billing {
             included,
             cap,
             internal: None,
+            with: Vec::new(),
         }
     }
 
@@ -624,11 +654,27 @@ impl Billing {
 
     /// What `account` may use now: what this month is charged on, and `free`'s while it owes.
     fn allowed(&self, a: &store::AccountRow) -> Result<Terms> {
-        let t = self.terms_in(a, &period_of(self.now()))?;
+        let period = period_of(self.now());
+        let mut t = self.terms_in(a, &period)?;
+        if t.stops() && a.past_due_since.is_none() {
+            t.with = self.free_with(a, &period)?;
+        }
         if t.internal.is_none() && a.past_due_since.is_some() {
             return Ok(self.terms(&store::AccountRow { plan: "free".into(), included_nanos: None, price_nanos: None, ci_vcpus: None, ..a.clone() }));
         }
         Ok(t)
+    }
+
+    /// Who shares `a`'s free month: it's the person's, not each of their orgs', or making another org
+    /// would be another free month. Nobody while the operator gave `a` an amount of its own.
+    fn free_with(&self, a: &store::AccountRow, period: &str) -> Result<Vec<String>> {
+        if a.included_nanos.is_some() || kind_of(&a.id) == "other" {
+            return Ok(Vec::new());
+        }
+        match self.dir.maker(&a.id).map_err(Error::Upstream)? {
+            Some(person) => Ok(self.db.read(|c| store::free_with(c, &person, &a.id, period))?),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Usage past what the month includes is charged each time this much adds up: the plan's price,
@@ -674,10 +720,15 @@ impl Billing {
         t: &Terms,
         period: &str,
     ) -> Result<Standing> {
-        let usage = store::usage_total(c, &a.id, period, t.free())?;
+        let usage = store::usage_total(c, &[&a.id], period, t.free())?;
+        let elsewhere = match t.with.is_empty() {
+            true => 0,
+            false => store::usage_total(c, &t.together(&a.id), period, t.free())? - usage,
+        };
         if t.internal.is_some() {
             return Ok(Standing {
                 usage,
+                elsewhere,
                 included_applied: 0,
                 overage: 0,
                 capped: false,
@@ -693,9 +744,10 @@ impl Billing {
             let (all, pending) = store::charged(c, &a.id, period)?;
             (to_cents(overage) - (all - pending)) * money::NANOS_PER_CENT >= STEPS_WAITING * self.step(t)
         };
-        let capped = waiting || t.cap.is_some_and(|cap| usage >= t.included + cap);
+        let capped = waiting || t.cap.is_some_and(|cap| usage + elsewhere >= t.included + cap);
         Ok(Standing {
             usage,
+            elsewhere,
             included_applied,
             overage,
             capped,
@@ -741,7 +793,7 @@ impl Billing {
         let a = self.paying(account)?;
         let t = self.allowed(&a)?;
         let period = period_of(self.now());
-        let (s, used) = self.db.read(|c| Ok::<_, Error>((self.standing_in(c, &a, &t, &period)?, store::ci_total(c, &a.id, &period)?)))?;
+        let (s, used) = self.db.read(|c| Ok::<_, Error>((self.standing_in(c, &a, &t, &period)?, store::ci_total(c, &t.together(&a.id), &period)?)))?;
         if s.capped {
             return Err(Error::SpendCap(account.to_string()));
         }
@@ -766,7 +818,8 @@ impl Billing {
         let a = self.paying(account)?;
         let t = self.terms(&a);
         let period = period_of(self.now());
-        let used = self.db.read(|c| store::ci_total(c, &a.id, &period))? + unreported;
+        let shared = self.allowed(&a)?;
+        let used = self.db.read(|c| store::ci_total(c, &shared.together(&a.id), &period))? + unreported;
         Ok(Some(ci::Month { free_minutes: t.plan.ci.free_minutes, vcpus: t.plan.ci.vcpus, used_minutes: ci::minutes(used), stops: t.stops() }))
     }
 
@@ -806,6 +859,57 @@ impl Billing {
             self.sync_account(&a, false).await;
         }
         Ok(())
+    }
+
+    /// Takes what `product`'s meters have counted so far, and puts what each grew by since last time
+    /// on its account's bill: said again, or by another node, it's charged once, and a day whose
+    /// account changed is on each one's for its part. What was counted before the first day a product
+    /// said anything is nobody's.
+    pub async fn meter(&self, product: &str, meters: &[Metered]) -> Result<()> {
+        let (now, open) = (self.now(), period_of(self.now()));
+        let usages: Vec<Usage> = meters.iter().map(|m| m.usage.clone()).collect();
+        let items = self.charged(&usages)?;
+        let made = self.db.write(|c| {
+            let cursor = format!("meter:{product}");
+            let since = match store::cursor(c, &cursor)?.parse::<i64>() {
+                Ok(ms) => ms,
+                Err(_) => {
+                    let today = now.div_euclid(DAY_MS) * DAY_MS;
+                    store::set_cursor(c, &cursor, &today.to_string(), now)?;
+                    today
+                }
+            };
+            let mut grown = Vec::new();
+            for (m, item) in meters.iter().zip(&items).filter(|(m, _)| m.usage.at_ms >= since) {
+                let u = &m.usage;
+                let (quantity, amount) = store::meter(c, &u.key)?;
+                if u.amount_nanos <= amount {
+                    continue;
+                }
+                store::set_meter(c, &u.key, u.quantity, u.amount_nanos, now)?;
+                if m.billed {
+                    let usage = Usage { key: format!("{}:{}", u.key, u.account), quantity: u.quantity - quantity, amount_nanos: u.amount_nanos - amount, ..u.clone() };
+                    grown.push((usage, item.account.clone(), item.org));
+                }
+            }
+            let grown: Vec<store::Item<'_>> = grown.iter().map(|(usage, account, org)| store::Item { usage, account: account.clone(), org }).collect();
+            store::record(c, &grown, true, &open, now)
+        })?;
+        for a in made {
+            self.sync_account(&a, false).await;
+        }
+        Ok(())
+    }
+
+    /// Whether what `account` uses goes on a bill: it, or who pays for it, has a plan, or owes for
+    /// one. On `free` and for roll's own, it doesn't.
+    pub fn bills(&self, account: &str) -> Result<bool> {
+        if kind_of(account) == "other" {
+            return Ok(false);
+        }
+        let a = self.paying(account)?;
+        let t = self.terms_in(&a, &period_of(self.now()))?;
+        Ok(t.internal.is_none() && (a.stripe_subscription.is_some() || a.past_due_since.is_some() || t.plan.id != self.cfg.plans.free().id))
     }
 
     /// Makes `account`'s row on `free` if it has none and pushes its quotas: before roll makes
@@ -862,6 +966,9 @@ impl Billing {
     /// suspended at its spend cap and resumed under it, and its machines put to sleep once when
     /// it falls back to free's limits. Errors are logged; the next pass tries again.
     pub async fn sync_account(&self, id: &str, force: bool) {
+        if let Err(e) = self.keep_person(id) {
+            tracing::warn!(account = id, error = %e, "billing: whose free month an account is on");
+        }
         if let Err(e) = self.try_sync(id, force).await {
             tracing::warn!(account = id, error = %e, "billing: bringing machines into line");
         }
@@ -881,6 +988,19 @@ impl Billing {
             }
             Err(e) => tracing::warn!(account = id, error = %e, "billing: asking which orgs an account pays for"),
         }
+    }
+
+    /// Writes down whose free month `id` is on, while the directory still knows. Not roll's own:
+    /// an admin's use is no part of anybody's.
+    fn keep_person(&self, id: &str) -> Result<()> {
+        let Some(a) = self.db.read(|c| store::account(c, id))? else { return Ok(()) };
+        if a.person.is_some() || self.internal(&a).is_some() {
+            return Ok(());
+        }
+        if let Some(person) = self.dir.maker(id).map_err(Error::Upstream)? {
+            self.db.write(|c| c.execute("UPDATE billing_accounts SET person = ? WHERE id = ?", code_sql::params![person, id]))?;
+        }
+        Ok(())
     }
 
     async fn try_sync(&self, id: &str, force: bool) -> Result<()> {
@@ -1034,6 +1154,8 @@ impl Billing {
                 Ok::<_, Error>(())
             })?;
         }
+        // A meter's day is long over: nothing says it again.
+        self.db.write(|c| c.execute("DELETE FROM billing_meters WHERE at < ?", code_sql::params![now - METERS_KEPT_MS]))?;
         self.charge_open()?;
         self.send_charges().await
     }
@@ -1260,11 +1382,11 @@ impl Billing {
         // may use is free's.
         let has = if a.stripe_subscription.is_some() && t.internal.is_none() { self.terms(&a) } else { t.clone() };
         let month = self.terms_in(&a, &period)?;
-        let (s, capped, ci, charged, lines) = self.db.read(|c| {
+        let (s, held, ci, charged, lines) = self.db.read(|c| {
             Ok::<_, Error>((
                 self.standing_in(c, &a, &month, &period)?,
-                self.standing_in(c, &a, &t, &period)?.capped,
-                store::ci_total(c, account, &period)?,
+                self.standing_in(c, &a, &t, &period)?,
+                store::ci_total(c, &t.together(account), &period)?,
                 store::charged(c, account, &period)?.0,
                 store::lines(c, account, &period, month.free())?,
             ))
@@ -1286,7 +1408,8 @@ impl Billing {
             "overage_usd": usd(s.overage),
             "cap_usd": has.cap.map(usd),
             "cap_default": a.cap_nanos.is_none(),
-            "capped": capped,
+            "capped": held.capped,
+            "elsewhere_usd": usd(held.elsewhere),
             "charged_usd": usd(charged * money::NANOS_PER_CENT),
             "charged_every_usd": a.stripe_subscription.is_some().then(|| usd(self.step(&has))),
             "subscribed": a.stripe_subscription.is_some(),

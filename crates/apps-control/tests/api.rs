@@ -168,6 +168,8 @@ struct FakeTls {
     failed: Mutex<Vec<(String, String)>>,
     /// It can issue a wildcard's certificate (DNS-01).
     dns01: std::sync::atomic::AtomicBool,
+    /// It waits without a reason.
+    quiet: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -182,7 +184,7 @@ impl apps_control::integrations::DomainTls for FakeTls {
         }
         Ok(Some(match self.issued.lock().iter().any(|h| h == host) {
             true => (apps_control::model::TlsStatus::Issued, None),
-            false => (apps_control::model::TlsStatus::Pending, Some("waiting for HTTP validation".into())),
+            false => (apps_control::model::TlsStatus::Pending, (!self.quiet.load(Ordering::SeqCst)).then(|| "waiting for HTTP validation".into())),
         }))
     }
     async fn remove(&self, host: &str) -> anyhow::Result<()> {
@@ -5254,6 +5256,72 @@ async fn an_account_past_its_allowance_is_paused_in_every_project() {
     assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"cpu": 1, "max_instances": 8}}))).await.0, StatusCode::OK);
 }
 
+/// With billing on, an account with a plan has no allowance: what its projects used each day goes to
+/// its bill, and its services stop when its plan covers no more, and are back when it does again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_account_with_a_plan_is_billed_and_stops_when_its_plan_says() {
+    use apps_control::integrations::{Payer, Payers, UsedDay};
+    #[derive(Default)]
+    struct Bill {
+        covers: std::sync::atomic::AtomicBool,
+        told: std::sync::Mutex<Vec<UsedDay>>,
+    }
+    #[async_trait::async_trait]
+    impl Payers for Bill {
+        fn payer(&self, _: &str) -> Result<Payer, String> {
+            Ok(Payer::Account("usr_ada".into()))
+        }
+        fn bills(&self) -> bool {
+            true
+        }
+        fn billed(&self, _: &str) -> Result<Option<bool>, String> {
+            Ok(Some(self.covers.load(std::sync::atomic::Ordering::SeqCst)))
+        }
+        async fn used(&self, days: Vec<UsedDay>, _: apps_control::metrics::Prices) -> Result<(), String> {
+            *self.told.lock().unwrap() = days;
+            Ok(())
+        }
+    }
+    let w = world_with(|cfg| {
+        cfg.spend_every = Duration::from_millis(20);
+        cfg.account_usd = Some(5.0);
+    })
+    .await;
+    let bill = Arc::new(Bill::default());
+    bill.covers.store(true, std::sync::atomic::Ordering::SeqCst);
+    w.apps.set_payers(bill.clone());
+    let project = w.ws.create("usr_ada", "shop", "", None).unwrap().id;
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": project, "name": "web", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80} }))).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let at = host(&svc["environments"][0]["url"]);
+    // $12, past the allowance.
+    w.apps.store.add_usage(&id, "production", code_sql::now_ms() / 3_600_000, &apps_control::store::UsageAdd { cpu_seconds: 1_000_000.0, ..Default::default() }).unwrap();
+    let limits = format!("/v1/apps/projects/{project}/limits");
+    let l = get_until(&w.api, &limits, |l| l["account"]["month_usd"].as_f64() >= Some(12.0)).await;
+    assert_eq!((&l["account"]["capped"], &l["account"]["billed"], &l["account"]["limit_usd"]), (&json!(false), &json!(true), &Value::Null), "{l}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(visit(&w, &at, "/").await.0, StatusCode::OK);
+    let told = bill.told.lock().unwrap().clone();
+    assert!(matches!(&told[..], [d] if d.billed && (d.project.as_str(), d.name.as_str(), d.account.as_str()) == (&project, "shop", "usr_ada") && d.used.cpu_seconds >= 1_000_000.0), "{told:?}");
+    for (covers, status) in [(false, StatusCode::PAYMENT_REQUIRED), (true, StatusCode::OK)] {
+        bill.covers.store(covers, std::sync::atomic::Ordering::SeqCst);
+        let mut got = StatusCode::CONTINUE;
+        for _ in 0..200 {
+            got = visit(&w, &at, "/").await.0;
+            if got == status {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(got, status, "covered: {covers}");
+        if !covers {
+            let (st, v) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/deploys"), Some(json!({}))).await;
+            assert!(st == StatusCode::CONFLICT && v["error"].as_str().unwrap().contains("this account's plan"), "{st} {v}");
+        }
+    }
+}
+
 /// Two environments compared (Railway's environment sync): variables missing, extra or with
 /// another value (never a value, nor a sealed one's), and each differing setting with the body
 /// that makes it the other's; copied through the usual routes, nothing differs.
@@ -6615,6 +6683,16 @@ async fn a_held_domain_is_claimed_by_proving_its_dns() {
     w.dns.add("_roll-challenge.www.victim.com", "TXT", d["token"].as_str().unwrap());
     let (_, v) = call(&w.api, "POST", &format!("{base}/www.victim.com/verify"), None).await;
     assert_eq!(v["status"], "active", "{v}");
+    // Proved by its TXT record alone, it says its certificate waits for the CNAME, until that's there.
+    w.tls.quiet.store(true, Ordering::SeqCst);
+    let (_, d) = call(&w.api, "POST", &base, Some(json!({"hostname": "late.victim.com"}))).await;
+    w.dns.add("_roll-challenge.late.victim.com", "TXT", d["token"].as_str().unwrap());
+    let verify = format!("{base}/late.victim.com/verify");
+    let (_, v) = call(&w.api, "POST", &verify, None).await;
+    assert!(v["status"] == "active" && v["tls"] == "pending" && v["tls_error"].as_str().is_some_and(|e| e.starts_with("late.victim.com has no CNAME to up.roll.test")), "{v}");
+    w.dns.add("late.victim.com", "CNAME", "up.roll.test");
+    assert_eq!(call(&w.api, "POST", &verify, None).await.1["tls_error"], Value::Null);
+    assert_eq!(call(&w.api, "DELETE", &format!("{base}/late.victim.com"), None).await.0, StatusCode::NO_CONTENT);
     // Unverified, it expires; the verified ones stay.
     assert_eq!(call(&w.api, "POST", &base, Some(json!({"hostname": "squat.example.com"}))).await.0, StatusCode::CREATED);
     assert!(w.apps.expire_domain_claims(apps_control::PENDING_CLAIM_TTL).await.unwrap().is_empty(), "nothing is a week old");

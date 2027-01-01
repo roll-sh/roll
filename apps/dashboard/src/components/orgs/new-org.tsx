@@ -145,6 +145,7 @@ export function NewOrg({ onMade, under }: { onMade: (org: Org) => void; under?: 
           <span className="text-[13px]">Affiliated with</span>
           <Select
             label="Affiliated with"
+            placeholder="Nobody"
             value={belongs}
             onChange={setBelongs}
             options={[

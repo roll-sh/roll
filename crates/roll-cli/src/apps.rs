@@ -4279,6 +4279,19 @@ pub async fn logs(api: &Api, json_out: bool, l: Logs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The TXT record (name, value) an apex's certificate needs beside roll's own, out of its
+/// `tls_error` (`proof_missing` in apps-control's model.rs).
+fn provider_record(tls_error: &str) -> Option<(&str, &str)> {
+    let (name, rest) = tls_error.strip_prefix("no TXT ")?.split_once(" with ")?;
+    Some((name, rest.split_once(" seen yet")?.0))
+}
+
+fn print_provider_record(domain: &Value) {
+    if let Some((name, value)) = domain["tls_error"].as_str().and_then(provider_record) {
+        println!("  TXT    {name}  \"{value}\"  (for its certificate; not needed where its DNS is on Cloudflare)");
+    }
+}
+
 pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()> {
     let out = match d {
         Domains::List { target } => {
@@ -4307,6 +4320,7 @@ pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()
                     println!("Added {p}, redirecting to {}: point it at roll too:", s(&v["hostname"]));
                     println!("  CNAME  {p}  →  {}", s(&w["target"]));
                     println!("  TXT    _roll-challenge.{p}  \"{}\"", s(&w["token"]));
+                    print_provider_record(&w);
                 }
             }
             if !json_out {
@@ -4320,6 +4334,7 @@ pub async fn domains(api: &Api, json_out: bool, d: Domains) -> anyhow::Result<()
                 }
                 let h = s(&v["hostname"]);
                 println!("  TXT    _roll-challenge.{}  \"{}\"", h.strip_prefix("*.").unwrap_or(&h), s(&v["token"]));
+                print_provider_record(&v);
                 println!("roll checks every minute; `roll domains verify {}` checks now.", s(&v["hostname"]));
                 return Ok(());
             }
@@ -7897,6 +7912,9 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 // What the project's account may use over all its projects, where there's such a limit.
                 if let (Some(used), Some(most)) = (v["account"]["month_usd"].as_f64(), v["account"]["limit_usd"].as_f64()) {
                     println!("account     ${used:.2} of ${most:.2} a month over all its projects{}", if v["account"]["capped"] == true { "  (paused until next month)" } else { "" });
+                }
+                if v["account"]["billed"] == true && v["account"]["capped"] == true {
+                    println!("account     its plan covers no more this month: its spend cap, or an unpaid invoice (roll billing)");
                 }
                 return Ok(());
             }

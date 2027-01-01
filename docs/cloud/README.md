@@ -766,7 +766,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_EDGE_DOMAIN`, `ROLL_EDGE_SITE_DOMAIN`, `ROLL_EDGE_REGION` | `roll.sh`, `roll.site`, `us-east-1` | hostnames are built from these |
 | `ROLL_EDGE_PROXY_PROTOCOL` | `1` | expect PROXY protocol v2 from the NLB |
 | `ROLL_ACME_DIRECTORY`, `ROLL_ACME_EMAIL` | Let's Encrypt production, ops address | |
-| `ROLL_CLOUDFLARE_API_TOKEN` | from Secrets Manager | DNS edit on both zones, for DNS-01 only |
+| `ROLL_CLOUDFLARE_API_TOKEN` | from Secrets Manager | DNS edit on both zones, for DNS-01; with `ROLL_APPS_TLS=cloudflare` SSL and Certificates edit on the site zone too |
 | `ROLL_DASHBOARD_UPSTREAM` | `http://127.0.0.1:3000` | the dashboard container in the same task |
 | `ROLL_DASHBOARD_ASSETS_BUCKET` (the dashboard container) | `ROLL_S3_BUCKET` | where a local miss under `/assets/` is looked up, at `dashboard/assets/<name>` (`ROLL_DASHBOARD_ASSETS_PREFIX`): another build's chunks during a roll. Unset: a miss is a 404 |
 | `ROLL_EDGE_DRAIN_DELAY` | `40` | seconds the public listeners keep serving after `/healthz` starts failing |
@@ -873,7 +873,7 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `Http5xx` | Count | `product`; `service` | 1 per 5xx answer, except those with `indexing` |
 | `Held` | Milliseconds | `route`; `service` | `held_ms` of each request that has one, also of those another node forwarded |
 | `Handoffs` | Count | `service` | leases this node handed to another (per minute, and after a drain) |
-| `HandoffFailures` | Count | `service` | handoffs that timed out with requests in flight, whose release didn't reach the backend, or that a drain left behind |
+| `HandoffFailures` | Count | `service` | handoffs that timed out with requests in flight, whose release didn't reach the backend, or that a drain left behind. For the first, the line `handoff timed out waiting for requests in flight` has `requests`: the five that had been there longest, each with its method and route, or for roll's own work the place in the code that began it, and for how long |
 | `LeaseTakeovers` | Count | `service` | leases taken from a holder that never released them (it died or was cut off) |
 | `LeasesFenced` | Count | `service` | leases this node stopped using because it couldn't renew them in time |
 | `RuntimeLate` | Milliseconds | `service` | the most that rolld's runtime was late while a process stopped, for every product on it: one line at the end of a stop, which also says how often it was more than 50 ms (`late_over_50_ms`) and how long the stop took (`stop_ms`). Hundreds of milliseconds mean that something held all of its workers, or that the machine had too much to do. A low number doesn't rule out that one worker was held |

@@ -39,6 +39,7 @@ type Org = {
   member_machines: boolean;    // members' own machines work on its repos; default true
   created_by: string;          // usr_… or "operator"
   created_at: number;          // unix ms
+  name_free_at?: number;       // unix ms: nothing is in it, and its name comes free then (Names)
   role?: "owner" | "admin" | "member"; // the caller's, when they're a member
   members: number;
 };
@@ -185,7 +186,19 @@ keep them from others (`crates/roll-workspace/src/names.rs`):
   (409 `kept_for`) until a person shows that the domain is theirs: `POST /v1/org-names/{name}/proof`
   answers a TXT record for `_roll-name.<domain>`, and asked again once it's there, `proved`. The name is
   then that person's to take for 7 days. Whoever had such a name before keeps it. The operator takes any.
-- `GET /v1/code/names/{name}` answers all three for the caller, with the `domain`.
+- **A name nobody uses comes free.** An org with nothing real in it for 30 days has its owners and admins
+  told (`org.name_unused`, [notifications](notifications.md)), and 14 days later it's renamed to one roll
+  makes up (`org-k3v9q2xa`). The org, its members and its settings stay. Real is a repository with code, a
+  package, a resource in a project, a bot, a machine, a plan (its own or that of the org that pays for it),
+  or an affiliated org that has any of these; not being able to tell counts as in use. Something put in it in
+  time keeps the name, and an org emptied later has the 30 days again. The name of one that was in use is
+  then kept for 90 days as after a rename; one that never was is anybody's at once. roll's own orgs are left
+  alone, and so is a roll without billing (`crates/roll-workspace/src/unused.rs`, once a day for each org,
+  on one node; rolld's `OrgUse` says what's in one). `Org.name_free_at` is when, once they were told.
+- `GET /v1/code/names/{name}` answers the first three for the caller, with the `domain`.
+
+Making more orgs gives nothing more for free: a person and the orgs they made without a plan have one
+free month together (docs/billing.md, "A free month is a person's").
 
 `ORGS_MAX` (1,000 a person, and as many under one parent) is only there so that what every request reads
 has an end: at this pace it's years away.
@@ -446,6 +459,7 @@ orgs(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
 org_names(name TEXT PRIMARY KEY, org_id TEXT NOT NULL);       -- old names, for redirects
 org_name_holds(name TEXT PRIMARY KEY, org_id, person, until); -- names given up, kept for the org or whoever deleted it
 org_name_pace(person TEXT PRIMARY KEY, at INTEGER);           -- when a person's new names are made up for
+org_name_use(org_id TEXT PRIMARY KEY, looked_at, used, empty_since, told_at); -- whether anything is in it, for its name
 org_name_proofs(name, person, value, checked_at, proved_at, PRIMARY KEY (name, person)); -- a well-known name's TXT record
 org_members(org_id, user_id, role, added_by, added_at, public INTEGER NOT NULL DEFAULT 0, direct,
             PRIMARY KEY (org_id, user_id));

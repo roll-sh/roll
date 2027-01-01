@@ -610,7 +610,7 @@ pub(crate) fn start_reconcile(code: &Arc<Code>, repo_id: &str, now: bool) {
                 break;
             }
             let mut wait = every(&code);
-            match code.while_owner(&id, reconcile(&code, &id)).await {
+            match code.while_owner_briefly(&id, reconcile(&code, &id)).await {
                 None => break,
                 // More to read: soon, not a period later.
                 Some(Ok(done)) if done.cut => wait = wait.min(CUT_AGAIN),

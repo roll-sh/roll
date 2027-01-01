@@ -52,6 +52,13 @@ pub struct Counts {
     pub between: AtomicUsize,
     /// Closing the next database panics.
     pub breaks: AtomicBool,
+    /// The databases are at work, also when nobody uses them.
+    pub at_work: AtomicBool,
+    /// So many milliseconds of the one processor there is a close needs.
+    pub close_computes: AtomicU64,
+    pub processor: tokio::sync::Mutex<()>,
+    /// And how often one had it for a moment: that says how much was done, however fast the machine is.
+    pub slices: AtomicUsize,
 }
 
 impl Counts {
@@ -156,9 +163,19 @@ impl Database for FakeDb {
     }
 
     async fn close(&self) -> anyhow::Result<()> {
+        // A little at a time, in turn with the others that close.
+        for _ in 0..self.counts.close_computes.load(Ordering::SeqCst).div_ceil(5) {
+            let _one = self.counts.processor.lock().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.counts.slices.fetch_add(1, Ordering::SeqCst);
+        }
         self.counts.closed.fetch_add(1, Ordering::SeqCst);
         assert!(!self.counts.breaks.swap(false, Ordering::SeqCst), "as asked");
         Ok(())
+    }
+
+    fn is_at_work(&self) -> bool {
+        self.counts.at_work.load(Ordering::SeqCst)
     }
 
     async fn lost(&self) {
@@ -427,6 +444,9 @@ pub struct Users {
     pub gone: Mutex<Vec<String>>,
     /// Everybody's password; [`PASSWORD`] if there is none.
     pub password: Mutex<Option<String>>,
+    /// And the one before that, with how often it was told that somebody tried it.
+    pub before: Mutex<Option<String>>,
+    pub tried_old: AtomicUsize,
     pub max_connections: Mutex<Option<u32>>,
     /// Who pays for whatever database is asked for.
     pub owner: Mutex<Option<String>>,
@@ -437,7 +457,7 @@ pub struct Users {
 impl Default for Users {
     fn default() -> Users {
         let local = LocalUsers::new([("app", PASSWORD, false), ("reader", PASSWORD, true)]);
-        Users { local, lookups: AtomicUsize::new(0), payers: AtomicUsize::new(0), takes: AtomicU64::new(0), says_nothing: AtomicBool::new(false), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
+        Users { local, lookups: AtomicUsize::new(0), payers: AtomicUsize::new(0), takes: AtomicU64::new(0), says_nothing: AtomicBool::new(false), gone: Mutex::default(), password: Mutex::default(), before: Mutex::default(), tried_old: AtomicUsize::new(0), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
     }
 }
 
@@ -451,6 +471,9 @@ impl Catalog for Users {
         if let Some(p) = self.password.lock().as_deref() {
             known.logins.iter_mut().for_each(|l| l.verifier = Verifier::Is(auth::verifier(p)));
         }
+        if let Some(p) = self.before.lock().as_deref() {
+            known.logins.iter_mut().for_each(|l| l.before = Some(mysql_engine::Before { verifier: auth::verifier(p), tried_ms: 0 }));
+        }
         known.max_connections = self.max_connections.lock().unwrap_or(20_000);
         Box::pin(async move {
             // (No sleep of nothing: that takes a turn of the runtime, and a catalog that answers at once wouldn't.)
@@ -463,6 +486,11 @@ impl Catalog for Users {
             }
             Ok(known)
         })
+    }
+
+    fn tried_old<'a>(&'a self, _: &'a str, _: u64, _: &'a mysql_engine::Before) -> BoxFuture<'a, ()> {
+        self.tried_old.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
     }
 
     fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {

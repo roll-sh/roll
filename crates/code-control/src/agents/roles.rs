@@ -187,15 +187,19 @@ impl Code {
     /// One look at the owner's temporary machines, on the node holding its agents.
     pub(crate) async fn expire_machines(&self, owner_id: &str) {
         let key = format!("{}{owner_id}", crate::cluster::AGENTS_KEY);
-        let _ = self.while_owner(&key, self.expire_owner(owner_id)).await;
+        let _ = self.while_owner(&key, self.expire_owner(owner_id, &key)).await;
     }
 
-    async fn expire_owner(&self, owner_id: &str) {
+    async fn expire_owner(&self, owner_id: &str, key: &str) {
         let machines = match store::temporary_machines(self.db.sql(), owner_id) {
             Ok(m) => m,
             Err(e) => return tracing::warn!(owner = %owner_id, error = %e, "machine expiry: reading machines"),
         };
         for m in machines {
+            // The next holder looks at the rest.
+            if self.cluster().is_some_and(|c| c.guard(key).is_none()) {
+                return;
+            }
             let now = code_sql::now_ms();
             // One that goes when it's idle: not while it's up, whenever it was last used.
             if m.temporary.as_ref().is_some_and(|t| matches!(t.lifetime, MachineLifetime::IdleMinutes(_)) && t.expired_at.is_none()) && self.sandbox_up(&m.id) {

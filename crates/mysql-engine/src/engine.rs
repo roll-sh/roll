@@ -47,6 +47,8 @@ pub struct Engine {
     pub(crate) watched: crate::online::Watched,
     /// Nothing may make it larger: [`Engine::may_grow`].
     full: std::sync::atomic::AtomicBool,
+    /// So many bytes more than they may have are in its account's databases.
+    over: std::sync::atomic::AtomicU64,
     /// [`Engine::may_write`] said no.
     closed: std::sync::atomic::AtomicBool,
     /// [`Engine::sweep_soon`] was called.
@@ -99,6 +101,7 @@ impl Engine {
             names: Arc::new(Names::new("Waiting for table metadata lock")),
             watched: Default::default(),
             full: Default::default(),
+            over: Default::default(),
             closed: Default::default(),
             sweeps: Default::default(),
             sweeping: Default::default(),
@@ -125,6 +128,16 @@ impl Engine {
         self.db.may_grow(by);
     }
 
+    /// It's full, and what was deleted in it makes room in a moment ([`kv_store::Db::makes_room`]).
+    pub fn makes_room(&self) -> bool {
+        self.db.makes_room()
+    }
+
+    /// How far its account's databases are past what they may store together: whoever is refused hears it.
+    pub fn is_over(&self, by: u64) {
+        self.over.store(by, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Whether statements may write at all, from now on: they may until this says otherwise. While they may not, all that
     /// change rows, definitions or accounts are error 1290, but for those of a transaction that had written before,
     /// which goes on to its end, and of temporary tables' rows. Reading goes on, and so does the engine's own work,
@@ -143,7 +156,36 @@ impl Engine {
 
     /// 1114 for a statement that would write more of this table.
     pub(crate) fn has_room(&self, table: &str) -> Result<()> {
-        if self.full.load(std::sync::atomic::Ordering::Relaxed) { Err(is_full(table)) } else { Ok(()) }
+        if !self.full.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.db.has_refused();
+        Err(self.still_full(is_full(table)))
+    }
+
+    /// Of 1114: how much too much there is, and why what was deleted doesn't make room yet.
+    /// (Everybody who may write hears it: so it names no other database or table, user, transaction or statement, and no plan.)
+    pub(crate) fn still_full(&self, mut e: Error) -> Error {
+        use kv_store::Deleted;
+        if e.code == 1114 && e.message.ends_with("' is full") {
+            let over = match self.over.load(std::sync::atomic::Ordering::Relaxed).div_ceil(1 << 20) {
+                0 => None,
+                mb => Some(format!("the account's databases store {mb} MB more than they may together")),
+            };
+            let why = match self.db.deleted() {
+                Deleted::Nothing => None,
+                Deleted::Comes => Some("what was deleted makes room in a moment, try again"),
+                Deleted::Little => Some("too little was deleted to make room, it takes about 2 % of the database"),
+                Deleted::Shared => Some("what was deleted belongs to the database that this is a branch of, and doesn't count here"),
+                Deleted::Read => Some("an open transaction still reads what was deleted"),
+                Deleted::Later => Some("much was deleted and written again in a short time, it may take an hour or longer until what was deleted makes room"),
+            };
+            for (i, part) in over.as_deref().into_iter().chain(why).enumerate() {
+                e.message.push_str(if i == 0 { ": " } else { "; " });
+                e.message.push_str(part);
+            }
+        }
+        e
     }
 
     /// What an earlier life of the engine left behind goes, beside the first session's work.
@@ -205,6 +247,11 @@ impl Engine {
             let _ = task.await;
         }
         self.db.close().await.map_err(from_store)
+    }
+
+    /// How many bytes a close has to write out, about.
+    pub fn unwritten(&self) -> usize {
+        self.db.unflushed()
     }
 
     /// What it stores, once it was closed ([`kv_store::Db::stored_bytes`]).

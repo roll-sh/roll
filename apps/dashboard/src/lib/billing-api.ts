@@ -146,6 +146,8 @@ export interface BillingSummary {
   cap_default: boolean;
   /** At the cap: machines suspended, other paid usage answers 402 `spend_cap_reached`. */
   capped: boolean;
+  /** On free: what the same person's other accounts without a plan used of the month they share. */
+  elsewhere_usd?: Usd;
   /** Overage charged so far this month, and how much of it adds up before it is (`null`: no subscription). */
   charged_usd: Usd;
   charged_every_usd: Usd | null;

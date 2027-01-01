@@ -192,6 +192,10 @@ impl Database for Served {
         Ok(Session::of(self.0.wake(asleep, access(&start)).await?, &start))
     }
 
+    fn unwritten(&self) -> usize {
+        self.0.unwritten()
+    }
+
     async fn close(&self) -> anyhow::Result<()> {
         Ok(self.0.close().await?)
     }

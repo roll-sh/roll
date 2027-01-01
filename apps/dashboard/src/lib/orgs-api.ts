@@ -34,6 +34,8 @@ export interface Org {
   member_machines?: boolean;
   created_by: string;
   created_at: number;
+  /** Nothing is in it: when its name comes free (docs/orgs.md, "Names"). */
+  name_free_at?: number;
   /** The caller's role (none: the operator, or one of roll's admins). */
   role?: OrgRole | null;
   members: number;

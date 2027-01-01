@@ -102,6 +102,9 @@ fn print_summary(v: &Value) {
         c => format!("cap {}{}", usd(c), if v["cap_default"].as_bool() == Some(true) { " (default)" } else { "" }),
     };
     println!("{}: {} used of {} included, overage {}, {cap}", s(&v["period"]), usd(&v["usage_usd"]), usd(&v["included_usd"]), usd(&v["overage_usd"]));
+    if v["elsewhere_usd"].as_str().and_then(|e| e.parse::<f64>().ok()).is_some_and(|e| e > 0.0) {
+        println!("{} more of it used by accounts that share it: one person and the free organisations they made", usd(&v["elsewhere_usd"]));
+    }
     if let Some(gb) = v["asleep_free_gb"].as_u64().filter(|gb| *gb > 0) {
         println!("sleeping machines are free up to {gb} GB of disk");
     }

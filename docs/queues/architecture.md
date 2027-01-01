@@ -130,6 +130,10 @@ every queue and its logs are local.
   server, against the system roots plus `ROLL_QUEUES_DATABASE_CA` (the image ships the RDS CA
   bundle). A metadata database from before (tables in `public`, with `mq_node` and `mq_owner`
   rows) is moved into the schema once and those rows are dropped: roll-cluster has them now.
+- **On one machine alone** the metadata is a SQLite file (`queues/meta.db`). A queue, exchange, binding, user, permission, policy
+  or vhost is on the disk before the client hears that it's there, as a confirmed message is. That costs each of them one sync of the disk.
+  Consumer offsets and publishers' numbers of streams and the answers kept for `Idempotency-Key` aren't waited for: a power
+  cut can take the last ones.
 - **Definitions owned by other crates** (webhooks) follow the same change feed. The broker
   emits `MetaChanged` for kinds it doesn't own, and their owner reconciles. A webhook created
   or changed on one node starts or restarts on every node.

@@ -343,6 +343,7 @@ impl Session {
                 env.writing = true;
                 let mut plan = apart(|| self.bind_query(&env, params, q)).await?;
                 let kept = matches!(&q.body, mysql_parser::ast::QueryBody::Select(s) if s.options.buffer_result);
+                crate::plan::is_storable(plan.unsure.as_deref())?;
                 plan.goes_into_columns(plan.columns.len(), kept);
                 Some(plan)
             }
@@ -911,7 +912,7 @@ impl Session {
                 Kind::Json | Kind::Geometry => return Err(Error::new(3753, "Cannot create a functional index on a function that returns a JSON or GEOMETRY value.")),
                 _ if ty.is_blob() => return Err(Error::new(3757, "Cannot create a functional index on an expression that returns a BLOB or TEXT. Please consider using CAST.")),
                 Kind::Null => return Err(Error::new(3761, format!("The used storage engine cannot index the expression '{}'.", c.part().unwrap_or_default()))),
-                _ => (ty.literal_bits, ty.dated) = (false, false),
+                _ => (ty.literal_bits, ty.dated, ty.calculated) = (false, false, false),
             }
             t.columns[*at].ty = StoredType::of(&ty, false);
         }

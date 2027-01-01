@@ -1,6 +1,6 @@
 //! What nodes of two releases share is as it was (docs/databases/README.md, "What a release may write").
 
-use crate::users::{Login, SCHEMA, verifier};
+use crate::users::{Login, add_to, verifier};
 use kept_formats::{COLUMNS, Kept, kept};
 
 fn of(name: &str) -> Kept {
@@ -11,7 +11,7 @@ fn of(name: &str) -> Kept {
 fn the_logins_columns() {
     let dir = tempfile::tempdir().unwrap();
     let db = code_sql::Db::open_sqlite(&dir.path().join("c.db"), Default::default()).unwrap();
-    db.ensure_schema(SCHEMA).unwrap();
+    add_to(&db).unwrap();
     of("columns").columns(&db.query(COLUMNS, code_sql::params![], |r| r.get::<_, String>(0)).unwrap());
 }
 

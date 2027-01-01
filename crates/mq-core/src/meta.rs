@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 pub mod kind {
     pub const VHOST: &str = "vhost";
@@ -192,8 +193,8 @@ struct MemInner {
 }
 
 impl MemMeta {
-    pub fn new() -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self::default())
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
     }
 }
 
@@ -263,19 +264,37 @@ impl MetaStore for MemMeta {
 
 // ── SQLite ──
 
+/// What's written here is on the disk before anybody hears that it is there: a queue that was declared outlives a power cut, as
+/// its messages do. Not so for [`BY_THE_WAY`].
 pub struct SqliteMeta {
-    db: Mutex<Connection>,
+    db: Arc<Mutex<Connection>>,
     path: String,
 }
 
+/// Kinds that are written often and that nobody is told of: a power cut may take the last ones. (With `STREAM_OFFSET` and
+/// `STREAM_PUBLISHER` they're written a while after the client stored them. The last is mq-http's: an answer to repeat.)
+const BY_THE_WAY: [&str; 3] = [kind::STREAM_OFFSET, kind::STREAM_PUBLISHER, "http_idempotency"];
+
+/// `dir`, and the directories it's in that are new: each is an entry of another one.
+fn create_dir(dir: &Path) -> anyhow::Result<()> {
+    let dir = std::path::absolute(dir)?;
+    let new = dir.ancestors().take_while(|d| !d.exists()).count();
+    std::fs::create_dir_all(&dir)?;
+    if cfg!(unix) {
+        dir.ancestors().skip(1).take(new).try_for_each(|d| std::fs::File::open(d)?.sync_all())?;
+    }
+    Ok(())
+}
+
 impl SqliteMeta {
-    pub fn open(path: &Path) -> anyhow::Result<std::sync::Arc<Self>> {
+    pub fn open(path: &Path) -> anyhow::Result<Arc<Self>> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            create_dir(dir)?;
         }
         let db = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        // (`fullfsync`: on macOS a sync alone may leave it in the drive.)
         db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS meta (
                kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, version INTEGER NOT NULL,
                PRIMARY KEY (kind, key));
@@ -284,7 +303,7 @@ impl SqliteMeta {
              CREATE TABLE IF NOT EXISTS meta_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
              INSERT OR IGNORE INTO meta_version VALUES (1, 0);",
         )?;
-        Ok(std::sync::Arc::new(SqliteMeta { db: Mutex::new(db), path: path.display().to_string() }))
+        Ok(Arc::new(SqliteMeta { db: Arc::new(Mutex::new(db)), path: path.display().to_string() }))
     }
 
     fn bump(tx: &rusqlite::Transaction, kind: &str, key: &str, value: Option<&str>) -> rusqlite::Result<i64> {
@@ -294,6 +313,33 @@ impl SqliteMeta {
         tx.execute("DELETE FROM meta_log WHERE version < ?1", params![v - 100_000])?;
         Ok(v)
     }
+
+    /// Write (`None`: delete) a row if it's at `expected`, if that's asked for. Its version then, or `None`: it isn't at that one, or
+    /// there's none to delete. Not on a thread that others need: it waits for the disk.
+    async fn write(&self, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Option<i64>> {
+        let (db, kind, key, text) = (self.db.clone(), kind.to_string(), key.to_string(), value.map(Value::to_string));
+        tokio::task::spawn_blocking(move || {
+            let mut db = db.lock();
+            db.pragma_update(None, "synchronous", if BY_THE_WAY.contains(&&*kind) { "NORMAL" } else { "FULL" })?;
+            let tx = db.transaction()?;
+            let cur: Option<i64> = tx.query_row("SELECT version FROM meta WHERE kind = ?1 AND key = ?2", params![kind, key], |r| r.get(0)).optional()?;
+            if expected.is_some_and(|e| e != cur) || text.is_none() && cur.is_none() {
+                return Ok(None);
+            }
+            let v = Self::bump(&tx, &kind, &key, text.as_deref())?;
+            match text {
+                Some(text) => tx.execute(
+                    "INSERT INTO meta (kind, key, value, version) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (kind, key) DO UPDATE SET value = excluded.value, version = excluded.version",
+                    params![kind, key, text, v],
+                )?,
+                None => tx.execute("DELETE FROM meta WHERE kind = ?1 AND key = ?2", params![kind, key])?,
+            };
+            tx.commit()?;
+            Ok(Some(v))
+        })
+        .await?
+    }
 }
 
 #[async_trait]
@@ -302,25 +348,10 @@ impl MetaStore for SqliteMeta {
         Ok(self.get_versioned(kind, key).await?.map(|(v, _)| v))
     }
     async fn put(&self, kind: &str, key: &str, value: &Value) -> anyhow::Result<i64> {
-        let text = value.to_string();
-        let mut db = self.db.lock();
-        let tx = db.transaction()?;
-        let v = Self::bump(&tx, kind, key, Some(&text))?;
-        tx.execute(
-            "INSERT INTO meta (kind, key, value, version) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (kind, key) DO UPDATE SET value = excluded.value, version = excluded.version",
-            params![kind, key, text, v],
-        )?;
-        tx.commit()?;
-        Ok(v)
+        Ok(self.write(kind, key, Some(value), None).await?.unwrap_or(0))
     }
     async fn delete(&self, kind: &str, key: &str) -> anyhow::Result<()> {
-        let mut db = self.db.lock();
-        let tx = db.transaction()?;
-        if tx.execute("DELETE FROM meta WHERE kind = ?1 AND key = ?2", params![kind, key])? > 0 {
-            Self::bump(&tx, kind, key, None)?;
-        }
-        tx.commit()?;
+        self.write(kind, key, None, None).await?;
         Ok(())
     }
     async fn list(&self, kind: &str) -> anyhow::Result<Vec<(String, Value)>> {
@@ -346,31 +377,10 @@ impl MetaStore for SqliteMeta {
         Ok(out)
     }
     async fn cas(&self, kind: &str, key: &str, expected: Option<i64>, value: &Value) -> anyhow::Result<Option<i64>> {
-        let text = value.to_string();
-        let mut db = self.db.lock();
-        let tx = db.transaction()?;
-        let cur: Option<i64> = tx.query_row("SELECT version FROM meta WHERE kind = ?1 AND key = ?2", params![kind, key], |r| r.get(0)).optional()?;
-        if cur != expected {
-            return Ok(None);
-        }
-        let v = Self::bump(&tx, kind, key, Some(&text))?;
-        tx.execute(
-            "INSERT INTO meta (kind, key, value, version) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (kind, key) DO UPDATE SET value = excluded.value, version = excluded.version",
-            params![kind, key, text, v],
-        )?;
-        tx.commit()?;
-        Ok(Some(v))
+        self.write(kind, key, Some(value), Some(expected)).await
     }
     async fn delete_at(&self, kind: &str, key: &str, version: i64) -> anyhow::Result<bool> {
-        let mut db = self.db.lock();
-        let tx = db.transaction()?;
-        let was = tx.execute("DELETE FROM meta WHERE kind = ?1 AND key = ?2 AND version = ?3", params![kind, key, version])? > 0;
-        if was {
-            Self::bump(&tx, kind, key, None)?;
-        }
-        tx.commit()?;
-        Ok(was)
+        Ok(self.write(kind, key, None, Some(Some(version))).await?.is_some())
     }
     async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(Value, i64)>> {
         let db = self.db.lock();
@@ -452,5 +462,22 @@ mod tests {
         let p = std::env::temp_dir().join(format!("mq-meta-{}.db", crate::rand_u64()));
         exercise(SqliteMeta::open(&p).unwrap().as_ref()).await;
         std::fs::remove_file(p).ok();
+    }
+
+    /// (What a power cut would take can't be seen here: how the last write was made can.)
+    #[tokio::test]
+    async fn what_somebody_was_told_is_on_the_disk() {
+        let dir = std::env::temp_dir().join(format!("mq-meta-{}", crate::rand_u64()));
+        let m = SqliteMeta::open(&dir.join("new/meta.db")).unwrap();
+        let synced = || m.db.lock().query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap() >= 2;
+        for kind in [kind::QUEUE, kind::EXCHANGE, kind::BINDING, kind::USER, kind::PERMISSION, kind::POLICY, kind::PARAMETER, kind::VHOST, kind::VHOST_IDS, kind::MQTT_RETAINED] {
+            m.put(kind::STREAM_OFFSET, "o", &json!(1)).await.unwrap();
+            assert!(!synced());
+            let at = m.cas(kind, "a", None, &json!(1)).await.unwrap().unwrap();
+            assert!(synced(), "{kind}");
+            m.put(kind::STREAM_OFFSET, "o", &json!(2)).await.unwrap();
+            assert!(m.delete_at(kind, "a", at).await.unwrap() && synced(), "{kind}");
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 }

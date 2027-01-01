@@ -38,11 +38,9 @@ const STREAM: usize = 8 << 20;
 /// A part holds this many pages (256 MiB), or more in a database that would have over 64 of them.
 const PART: u32 = 64 << 10;
 
-/// Writers wait while more than so many times `flush_bytes` of commits wait for a flush to take them.
+/// Writers wait while more than so many times `flush_bytes` of commits wait for a flush to take them. (And by all that is in memory:
+/// `room.rs`.)
 const WAITING: usize = 4;
-/// And while there's more than so many times that in memory in all, what is gathered behind a flush included: one that takes long
-/// holds nobody up before that.
-const IN_MEMORY: usize = 16;
 
 /// An open keeps so many times `flush_bytes` of commits in memory: as much as an owner leaves whose flushes keep up as far as its
 /// writers wait for them, which is those, what was being gathered, and the last commit. So whoever takes over from it waits for no
@@ -55,10 +53,34 @@ const PAUSE: Duration = Duration::from_millis(500);
 /// Start what is due after a commit. Cheap when nothing is. Not at an open: a database that is only
 /// read a little would start the same merge again and again.
 pub(crate) fn tend(core: &Arc<Core>) {
-    if flush_due(core) && !core.flushing.swap(true, SeqCst) {
+    if flush_due(core) {
+        gather(core, false);
+    }
+    if !resting(core) && merge_due(&core.inner.lock().stack).is_some() && !core.merging.swap(true, SeqCst) {
         let c = core.clone();
         core.spawn(async move {
-            let mut done = Ok(true);
+            let done = merge(&c).await;
+            c.merging.store(false, SeqCst);
+            match done {
+                Ok(()) => tend(&c),
+                Err(Error::Closed) => {}
+                Err(e) => tracing::warn!("merging a database's layers: {e}"),
+            }
+            c.relief.notify_waiters();
+        });
+    }
+}
+
+/// Write out what there is, be it little: others need the memory.
+pub(crate) fn write_out_soon(core: &Arc<Core>) {
+    gather(core, true);
+}
+
+fn gather(core: &Arc<Core>, all: bool) {
+    if !core.flushing.swap(true, SeqCst) {
+        let c = core.clone();
+        core.spawn(async move {
+            let mut done = if all { flush(&c, true).await } else { Ok(true) };
             while matches!(done, Ok(true)) && flush_due(&c) {
                 done = flush(&c, false).await;
             }
@@ -77,19 +99,6 @@ pub(crate) fn tend(core: &Arc<Core>) {
             c.relief.notify_waiters();
         });
     }
-    if !resting(core) && merge_due(&core.inner.lock().stack).is_some() && !core.merging.swap(true, SeqCst) {
-        let c = core.clone();
-        core.spawn(async move {
-            let done = merge(&c).await;
-            c.merging.store(false, SeqCst);
-            match done {
-                Ok(()) => tend(&c),
-                Err(Error::Closed) => {}
-                Err(e) => tracing::warn!("merging a database's layers: {e}"),
-            }
-            c.relief.notify_waiters();
-        });
-    }
 }
 
 /// Whether rewriting layers failed lately. Storage that takes small objects and refuses large ones would
@@ -102,8 +111,7 @@ fn resting(core: &Core) -> bool {
 pub(crate) fn pressed(core: &Core) -> bool {
     let stack = core.inner.lock().stack.clone();
     let waiting: usize = stack.runs[1..].iter().filter_map(Run::mem).map(|m| m.size().bytes).sum();
-    let bytes = core.store.cfg.flush_bytes;
-    waiting > WAITING * bytes || stack.in_memory() > IN_MEMORY * bytes || stack.runs.len() > 4 * FAN_IN && core.merging.load(SeqCst)
+    waiting > WAITING * core.store.cfg.flush_bytes || stack.runs.len() > 4 * FAN_IN && core.merging.load(SeqCst)
 }
 
 /// Whether that's enough for a layer.
@@ -201,7 +209,9 @@ pub(crate) async fn write_out(core: &Arc<Core>) -> Result<()> {
     }
     let small = stack.runs[last + 1..].iter().take_while(|r| r.layer().is_some_and(|l| l.meta.data.is_some())).count();
     let edit = written(core, &stack, first..last + 1 + small, false, false).await?;
-    core.inner.lock().stack = Arc::new(edit(&stack));
+    let mut i = core.inner.lock();
+    i.stack = Arc::new(edit(&stack));
+    core.count(i.stack.in_memory(), None);
     Ok(())
 }
 

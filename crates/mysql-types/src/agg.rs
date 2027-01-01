@@ -101,7 +101,7 @@ impl Aggregate {
             Kinds::Sum | Kinds::Avg | Kinds::StdPop | Kinds::StdSamp | Kinds::VarPop | Kinds::VarSamp => Type { length: 23, ..Type::double() },
             Kinds::Min | Kinds::Max | Kinds::AnyValue => {
                 coercibility = args.first().map_or(Coercibility::Ignorable, |a| a.coercibility);
-                if kind == Kinds::AnyValue { one.counted() } else { one.computed() }
+                if kind == Kinds::AnyValue { one.counted().calculated() } else { one.computed().calculated() }
             }
             Kinds::BitAnd | Kinds::BitOr | Kinds::BitXor if one.is_binary() && !one.literal_bits => {
                 nullable = false;
@@ -124,8 +124,13 @@ impl Aggregate {
             }
             Kinds::JsonArray | Kinds::JsonObject => Type { collation: Collation::UTF8MB4_BIN, ..Type::new(Kind::Json) },
         };
-        // (There a calculated DOUBLE has as much room as a column's.)
-        let args = types.into_iter().map(|t| if kind == Kinds::GroupConcat && t.kind == Kind::Double { Type { length: 22, ..t } } else { t }).collect();
+        // (There a calculated DOUBLE has as much room as a column's, and a FLOAT its own digits.)
+        let as_column = |t: Type| match t.kind {
+            Kind::Double => Type { length: 22, loose: false, calculated: false, ..t },
+            Kind::Float => Type { calculated: false, ..t },
+            _ => t,
+        };
+        let args = types.into_iter().map(|t| if kind == Kinds::GroupConcat { as_column(t) } else { t }).collect();
         Ok(Aggregate { kind, ty, nullable, coercibility, args, separator: sep })
     }
 

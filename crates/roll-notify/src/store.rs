@@ -204,6 +204,13 @@ pub fn close(c: &Conn<'_>, id: &str, now: i64) -> R<()> {
     Ok(())
 }
 
+/// It's over without a word: what wasn't sent yet isn't.
+pub fn forget(c: &Conn<'_>, id: &str, now: i64) -> R<()> {
+    c.execute("UPDATE notify_problems SET closed_at = ? WHERE id = ? AND closed_at IS NULL", params![now, id])?;
+    c.execute("DELETE FROM notify_deliveries WHERE problem = ? AND status = 'pending' AND attempts = 0", [id])?;
+    Ok(())
+}
+
 fn deliver(c: &Conn<'_>, place: &str, problem: &str, over: bool, next: i64, now: i64) -> R<()> {
     c.execute(
         "INSERT INTO notify_deliveries (id, place, problem, over, status, attempts, next_at, at) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?) ON CONFLICT (place, problem, over) DO NOTHING",

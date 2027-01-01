@@ -150,6 +150,57 @@ fn a_literal_read_by_the_clock_is_in_no_kept_plan() {
     });
 }
 
+/// A text prepared twice, under two settings: each statement keeps the date it read.
+#[test]
+fn a_text_prepared_twice_has_its_own_dates_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE TABLE n (d date, k int)").unwrap();
+    let sql = "INSERT INTO n VALUES ('2/1/2026', $1)";
+    for other in ["b", ""] {
+        s.query("TRUNCATE n; SET datestyle = 'iso, mdy'").unwrap();
+        ext(&mut s, "a", sql, &[Some("1")]).unwrap();
+        s.query("SET datestyle = 'iso, dmy'").unwrap();
+        for _ in 0..8 {
+            ext(&mut s, other, sql, &[Some("2")]).unwrap();
+            ext(&mut s, "a", "", &[Some("1")]).unwrap();
+        }
+        assert_eq!(one(&mut s, "SELECT count(*) FROM n WHERE d = CASE k WHEN 1 THEN date '2026-02-01' ELSE date '2026-01-02' END"), Some(Value::Int8(17)), "beside {other:?}");
+        s.query("DEALLOCATE ALL").unwrap();
+    }
+}
+
+/// Around a clock change a local time isn't in the order of its instant: a comparison with a timestamptz leaves out no partition that has
+/// a row for it. (18.6 does lose some: its bounds are instants, and a skipped local time is one after the change.)
+#[test]
+fn no_partition_with_a_matching_row_goes_around_a_clock_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    // The zone, the day it changes, and the local hours the partitions begin at.
+    for (zone, day) in [("America/New_York", "2026-03-08"), ("America/New_York", "2026-11-01"), ("America/Havana", "2026-03-08"), ("America/Havana", "2026-11-01"),
+        ("Australia/Lord_Howe", "2026-10-04"), ("Pacific/Apia", "2011-12-30"), ("Pacific/Apia", "2011-12-31"), ("UTC", "2026-01-01")] {
+        for ty in ["timestamp", "timestamptz", "date"] {
+            let hours = if ty == "date" { "-48, -24, 0, 24, 48" } else { "-48, -24, 0, 1, 2, 3, 24, 48" };
+            s.query(&format!("DROP TABLE IF EXISTS p; SET timezone = '{zone}'; CREATE TABLE p (at {ty}) PARTITION BY RANGE (at); CREATE TABLE pd PARTITION OF p DEFAULT")).unwrap();
+            // (Two hours can be one instant.)
+            let r = s.query(&format!("SELECT at::text FROM (SELECT DISTINCT (timestamp '{day}' + h * interval '1 hour')::{ty} AS at FROM unnest(ARRAY[{hours}]) h) q ORDER BY q.at")).unwrap();
+            let bounds: Vec<String> = r.last().unwrap().rows.iter().map(|r| if let Value::Text(t) = &r[0] { t.to_string() } else { panic!("a bound: {:?}", r[0]) }).collect();
+            for (i, w) in bounds.windows(2).enumerate() {
+                s.query(&format!("CREATE TABLE p{i} PARTITION OF p FOR VALUES FROM ('{}') TO ('{}')", w[0], w[1])).unwrap();
+            }
+            s.query(&format!("INSERT INTO p SELECT (timestamp '{day}' + g * interval '30 minutes')::{ty} FROM generate_series(-100, 100) g")).unwrap();
+            for h in [-25, -24, -2, -1, 0, 1, 2, 3, 4, 23, 24, 25] {
+                for op in ["<", "<=", "=", ">=", ">"] {
+                    for other in ["timestamptz", "date", "timestamp"] {
+                        let mut count = |on: &str| one(&mut s, &format!("SET enable_partition_pruning = {on}; SELECT count(*) FROM p WHERE at {op} (timestamp '{day}' + interval '{h} hours')::{other}"));
+                        assert_eq!(count("on"), count("off"), "{ty} {op} {other} of {day} and {h} h in {zone}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A text that differs in every query makes few plans to keep, not one each; a text that comes again finds its plan again soon, and
 /// one that comes in between keeps its own.
 #[test]

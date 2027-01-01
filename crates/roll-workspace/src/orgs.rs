@@ -162,6 +162,9 @@ pub struct Org {
     pub member_machines: bool,
     pub created_by: String,
     pub created_at: i64,
+    /// Nothing is in it: when its name comes free (docs/orgs.md, "Names").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_free_at: Option<i64>,
     /// The caller's role, when they're a member.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<OrgRole>,
@@ -341,10 +344,10 @@ pub(crate) fn no_org(r: &str) -> Error {
     Error::NotFound(format!("no org {r}"))
 }
 
-const ORG_COLUMNS: &str = "o.id, o.name, o.display_name, o.code_owner, o.base_repo, o.base_project, o.created_by, o.created_at, (SELECT COUNT(*) FROM org_members c WHERE c.org_id = o.id), o.member_machines";
+const ORG_COLUMNS: &str = "o.id, o.name, o.display_name, o.code_owner, o.base_repo, o.base_project, o.created_by, o.created_at, (SELECT COUNT(*) FROM org_members c WHERE c.org_id = o.id), o.member_machines, (SELECT u.told_at FROM org_name_use u WHERE u.org_id = o.id)";
 
 fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<Org> {
-    let role: Option<String> = r.get(10)?;
+    let role: Option<String> = r.get(11)?;
     Ok(Org {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -356,6 +359,7 @@ fn org_row(r: &code_sql::Row<'_>) -> code_sql::Result<Org> {
         member_machines: r.get::<_, i64>(9)? != 0,
         created_by: r.get(6)?,
         created_at: r.get(7)?,
+        name_free_at: r.get::<_, Option<i64>>(10)?.map(|told| told + crate::unused::NOTICE_MS),
         role: role.as_deref().map(OrgRole::stored),
         members: r.get(8)?,
     })
@@ -854,7 +858,7 @@ impl Workspace {
             for m in &members {
                 record(c, now, "org.lost", &id, actor, Some(m), json!({ "projects": [id] }))?;
             }
-            for t in ["org_members", "org_invites", "org_names", "org_groups"] {
+            for t in ["org_members", "org_invites", "org_names", "org_groups", "org_name_use"] {
                 c.execute(&format!("DELETE FROM {t} WHERE org_id = ?"), [id.as_str()])?;
             }
             crate::shortcuts::forget_deleted_org(c, &id)?;
