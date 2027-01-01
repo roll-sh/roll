@@ -1213,7 +1213,7 @@ impl Resources for RollResources {
                 return Err(e);
             }
         };
-        let mut kept = serde_json::json!({ "id": made.r#ref, "name": name, "kept": made.kept });
+        let mut kept = serde_json::json!({ "id": made.r#ref, "name": name, "kept": made.kept.as_deref().and_then(|k| crate::previews::data::to_retire(b.kind() == roll_previews::Kind::Search, k)) });
         if let Some(m) = masked {
             kept["masked"] = m;
         }
@@ -1231,6 +1231,10 @@ impl Resources for RollResources {
         };
         let Some(k) = self.brancher(kind).map(|b| b.kind()) else { return Ok(None) };
         Ok(Some(engine.mask_digest(project, k, r#ref)?).filter(|d| !d.is_empty()))
+    }
+
+    fn branch_record(&self, kind: LinkKind, kept: &str) -> anyhow::Result<Option<String>> {
+        crate::previews::data::renewed(kind == LinkKind::Search, kept)
     }
 
     async fn unbranch(&self, kind: LinkKind, r#ref: &str, kept: &str) -> anyhow::Result<()> {

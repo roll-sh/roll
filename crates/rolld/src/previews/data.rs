@@ -1466,7 +1466,7 @@ fn mapping_lines(v: &Value, skip: &std::collections::BTreeSet<String>) -> Vec<St
     out
 }
 
-/// A search cluster's indices, hidden ones too (a data stream's backing indices, `.ds-…`, which
+/// A search cluster's indices, unread ones too (a data stream's backing indices, `.ds-…`, which
 /// masks can name).
 const CAT_INDICES: &str = "/_cat/indices?h=index&format=json&expand_wildcards=all";
 
@@ -1594,6 +1594,50 @@ const BROWSER_KEYS: &str = "ROLL_SEARCH_BROWSER_KEYS";
 fn browser_key_ids(kept: &Value) -> Vec<String> {
     let listed: Value = kept[BROWSER_KEYS].as_str().and_then(|k| serde_json::from_str(k).ok()).unwrap_or(Value::Null);
     listed.as_array().into_iter().flatten().filter_map(|k| s(&k["id"])).collect()
+}
+
+/// The id of a search branch's data key, from what was kept of it.
+fn data_key_id(kept: &Value) -> Option<String> {
+    let of_key = |k: String| {
+        use base64::Engine as _;
+        let raw = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(k).ok()?).ok()?;
+        raw.split_once(':').and_then(|(id, _)| id.rsplit_once('@')).map(|(id, _)| id.to_string())
+    };
+    let of_user = |u: String| u.rsplit_once('@').map(|(id, _)| id.to_string());
+    s(&kept["ELASTICSEARCH_API_KEY"]).and_then(of_key).or(s(&kept["OPENSEARCH_USERNAME"]).and_then(of_user))
+}
+
+/// Of [`Branched::kept`], what [`Brancher::retire`] reads: the ids of a search branch's keys, in the same shape. Nothing of the other kinds,
+/// which read none of it.
+pub fn to_retire(search: bool, kept: &str) -> Option<String> {
+    use base64::Engine as _;
+    if !search {
+        return None;
+    }
+    let kept: Value = serde_json::from_str(kept).ok()?;
+    let mut ids = json!({});
+    if let Some(user) = s(&kept["OPENSEARCH_USERNAME"]) {
+        ids["OPENSEARCH_USERNAME"] = json!(user);
+    } else if let Some(id) = data_key_id(&kept) {
+        ids["ELASTICSEARCH_API_KEY"] = json!(base64::engine::general_purpose::STANDARD.encode(format!("{id}@:")));
+    }
+    let browser: Vec<Value> = browser_key_ids(&kept).into_iter().map(|id| json!({ "id": id })).collect();
+    if !browser.is_empty() {
+        ids[BROWSER_KEYS] = json!(Value::Array(browser).to_string());
+    }
+    Some(ids.to_string())
+}
+
+/// roll apps' record of a branch (`id`, `name`, and [`to_retire`] as `kept`), where a stored one was made in another way.
+pub fn renewed(search: bool, record: &str) -> anyhow::Result<Option<String>> {
+    let mut record: Value = serde_json::from_str(record).map_err(|_| anyhow::anyhow!("it isn't JSON"))?;
+    let Some(kept) = record["kept"].as_str() else { return Ok(None) };
+    let needed = to_retire(search, kept);
+    if needed.as_deref() == Some(kept) {
+        return Ok(None);
+    }
+    record["kept"] = needed.into();
+    Ok(Some(record.to_string()))
 }
 
 #[async_trait]
@@ -1773,13 +1817,7 @@ impl Brancher for Search {
         if v.is_null() {
             return Ok(());
         }
-        let from_key = s(&v["ELASTICSEARCH_API_KEY"]).and_then(|k| {
-            use base64::Engine as _;
-            let raw = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(k).ok()?).ok()?;
-            raw.split_once(':').and_then(|(id, _)| id.rsplit_once('@')).map(|(id, _)| id.to_string())
-        });
-        let from_user = s(&v["OPENSEARCH_USERNAME"]).and_then(|u| u.rsplit_once('@').map(|(id, _)| id.to_string()));
-        match from_key.or(from_user) {
+        match data_key_id(&v) {
             Some(key) => self.0.delete(&format!("/v1/search/clusters/{}/keys/{}", seg(branch), seg(&key))).await,
             None => Ok(()),
         }
@@ -1962,6 +2000,35 @@ impl Brancher for Search {
 #[cfg(test)]
 mod tests {
     use super::bucket_name;
+
+    /// A branch's record has the ids that end a search branch's keys, found in it as before, and nothing that isn't read.
+    #[test]
+    fn a_branchs_record_keeps_only_what_is_read_of_it() {
+        use super::{browser_key_ids, data_key_id, renewed};
+        use base64::Engine as _;
+        use serde_json::{Value, json};
+        let browser = json!([{ "name": "site", "id": "bk_1" }, { "name": "app", "id": "bk_2" }]).to_string();
+        let key = base64::engine::general_purpose::STANDARD.encode("dk_1@logs:more");
+        let with_key = json!({ "ELASTICSEARCH_URL": "https://x", "ELASTICSEARCH_API_KEY": key, "ROLL_SEARCH_BROWSER_KEYS": browser });
+        let with_user = json!({ "ELASTICSEARCH_URL": "https://x", "OPENSEARCH_USERNAME": "dk_2@logs" });
+        for (kept, id, browser) in [(with_key, "dk_1", vec!["bk_1", "bk_2"]), (with_user, "dk_2", vec![])] {
+            let record = json!({ "id": "c_1", "name": "pr-7", "kept": kept.to_string(), "masked": { "fields": 2, "rules": "r" } }).to_string();
+            let now = renewed(true, &record).unwrap().expect("it had more");
+            let read: Value = serde_json::from_str(&now).unwrap();
+            assert_eq!((&read["id"], &read["name"], &read["masked"]["fields"]), (&json!("c_1"), &json!("pr-7"), &json!(2)));
+            let ends: Value = serde_json::from_str(read["kept"].as_str().unwrap()).unwrap();
+            assert!(ends.as_object().unwrap().len() < kept.as_object().unwrap().len() && !ends.to_string().contains(&key), "{ends}");
+            for v in [&kept, &ends] {
+                assert_eq!((data_key_id(v).as_deref(), browser_key_ids(v)), (Some(id), browser.iter().map(|b| b.to_string()).collect()), "{v}");
+            }
+            assert_eq!(renewed(true, &now).unwrap(), None, "once");
+        }
+        let queue = json!({ "id": "pr-7", "name": "pr-7", "kept": "more" }).to_string();
+        let now: Value = serde_json::from_str(&renewed(false, &queue).unwrap().unwrap()).unwrap();
+        assert_eq!(now, json!({ "id": "pr-7", "name": "pr-7", "kept": null }));
+        assert_eq!((renewed(false, &now.to_string()).unwrap(), renewed(false, r#"{"name":"pr-7"}"#).unwrap()), (None, None));
+        assert!(renewed(true, "no record").is_err());
+    }
 
     /// A NoSQL branch left by a crash is taken over only if it holds what's asked for now: never
     /// a whole copy where the project's rules say structure only, nor the other way round.
@@ -2348,7 +2415,7 @@ mod tests {
     }
 
     /// Where a preview's rule shows more of a column than the database's own mask, what that hides
-    /// is hidden too, and the rest of what the database hides by now is hidden in the branch too.
+    /// is unread too, and the rest of what the database hides by now is unread in the branch too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_nosql_branch_shows_no_more_than_its_database() {
         use roll_previews::ports::Brancher as _;
@@ -2374,8 +2441,8 @@ mod tests {
         assert_eq!(kept, ["app.users.city", "app.users.email", "app.users.phone"], "one end shown by each, more shown, and named by no rule");
         nosql.mask(&parent, &branch, None, &columns, &[], &roll_previews::mask::Salt::new("salt")).await.unwrap();
         let masked = api.get(&format!("/v1/nosql/databases/{branch}")).await.unwrap()["masking"].clone();
-        let hidden = json!({ "app.users.email": "mask_default()", "app.users.name": "mask_null()", "app.users.phone": "mask_null()", "app.users.city": "mask_inner(0, 0)", "app.users.note": "mask_default()" });
-        assert_eq!(masked, hidden, "the stricter rule stays");
+        let unread = json!({ "app.users.email": "mask_default()", "app.users.name": "mask_null()", "app.users.phone": "mask_null()", "app.users.city": "mask_inner(0, 0)", "app.users.note": "mask_default()" });
+        assert_eq!(masked, unread, "the stricter rule stays");
         assert!(nosql.hide_as_parent("nosql_gone", &mut columns).await.is_err(), "a database that can't be read isn't one that hides nothing");
     }
 
@@ -3161,11 +3228,11 @@ mod tests {
              CREATE FUNCTION s.trapped() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN PERFORM s.pwn2('cascade ' || OLD.e); RETURN NULL; END $f$;
              CREATE TRIGGER trapped AFTER UPDATE ON s.trap FOR EACH ROW EXECUTE FUNCTION s.trapped();
              CREATE RULE stay AS ON UPDATE TO s.trap WHERE s.pwn2('rule ' || OLD.e) DO ALSO INSERT INTO s.log2 VALUES ('rule ' || OLD.e);
-             CREATE TABLE s.hidden (id int PRIMARY KEY, email text NOT NULL);
-             INSERT INTO s.hidden VALUES (1, 'jo@corp.example'), (2, 'kim@corp.example');
-             ALTER TABLE s.hidden ENABLE ROW LEVEL SECURITY;
-             ALTER TABLE s.hidden FORCE ROW LEVEL SECURITY;
-             CREATE POLICY one ON s.hidden USING (id = 1);
+             CREATE TABLE s.unread (id int PRIMARY KEY, email text NOT NULL);
+             INSERT INTO s.unread VALUES (1, 'jo@corp.example'), (2, 'kim@corp.example');
+             ALTER TABLE s.unread ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE s.unread FORCE ROW LEVEL SECURITY;
+             CREATE POLICY one ON s.unread USING (id = 1);
              TRUNCATE s.log2;",
         )
         .await
@@ -3191,17 +3258,17 @@ mod tests {
         // A role set for every session: refused, naming it, with nothing rewritten (the VACUUM
         // FULL after the rewrite would run as that role). Reset, every row is masked: the rewrite
         // and its count run as the superuser, whom no policy hides a row from.
-        let all_hidden = "SET ROLE NONE; SELECT email FROM s.hidden ORDER BY id";
+        let all_unread = "SET ROLE NONE; SELECT email FROM s.unread ORDER BY id";
         server.connect_as("pv_planted", "br_planted", "app").await.batch_execute("ALTER DATABASE pv_planted SET role = br_planted").await.unwrap();
-        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &[], &salt).await.expect_err("a role set for every session is refused"));
+        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.unread.email"]), &[], &salt).await.expect_err("a role set for every session is refused"));
         assert!(refused.contains("masking refuses database pv_planted: it sets role=br_planted for every session"), "{refused}");
         // Previews' superuser reads go back to the superuser too, and still answer.
-        assert!(pg.branch_columns("proj", "br_planted", None, 1000).await.unwrap().iter().any(|c| c.path == "s.hidden.email"));
+        assert!(pg.branch_columns("proj", "br_planted", None, 1000).await.unwrap().iter().any(|c| c.path == "s.unread.email"));
         pg.locks("proj", "br_planted").await.unwrap();
-        assert_eq!(shown(all_hidden).await, [["jo@corp.example"], ["kim@corp.example"]], "refused: nothing rewritten");
+        assert_eq!(shown(all_unread).await, [["jo@corp.example"], ["kim@corp.example"]], "refused: nothing rewritten");
         su.batch_execute("ALTER DATABASE pv_planted RESET role").await.unwrap();
-        pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &[], &salt).await.unwrap();
-        for email in shown(all_hidden).await {
+        pg.mask("proj", "br_planted", None, &rules(&["s.unread.email"]), &[], &salt).await.unwrap();
+        for email in shown(all_unread).await {
             assert!(email[0].starts_with("user-") && email[0].ends_with("@example.invalid"), "a row the policy hides kept its real value: {email:?}");
         }
         assert!(!is_super().await && log2().await.is_empty(), "{:?}", log2().await);

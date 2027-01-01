@@ -8098,6 +8098,32 @@ impl Store {
         rows.into_iter().map(|(k, r, kept)| Ok((LinkKind::parse(&k)?, r, kept))).collect()
     }
 
+    /// The records of branches (`kept`), each as `now` makes it where that says something else
+    /// ([`crate::integrations::Resources::branch_record`]): how many rows changed, by the resource's kind. One that can't be read or
+    /// changed stays as it is and is said; the others don't wait for it.
+    pub fn renew_branch_records(&self, now: impl Fn(LinkKind, &str) -> anyhow::Result<Option<String>>) -> Result<BTreeMap<String, usize>> {
+        let records: Vec<(String, String)> = self.db.query("SELECT kind, kept FROM env_branches UNION SELECT kind, kept FROM orphan_branches", (), |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut renewed = BTreeMap::new();
+        for (kind, was) in records {
+            // Environments that share a branch are found by its record, so all of one change at once, in a write like those that take, claim
+            // and drop branches: one that came between would find its branch used by nobody else, and delete it under the others.
+            let renew = || -> anyhow::Result<usize> {
+                let Some(is) = now(LinkKind::parse(&kind)?, &was)? else { return Ok(0) };
+                Ok(self.db.write_erasing(|c| {
+                    let rows = c.execute("UPDATE env_branches SET kept = ? WHERE kind = ? AND kept = ?", params![is, kind, was])?;
+                    c.execute("INSERT INTO orphan_branches (kind, ref, kept, at) SELECT kind, ref, ?, at FROM orphan_branches WHERE kind = ? AND kept = ? ON CONFLICT (kind, ref, kept) DO NOTHING", params![is, kind, was])?;
+                    Ok::<_, code_sql::Error>(rows + c.execute("DELETE FROM orphan_branches WHERE kind = ? AND kept = ?", params![kind, was])?)
+                })?)
+            };
+            match renew() {
+                Ok(0) => {}
+                Ok(n) => *renewed.entry(kind).or_default() += n,
+                Err(e) => tracing::warn!(kind, error = %e, "apps: a branch's record couldn't be renewed"),
+            }
+        }
+        Ok(renewed)
+    }
+
     pub fn forget_orphan_branch(&self, kind: LinkKind, r#ref: &str, kept: &str) -> Result<()> {
         self.execute("DELETE FROM orphan_branches WHERE kind = ? AND ref = ? AND kept = ?", params![kind.as_str(), r#ref, kept])?;
         Ok(())
@@ -9810,6 +9836,30 @@ mod tests {
         assert!(s.queue_deliveries(&[], &held, &[], 2, 4).unwrap());
         s.defer_held(3, i64::MAX).unwrap();
         assert_eq!(s.held_alerts(code_sql::now_ms(), 1).unwrap(), [(4, "svc_b".to_string(), "production".to_string())]);
+    }
+
+    /// Branches' records as they're made now: those that environments share stay the same one, an orphan's goes on waiting, and one that
+    /// can't be read keeps none of the others.
+    #[test]
+    fn branches_records_are_renewed_where_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
+        let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
+        for (service, kind, kept) in [("svc_a", "queue", "b1 more"), ("svc_b", "queue", "b1 more"), ("svc_c", "stream", "b2"), ("svc_d", "bucket", "unreadable"), ("svc_e", "tasks", "b3 more")] {
+            s.db.execute("INSERT INTO env_branches (service, env, kind, ref, kept, vars) VALUES (?, 'staging', ?, 'r', ?, '')", params![service, kind, kept]).unwrap();
+        }
+        for kept in ["b4 more", "b5 more", "b5"] {
+            s.db.execute("INSERT INTO orphan_branches (kind, ref, kept, at) VALUES ('queue', 'r', ?, 1)", params![kept]).unwrap();
+        }
+        let now = |_: LinkKind, kept: &str| match kept {
+            "unreadable" => anyhow::bail!("it isn't JSON"),
+            k => Ok(k.strip_suffix(" more").map(str::to_string)),
+        };
+        assert_eq!(s.renew_branch_records(now).unwrap(), BTreeMap::from([("queue".to_string(), 4), ("tasks".to_string(), 1)]));
+        let all = |sql: &str| s.db.query(sql, (), |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(all("SELECT kept FROM env_branches ORDER BY service"), ["b1", "b1", "b2", "unreadable", "b3"]);
+        assert_eq!(all("SELECT kept FROM orphan_branches ORDER BY kept"), ["b4", "b5"]);
+        assert!(s.renew_branch_records(now).unwrap().is_empty(), "nothing is left to do");
     }
 
     /// Traffic since a minute counts the hours rolled up wholly after it, never the hour it
