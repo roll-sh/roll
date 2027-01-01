@@ -28,6 +28,8 @@ mod homes;
 mod isolation;
 mod last_flush;
 mod listen;
+#[cfg(test)]
+mod local_storage;
 mod cache;
 mod logs;
 mod nosql;
@@ -883,9 +885,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     auth.sessions(sessions.clone(), &accounts.config().api_url);
     // Billing asks whether an account is an admin's (roll's own, billed nothing).
     billing_orgs.set_accounts(accounts.clone());
+    billing::Started::run(&billing);
     // (Once it's known who is roll's own.)
     if let Some(a) = &apps {
-        a.apps.set_payers(std::sync::Arc::new(apps::Payers { workspace: workspace.clone(), orgs: billing_orgs.clone() }));
+        a.apps.set_payers(std::sync::Arc::new(apps::Payers { workspace: workspace.clone(), orgs: billing_orgs.clone(), billing: billing.clone() }));
     }
     // Notifications (docs/notifications.md): what's wrong, told where a person or an org chose.
     let notify = notify::start(&args, &home, workspace.clone(), accounts.clone(), cluster.clone())?;
@@ -1142,7 +1145,25 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     workspace.set_owners(std::sync::Arc::new(people.clone()));
     // Orgs (docs/orgs.md): each has a roll code owner of its name, and roll code reads what a
     // person reaches of their orgs on every request.
+    let accounts = people.accounts.clone();
+    workspace.set_txt_lookup(std::sync::Arc::new(move |host| {
+        let accounts = accounts.clone();
+        Box::pin(async move { accounts.txt(&host).await })
+    }));
     workspace.set_org_owners(std::sync::Arc::new(workspace::OrgOwners { code: code.as_ref().map(|c| c.code.clone()), accounts: people.accounts.clone(), packages: packages_slot.clone() }));
+    if let Some(b) = &billing {
+        workspace.set_affiliate_rules(std::sync::Arc::new(billing::AffiliateRules(b.clone())));
+        // Who pays for an org changed: its machines are held to that one's plan and spend cap now,
+        // not at billing's next pass.
+        let (b, on) = (b.clone(), tokio::runtime::Handle::current());
+        workspace.on_event(Box::new(move |e| {
+            if e.action.starts_with("org.affiliate") && e.detail["as"] == "parent" {
+                let (b, org) = (b.clone(), e.project.clone());
+                on.spawn(async move { b.sync_account(&org, false).await });
+            }
+            Ok(())
+        }));
+    }
     if let Some(c) = &code {
         c.code.set_org_reach(std::sync::Arc::new(workspace::OrgReach { workspace: workspace.clone(), accounts: people.accounts.clone() }));
         // A repo's import shows on every canvas it's on as it goes (docs/workspace.md,

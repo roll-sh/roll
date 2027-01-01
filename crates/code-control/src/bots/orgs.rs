@@ -82,13 +82,13 @@ fn slug(name: &str) -> String {
 }
 
 /// The handle the card suggests: `asked` (or the name's) when it's free, else the first free one of
-/// a few like it. `None` when none is.
-fn suggest(code: &Code, asked: &str) -> Option<String> {
+/// a few like it, for `person` (`own_…`). `None` when none is.
+fn suggest(code: &Code, person: &str, asked: &str) -> Option<String> {
     let base = slug(asked);
     if base.is_empty() {
         return None;
     }
-    let free = |n: &str| code.check_org_owner_name(n, false).is_ok();
+    let free = |n: &str| code.check_org_owner_name(n, false).is_ok() && matches!(code.name_kept(n, Some(person)), Ok(None));
     let mut tries: Vec<String> = vec![base.clone()];
     tries.extend(["hq", "team", "inc"].iter().map(|s| format!("{base}-{s}")));
     tries.extend((2..10).map(|n| format!("{base}{n}")));
@@ -105,7 +105,7 @@ async fn ask(State(code): State<Arc<Code>>, caller: Caller, Path((owner, handle)
         return Err(Error::Coded(400, "bad_name", "display_name is the org's name, one line of at most 100 characters (\"Acme Inc.\").".into()));
     }
     let asked = b.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&display).to_string();
-    let Some(name) = suggest(&code, &asked) else {
+    let Some(name) = suggest(&code, &bot.owner_id, &asked) else {
         return Err(Error::Coded(409, "name_taken", format!("No handle like {} is free: suggest another name.", slug(&asked))));
     };
     let person = bot.owner_id.clone();
@@ -165,6 +165,9 @@ pub(crate) fn check_answer(code: &Code, caller: &Caller, r: &RequestRow, option:
         Error::Unprocessable(m) => Error::Coded(400, "bad_name", m),
         e => e,
     })?;
+    if let Some(k) = code.name_kept(&name, Some(person))? {
+        return Err(Error::Coded(409, "name_taken", k.message));
+    }
     Ok(Some(name))
 }
 

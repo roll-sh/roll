@@ -1,0 +1,750 @@
+> CREATE FUNCTION r1(n int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'one ' || n; END $$
+-- CREATE FUNCTION
+
+> SELECT r1(1)
+r1:text
+one 1
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> CREATE OR REPLACE FUNCTION r1(n int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'two ' || n; END $$
+-- CREATE FUNCTION
+
+> SELECT r1(1)
+r1:text
+two 1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT r1(1)
+r1:text
+one 1
+-- SELECT 1
+
+> CREATE OR REPLACE FUNCTION r1(n int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'three ' || n; END $$
+-- CREATE FUNCTION
+
+> SELECT r1(1)
+r1:text
+three 1
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> SAVEPOINT a
+-- SAVEPOINT
+
+> CREATE OR REPLACE FUNCTION r1(n int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'four ' || n; END $$
+-- CREATE FUNCTION
+
+> SELECT r1(1)
+r1:text
+four 1
+-- SELECT 1
+
+> ROLLBACK TO a
+-- ROLLBACK
+
+> SELECT r1(1)
+r1:text
+three 1
+-- SELECT 1
+
+> CREATE OR REPLACE FUNCTION r1(n int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'five ' || n; END $$
+-- CREATE FUNCTION
+
+> SELECT r1(1)
+r1:text
+five 1
+-- SELECT 1
+
+> RELEASE a
+-- RELEASE
+
+> SELECT r1(1)
+r1:text
+five 1
+-- SELECT 1
+
+> COMMIT
+-- COMMIT
+
+> SELECT r1(1)
+r1:text
+five 1
+-- SELECT 1
+
+> ALTER FUNCTION r1(int) STRICT
+-- ALTER FUNCTION
+
+> SELECT r1(NULL) IS NULL AS n
+n:bool
+t
+-- SELECT 1
+
+> ALTER FUNCTION r1(int) CALLED ON NULL INPUT
+-- ALTER FUNCTION
+
+> CREATE FUNCTION rset() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN current_setting('work_mem'); END $$
+-- CREATE FUNCTION
+
+> SET work_mem = '3MB'
+-- SET
+
+> SELECT rset()
+rset:text
+3MB
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> ALTER FUNCTION rset() SET work_mem = '5MB'
+-- ALTER FUNCTION
+
+> SELECT rset()
+rset:text
+5MB
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT rset()
+rset:text
+3MB
+-- SELECT 1
+
+> ALTER FUNCTION rset() SET work_mem = '7MB'
+-- ALTER FUNCTION
+
+> SELECT rset()
+rset:text
+7MB
+-- SELECT 1
+
+> ALTER FUNCTION rset() RESET work_mem
+-- ALTER FUNCTION
+
+> SELECT rset()
+rset:text
+3MB
+-- SELECT 1
+
+> RESET work_mem
+-- RESET
+
+> CREATE ROLE a365_plr
+-- CREATE ROLE
+
+> CREATE FUNCTION who() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN current_user = session_user; END $$
+-- CREATE FUNCTION
+
+> GRANT EXECUTE ON FUNCTION who() TO a365_plr
+-- GRANT
+
+> SET ROLE a365_plr
+-- SET
+
+> SELECT who()
+who:text
+false
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> ALTER FUNCTION who() SECURITY DEFINER
+-- ALTER FUNCTION
+
+> SET ROLE a365_plr
+-- SET
+
+> SELECT who()
+who:text
+true
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> REVOKE EXECUTE ON FUNCTION who() FROM public, a365_plr
+-- REVOKE
+
+> SET ROLE a365_plr
+-- SET
+
+> SELECT who()
+ERROR 42501: permission denied for function who
+
+> RESET ROLE
+-- RESET
+
+> ALTER FUNCTION who() SECURITY INVOKER
+-- ALTER FUNCTION
+
+> GRANT EXECUTE ON FUNCTION who() TO a365_plr
+-- GRANT
+
+> SET ROLE a365_plr
+-- SET
+
+> SELECT who()
+who:text
+false
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> DROP FUNCTION who()
+-- DROP FUNCTION
+
+> DROP ROLE a365_plr
+-- DROP ROLE
+
+> DROP FUNCTION r1(int)
+-- DROP FUNCTION
+
+> SELECT r1(1)
+ERROR 42883: function r1(integer) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> CREATE FUNCTION r1(n int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'six ' || n; END $$
+-- CREATE FUNCTION
+
+> SELECT r1(1)
+r1:text
+six 1
+-- SELECT 1
+
+> CREATE FUNCTION r1(n text) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 'text ' || n; END $$
+-- CREATE FUNCTION
+
+> SELECT r1(1), r1('1'::text)
+r1:text | r1:text
+six 1 | text 1
+-- SELECT 1
+
+> CREATE FUNCTION same_a(n int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1 / n; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION same_b(n int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1 / n; END $$
+-- CREATE FUNCTION
+
+> SELECT same_a(1), same_b(1)
+same_a:int4 | same_b:int4
+1 | 1
+-- SELECT 1
+
+> SELECT same_a(0)
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function same_a(integer) line 1 at RETURN
+
+> SELECT same_b(0)
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function same_b(integer) line 1 at RETURN
+
+> ALTER FUNCTION same_b(int) RENAME TO same_c
+-- ALTER FUNCTION
+
+> SELECT same_c(0)
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function same_c(integer) line 1 at RETURN
+
+> CREATE TABLE rt(a int, b text)
+-- CREATE TABLE
+
+> INSERT INTO rt VALUES (1, 'x')
+-- INSERT 0 1
+
+> CREATE FUNCTION rrow() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r rt; v int; BEGIN SELECT * INTO r FROM rt; v := r.a; RETURN r::text || ' ' || pg_typeof(v); END $$
+-- CREATE FUNCTION
+
+> SELECT rrow()
+rrow:text
+(1,x) integer
+-- SELECT 1
+
+> ALTER TABLE rt ADD c int DEFAULT 5
+-- ALTER TABLE
+
+> SELECT rrow()
+rrow:text
+(1,x,5) integer
+-- SELECT 1
+
+> ALTER TABLE rt DROP b
+-- ALTER TABLE
+
+> SELECT rrow()
+rrow:text
+(1,5) integer
+-- SELECT 1
+
+> CREATE DOMAIN small AS int CHECK (VALUE < 10)
+-- CREATE DOMAIN
+
+> CREATE FUNCTION rdom(n int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE d small; BEGIN d := n; RETURN d; END $$
+-- CREATE FUNCTION
+
+> SELECT rdom(9)
+rdom:int4
+9
+-- SELECT 1
+
+> ALTER DOMAIN small DROP CONSTRAINT small_check
+-- ALTER DOMAIN
+
+> SELECT rdom(11)
+rdom:int4
+11
+-- SELECT 1
+
+> ALTER DOMAIN small ADD CHECK (VALUE < 5)
+-- ALTER DOMAIN
+
+> SELECT rdom(9)
+ERROR 23514: value for domain small violates check constraint "small_check"
+CONTEXT: PL/pgSQL function rdom(integer) line 1 at assignment
+OBJECTS: schema=public datatype=small constraint=small_check
+
+> CREATE TABLE vc(a int)
+-- CREATE TABLE
+
+> INSERT INTO vc VALUES (1), (2)
+-- INSERT 0 2
+
+> SET plpgsql.variable_conflict = use_column
+-- SET
+
+> CREATE FUNCTION vf(a int) RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM vc WHERE a = 1); END $$
+-- CREATE FUNCTION
+
+> SET plpgsql.variable_conflict = use_variable
+-- SET
+
+> SELECT vf(1)
+vf:int8
+1
+-- SELECT 1
+
+> ALTER FUNCTION vf(int) COST 7
+-- ALTER FUNCTION
+
+> SELECT vf(1)
+vf:int8
+2
+-- SELECT 1
+
+> SET plpgsql.variable_conflict = error
+-- SET
+
+> SELECT vf(1)
+vf:int8
+2
+-- SELECT 1
+
+> ALTER FUNCTION vf(int) COST 8
+-- ALTER FUNCTION
+
+> SELECT vf(1)
+ERROR 42702: column reference "a" is ambiguous
+DETAIL: It could refer to either a PL/pgSQL variable or a table column.
+QUERY: (SELECT count(*) FROM vc WHERE a = 1) (at 32)
+CONTEXT: PL/pgSQL function vf(integer) line 1 at RETURN
+
+> RESET plpgsql.variable_conflict
+-- RESET
+
+> CREATE FUNCTION va(a int) RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM vc WHERE a = a); END $$
+-- CREATE FUNCTION
+
+> ALTER FUNCTION va(int) SET plpgsql.variable_conflict = use_column
+-- ALTER FUNCTION
+
+> SELECT va(1)
+va:int8
+2
+-- SELECT 1
+
+> ALTER FUNCTION va(int) RESET ALL
+-- ALTER FUNCTION
+
+> SELECT va(1)
+ERROR 42702: column reference "a" is ambiguous
+DETAIL: It could refer to either a PL/pgSQL variable or a table column.
+QUERY: (SELECT count(*) FROM vc WHERE a = a) (at 32)
+CONTEXT: PL/pgSQL function va(integer) line 1 at RETURN
+
+> CREATE FUNCTION vb(a int) RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM vc WHERE a = a); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vd(a int) RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM vc WHERE a = a); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ve(a int) RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM vc WHERE a = a); END $$
+-- CREATE FUNCTION
+
+> SET plpgsql.variable_conflict = use_column
+-- SET
+
+> REVOKE EXECUTE ON FUNCTION vb(int) FROM public
+-- REVOKE
+
+> SELECT vb(1)
+vb:int8
+2
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> REVOKE EXECUTE ON FUNCTION vd(int) FROM public
+-- REVOKE
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT vd(1)
+ERROR 42702: column reference "a" is ambiguous
+DETAIL: It could refer to either a PL/pgSQL variable or a table column.
+QUERY: (SELECT count(*) FROM vc WHERE a = a) (at 32)
+CONTEXT: PL/pgSQL function vd(integer) line 1 at RETURN
+
+> DROP FUNCTION ve(int)
+-- DROP FUNCTION
+
+> SET check_function_bodies = off
+-- SET
+
+> CREATE FUNCTION ve(a int) RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM vc WHERE a = a); END $$
+-- CREATE FUNCTION
+
+> SELECT ve(1)
+ve:int8
+2
+-- SELECT 1
+
+> RESET check_function_bodies
+-- RESET
+
+> RESET plpgsql.variable_conflict
+-- RESET
+
+> SELECT vb(1)
+vb:int8
+2
+-- SELECT 1
+
+> REVOKE EXECUTE ON FUNCTION va(int) FROM public
+-- REVOKE
+
+> SELECT vb(1)
+vb:int8
+2
+-- SELECT 1
+
+> GRANT EXECUTE ON FUNCTION vb(int) TO public
+-- GRANT
+
+> SELECT vb(1)
+ERROR 42702: column reference "a" is ambiguous
+DETAIL: It could refer to either a PL/pgSQL variable or a table column.
+QUERY: (SELECT count(*) FROM vc WHERE a = a) (at 32)
+CONTEXT: PL/pgSQL function vb(integer) line 1 at RETURN
+
+> CREATE FUNCTION sp(k int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE r int; BEGIN SELECT a INTO STRICT r FROM vc WHERE a >= k; RETURN r; END $$
+-- CREATE FUNCTION
+
+> SELECT sp(1)
+ERROR P0003: query returned more than one row
+HINT: Make sure the query returns a single row, or use LIMIT 1.
+CONTEXT: PL/pgSQL function sp(integer) line 1 at SQL statement
+
+> SET plpgsql.print_strict_params = on
+-- SET
+
+> SELECT sp(1)
+ERROR P0003: query returned more than one row
+HINT: Make sure the query returns a single row, or use LIMIT 1.
+CONTEXT: PL/pgSQL function sp(integer) line 1 at SQL statement
+
+> ALTER FUNCTION sp(int) COST 9
+-- ALTER FUNCTION
+
+> SELECT sp(1)
+ERROR P0003: query returned more than one row
+DETAIL: parameters: k = '1'
+HINT: Make sure the query returns a single row, or use LIMIT 1.
+CONTEXT: PL/pgSQL function sp(integer) line 1 at SQL statement
+
+> RESET plpgsql.print_strict_params
+-- RESET
+
+> CREATE FUNCTION xr() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r int; BEGIN SELECT a INTO r FROM vc ORDER BY a; RETURN r; END $$
+-- CREATE FUNCTION
+
+> SELECT xr()
+xr:int4
+1
+-- SELECT 1
+
+> SET plpgsql.extra_warnings = 'too_many_rows'
+-- SET
+
+> SELECT xr()
+WARNING P0003: query returned more than one row
+HINT: Make sure the query returns a single row, or use LIMIT 1.
+CONTEXT: PL/pgSQL function xr() line 1 at SQL statement
+xr:int4
+1
+-- SELECT 1
+
+> SET plpgsql.extra_errors = 'too_many_rows'
+-- SET
+
+> SELECT xr()
+ERROR P0003: query returned more than one row
+HINT: Make sure the query returns a single row, or use LIMIT 1.
+CONTEXT: PL/pgSQL function xr() line 1 at SQL statement
+
+> RESET plpgsql.extra_errors
+-- RESET
+
+> RESET plpgsql.extra_warnings
+-- RESET
+
+> SELECT xr()
+xr:int4
+1
+-- SELECT 1
+
+> CREATE FUNCTION opt(a int) RETURNS bigint LANGUAGE plpgsql AS $$
+> #variable_conflict use_variable
+> BEGIN RETURN (SELECT count(*) FROM vc WHERE a = 1); END $$
+-- CREATE FUNCTION
+
+> SELECT opt(1), opt(2)
+opt:int8 | opt:int8
+2 | 0
+-- SELECT 1
+
+> CREATE OR REPLACE FUNCTION opt(a int) RETURNS bigint LANGUAGE plpgsql AS $$
+> #variable_conflict use_column
+> BEGIN RETURN (SELECT count(*) FROM vc WHERE a = 1); END $$
+-- CREATE FUNCTION
+
+> SELECT opt(1), opt(2)
+opt:int8 | opt:int8
+1 | 1
+-- SELECT 1
+
+> CREATE TABLE t1(id int, v int)
+-- CREATE TABLE
+
+> CREATE TABLE t2(note text, id int, more numeric)
+-- CREATE TABLE
+
+> CREATE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := NEW.id + 100; RAISE NOTICE '% %', TG_TABLE_NAME, NEW; RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> CREATE TRIGGER t BEFORE INSERT ON t1 FOR EACH ROW EXECUTE FUNCTION trg()
+-- CREATE TRIGGER
+
+> CREATE TRIGGER t BEFORE INSERT ON t2 FOR EACH ROW EXECUTE FUNCTION trg()
+-- CREATE TRIGGER
+
+> INSERT INTO t1 VALUES (1, 2), (3, 4)
+NOTICE 00000: t1 (101,2)
+CONTEXT: PL/pgSQL function trg() line 1 at RAISE
+NOTICE 00000: t1 (103,4)
+CONTEXT: PL/pgSQL function trg() line 1 at RAISE
+-- INSERT 0 2
+
+> INSERT INTO t2 VALUES ('a', 5, 6.5)
+NOTICE 00000: t2 (a,105,6.5)
+CONTEXT: PL/pgSQL function trg() line 1 at RAISE
+-- INSERT 0 1
+
+> INSERT INTO t1 VALUES (7, 8)
+NOTICE 00000: t1 (107,8)
+CONTEXT: PL/pgSQL function trg() line 1 at RAISE
+-- INSERT 0 1
+
+> ALTER TABLE t1 DROP v
+-- ALTER TABLE
+
+> INSERT INTO t1 VALUES (9)
+NOTICE 00000: t1 (109)
+CONTEXT: PL/pgSQL function trg() line 1 at RAISE
+-- INSERT 0 1
+
+> CREATE OR REPLACE FUNCTION trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.id := -NEW.id; RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> INSERT INTO t1 VALUES (10)
+-- INSERT 0 1
+
+> INSERT INTO t2 VALUES ('b', 11, 0)
+-- INSERT 0 1
+
+> SELECT id FROM t1
+id:int4
+-10
+101
+103
+107
+109
+-- SELECT 5
+
+> SELECT * FROM t2
+note:text | id:int4 | more:numeric
+a | 105 | 6.5
+b | -11 | 0
+-- SELECT 2
+
+> CREATE FUNCTION poly(a anyelement, b anyarray) RETURNS text LANGUAGE plpgsql AS $$ DECLARE x a%TYPE; BEGIN x := b[1]; RETURN pg_typeof(x) || ' ' || x || ' ' || pg_typeof(b); END $$
+-- CREATE FUNCTION
+
+> SELECT poly(1, ARRAY[2, 3]), poly('a'::text, ARRAY['b']), poly(1.5, ARRAY[2.5]), poly(4, ARRAY[5])
+poly:text | poly:text | poly:text | poly:text
+integer 2 integer[] | text b text[] | numeric 2.5 numeric[] | integer 5 integer[]
+-- SELECT 1
+
+> SELECT poly(v, ARRAY[v]) FROM (VALUES (1), (2)) s(v)
+poly:text
+integer 1 integer[]
+integer 2 integer[]
+-- SELECT 2
+
+> CREATE FUNCTION fib(n int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE x int := n; BEGIN IF n < 2 THEN RETURN n; END IF; RETURN fib(n - 1) + fib(n - 2) + x - n; END $$
+-- CREATE FUNCTION
+
+> SELECT fib(12)
+fib:int4
+144
+-- SELECT 1
+
+> CREATE FUNCTION even(n int) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN RETURN true; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION odd(n int) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN IF n = 0 THEN RETURN false; END IF; RETURN even(n - 1); END $$
+-- CREATE FUNCTION
+
+> CREATE OR REPLACE FUNCTION even(n int) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN IF n = 0 THEN RETURN true; END IF; RETURN odd(n - 1); END $$
+-- CREATE FUNCTION
+
+> SELECT even(10), odd(10)
+even:bool | odd:bool
+t | f
+-- SELECT 1
+
+> CREATE FUNCTION self(n int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN IF n > 5 THEN EXECUTE 'CREATE OR REPLACE FUNCTION self(n int) RETURNS int LANGUAGE plpgsql AS $q$ DECLARE x int; BEGIN IF n > 50 THEN EXECUTE ''SELECT 1''; END IF; x := n * 1000; RETURN x + 7; END $q$'; END IF; x := n + 1; RETURN x + 1; END $$
+-- CREATE FUNCTION
+
+> SELECT self(6)
+self:int4
+8
+-- SELECT 1
+
+> SELECT self(6)
+self:int4
+6007
+-- SELECT 1
+
+> CREATE FUNCTION self2(n int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int; y text; BEGIN IF n > 5 THEN EXECUTE 'CREATE OR REPLACE FUNCTION self2(n int) RETURNS text LANGUAGE plpgsql AS $q$ DECLARE x int; y text; BEGIN IF n > 50 THEN EXECUTE ''SELECT 1''; END IF; y := ''none''; x := n * 1000; RETURN ''new '' || x; END $q$'; END IF; y := self2(1); x := n + 1; RETURN y || ', old ' || x; END $$
+-- CREATE FUNCTION
+
+> SELECT self2(6)
+self2:text
+new 1000, old 7
+-- SELECT 1
+
+> SELECT self2(6)
+self2:text
+new 6000
+-- SELECT 1
+
+> CREATE FUNCTION gone(n int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN DROP FUNCTION gone(int); x := n + 1; RETURN 'dropped ' || x; END $$
+-- CREATE FUNCTION
+
+> SELECT gone(1)
+gone:text
+dropped 2
+-- SELECT 1
+
+> SELECT gone(1)
+ERROR 42883: function gone(integer) does not exist (at 8)
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+
+> CREATE PROCEDURE pr(INOUT n int) LANGUAGE plpgsql AS $$ BEGIN n := n + 1; COMMIT; n := n * 2; END $$
+-- CREATE PROCEDURE
+
+> CALL pr(1)
+n:int4
+4
+-- CALL
+
+> CREATE OR REPLACE PROCEDURE pr(INOUT n int) LANGUAGE plpgsql AS $$ BEGIN n := n - 1; ROLLBACK; n := n * 3; END $$
+-- CREATE PROCEDURE
+
+> CALL pr(1)
+n:int4
+0
+-- CALL
+
+> DO $$ DECLARE a int := 1; BEGIN RAISE NOTICE '%', (SELECT count(*) FROM vc WHERE a = 1); END $$
+ERROR 42702: column reference "a" is ambiguous
+DETAIL: It could refer to either a PL/pgSQL variable or a table column.
+QUERY: (SELECT count(*) FROM vc WHERE a = 1) (at 32)
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+
+> SET plpgsql.variable_conflict = use_column
+-- SET
+
+> DO $$ DECLARE a int := 1; BEGIN RAISE NOTICE '%', (SELECT count(*) FROM vc WHERE a = 1); END $$
+NOTICE 00000: 1
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> SET plpgsql.variable_conflict = use_variable
+-- SET
+
+> DO $$ DECLARE a int := 1; BEGIN RAISE NOTICE '%', (SELECT count(*) FROM vc WHERE a = 1); END $$
+NOTICE 00000: 2
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> RESET plpgsql.variable_conflict
+-- RESET
+
+> SET escape_string_warning = off
+-- SET
+
+> DO $$ BEGIN RAISE NOTICE '%', length('a\\b'); END $$
+NOTICE 00000: 4
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> SET standard_conforming_strings = off
+-- SET
+
+> DO $$ BEGIN RAISE NOTICE '%', length('a\\b'); END $$
+NOTICE 00000: 3
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> RESET standard_conforming_strings
+-- RESET
+
+> DO $$ BEGIN RAISE NOTICE '%', length('a\\b'); END $$
+NOTICE 00000: 4
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+

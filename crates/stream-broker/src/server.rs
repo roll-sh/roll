@@ -29,7 +29,7 @@ use std::time::Duration;
 use roll_sign_in::SigningIn;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -201,7 +201,8 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
     let mut reader = BufReader::with_capacity(64 * 1024, r);
     let (tx, rx) = mpsc::channel::<Out>(b.config.max_in_flight.max(1));
     let taken = Arc::new(Taken::default());
-    let mut writer = tokio::spawn(write_loop(BufWriter::with_capacity(64 * 1024, Counted(w, taken.clone())), rx));
+    let ends = Arc::new(Notify::new());
+    let mut writer = tokio::spawn(write_out(BufWriter::with_capacity(64 * 1024, Counted(w, taken.clone())), rx, ends.clone()));
     let was_spliced = matches!(entry, Entry::Spliced(..));
     let (stream, principal, mut signing_in) = match entry {
         Entry::Open(s) => (Some(s), None, None),
@@ -473,7 +474,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
         while Arc::strong_count(&unknown) > 1 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let _ = tokio::time::timeout(WRITTEN_WITHIN, taken.all_of(&unwritten)).await;
+        let _ = tokio::time::timeout(WRITTEN_WITHIN, taken.all_of(&unwritten, GOODBYE)).await;
     };
     let (mut answered, mut late) = (false, false);
     tokio::select! {
@@ -483,9 +484,19 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
     }
     // Requests in flight are answered before the lease's guard goes (a handoff waits for it).
     drop(session);
-    if late {
-        // Its client is slow, or takes nothing. It has a while more, and the stream doesn't wait for that.
-        let _ = cut.or(tokio::time::timeout(LAST_GOODBYE, taken.all_of(&unwritten))).await;
+    if moving || late {
+        let said = async {
+            // Its client is slow, or takes nothing. It has a while more, and the stream doesn't wait for that.
+            if late && !taken.all_of(&unwritten, LAST_PAUSE).await {
+                return false;
+            }
+            ends.notify_one();
+            answered || tokio::select! {
+                _ = &mut writer => true,
+                () = taken.nothing(LAST_PAUSE) => false,
+            }
+        };
+        let _ = cut.or(roll_net::ends::in_order(said, reader.into_inner(), LAST_GOODBYE)).await;
     }
     if !answered {
         writer.abort();
@@ -501,17 +512,28 @@ struct Taken {
 }
 
 impl Taken {
-    /// Resolves once nothing is `unwritten` any more, or an answer has waited for the client for [`GOODBYE`] and it took
-    /// nothing at all meanwhile.
-    async fn all_of(&self, unwritten: &Arc<()>) {
+    /// True once nothing is `unwritten` any more, or false after [`Taken::nothing`].
+    async fn all_of(&self, unwritten: &Arc<()>, pause: Duration) -> bool {
+        let written = async {
+            while Arc::strong_count(unwritten) > 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = written => true,
+            () = self.nothing(pause) => false,
+        }
+    }
+
+    /// Resolves once something has waited for the client for so long as `pause`, and it took nothing at all meanwhile.
+    async fn nothing(&self, pause: Duration) {
         let (mut had, mut since) = (self.bytes.load(Relaxed), tokio::time::Instant::now());
-        while Arc::strong_count(unwritten) > 1 {
+        while since.elapsed() < pause {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let has = self.bytes.load(Relaxed);
             if has != had || !self.waits.load(Relaxed) {
                 (had, since) = (has, tokio::time::Instant::now());
-            } else if since.elapsed() >= GOODBYE {
-                return;
             }
         }
     }
@@ -536,7 +558,9 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Counted<W> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        let r = Pin::new(&mut self.0).poll_shutdown(cx);
+        self.1.waits.store(r.is_pending(), Relaxed);
+        r
     }
 }
 
@@ -544,8 +568,11 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for Counted<W> {
 const WRITTEN_WITHIN: Duration = Duration::from_secs(5);
 /// and only so long if it takes nothing at all.
 const GOODBYE: Duration = Duration::from_secs(1);
-/// And so long it may still take some of them after that.
+/// And so long it may still take some of them after that (or until this node is gone: one that stops gives its clients some 10 s),
 const LAST_GOODBYE: Duration = Duration::from_secs(30);
+/// with pauses as long as this. (Through a node that passes the connection on, what a client takes shows here a MB or two at a time: of one
+/// that reads 0.3 MB/s, every five seconds. The socket's count of what isn't acknowledged says no more.)
+const LAST_PAUSE: Duration = Duration::from_secs(10);
 
 /// How long a connection stays for its answers when its stream moves to another node. (Longer for a
 /// produce.)
@@ -576,7 +603,22 @@ fn leave_when_moving(b: &Arc<Broker>, lease: &Lease) -> BoxFuture<'static, ()> {
     })
 }
 
-async fn write_loop<W: AsyncWrite + Unpin>(mut w: BufWriter<W>, mut rx: mpsc::Receiver<Out>) -> Option<BufWriter<W>> {
+/// Writes what comes, until there is no more or it `ends`, and then the connection's own end. The writer comes back after [`Out::Detach`].
+async fn write_out<W: AsyncWrite + Unpin>(mut w: BufWriter<W>, rx: mpsc::Receiver<Out>, ends: Arc<Notify>) -> Option<BufWriter<W>> {
+    let detached = tokio::select! {
+        biased;
+        () = ends.notified() => false,
+        detached = write_loop(&mut w, rx) => detached,
+    };
+    if detached {
+        return Some(w);
+    }
+    let _ = w.shutdown().await;
+    None
+}
+
+/// Whether the connection goes on elsewhere.
+async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::Receiver<Out>) -> bool {
     // Of a produce whose answer is encoded and not written yet.
     let mut has = None;
     let mut buf = BytesMut::with_capacity(64 * 1024);
@@ -599,7 +641,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(mut w: BufWriter<W>, mut rx: mpsc::Re
                         // What's ready doesn't wait for what isn't.
                         if !h.is_finished() && !buf.is_empty() {
                             if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
-                                return None;
+                                return false;
                             }
                             buf.clear();
                             has = None;
@@ -623,23 +665,19 @@ async fn write_loop<W: AsyncWrite + Unpin>(mut w: BufWriter<W>, mut rx: mpsc::Re
         // Coalesce pipelined responses into one write.
         if rx.is_empty() || buf.len() > 1 << 20 {
             if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
-                return None;
+                return false;
             }
             buf.clear();
             has = None;
         }
     }
     if !buf.is_empty() && w.write_all(&buf).await.is_err() {
-        return None;
+        return false;
     }
     if w.flush().await.is_err() {
-        return None;
+        return false;
     }
-    if detach {
-        return Some(w);
-    }
-    let _ = w.shutdown().await;
-    None
+    detach
 }
 
 /// Append one framed response. On failure nothing is appended, so a bad response can never

@@ -443,14 +443,18 @@ pub fn watch_system_database(node: String) {
         return;
     }
     tokio::spawn(async move {
-        let (mut before, mut had) = (code_sql::away_so_far(), Default::default());
+        let (mut before, mut had, mut gone) = (code_sql::away_so_far(), Default::default(), code_sql::Ended::default());
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.tick().await;
         loop {
             tick.tick().await;
-            let (now, opened) = (code_sql::away_so_far(), code_sql::opened_so_far());
-            write_line(line("INFO", "metrics", "system database", system_database_fields(&node, (now.0 - before.0, now.1 - before.1), &had, &opened, &code_sql::longest_waits())));
-            (before, had) = (now, opened);
+            let (now, opened, ended) = (code_sql::away_so_far(), code_sql::opened_so_far(), code_sql::ended_so_far());
+            let mut f = system_database_fields(&node, (now.0 - before.0, now.1 - before.1), &had, &opened, &code_sql::longest_waits());
+            // Idle ones: that the server ended (or something between), and that were closed as they were old.
+            f.insert("ended_idle".into(), (ended.by_others - gone.by_others).into());
+            f.insert("closed_old".into(), (ended.old - gone.old).into());
+            write_line(line("INFO", "metrics", "system database", f));
+            (before, had, gone) = (now, opened, ended);
         }
     });
 }
@@ -526,6 +530,10 @@ impl DatabaseSignals {
                 ("MysqlOpen", "Count", m.open as u64),
                 ("MysqlHeld", "Milliseconds", worst.held_ms),
                 ("MysqlReady", "Milliseconds", worst.ready_ms),
+                ("MysqlWrong", "Count", m.told.wrong - told.wrong),
+                ("MysqlOldPassword", "Count", m.told.old - told.old),
+                ("MysqlBraked", "Count", m.told.braked - told.braked),
+                ("MysqlGuessedFrom", "Count", m.guessed_from as u64),
             ]);
         }
         all.iter().for_each(|(name, _, n)| _ = f.insert((*name).into(), (*n).into()));
@@ -1126,10 +1134,10 @@ mod tests {
         let well = l(DatabaseSignals::default());
         assert_eq!((well["StoreWait"].as_u64(), well["GarbageStoppedHours"].as_i64(), well.get("MysqlNoMemory")), (Some(0), Some(0), None));
         // How many were refused since the last line, and how full it is now.
-        let told = mysql_server::Told { no_place: 2, no_memory: 12, failed: 0 };
-        let full = l(DatabaseSignals { mysql: Some((mysql_control::engine::Signals { told, open: 3, memory: 97, unflushed: 40 }, mysql_server::Worst { held_ms: 120, ready_ms: 7 })), ..Default::default() });
+        let told = mysql_server::Told { no_place: 2, no_memory: 12, failed: 0, wrong: 30, old: 4, braked: 9 };
+        let full = l(DatabaseSignals { mysql: Some((mysql_control::engine::Signals { told, open: 3, memory: 97, unflushed: 40, guessed_from: 6 }, mysql_server::Worst { held_ms: 120, ready_ms: 7 })), ..Default::default() });
         check_emf(&full);
-        assert_eq!(["MysqlNoPlace", "MysqlNoMemory", "MysqlFailed", "MysqlMemory", "MysqlUnflushed", "MysqlOpen", "MysqlHeld", "MysqlReady"].map(|m| full[m].as_u64().unwrap()), [2, 7, 0, 97, 40, 3, 120, 7]);
+        assert_eq!(["MysqlNoPlace", "MysqlNoMemory", "MysqlFailed", "MysqlMemory", "MysqlUnflushed", "MysqlOpen", "MysqlHeld", "MysqlReady", "MysqlWrong", "MysqlOldPassword", "MysqlBraked", "MysqlGuessedFrom"].map(|m| full[m].as_u64().unwrap()), [2, 7, 0, 97, 40, 3, 120, 7, 30, 4, 9, 6]);
     }
 
     #[test]

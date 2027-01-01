@@ -51717,12 +51717,11 @@ plan before one is kept. Not for arrays, enums, ranges, composites, reg* types a
 
 **A literal whose input reads the clock is in no plan kept by its text** (a364, 2027-01-01; found by rv-a368-4). 'now', 'today' and a time that takes today's date were bound into the plan kept for a simple query's template or a Parse's text, so the
 next statements of a session stored the first one's time. `datetime::read_by_clock` says whether an input read it (not which word was written), and `literals::recording` counts that as rows read: nothing of it is kept. Test:
-`a_literal_read_by_the_clock_is_in_no_kept_plan`. **Open:** a statement that is prepared (by a name, PREPARE, a PL/pgSQL function's, a SQL function's) has its literals read again by each custom plan, where 18.6 reads them once, until it analyzes again.
+`a_literal_read_by_the_clock_is_in_no_kept_plan`. **Open:** a literal in a PL/pgSQL or SQL function is read again when the function plans again (a change of the catalog, a custom plan), where 18.6 reads it once, until it analyzes again.
 
 **A text becomes a date by its transaction's clock, and a clock is always given** (a364, 2027-01-01; found by rv-a368-4). A bound parameter, a fast path call's argument and what COPY FROM reads had a `FormatCtx` whose clock was 0: 'now', 'today' and the
 like were 2000-01-01, and `WHERE d > $1` with 'yesterday' took every row. `datetime::Clock` has no public field now: it is made `at` a transaction's start, or `NONE` for what only writes values (reading by that fails in builds with assertions, and
 takes the time it is in others). `Settings::format_ctx` asks for one. A Bind with parameters opens the transaction before it reads them (`Session::begin_input`). Tests: golden a364_clock_words, `a_clock_word_in_a_parameter_is_of_its_transaction`.
-**Open:** a named statement's literal 'now' is read anew by its first five executions (custom plans); from the sixth, the kept plan, it is the time of the Parse again, as 18.6's is from the first.
 
 ## One place says how much memory the server may use (agent 375, 2027-01-01)
 
@@ -51736,3 +51735,39 @@ takes the time it is in others). `Settings::format_ctx` asks for one. A Bind wit
 
 It is set before anything asks (`set_given_memory`, first in `roll-engine`'s `profile`). The memtable alone still goes by the node (`node_memory`): by a compute's own size it would be 8 MB in place of 32 and write more; not measured yet.
 
+**A constant's cast is folded only if it is immutable** (`fold_cast`, `expr::cast_folds`, a364, 2027-01-01; found by a372). It was worked out at bind, so a PL/pgSQL function, a column's default, a view or a prepared statement kept what the clock, TimeZone,
+DateStyle, IntervalStyle, lc_monetary or the search path had made of it. Now it is left to run, as eval_const_expressions leaves a stable call (`volcast.py` compared 6,480 pairs of types). A literal of unknown type is still read as it is parsed. Estimates work such a cast out
+(`costs::Est::constant`, `custom::estimate_casts`). Test: golden a364_stable_casts.
+
+**A prepared statement's literals are its preparation's** (`PlanUses::literals`, a364, 2027-01-01). If a literal is read by the clock or a setting (`datetime::read_by_session`), the statement keeps the `FormatCtx` of its first analysis, and its custom plans read
+their literals with that; not those of a function's body merged into it, a view's or a rule's (`with_mode` takes it away: each planning parses those). It goes where 18.6 analyzes again: the catalog's version it was bound at no longer holds, another path, DISCARD PLANS and ALL (`Session::reset_plans`, which also forgets the session's PL/pgSQL plans). Test: golden a364_prepared_literals.
+
+**A DO block reads its literals for itself** (`Interp::of_this_run`, a364, 2027-01-01; found by rv-a368-4). Its plans were kept by its text (`PLANS`), so a block sent again after a SET of DateStyle or TimeZone stored the dates the first one had read. A plan whose binding
+read a literal by the clock or a setting (`datetime::read_by_session`) is its run's now, where it is found again whatever the block sets, as 18.6 reads a literal once. Other plans are shared between blocks of the same text as before. Test: golden a364_do_literals.
+
+**An ALTER TABLE that rewrites goes row by row past maintenance_work_mem** (`Ddl::rewrite_streamed`, a364, 2026-12-31). It held the table twice, decoded, with every index entry: 4 to 5 million rows of about 70 bytes
+took an engine with 2 GB down. Up to maintenance_work_mem of rows, and where the heap is modelled (400,000 row versions), nothing has changed. Past it the scan that began before the old heap went is read on while the new
+rows are written, each as it comes; a heap too big to model lies in key order, so nothing is sorted. Where only a column no index has changes, the rows keep their ids and the indexes stay (`begin_heap_replacement`), as before; else
+the indexes are built from the new heap, what they fail with after what a row fails with, as reindex_relation does. The builds' measures, of an index ALTER COLUMN TYPE makes again too, are the end of the ALTER's (`RewrittenRows::measure`); where the indexes stayed, it reads the table once more. Test: `tests/rewrite_rows.rs`, 14 ALTERs
+held and streamed. **Open:** a rewrite that keeps the rows' places (one PostgreSQL doesn't do) and one under another oid hold their rows.
+**A command that writes a whole table holds its rows up to a limit in bytes really held** (`workmem::rewrite_memory`, a364, 2026-12-31): 256 MB, or an eighth of the server's memory if that is less, or maintenance_work_mem if somebody set that higher (its default doesn't count: `Settings::given`). All sessions together hold no more than an eighth of the server's memory (`Held`, one counter for every holder of rows): past that, one that holds more than an eighth of its limit goes over to the file.
+Counted from above, decoded and with what the allocator adds (`row_memory`), never by the number of rows: 300,000 rows of 6 KB took an engine with 2 GB down, as 5 million short ones did. Up to it nothing has changed. Past it:
+- **An ALTER TABLE that rewrites** (`Ddl::rewrite_streamed`) lets go of what it has read and scans again, from before the old heap goes, while the new rows are written. The order of a modelled heap isn't always its keys': the keys alone tell it (`in_order`),
+  and if need be the rows are sorted by it in a file (`exec::bytesort`). New rows can be bigger than the old: they are counted as they are made, and the rewrite goes over in the middle (`RowsLeft::Held`, its count going down with each row written: nothing may hold rows that `Held` doesn't count, a slow USING keeps them for hours). The indexes are built from the
+  new heap, what they fail with after what a row fails with, as reindex_relation does; where only a column no index has changes, a heap too big to model keeps its row ids and the indexes stay (`begin_heap_replacement`). The builds'
+  measures, of an index ALTER COLUMN TYPE makes again too, are the end of the ALTER's (`RewrittenRows::measure`); where the indexes stayed, it reads the table once more.
+- **CREATE TABLE AS, CREATE MATERIALIZED VIEW, REFRESH** write each row where the load places it (`stream_rows`), which is where the model puts it; a heap to be modelled is, at the end, from the rows' lengths. REFRESH's query may read the
+  view's old rows, and new ones have the same storage: they wait for its end, past the limit in a file (`exec::heldrows`, `exec::blockfile`, LZ4). These files are none of PostgreSQL's: temp_file_limit and the statistics don't know them,
+  and they have no name, so a kill leaves none.
+- **CLUSTER** by a plain btree's order puts its rows into sorted runs in a file (`exec::bytesort`) and writes them out of their merge (`Ddl::write_cluster_sorted`); a heap to be modelled is from the rows' lengths, and `sizing::rewritten` looks
+  at it as before. Test: `tests/cluster_rows.rs`. **Open:** by an index on an expression or with a predicate, with enable_indexscan off, and with rows only the snapshot sees, it holds them.
+
+Tests: `tests/rewrite_rows.rs`, `tests/matview_rows.rs` (held, streamed, gone over in the middle; heaps modelled and not). **Open:** a rewrite that keeps the rows' places (one PostgreSQL doesn't do) and one under another oid hold their
+rows; REFRESH .. CONCURRENTLY compares in memory; a CREATE TABLE AS whose inserts a change stream logs collects its rows.
+**A transaction's write buffer is a 64th of the server's memory, 64 MB at most** (`storage::default_spill_bytes`, a364, 2027-01-01): so 64 MB from 4 GB on, as before, 16 MB on a server with 1 GB, 8 MB at least. (That least for a compute on roll's servers, whose `server_memory` is its own size: 128 MB would give 2 MB, and what a load costs then, in files and bytes written, isn't measured yet.) Each big transaction has one, and up to as much again
+while it goes to a run: four REFRESHes of a table with 20,000 rows of 16 kB took a server with 1 GB down by it.
+
+**A rewrite removes the old rows once all new ones are made** (a364, 2027-01-01; found by rv-a364-corr). A function called by an ALTER's USING or DEFAULT, or for a stored generated column, saw the table it rewrites empty, or a partition of it, and
+what it gave was stored without an error; an index on an expression that reads the table was built from that. 18.6's sees the old heap to the end. Rows held: the deletion comes after `rewrite_rows`. Streamed: if an expression may read a table
+(`reads_tables`: any function somebody made, a domain's checks), the new rows go into a file first (`RowsLeft::New`); else each is written as it is made, as before. CREATE TABLE AS, REFRESH and CLUSTER never had this. What the function writes
+there goes with the old rows, as in 18.6. Tests: golden a364_rewrite_reads, `tests/rewrite_rows.rs` (`sees`, `puts`).

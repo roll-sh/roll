@@ -12,6 +12,7 @@ import {
   gatewayPlanD,
   gatewaySigninD,
   gatewaySigninStatusD,
+  machineD,
   type GatewayAccount,
   type GatewayJoin,
   type GatewayKeyMade,
@@ -22,6 +23,7 @@ import {
   type GatewaySignin,
   type GatewaySigninStatus,
   type KeyLimits,
+  type Machine,
   type MachineId,
   type SealedSecret,
   type SigninFlow,
@@ -29,7 +31,7 @@ import {
 } from "./agents-api";
 import type { Call } from "./automations-api";
 import { ApiError } from "./code-call";
-import { array, decode, int, obj, optional, str } from "./decode";
+import { array, bool, decode, int, nullable, obj, optional, str } from "./decode";
 
 const enc = encodeURIComponent;
 
@@ -50,10 +52,76 @@ export interface GatewayLinksApi {
   revoke(owner: string, id: string): Promise<void>;
 }
 
+/** An owner named by both its id and its name. */
+export interface GatewayParty {
+  id: string;
+  name: string;
+}
+
+/** An org's sandbox on a gateway shared with it: `error` says why it couldn't join. */
+export interface SharedMachine {
+  id: string;
+  name: string;
+  joined: boolean;
+  error: string | null;
+}
+
+/** An org that uses this person's gateway (docs/code/gateway.md, "In an organization"). */
+export interface GatewayShare {
+  org: GatewayParty;
+  sandboxes: boolean;
+  since: number;
+  /** It runs on it now (the person still runs the org, and it has no gateway of its own). */
+  active: boolean;
+  machines: SharedMachine[];
+  /** How many of its bots have run on it. */
+  bots: number;
+}
+
+/** The orgs a person's gateway is used in, and the others they run: `uses` is whose gateway one is on already. */
+export interface GatewayShares {
+  shares: GatewayShare[];
+  orgs: (GatewayParty & { uses: GatewayParty | null })[];
+}
+
+/** The gateway an org uses that isn't its own: its providers, and never an account. */
+export interface SharedGateway {
+  from: GatewayParty;
+  sandboxes: boolean;
+  since: number;
+  machines: SharedMachine[];
+  bots: number;
+  providers: { provider: string; ready: boolean }[];
+}
+
+const partyD = obj<GatewayParty>({ id: str, name: str });
+const sharedMachineD = obj<SharedMachine>({ id: str, name: str, joined: bool, error: nullable(str) });
+const sharesD = obj<GatewayShares>({
+  shares: array(obj<GatewayShare>({ org: partyD, sandboxes: bool, since: int, active: bool, machines: array(sharedMachineD), bots: int })),
+  orgs: array(obj<GatewayShares["orgs"][number]>({ id: str, name: str, uses: nullable(partyD) })),
+});
+const sharedD = obj<SharedGateway>({ from: partyD, sandboxes: bool, since: int, machines: array(sharedMachineD), bots: int, providers: array(obj<SharedGateway["providers"][number]>({ provider: str, ready: bool })) });
+
+/** One person's gateway used in the orgs they run: `list`, `put` and `remove` are the person's side, `shared` and `leave` the org's. */
+export interface GatewaySharesApi {
+  list(person: string): Promise<GatewayShares>;
+  put(person: string, org: string): Promise<GatewayShares>;
+  remove(person: string, org: string): Promise<void>;
+  /** `null`: nobody's. */
+  shared(org: string): Promise<SharedGateway | null>;
+  leave(org: string): Promise<void>;
+  /** The org's machines, for one to move it to. */
+  machines(org: string): Promise<Machine[]>;
+  /** It becomes the org's own, on `to`, one of the org's machines (docs/code/gateway.md, "To an organization"). */
+  move(person: string, org: string, to: MachineId): Promise<GatewayMoved>;
+}
+
 /** The owner's gateway plan (owner only: agent tokens get a 403). `get` answers `null` before one is set. */
 export interface GatewayApi {
   /** Guest links need a public relay. The in-memory demo has none. */
   guestLinks?: GatewayLinksApi;
+  /** Using it in the orgs its person runs. The in-memory demo has none. */
+  shares?: GatewaySharesApi;
   get(owner: string): Promise<GatewayPlan | null>;
   /** Set the plan (host, URLs, toggles, the notice's acknowledgement). Changing the host while machines use it is refused. */
   save(owner: string, plan: GatewayPlan): Promise<GatewayPlan>;
@@ -99,6 +167,19 @@ export function createGatewayApi(call: Call): GatewayApi {
       create: async (owner, guest) => decode(createdD, await call("POST", `${base(owner)}/links`, guest)),
       revoke: async (owner, id) => {
         await call("DELETE", `${base(owner)}/links/${enc(id)}`);
+      },
+    },
+    shares: {
+      list: async (person) => decode(sharesD, await call("GET", `${base(person)}/shares`)),
+      put: async (person, org) => decode(sharesD, await call("PUT", `${base(person)}/shares/${enc(org)}`, {})),
+      remove: async (person, org) => {
+        await call("DELETE", `${base(person)}/shares/${enc(org)}`);
+      },
+      shared: async (org) => decode(nullable(sharedD), await call("GET", `${base(org)}/shared`)),
+      machines: async (org) => decode(array(machineD), await call("GET", `/v1/code/agents/${enc(org)}/machines`)),
+      move: async (person, org, to) => decode(gatewayMovedD, await call("POST", `${base(person)}/move`, { to, org })),
+      leave: async (org) => {
+        await call("DELETE", `${base(org)}/shared`);
       },
     },
     get: async (owner) => {

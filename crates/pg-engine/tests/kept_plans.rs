@@ -125,7 +125,7 @@ fn a_literal_read_by_the_clock_is_in_no_kept_plan() {
     let mut s = engine_session(open_store(dir.path()), "kept");
     s.query("CREATE DOMAIN dt AS timestamptz; CREATE TABLE c (at timestamptz, k int, a timestamptz[], r tstzrange, d dt)").unwrap();
     let wait = || std::thread::sleep(std::time::Duration::from_millis(2));
-    let mut times = |s: &mut pg_engine::session::Session, what: &str, want: i64, run: &mut dyn FnMut(&mut pg_engine::session::Session, usize)| {
+    let times = |s: &mut pg_engine::session::Session, what: &str, want: i64, run: &mut dyn FnMut(&mut pg_engine::session::Session, usize)| {
         s.query("TRUNCATE c").unwrap();
         for i in 0..12 {
             run(s, i);

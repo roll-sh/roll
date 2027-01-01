@@ -113,16 +113,31 @@ export interface OwnerProfile {
   stars?: number;
   /** An organisation's people: how many, and the ones this caller may see (who show their membership). */
   people?: { count: number; items: Owner[] };
+  /** An organisation's: the one it's affiliated with, and those affiliated with it, that this caller may know of. */
+  affiliated?: { parent: AffiliatedOrg | null; orgs: AffiliatedOrg[] };
   day?: ProfileDay | null;
 }
 
-export type NameReason = "taken" | "reserved" | "invalid";
+/** An organisation affiliated with another (docs/orgs.md). */
+export interface AffiliatedOrg {
+  name: string;
+  display_name: string;
+  bio?: string | null;
+  repos_count: number;
+  members_count: number;
+  /** Everyone sees that they're affiliated; else only their people do. */
+  public: boolean;
+}
+
+export type NameReason = "taken" | "reserved" | "invalid" | "kept_for";
 
 export interface NameCheck {
   name: string;
   available: boolean;
   reason: NameReason | null;
   message: string | null;
+  /** `kept_for`: a well-known name is for whoever proves that this domain is theirs (an owner's name only). */
+  domain?: string | null;
 }
 
 // ── repos ──

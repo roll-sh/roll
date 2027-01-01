@@ -264,10 +264,6 @@ pub fn signature(secret: &str, timestamp: i64, body: &[u8]) -> String {
 
 use roll_otlp::host;
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| Error::Internal(e.to_string()))?
-}
-
 impl Access {
     fn transport(&self) -> Result<Arc<dyn SinkTransport>> {
         self.sinks.get().cloned().ok_or_else(|| Error::BadRequest("audit streaming isn't on this server (it needs ROLL_SECRET_KEY)".into()))
@@ -421,9 +417,8 @@ impl Access {
     /// waits are on the database's clock: one clock for every node, whatever theirs say.
     async fn sweep_round(self: &Arc<Self>) -> Result<(usize, usize, bool)> {
         let Some(t) = self.sinks.get().cloned() else { return Ok((0, 0, false)) };
-        let me = self.clone();
         type Due = (String, String, String, i64, String, String, Option<String>, Option<i64>);
-        let (now, due): (i64, Vec<Due>) = blocking(move || {
+        let (now, due): (i64, Vec<Due>) = self.in_background(|me| {
             let now = me.store.db.now_ms()?;
             let due = me.store.db.read(|c| {
                 c.query(
@@ -440,8 +435,8 @@ impl Access {
         for (id, url, sealed, at, last, kind, sealed_headers, cursor_seq) in due {
             let hold = now + HOLD_MS;
             // Its batch, and a claim on it: a node that claimed it first (or moved its cursor) wins.
-            let (me, id2, last2) = (self.clone(), id.clone(), last.clone());
-            let next: Next = blocking(move || me.next_batch(&id2, chained, cursor_seq, (at, &last2), now, hold)).await?;
+            let (id2, last2) = (id.clone(), last.clone());
+            let next: Next = self.in_background(move |me| me.next_batch(&id2, chained, cursor_seq, (at, &last2), now, hold)).await?;
             let rows = match next {
                 Next::Rows(rows) => rows,
                 Next::OntoChain => {
@@ -489,13 +484,13 @@ impl Access {
             // The collector's own headers come out of whatever it says, before it's cut.
             let none = roll_otlp::Headers::default();
             let outcome = roll_otlp::outcome(sent, otlp.then_some((roll_otlp::Signal::Logs, rows.len())), &host(&url), now, collector.as_ref().unwrap_or(&none));
-            let (me, id2) = (self.clone(), id.clone());
+            let id2 = id.clone();
             let row = match &outcome {
                 Outcome::Taken(partial) => Ok(partial.as_ref().map(|(n, why)| (*n, why.chars().take(300).collect::<String>()))),
                 Outcome::Held(why, wait) => Err((why.chars().take(300).collect::<String>(), wait.unwrap_or(RETRY_MS))),
             };
             let end = (end_at, end_id.clone(), end_seq);
-            blocking(move || {
+            self.in_background(move |me| {
                 let done = me.store.db.now_ms()?;
                 me.store.db.write(|c| {
                     match &row {

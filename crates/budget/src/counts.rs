@@ -19,21 +19,26 @@ where
     }
     counts.retain(|_, v| used(v).is_some());
     // (With only a few of them gone, the next new key would look through all again.)
-    if counts.len() < most - most / 10 {
-        return;
+    if counts.len() >= most - most / 10 {
+        forget(counts, |_| true, used);
     }
-    let mut all: Vec<u64> = counts.values().filter_map(&used).collect();
+}
+
+/// The same for some of the keys: those whose time is over go, and the tenth that has used least.
+pub fn forget<K, V>(counts: &mut HashMap<K, V>, of: impl Fn(&K) -> bool, used: impl Fn(&V) -> Option<u64>) {
+    let mut all: Vec<u64> = counts.iter().filter(|(k, _)| of(k)).filter_map(|(_, v)| used(v)).collect();
     if all.is_empty() {
         // The time of the last of them ran out just now.
-        return counts.clear();
+        return counts.retain(|k, _| !of(k));
     }
     let last = all.len() / 10;
     let (_, &mut cut, _) = all.select_nth_unstable(last);
     // (Of those that used as much as the last one to go, as many as are still to go, whichever they are.)
     let mut equal = last + 1 - all.iter().filter(|u| **u < cut).count();
-    counts.retain(|_, v| match used(v).unwrap_or(0).cmp(&cut) {
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Equal if equal > 0 => {
+    counts.retain(|k, v| match used(v).map(|u| u.cmp(&cut)) {
+        _ if !of(k) => true,
+        None | Some(std::cmp::Ordering::Less) => false,
+        Some(std::cmp::Ordering::Equal) if equal > 0 => {
             equal -= 1;
             false
         }

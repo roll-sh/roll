@@ -6,7 +6,7 @@ import { useSession } from "@/lib/accounts-session";
 import { useSigninHref } from "@/lib/signin-href";
 import { billingApi, formatUsd, type BillingOwner, type BillingSummary, type CheckoutPlan, type Plan, type PlansAndPrices, type Statement } from "@/lib/billing-api";
 import { refreshBilling } from "@/lib/billing-summary";
-import { ciMinutes, graceLeft, hasStatement, INTERNAL_WHY, isInternal, monthsBefore, planLabel, planRows } from "@/lib/billing-view";
+import { ciMinutes, hasStatement, INTERNAL_WHY, isInternal, monthName, monthsBefore, orgSaid, planLabel, planRows } from "@/lib/billing-view";
 import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
 import { ApiError } from "@/lib/roll-api";
 import { useAction } from "../code/shared";
@@ -14,7 +14,7 @@ import { Portrait } from "../repo/avatar";
 import { LoadFailed } from "../loading";
 import { btn, Connecting, EmptyPanel, ErrorNote, LoadError } from "../ui";
 import { Card, SpendCap, ThisMonth } from "./billing-month";
-import { SpendBreakdown, SpendDays } from "./billing-spend";
+import { SpendBreakdown, SpendByOrg, SpendDays } from "./billing-spend";
 import { useMachineNames } from "./machine-names";
 import { Statements } from "./billing-statements";
 import { ComparePlans } from "./compare-plans";
@@ -172,6 +172,8 @@ function Ready({
   const name = org ? org.display_name || org.name : "Your account";
   // roll's own: free, never charged, nothing to buy or cap. Its usage and statements still show.
   const internal = isInternal(summary);
+  // Another org pays: nothing to buy, pay or cap here.
+  const paidFor = summary.paid_for;
 
   return (
     <Frame
@@ -185,10 +187,11 @@ function Ready({
           {summary.subscribed ? `You're on ${summary.plan_name} now.` : "Payment taken. The plan changes here as soon as Stripe tells roll, usually within seconds."}
         </p>
       )}
-      {!internal && <States summary={summary} now={now} manages={manages} onPortal={portal} />}
+      {!internal && !paidFor && <States summary={summary} now={now} manages={manages} onPortal={portal} />}
       <div className="grid items-start gap-x-16 gap-y-12 lg:grid-cols-12">
         <div className="flex min-w-0 flex-col gap-12 lg:col-span-8">
           <ThisMonth summary={summary} now={now} />
+          <SpendByOrg summary={summary} />
           <SpendDays owner={owner} account={summary.account} />
           {manages ? (
             <>
@@ -208,7 +211,9 @@ function Ready({
           )}
         </div>
         <div className="flex min-w-0 flex-col gap-12 lg:col-span-4">
-          {internal ? (
+          {paidFor ? (
+            <PaidPlanCard name={name} summary={summary} manages={manages} org={org?.name} />
+          ) : internal ? (
             <InternalPlanCard summary={summary} />
           ) : (
             <>
@@ -219,7 +224,7 @@ function Ready({
         </div>
       </div>
       <ErrorNote error={error} />
-      {!internal && (
+      {!internal && !paidFor && (
         <div className="mt-12">
           <ComparePlans plans={plans.plans} summary={summary} manages={manages} busy={busy} onCheckout={checkout} onPortal={portal} />
         </div>
@@ -260,7 +265,7 @@ function PlanCard({ plan, summary, manages, busy, onPortal }: { plan: Plan | und
         <p className="mt-1 text-[12.5px] leading-relaxed text-muted">
           {summary.plan === "free"
             ? `Includes ${formatUsd(summary.included_usd)} of usage a month, about 20 awake hours of a small machine. It stops there.`
-            : `Includes ${formatUsd(summary.included_usd)} of usage on any product each month, then list price up to your spend cap.`}
+            : `Comes with ${formatUsd(summary.price_usd)} of usage on any product each month, then list price up to your spend cap. Plans run from the 1st: a month you join or change plans in comes with what you paid for it.`}
         </p>
         {limits.length > 0 && (
           <dl className="mt-4 space-y-2 border-t border-line pt-4 text-[13px]">
@@ -294,6 +299,31 @@ function PlanCard({ plan, summary, manages, busy, onPortal }: { plan: Plan | und
   );
 }
 
+/** The plan of an org another one pays for (docs/orgs.md, "Affiliated organisations"): that one's. */
+function PaidPlanCard({ name, summary, manages, org }: { name: string; summary: BillingSummary; manages: boolean; org?: string }) {
+  const payer = summary.paid_by;
+  const who = payer ? orgSaid(payer) : "another organisation";
+  return (
+    <Card title="Plan">
+      <div>
+        <div className="flex items-center gap-3">
+          {payer?.name && <Portrait name={payer.name} size={28} org />}
+          <span className="min-w-0 truncate text-[20px] font-[560] tracking-[-0.035em]">{payer ? `${who} pays` : "Paid for"}</span>
+        </div>
+        <p className="mt-2 text-[12.5px] leading-relaxed text-pretty text-muted">
+          {name} is affiliated with {who} and on its {summary.plan_name} plan. The plan&apos;s limits, its included usage and its spend cap are shared by everything {payer ? who : "it"} pays for.
+        </p>
+        {summary.capped && <p className="mt-2 text-[12.5px] leading-relaxed text-danger">The spend cap is reached, so machines are asleep. Nothing is deleted. {payer ? `${who}'s owners and admins` : "Whoever pays"} can raise it.</p>}
+        {manages && payer && org && (
+          <Link href={`/${org}?tab=settings#affiliated`} className={`${btn} mt-4`}>
+            How they&apos;re affiliated
+          </Link>
+        )}
+      </div>
+    </Card>
+  );
+}
+
 /** roll's own plan: free, and why it's roll's own. Nothing to buy, pay or cap. */
 function InternalPlanCard({ summary }: { summary: BillingSummary }) {
   return (
@@ -311,19 +341,16 @@ function InternalPlanCard({ summary }: { summary: BillingSummary }) {
   );
 }
 
-/** What needs saying before anything else: past due (and how long is left), at the cap, on free's limits. */
+/** What needs saying before anything else: a payment that failed, a plan that hasn't started, at the cap. */
 function States({ summary, now, manages, onPortal }: { summary: BillingSummary; now: number; manages: boolean; onPortal: () => void }) {
-  const left = graceLeft(summary.past_due_since, now);
   const notes: { key: string; tone: "danger" | "quiet"; icon: React.ReactNode; title: string; body: string; act?: React.ReactNode }[] = [];
   if (summary.past_due_since != null) {
     notes.push({
       key: "past_due",
       tone: "danger",
       icon: <AlertTriangle className="size-4" strokeWidth={1.5} />,
-      title: summary.on_free_limits ? "Payment failed: on free's limits" : `Payment failed: ${left ?? "less than an hour"} left on ${summary.plan_name}`,
-      body: summary.on_free_limits
-        ? "The last payment didn't go through, so this account is held to free's limits and its machines are asleep. Nothing is deleted; paying the invoice brings the plan back at once."
-        : "The last payment didn't go through. The plan stays for 7 days after that; then the account falls to free's limits and its machines sleep. Nothing is deleted.",
+      title: "A payment failed: this account is on Free's limits",
+      body: "An invoice isn't paid, so machines past Free's limits are asleep. Nothing is deleted. Pay it, and everything is back within seconds.",
       act: manages ? (
         <button type="button" onClick={onPortal} className={btn}>
           Pay in the portal <ArrowUpRight className="size-3.5" strokeWidth={1.5} />
@@ -331,7 +358,17 @@ function States({ summary, now, manages, onPortal }: { summary: BillingSummary; 
       ) : undefined,
     });
   }
-  if (summary.capped) {
+  if (summary.starts) {
+    notes.push({
+      key: "starts",
+      tone: "quiet",
+      icon: <CreditCard className="size-4" strokeWidth={1.5} />,
+      title: `${summary.plan_name} starts on 1 ${monthName(summary.starts)}`,
+      body: "Too little of this month was left to charge for, so the plan starts with the next one. Until then this account has Free's limits.",
+    });
+  }
+  // (A payment that failed is why it's held, whatever it used.)
+  if (summary.capped && summary.past_due_since == null && !summary.starts) {
     // Free has no cap to raise: it stops at its included usage, and a paid plan goes past it.
     const free = summary.plan === "free";
     notes.push({

@@ -195,7 +195,7 @@ impl Databases {
         let home = home.join("databases");
         std::fs::create_dir_all(&home)?;
         let node = if clustered { cluster.node_id().to_string() } else { args.node.clone() };
-        let log = Log::start(&node, pg_storage::Objects::new(storage)?, LogConfig::default()).await?;
+        let log = Log::start(&node, pg_storage::Objects::new_durable(storage)?, LogConfig::default()).await?;
         let memory_mb = memory_mb.unwrap_or(16 << 10);
         if on.on(Product::Sqlite) && memory_mb < 7_000 {
             tracing::warn!(memory_mb, "roll sqlite on a node with less than 8 GB: what its workers hold isn't counted yet, and a few large statements can use it up");

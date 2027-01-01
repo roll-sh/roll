@@ -1454,6 +1454,12 @@ impl std::fmt::Debug for BoundIndex {
 }
 
 impl BoundIndex {
+    /// Whether it computes what a setting gives, which builds before took for immutable (`Expr::converts_by_a_setting`): no query may
+    /// read it, its entries are of the settings they were made with.
+    pub fn by_a_setting(&self) -> bool {
+        self.keys.iter().chain(&self.predicate).any(Expr::converts_by_a_setting)
+    }
+
     /// The table's columns its keys, predicate and INCLUDE columns read, in that order, each
     /// as often as they name it (`columns_of`).
     pub fn cols(&self) -> &[usize] {

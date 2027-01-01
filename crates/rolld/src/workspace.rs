@@ -172,6 +172,25 @@ impl code_control::OrgReach for OrgReach {
         Ok(code_control::OrgPeople { count, members })
     }
 
+    fn affiliations(&self, code_owner: &str, viewer: Option<&str>) -> Result<code_control::Affiliations, String> {
+        let viewer = match viewer {
+            Some(v) => self.accounts.user_of_code_owner(v).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        let (parent, orgs) = self.workspace.shown_affiliations(code_owner, viewer.as_deref()).map_err(|e| e.to_string())?;
+        let shown = |a: roll_workspace::ShownAffiliation| code_control::AffiliatedOrg { code_owner: a.code_owner, members: a.members, public: a.public };
+        Ok(code_control::Affiliations { parent: parent.map(shown), orgs: orgs.into_iter().map(shown).collect() })
+    }
+
+    fn name_kept(&self, name: &str, viewer: Option<&str>) -> Result<Option<code_control::NameKept>, String> {
+        let viewer = match viewer {
+            Some(v) => self.accounts.user_of_code_owner(v).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        let kept = self.workspace.name_kept(name, viewer.as_deref()).map_err(|e| e.to_string())?;
+        Ok(kept.map(|k| code_control::NameKept { message: k.message, domain: k.domain.map(str::to_string) }))
+    }
+
     fn member_machines(&self, code_owner: &str) -> Result<Option<bool>, String> {
         self.workspace.member_machines(code_owner).map_err(|e| e.to_string())
     }

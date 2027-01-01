@@ -155,6 +155,8 @@ impl EngineDriver {
             .env_clear()
             .env("ROLL_ENGINE_PASSWORD", spec.password)
             .env("ROLL_ENGINE_REMOTE", &socket)
+            // The size it's ended over (`supervise`), which it can't see: the cgroup is all computes'. An older engine ignores it.
+            .env("ROLL_ENGINE_MEMORY_MB", spec.mem_mb.to_string())
             .args(["--listen", "127.0.0.1:0", "--user", crate::control::SUPERUSER, "--shared-preload-libraries", "pg_stat_statements"])
             .args(["--memory-budget-mb", &(spec.mem_mb / 8).max(16).to_string(), "-c", &format!("max_connections={MAX_CONNECTIONS}")])
             .arg("--addr-file")

@@ -71,10 +71,40 @@ pub struct Landing {
     pub author: Option<String>,
 }
 
-/// Who pays for a project's services (`AppsConfig::account_usd`; rolld: the workspace's owner of it).
+/// Who pays for a project's services (rolld: the workspace's owner of it, and roll billing).
+#[async_trait]
 pub trait Payers: Send + Sync {
     /// Asked on every pass, never kept: a project moves, and so does who is roll's own.
     fn payer(&self, project: &str) -> Result<Payer, String>;
+    /// Whether anyone is billed here. Without it every account has the allowance
+    /// (`AppsConfig::account_usd`), and [`Payers::used`] isn't told anything.
+    fn bills(&self) -> bool {
+        false
+    }
+    /// Whether what `account` uses goes on its bill, and then whether its plan covers more:
+    /// `Some(false)` stops its services. `None`: it has the allowance.
+    fn billed(&self, _account: &str) -> Result<Option<bool>, String> {
+        Ok(None)
+    }
+    /// What each project used on each of the last days so far, said on every pass: what it grew by
+    /// since is billed.
+    async fn used(&self, _days: Vec<UsedDay>, _prices: crate::metrics::Prices) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// What a project used on a day (UTC) so far.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsedDay {
+    pub project: String,
+    pub name: String,
+    /// Days since 1970.
+    pub day: i64,
+    /// Who pays for it now. (roll's own isn't told.)
+    pub account: String,
+    /// Whether it goes on that account's bill.
+    pub billed: bool,
+    pub used: crate::store::UsageAdd,
 }
 
 /// Whose use a project's is.

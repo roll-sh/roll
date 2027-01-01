@@ -31,6 +31,13 @@ const POW10: [u32; 10] = [
     1_000_000_000,
 ];
 
+impl DecInt {
+    /// The memory its digits have outside of itself.
+    pub fn outside(&self) -> usize {
+        if self.mag.spilled() { self.mag.capacity() * size_of::<u32>() } else { 0 }
+    }
+}
+
 /// `neg` is never set for zero; `mag` has no most-significant zero limbs (zero is empty).
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct DecInt {

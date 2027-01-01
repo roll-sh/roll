@@ -96,6 +96,9 @@ A pool that needs a connection while the process has all it may have gets the on
 was (`code_sql::limit_connections`): set up as its own in one round trip, for up to 20 minutes after it was opened. Only between pools with the
 same URL and `ROLL_CODE_DB_CA`: the others close it and log in anew. Who waits
 for one stands in line. After 100 ms the next connection that comes back is the first one's, even if its own pool is asked without a break.
+With `ROLL_SYSTEM_DB_SESSION_SECONDS` each is closed once nobody uses it and it's about so old (between three quarters of that and five:
+not all at once). One that the server ends while nobody uses it is only counted: the line `system database` has both, `closed_old` and
+`ended_idle`.
 
 **When it doesn't answer** (`code_sql::Patience`): a call that has waited a second, with no answer to any other either, has one asked
 whether the database is there: on a connection of its own, outside the cap, which has two seconds to log in and answer `SELECT 1`. After
@@ -736,6 +739,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_API` | `0.0.0.0:7070` | internal HTTP: node-to-node hops and `GET /healthz`; never public |
 | `ROLL_SYSTEM_DATABASE` | the system database's URL | catalogs and accounts for every product; roll code's data unless `ROLL_CODE_DATABASE` is set; roll streams' catalog (schema `streams`) |
 | `ROLL_SYSTEM_DB_CONNECTIONS` | 7 (the stack's `SystemDbConnections`) | node-wide cap including both processes during a swap (see "Shared state"). Unset leaves each product's default in effect |
+| `ROLL_SYSTEM_DB_SESSION_SECONDS` | 0 (the stack's `SystemDbSessionSeconds`) | about how old one of those gets before it's closed, once nobody uses it (see "Shared state"); 0: never |
 | `ROLL_STREAM_ACK_LINGER_MS` | `50` | how long a stream's owner gathers appends before writing its write-ahead log object: `acks=all` latency against S3 PUTs (at most one per busy stream per round) |
 | `ROLL_PRODUCTS` | `postgres,redis,streams,tasks,storage,nosql,queues,code,search` | the products the node runs (see "Products") |
 | `ROLL_S3_BUCKET`, `AWS_REGION` | `roll-cloud-data-<account>`, `us-east-1` | all product data, under per-product prefixes |
@@ -879,6 +883,9 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `MysqlNoPlace`, `MysqlNoMemory`, `MysqlFailed` | Count | `service` | how often roll mysql's clients on this node were told 1040, 1041, and 1105 or 1030 in the last minute, without what they raised themselves (docs/databases/README.md, "What to watch"); only where it's on, like the next |
 | `MysqlMemory`, `MysqlUnflushed` | Percent | `service` | how much is taken of what its clients may hold of this node's memory, and of what commits may take until they are in tables, once a minute |
 | `MysqlOpen` | Count | `service` | its databases that are loaded on this node |
+| `MysqlWrong`, `MysqlOldPassword` | Count | `service` | logins of the last minute with a wrong password (or a user that doesn't exist), and apart from those the ones with a password that was right until lately |
+| `MysqlBraked` | Count | `service` | logins that waited or were refused after too many wrong passwords (docs/mysql/README.md, "Wrong passwords") |
+| `MysqlGuessedFrom` | Count | `service` | from how many networks wrong passwords of one user came within a day, where it's most |
 | `MysqlHeld`, `MysqlReady` | Milliseconds | `service` | of its commands of the last minute, the longest that one had a thread without a break, and that one could have gone on and had none |
 | `PreviewConverges`, `PreviewConvergeFailures` | Count | `service` | roll previews' converges on this node, and those that failed (retried with backoff) |
 | `McpUpstreamCalls`, `McpUpstreamToolErrors`, `McpUpstreamUnreachable`, `McpUpstreamLimited` | Count | `upstream` (its id, `mcpu_…`); `product` = `mcp` | the MCP gateway's calls of each upstream's tools on this node, and how they failed (docs/mcp.md, "Limits and health"); an upstream nothing called writes no line |

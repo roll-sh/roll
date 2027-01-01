@@ -1816,6 +1816,69 @@ async fn an_orgs_projects_follow_its_roles_base_transfers_and_renames() {
     assert_eq!(s, StatusCode::FORBIDDEN, "only an owner deletes it");
 }
 
+/// Org names (docs/orgs.md, "Names"): five new ones at once and no more until later, whoever asks
+/// by making an org or renaming one; a name given up is still its org's, and whoever deleted it's.
+#[tokio::test]
+async fn org_names_are_taken_at_a_pace_and_a_name_given_up_is_kept() {
+    let api = Api::new();
+    api.ws.set_org_owners(Arc::new(CodeOwners));
+    let (ann, bob) = (Some("usr_ann"), Some("usr_bob"));
+    let make = async |who, name: &str| api.call_as(who, Method::POST, "/v1/orgs", Some(json!({ "name": name }))).await;
+    assert_eq!(make(ann, "acme").await.0, StatusCode::CREATED);
+    let (s, _) = api.call_as(ann, Method::PATCH, "/v1/orgs/acme", Some(json!({ "name": "acme-inc" }))).await;
+    assert_eq!(s, StatusCode::OK);
+    // Nobody else gets it, and it says for how long; ann takes it back, for a new org too.
+    let (s, e) = make(bob, "acme").await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("taken")), "{e}");
+    assert!(e["error"].as_str().unwrap().ends_with("free again in 90 days"), "{e}");
+    assert!(api.ws.name_kept("Acme", None).unwrap().is_some(), "nor as a handle");
+    assert_eq!(api.ws.name_kept("acme", Some("usr_ann")).unwrap(), None);
+    assert_eq!(make(ann, "acme").await.0, StatusCode::CREATED);
+    // Deleted, it's whoever deleted it's.
+    assert_eq!(api.call_as(ann, Method::DELETE, "/v1/orgs/acme", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(make(bob, "acme").await.0, StatusCode::CONFLICT);
+    assert_eq!(make(ann, "acme").await.0, StatusCode::CREATED);
+    // Two new names so far (taking one back is none): three more, then it waits, a rename too.
+    for name in ["mars", "moon", "venus"] {
+        assert_eq!(make(ann, name).await.0, StatusCode::CREATED, "{name}");
+    }
+    let (s, e) = make(ann, "pluto").await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("too_fast")), "{e}");
+    let (s, e) = api.call_as(ann, Method::PATCH, "/v1/orgs/mars", Some(json!({ "name": "pluto" }))).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("too_fast")), "{e}");
+    assert_eq!(make(bob, "pluto").await.0, StatusCode::CREATED, "each person's own");
+}
+
+/// A well-known name (docs/orgs.md, "Names") is whoever's has the record at its domain: the
+/// person's who asked for that record, and nobody else's.
+#[tokio::test]
+async fn a_well_known_name_takes_a_record_at_its_domain() {
+    let api = Api::new();
+    api.ws.set_org_owners(Arc::new(CodeOwners));
+    let dns: Arc<std::sync::Mutex<Option<(String, String)>>> = Arc::default();
+    let at = dns.clone();
+    api.ws.set_txt_lookup(Arc::new(move |host| {
+        let there = at.lock().unwrap().clone().filter(|(n, _)| *n == host).map(|(_, v)| v);
+        Box::pin(async move { there.into_iter().collect() })
+    }));
+    let (ann, bob) = (Some("usr_ann"), Some("usr_bob"));
+    let make = async |who| api.call_as(who, Method::POST, "/v1/orgs", Some(json!({ "name": "stripe" }))).await;
+    let prove = async |who, name: &str| api.call_as(who, Method::POST, &format!("/v1/org-names/{name}/proof"), None).await;
+    let (s, e) = make(ann).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("kept_for")), "{e}");
+    assert_eq!(prove(ann, "acme").await.0, StatusCode::NOT_FOUND, "anybody's");
+    let (s, p) = prove(ann, "stripe").await;
+    assert_eq!((s, p["domain"].as_str(), p["dns"]["name"].as_str(), p["proved"].as_bool()), (StatusCode::OK, Some("stripe.com"), Some("_roll-name.stripe.com"), Some(false)), "{p}");
+    *dns.lock().unwrap() = Some(("_roll-name.stripe.com".into(), p["dns"]["value"].as_str().unwrap().into()));
+    let (_, now) = prove(ann, "stripe").await;
+    assert_eq!((&now["dns"], now["proved"].as_bool()), (&p["dns"], Some(true)), "{now}");
+    // bob asked for a record of his own, which isn't there.
+    prove(bob, "stripe").await;
+    assert_eq!(prove(bob, "stripe").await.1["proved"], false);
+    assert_eq!(make(bob).await.0, StatusCode::CONFLICT);
+    assert_eq!(make(ann).await.0, StatusCode::CREATED);
+}
+
 /// Resending an org invite (docs/orgs.md, "Invite and accept"): a fresh link for the same person
 /// and role, the old one dead at once; only someone who may give its role resends it.
 #[tokio::test]
@@ -2307,4 +2370,115 @@ async fn a_card_is_found_by_either_of_its_names() {
     assert!(api.ws.projects_of("queue", "vh_shop").unwrap().is_empty());
     // Put there by its id, it's kept by its name.
     assert_eq!(api.ws.place(Scope::All, &a, Kind::Queue, "vh_shop", 0.0, 0.0).unwrap().r#ref, "shop");
+}
+
+/// An org made under another (docs/orgs.md, "Affiliated organisations"): its own name, with the
+/// other's people in it as they are there, from the write that puts them there to the one that
+/// takes them out; on its own again it keeps an owner.
+#[tokio::test]
+async fn an_affiliated_org_has_the_others_people_while_they_are_there() {
+    let api = Api::new();
+    api.ws.set_org_owners(Arc::new(CodeOwners));
+    let (ann, bob, cat, dan) = (Some("usr_ann"), Some("usr_bob"), Some("usr_cat"), Some("usr_dan"));
+    let join = async |org: &str, who: &str, role: &str| {
+        let (s, inv) = api.call_as(ann, Method::POST, &format!("/v1/orgs/{org}/invites"), Some(json!({ "handle": who, "role": role }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{inv}");
+        let (s, m) = api.call_as(Some(&format!("usr_{who}")), Method::POST, &format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), None).await;
+        assert_eq!(s, StatusCode::OK, "{m}");
+    };
+    api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await;
+    join("acme", "bob", "admin").await;
+    join("acme", "cat", "member").await;
+    let (s, _) = api.call_as(cat, Method::POST, "/v1/orgs/acme/affiliated", Some(json!({ "name": "rocket" }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a member makes none");
+    let (s, rocket) = api.call_as(bob, Method::POST, "/v1/orgs/acme/affiliated", Some(json!({ "name": "rocket", "display_name": "Rocket" }))).await;
+    assert_eq!((s, rocket["role"].as_str(), rocket["members"].as_i64()), (StatusCode::CREATED, Some("admin"), Some(3)), "{rocket}");
+    let role = async |who: &str| api.call_as(Some(who), Method::GET, "/v1/orgs/rocket", None).await.1["role"].as_str().map(String::from);
+    assert_eq!((role("usr_ann").await.as_deref(), role("usr_cat").await.as_deref()), (Some("owner"), Some("member")));
+    let (_, members) = api.call_as(ann, Method::GET, "/v1/orgs/rocket/members", None).await;
+    assert!(members.as_array().unwrap().iter().all(|m| m["direct"] == false && m["via"][0]["name"] == "acme"), "{members}");
+    let (_, at) = api.call_as(ann, Method::GET, "/v1/orgs/acme/affiliated", None).await;
+    let link = &at["orgs"][0];
+    assert_eq!((link["name"].as_str(), link["public"].as_bool(), link["pays"].as_bool(), link["access"].as_str()), (Some("rocket"), Some(false), Some(true), Some("everyone")), "{at}");
+
+    // dan is rocket's alone: he isn't in acme, and nothing tells him of it.
+    join("rocket", "dan", "member").await;
+    assert_eq!(api.call_as(dan, Method::GET, "/v1/orgs/acme", None).await.0, StatusCode::NOT_FOUND);
+    assert!(api.call_as(dan, Method::GET, "/v1/orgs/rocket/affiliated", None).await.1["parent"].is_null());
+    let (_, members) = api.call_as(dan, Method::GET, "/v1/orgs/rocket/members", None).await;
+    assert!(!members.to_string().contains("acme"), "{members}");
+
+    // A role there changes here with it, and leaving there leaves here.
+    api.call_as(ann, Method::PATCH, "/v1/orgs/acme/members/usr_cat", Some(json!({ "role": "admin" }))).await;
+    assert_eq!(role("usr_cat").await.as_deref(), Some("admin"));
+    let (s, e) = api.call_as(ann, Method::DELETE, "/v1/orgs/rocket/members/usr_bob", None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("managed")), "{e}");
+    api.call_as(bob, Method::DELETE, "/v1/orgs/acme/members/me", None).await;
+    assert_eq!(api.call_as(bob, Method::GET, "/v1/orgs/rocket", None).await.0, StatusCode::NOT_FOUND, "its maker too");
+    // An open invite of his works still: he was taken out of acme, not out of rocket.
+    join("rocket", "bob", "member").await;
+
+    // One level, and an org others are affiliated with isn't deleted under them.
+    let (s, e) = api.call_as(ann, Method::POST, "/v1/orgs/rocket/affiliated", Some(json!({ "name": "moon" }))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{e}");
+    let (s, e) = api.call_as(ann, Method::DELETE, "/v1/orgs/acme", None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("not_empty")), "{e}");
+
+    // Less access is one side's to say: its members are out, and ann, who ends it, stays its owner.
+    let (s, l) = api.call_as(ann, Method::PUT, "/v1/orgs/acme/affiliated/rocket", Some(json!({ "access": "admins" }))).await;
+    assert_eq!((s, l["affiliation"]["access"].as_str(), l["ask"].is_null()), (StatusCode::OK, Some("admins"), true), "{l}");
+    api.call_as(ann, Method::PATCH, "/v1/orgs/acme/members/usr_cat", Some(json!({ "role": "member" }))).await;
+    assert_eq!(api.call_as(cat, Method::GET, "/v1/orgs/rocket", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(api.call_as(ann, Method::DELETE, "/v1/orgs/rocket/affiliated/acme", None).await.0, StatusCode::NO_CONTENT);
+    let (_, members) = api.call_as(ann, Method::GET, "/v1/orgs/rocket/members", None).await;
+    let who: std::collections::BTreeMap<&str, &str> = members.as_array().unwrap().iter().map(|m| (m["user"].as_str().unwrap(), m["role"].as_str().unwrap())).collect();
+    assert_eq!(who, [("usr_ann", "owner"), ("usr_bob", "member"), ("usr_dan", "member")].into(), "{members}");
+    let id = rocket["id"].as_str().unwrap();
+    assert_eq!(api.ws.payers(id).unwrap().iter().map(|p| p.2.is_some()).collect::<Vec<_>>(), [true], "who paid until now is kept");
+    assert_eq!(api.call_as(ann, Method::DELETE, "/v1/orgs/acme", None).await.0, StatusCode::NO_CONTENT);
+}
+
+/// Two orgs that exist: one's owner asks, the other's says yes, and only to what was asked.
+#[tokio::test]
+async fn two_orgs_are_affiliated_once_an_owner_of_each_says_so() {
+    let api = Api::new();
+    api.ws.set_org_owners(Arc::new(CodeOwners));
+    let (ann, bob, cat) = (Some("usr_ann"), Some("usr_bob"), Some("usr_cat"));
+    api.call_as(ann, Method::POST, "/v1/orgs", Some(json!({ "name": "acme" }))).await;
+    let (_, rocket) = api.call_as(bob, Method::POST, "/v1/orgs", Some(json!({ "name": "rocket" }))).await;
+    let owner = rocket["code_owner"].as_str().unwrap().to_string();
+    let (_, inv) = api.call_as(bob, Method::POST, "/v1/orgs/rocket/invites", Some(json!({ "handle": "cat", "role": "admin" }))).await;
+    api.call_as(cat, Method::POST, &format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), None).await;
+
+    let (s, l) = api.call_as(ann, Method::PUT, "/v1/orgs/acme/affiliated/rocket", Some(json!({}))).await;
+    assert_eq!((s, l["affiliation"].is_null(), l["ask"]["sent"].as_bool()), (StatusCode::OK, true, Some(true)), "{l}");
+    let ask = l["ask"]["id"].as_str().unwrap().to_string();
+    let answer = format!("/v1/orgs/rocket/affiliated/asks/{ask}/accept");
+    assert_eq!(api.ws.shown_affiliations(&owner, None).unwrap().0, None, "nothing yet");
+    let (_, at) = api.call_as(bob, Method::GET, "/v1/orgs/rocket/affiliated", None).await;
+    let a = &at["asks"][0];
+    assert_eq!((a["name"].as_str(), a["as"].as_str(), a["by"].as_str(), a["public"].as_bool(), a["pays"].as_bool(), a["access"].as_str()), (Some("acme"), Some("parent"), Some("ann"), Some(true), Some(false), Some("none")), "{at}");
+    assert_eq!(api.call_as(cat, Method::POST, &answer, None).await.0, StatusCode::FORBIDDEN, "an admin doesn't answer");
+    assert_eq!(api.call_as(ann, Method::POST, &format!("/v1/orgs/acme/affiliated/asks/{ask}/accept"), None).await.0, StatusCode::FORBIDDEN, "nor whoever asked");
+    let (s, at) = api.call_as(bob, Method::POST, &answer, None).await;
+    assert_eq!((s, at["parent"]["name"].as_str(), at["asks"].as_array().map(Vec::len)), (StatusCode::OK, Some("acme"), Some(0)), "{at}");
+    assert!(api.ws.shown_affiliations(&owner, None).unwrap().0.is_some_and(|p| p.public), "its page says so");
+    assert_eq!(api.call_as(ann, Method::GET, "/v1/orgs/rocket", None).await.0, StatusCode::NOT_FOUND, "and ann isn't in it");
+
+    // More takes both again; the yes to that adds to what there is. Off is either's.
+    let (_, l) = api.call_as(bob, Method::PUT, "/v1/orgs/rocket/affiliated/acme", Some(json!({ "pays": true, "public": false }))).await;
+    assert_eq!((l["affiliation"]["public"].as_bool(), l["affiliation"]["pays"].as_bool(), l["ask"]["pays"].as_bool(), l["ask"]["public"].as_bool()), (Some(false), Some(false), Some(true), Some(false)), "{l}");
+    assert_eq!(api.ws.shown_affiliations(&owner, None).unwrap().0, None, "not shown from then on");
+    assert!(api.ws.shown_affiliations(&owner, Some("usr_cat")).unwrap().0.is_some_and(|p| !p.public), "but rocket's admins know");
+    let (s, _) = api.call_as(ann, Method::POST, &format!("/v1/orgs/acme/affiliated/asks/{}/accept", l["ask"]["id"].as_str().unwrap()), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let acme = api.ws.org_id("acme").unwrap().unwrap();
+    assert_eq!(api.ws.pays_for(&acme).unwrap(), vec![rocket["id"].as_str().unwrap()]);
+
+    // A no holds: the same org doesn't ask again at once.
+    api.call_as(bob, Method::DELETE, "/v1/orgs/rocket/affiliated/acme", None).await;
+    let (_, l) = api.call_as(ann, Method::PUT, "/v1/orgs/acme/affiliated/rocket", Some(json!({}))).await;
+    let ask = l["ask"]["id"].as_str().unwrap();
+    assert_eq!(api.call_as(bob, Method::DELETE, &format!("/v1/orgs/rocket/affiliated/asks/{ask}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(api.call_as(ann, Method::PUT, "/v1/orgs/acme/affiliated/rocket", Some(json!({}))).await.0, StatusCode::CONFLICT);
 }

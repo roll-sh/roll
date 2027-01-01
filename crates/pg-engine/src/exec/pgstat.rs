@@ -1082,17 +1082,8 @@ pub fn count_truncate(ctx: &ExecCtx, rel: u32) {
 /// A function call ended (pgstat_end_function_usage), under track_functions: PL
 /// functions unless it's `none`, SQL and C ones only with `all`.
 pub fn count_function(ctx: &ExecCtx, func: u32, language: &str, ms: f64) {
-    let track = ctx
-        .sess
-        .settings
-        .borrow()
-        .get_raw("track_functions")
-        .unwrap_or_else(|| "none".into());
-    let tracked = match track.as_str() {
-        "all" => true,
-        "pl" => !matches!(language, "sql" | "c" | "internal"),
-        _ => false,
-    };
+    let calls = ctx.sess.settings.borrow().calls();
+    let tracked = calls.track_all || calls.track_pl && !matches!(language, "sql" | "c" | "internal");
     if !tracked {
         return;
     }

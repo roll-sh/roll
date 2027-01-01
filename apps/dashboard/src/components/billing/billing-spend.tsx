@@ -1,7 +1,9 @@
 import { CirclePlay, Laptop, Package } from "lucide-react";
 import { useMemo, useState } from "react";
-import { billingApi, formatUsd, type BillingOwner, type Statement } from "@/lib/billing-api";
-import { nameOf, ratio, spendBy, usdOf, type SpendRow } from "@/lib/billing-view";
+import { billingApi, billingPage, formatUsd, type BillingOwner, type BillingSummary, type Statement } from "@/lib/billing-api";
+import { Link } from "../link";
+import { Portrait } from "../repo/avatar";
+import { nameOf, nanos, orgSaid, ratio, spendBy, usdOf, type SpendRow } from "@/lib/billing-view";
 import { kindOfProduct, productSaid } from "@/lib/home-money";
 import { useKnown } from "@/lib/known";
 import { Chart, type Reading } from "../resource/chart";
@@ -41,6 +43,41 @@ function Mark({ product }: { product: string }) {
   const kind = kindOfProduct(product);
   const Icon = ICON[product] ?? Laptop;
   return kind ? <Face kind={kind} size={17} /> : <Icon aria-hidden className="size-[17px] shrink-0 text-muted" strokeWidth={1.5} />;
+}
+
+/** What each org on its bill used this month (docs/orgs.md, "Affiliated organisations"): its own, then the ones it pays for. */
+export function SpendByOrg({ summary }: { summary: BillingSummary }) {
+  const { orgs } = summary;
+  if (!orgs.length) return null;
+  const most = orgs.reduce((m, o) => (nanos(o.usage_usd) > m ? nanos(o.usage_usd) : m), 0n);
+  const row = "-mx-2 flex items-center gap-3 rounded-lg px-2 py-2 text-[13.5px]";
+  return (
+    <Card title="By organisation" aside="this month">
+      <ul className="space-y-0.5">
+        {orgs.map((o) => {
+          const inside = (
+            <>
+              {o.name ? <Portrait name={o.name} size={20} org /> : <span aria-hidden className="size-5 shrink-0 rounded-[24%] bg-fg/[0.07]" />}
+              <span className="w-[150px] shrink-0 truncate font-medium max-sm:w-[104px]">{orgSaid(o)}</span>
+              <Part part={ratio(nanos(o.usage_usd), most)} color="var(--accent)" />
+              <span className="w-20 shrink-0 text-right font-medium tabular-nums">{formatUsd(o.usage_usd)}</span>
+            </>
+          );
+          return (
+            <li key={o.account ?? "others"}>
+              {o.name && o.account !== summary.account ? (
+                <Link href={billingPage({ org: o.name })} className={`${row} outline-none transition-colors duration-150 hover:bg-fg/[0.03] focus-visible:ring-2 focus-visible:ring-accent/60`}>
+                  {inside}
+                </Link>
+              ) : (
+                <div className={row}>{inside}</div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </Card>
+  );
 }
 
 /** How many of a product's own lines show before "Show all". */

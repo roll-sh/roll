@@ -1,0 +1,222 @@
+> SET TIME ZONE 'UTC'
+-- SET
+
+> CREATE TABLE a364_l (n int, at timestamptz)
+-- CREATE TABLE
+
+> PREPARE a364_p(int) AS INSERT INTO a364_l VALUES ($1, 'now')
+-- PREPARE
+
+> PREPARE a364_z(int) AS SELECT $1, '2026-06-01 12:00'::timestamptz = '2026-06-01 12:00+00'
+-- PREPARE
+
+> SELECT pg_sleep(.002)
+pg_sleep:void
+
+-- SELECT 1
+
+> EXECUTE a364_p(1)
+-- INSERT 0 1
+
+> SELECT pg_sleep(.002)
+pg_sleep:void
+
+-- SELECT 1
+
+> EXECUTE a364_p(2)
+-- INSERT 0 1
+
+> SELECT pg_sleep(.002)
+pg_sleep:void
+
+-- SELECT 1
+
+> EXECUTE a364_p(3)
+-- INSERT 0 1
+
+> EXECUTE a364_p(4)
+-- INSERT 0 1
+
+> EXECUTE a364_p(5)
+-- INSERT 0 1
+
+> EXECUTE a364_p(6)
+-- INSERT 0 1
+
+> SELECT pg_sleep(.002)
+pg_sleep:void
+
+-- SELECT 1
+
+> EXECUTE a364_p(7)
+-- INSERT 0 1
+
+> SELECT count(*), count(DISTINCT at), max(at) < now() FROM a364_l
+count:int8 | count:int8 | ?column?:bool
+7 | 1 | t
+-- SELECT 1
+
+> EXECUTE a364_z(1)
+?column?:int4 | ?column?:bool
+1 | t
+-- SELECT 1
+
+> SET TIME ZONE 'America/New_York'
+-- SET
+
+> EXECUTE a364_z(2)
+?column?:int4 | ?column?:bool
+2 | t
+-- SELECT 1
+
+> DISCARD PLANS
+-- DISCARD PLANS
+
+> EXECUTE a364_z(3)
+?column?:int4 | ?column?:bool
+3 | f
+-- SELECT 1
+
+> SELECT pg_sleep(.002)
+pg_sleep:void
+
+-- SELECT 1
+
+> EXECUTE a364_p(8)
+-- INSERT 0 1
+
+> SELECT count(DISTINCT at) FROM a364_l
+count:int8
+2
+-- SELECT 1
+
+> ALTER TABLE a364_l ADD x int
+-- ALTER TABLE
+
+> SELECT pg_sleep(.002)
+pg_sleep:void
+
+-- SELECT 1
+
+> EXECUTE a364_p(9)
+-- INSERT 0 1
+
+> EXECUTE a364_p(10)
+-- INSERT 0 1
+
+> SELECT count(DISTINCT at) FROM a364_l
+count:int8
+3
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> SET TIME ZONE 'UTC'
+-- SET
+
+> CREATE FUNCTION a364_noon(a int) RETURNS timestamptz LANGUAGE sql STABLE AS $$ SELECT '2026-06-01 12:00'::timestamptz + a * interval '0' $$
+-- CREATE FUNCTION
+
+> CREATE VIEW a364_v AS SELECT a364_noon(0) AS at, '2026-06-01 12:00'::timestamptz AS own
+-- CREATE VIEW
+
+> PREPARE a364_f(int) AS SELECT extract(hour FROM a364_noon($1) AT TIME ZONE 'UTC') AS body, extract(hour FROM '2026-06-01 12:00'::timestamptz AT TIME ZONE 'UTC') AS own
+-- PREPARE
+
+> PREPARE a364_g(int) AS SELECT $1, extract(hour FROM at AT TIME ZONE 'UTC') AS body, extract(hour FROM own AT TIME ZONE 'UTC') AS own FROM a364_v
+-- PREPARE
+
+> EXECUTE a364_f(1)
+body:numeric | own:numeric
+12 | 12
+-- SELECT 1
+
+> EXECUTE a364_g(1)
+?column?:int4 | body:numeric | own:numeric
+1 | 12 | 12
+-- SELECT 1
+
+> SET TIME ZONE 'Asia/Tokyo'
+-- SET
+
+> EXECUTE a364_f(1)
+body:numeric | own:numeric
+3 | 12
+-- SELECT 1
+
+> EXECUTE a364_g(1)
+?column?:int4 | body:numeric | own:numeric
+1 | 3 | 12
+-- SELECT 1
+
+> DROP VIEW a364_v
+-- DROP VIEW
+
+> DROP FUNCTION a364_noon(int)
+-- DROP FUNCTION
+
+> CREATE TABLE a364_to (n int, at timestamptz, by_rule timestamptz)
+-- CREATE TABLE
+
+> CREATE RULE r AS ON INSERT TO a364_l DO ALSO INSERT INTO a364_to VALUES (NEW.n, NEW.at, '2026-06-01 12:00')
+-- CREATE RULE
+
+> SET TIME ZONE 'UTC'
+-- SET
+
+> PREPARE a364_r(int) AS INSERT INTO a364_l (n, at) VALUES ($1, '2026-06-01 12:00')
+-- PREPARE
+
+> EXECUTE a364_r(1)
+-- INSERT 0 1
+
+> SET TIME ZONE 'Asia/Tokyo'
+-- SET
+
+> EXECUTE a364_r(2)
+-- INSERT 0 1
+
+> SELECT n, at AT TIME ZONE 'UTC' AS at, by_rule AT TIME ZONE 'UTC' AS by_rule FROM a364_to ORDER BY n
+n:int4 | at:timestamp | by_rule:timestamp
+1 | 2026-06-01 12:00:00 | 2026-06-01 03:00:00
+2 | 2026-06-01 12:00:00 | 2026-06-01 03:00:00
+-- SELECT 2
+
+> DROP RULE r ON a364_l
+-- DROP RULE
+
+> DROP TABLE a364_to
+-- DROP TABLE
+
+> CREATE FUNCTION a364_read() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN RETURN '2026-06-01 12:00'::timestamptz = '2026-06-01 12:00+00'; END $$
+-- CREATE FUNCTION
+
+> SELECT a364_read()
+a364_read:bool
+f
+-- SELECT 1
+
+> DISCARD ALL
+-- DISCARD ALL
+
+> SET TIME ZONE 'UTC'
+-- SET
+
+> SELECT a364_read()
+a364_read:bool
+t
+-- SELECT 1
+
+> DROP FUNCTION a364_read()
+-- DROP FUNCTION
+
+> RESET ALL
+-- RESET
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> DROP TABLE a364_l
+-- DROP TABLE
+

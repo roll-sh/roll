@@ -163,8 +163,10 @@ pub trait Links: Send + Sync {
 /// What [`Links::follow_check`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FollowCheck {
-    /// Granted: the leader cluster's current name.
-    Granted { leader: String },
+    /// Granted: the leader cluster's current name, and what to tell by whether the leader has
+    /// something new: while two answers have the same `mark`, it wrote nothing between them that
+    /// its follower would find by looking. `None`: it can't be told that way, so look.
+    Granted { leader: String, mark: Option<String> },
     /// The leader cluster is gone (deleted).
     Gone,
     /// Not (or no longer) allowed, and why: the link is gone or points elsewhere, the grant

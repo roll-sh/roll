@@ -504,6 +504,10 @@ rolld writes these metrics once a minute (namespace `RollCloud`, dimension `serv
   up to 50 is ordinary, as only then a node writes out more than it has to. (What is kept only to spare, tables' definitions and compiled
   triggers that nobody uses, isn't in the first: it goes before anybody is refused.)
 - **`MysqlOpen`**: databases that are loaded. Without use it's 0.
+- **`MysqlWrong`**, **`MysqlBraked`** and **`MysqlGuessedFrom`**: wrong passwords, logins that waited or were refused because of them, and from
+  how many networks one user's came within a day. Many from one network are braked, and need nobody. Over some 50 networks somebody guesses
+  with many addresses, which the brake doesn't stop. The line `mysql: a network waits after too many wrong passwords for a user` has the database.
+- **`MysqlOldPassword`**: somewhere a worker goes on with a password that was changed. It hurts nobody, and doesn't get in.
 - **`MysqlHeld`** and **`MysqlReady`**, in ms, each the worst of the minute: how long a command had a thread of rolld's without a break,
   and how long one that could have gone on had none. Over some 100 the first says that roll mysql keeps others waiting, and the second
   that something does, whichever product it is: a request of roll's that holds a thread says so itself (`held_ms`, docs/cloud/README.md).

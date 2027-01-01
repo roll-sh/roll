@@ -2,10 +2,12 @@ import { useNavigate } from "@tanstack/react-router";
 import { OctagonX, Users } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AppShell } from "@/components/app-shell";
+import { OrgModelAccess, useSharing } from "@/components/agents/gateway/sharing";
 import { Segmented } from "@/components/agents/ui/toggle-group";
 import { Select } from "@/components/agents/ui/select";
 import { Link } from "@/components/link";
 import { Switch } from "@/components/ui";
+import { agentsApi } from "@/lib/agents-api";
 import { viewerBots, type BotOptions, type MemberSetup, type OwnerBotSettings, type Pool, type Seat } from "@/lib/bots-api";
 import { effectiveDefault, gatewayOf, type BotForCredential } from "@/lib/bot-credential";
 import { providerName } from "@/lib/bot-state";
@@ -54,6 +56,9 @@ export function OwnerSettings({ owner: asked, tab }: { owner: string | undefined
   const current = tabs.some((t) => t.id === tab) ? tab : "pay";
   const refresh = () => setVersion((v) => v + 1);
 
+  // Nobody signs in again where the admin has model access of their own: it's offered before anything else.
+  const { sharing, reload: readSharing } = useSharing(agentsApi.gateway, owner, org && admin && !!ctx.data);
+
   const crumb = <BotsCrumb parts={["Settings"]} />;
   if (who.status === "out")
     return (
@@ -81,6 +86,7 @@ export function OwnerSettings({ owner: asked, tab }: { owner: string | undefined
         </header>
         <Tabs tabs={tabs} current={current} href={(t) => settingsHref(owner, t)} label="Settings" />
         <div key={`${owner}:${current}`} className="bot-arrive">
+          {org && admin && (current === "pay" || current === "you") && <OrgModelAccess gw={agentsApi.gateway} owner={owner} sharing={sharing} onChanged={() => (refresh(), readSharing())} className="mb-6" />}
           {who.status === "loading" || ctx.status === "loading" ? (
             <Rows n={5} />
           ) : ctx.status === "absent" ? (

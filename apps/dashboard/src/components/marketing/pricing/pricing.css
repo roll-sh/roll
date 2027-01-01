@@ -1,0 +1,857 @@
+/* The pricing page (page.tsx). Every class starts with ps-. */
+
+.ps-page .ab-bot {
+  display: block;
+  position: relative;
+  aspect-ratio: 1;
+}
+.ps-page .ab-bot canvas {
+  position: absolute;
+  left: -20%;
+  top: -20%;
+  width: 140%;
+  height: 140%;
+  max-width: none;
+  pointer-events: none;
+}
+.ps-page table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+.ps-page th {
+  font-weight: 500;
+}
+.ps-page small {
+  display: block;
+  margin-top: 0.2rem;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.45;
+}
+
+/* ── the plans ── */
+.ps-plans {
+  table-layout: fixed;
+}
+.ps-plans thead td {
+  width: 18%;
+}
+.ps-plans tr > * {
+  padding: 0.85rem 1.25rem 0.85rem 0;
+  vertical-align: baseline;
+}
+.ps-plans tbody tr:not(.ps-awake) {
+  border-top: 1px solid var(--line);
+}
+.ps-plans tbody {
+  font-size: 15px;
+}
+.ps-plans tbody th {
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 400;
+}
+.ps-plans thead th {
+  border-top: 1px solid var(--fg);
+  padding-block: 1.1rem 0;
+}
+.ps-name {
+  display: block;
+  font-size: 17px;
+  letter-spacing: -0.02em;
+}
+.ps-usd {
+  font-size: clamp(2.5rem, 4.6vw, 4.25rem);
+  font-weight: 600;
+  letter-spacing: -0.06em;
+  line-height: 1.15;
+}
+.ps-per {
+  margin-left: 0.5rem;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 400;
+}
+.ps-awake > * {
+  padding-block: 1.25rem 1.5rem;
+  vertical-align: bottom !important;
+}
+.ps-awake td {
+  font-size: 1.5rem;
+  font-weight: 600;
+  letter-spacing: -0.04em;
+}
+.ps-dots {
+  display: block;
+  position: relative;
+  width: 100%;
+  max-width: 15rem;
+  aspect-ratio: 30 / 25;
+  margin-bottom: 0.75rem;
+}
+.ps-dots canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: var(--fg);
+}
+@media (max-width: 63.99rem) {
+  .ps-plans :is(thead, tbody) {
+    display: block;
+  }
+  .ps-plans tr {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    column-gap: 0.75rem;
+  }
+  .ps-plans thead td {
+    display: none;
+  }
+  .ps-plans tr > * {
+    padding: 0 0 0.9rem;
+  }
+  .ps-plans thead th {
+    padding-top: 0.75rem;
+  }
+  .ps-plans tbody th {
+    grid-column: 1 / -1;
+    padding-block: 0.8rem 0.3rem;
+    font-size: 13px;
+  }
+  .ps-plans .ps-awake {
+    align-items: end;
+  }
+  .ps-plans .ps-awake th {
+    padding-top: 1rem;
+  }
+  .ps-per {
+    display: block;
+    margin-left: 0;
+    font-size: 12px;
+  }
+}
+@media (max-width: 39.99rem) {
+  .ps-plans tbody {
+    font-size: 13px;
+  }
+  .ps-name {
+    font-size: 15px;
+  }
+  .ps-usd {
+    font-size: 1.75rem;
+  }
+  .ps-awake td {
+    font-size: 1.1rem;
+  }
+}
+
+/* ── the month on the scale ── */
+.ps-month {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3rem;
+  padding-bottom: 5rem;
+}
+.ps-put {
+  padding-top: 5rem;
+}
+.ps-put h2 {
+  max-width: 11ch;
+}
+.ps-amount {
+  padding-block: 1.1rem 0.9rem;
+  border-top: 1px solid var(--line);
+}
+.ps-amount > label {
+  display: block;
+  color: var(--muted);
+  font-size: 14px;
+}
+.ps-amount > div {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  color: var(--muted);
+  font-size: 14px;
+}
+.ps-amount input {
+  min-width: 2.2ch;
+  border-radius: 8px;
+  background: none;
+  color: var(--fg);
+  font-size: 2rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.045em;
+  line-height: 1.2;
+  text-align: center;
+}
+.ps-step {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 2.5rem;
+  height: 2.5rem;
+  border: 1px solid var(--line-2);
+  border-radius: 99px;
+  background: var(--panel);
+  color: var(--fg);
+  transition: border-color 150ms, scale 150ms;
+}
+.ps-step:hover {
+  border-color: var(--subtle);
+}
+.ps-step:active {
+  scale: 0.94;
+}
+.ps-step:disabled {
+  opacity: 0.35;
+  pointer-events: none;
+}
+.ps-more-of {
+  display: grid;
+  gap: 0.5rem;
+  padding-bottom: 1.25rem;
+  transition: opacity 200ms;
+}
+.ps-more-of[inert] {
+  opacity: 0.35;
+}
+.ps-pick {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+.ps-pick button {
+  height: 2.5rem;
+  padding-inline: 0.85rem;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 13.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  transition: color 150ms, background-color 150ms, border-color 150ms;
+}
+.ps-pick button:hover {
+  color: var(--fg);
+}
+.ps-pick button[aria-pressed="true"] {
+  border-color: var(--fg);
+  background: var(--fg);
+  color: var(--bg);
+}
+
+.ps-scale {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  max-width: 30rem;
+  margin-inline: auto;
+  padding-top: 4.5rem;
+  container-type: inline-size;
+}
+.ps-rope {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 3px;
+  height: 5rem;
+  translate: -50% 0;
+  background: var(--subtle);
+}
+.ps-dial {
+  position: relative;
+  z-index: 2;
+  width: 68cqi;
+}
+.ps-case {
+  fill: var(--panel-2);
+  stroke: var(--line-2);
+  stroke-width: 1.5;
+}
+.ps-face {
+  fill: var(--panel);
+  stroke: var(--line-2);
+}
+.ps-tick {
+  stroke: var(--subtle);
+}
+.ps-stop {
+  stroke: var(--fg);
+  stroke-width: 2.5;
+}
+.ps-at,
+.ps-of {
+  text-anchor: middle;
+}
+.ps-at {
+  fill: var(--fg);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+.ps-of {
+  fill: var(--muted);
+  font-size: 11.5px;
+}
+.ps-needle {
+  rotate: var(--turn);
+  transform-origin: 160px 160px;
+  fill: var(--accent);
+}
+.ps-pull {
+  position: relative;
+  width: 100%;
+  margin-top: calc(-8cqi + var(--dip));
+  margin-bottom: calc(var(--dip) * -1);
+  rotate: var(--sway);
+  transform-origin: 50% 0;
+}
+.ps-chains {
+  width: 100%;
+  overflow: visible;
+  fill: none;
+  stroke: var(--subtle);
+  stroke-width: 2;
+}
+.ps-chains circle {
+  fill: var(--bg);
+}
+.ps-pan {
+  position: relative;
+  z-index: 2;
+  display: block;
+  width: 100%;
+  margin-top: -2cqi;
+}
+.ps-pan path {
+  fill: var(--panel-2);
+  stroke: var(--line-2);
+  stroke-width: 1.5;
+}
+.ps-pan .ps-lip {
+  stroke: var(--muted);
+  stroke-width: 5;
+  stroke-linecap: round;
+}
+.ps-load {
+  position: absolute;
+  z-index: 1;
+  inset: auto 9% calc(17.5cqi - 4px);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 1.5cqi;
+  height: 34cqi;
+}
+.ps-load > * {
+  flex: none;
+  animation: ps-drop 420ms cubic-bezier(0.3, 0, 0.6, 1) both;
+}
+.ps-heads {
+  display: flex;
+  flex-wrap: wrap-reverse;
+  justify-content: center;
+  max-width: 48cqi;
+}
+.ps-head {
+  position: relative;
+  width: 17cqi;
+  margin: 0 -0.6cqi -1cqi;
+  animation: ps-drop 420ms cubic-bezier(0.3, 0, 0.6, 1) both;
+}
+.ps-load[data-many] .ps-head {
+  width: 15cqi;
+}
+.ps-head i,
+.ps-runner i {
+  position: absolute;
+  top: 2%;
+  right: 4%;
+  color: var(--muted);
+  font: 500 15px var(--font-mono);
+  animation: ps-z 2.4s ease-in-out infinite;
+}
+.ps-more {
+  align-self: flex-end;
+  margin: 0 1cqi 2.5cqi -1cqi;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+.ps-site {
+  width: 24cqi;
+}
+.ps-checks {
+  width: 13.5cqi;
+}
+.ps-box {
+  fill: var(--panel);
+  stroke: var(--subtle);
+  stroke-width: 1.5;
+}
+.ps-edge {
+  stroke: var(--line-2);
+}
+.ps-site circle {
+  fill: var(--subtle);
+}
+.ps-content {
+  fill: var(--fg);
+  transition: opacity 400ms;
+}
+.ps-site[data-asleep] .ps-content {
+  opacity: 0.22;
+}
+.ps-dim {
+  fill: var(--subtle);
+}
+.ps-content .ps-go {
+  fill: var(--accent);
+}
+.ps-check {
+  fill: none;
+  stroke: var(--ok);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+@keyframes ps-drop {
+  from {
+    opacity: 0;
+    translate: 0 -26cqi;
+  }
+  40% {
+    opacity: 1;
+  }
+}
+@keyframes ps-z {
+  0%,
+  100% {
+    opacity: 0;
+    translate: 0 4px;
+  }
+  50% {
+    opacity: 1;
+    translate: 3px -4px;
+  }
+}
+
+.ps-due b {
+  display: block;
+  font-size: clamp(3rem, 5vw, 4.25rem);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.06em;
+  line-height: 1;
+}
+.ps-due span {
+  display: block;
+  margin-top: 0.4rem;
+  color: var(--muted);
+  font-size: 17px;
+}
+.ps-bill table {
+  margin-top: 1.75rem;
+  font-size: 14px;
+}
+.ps-bill :is(th, td) {
+  padding-block: 0.5rem;
+  vertical-align: baseline;
+}
+.ps-bill td {
+  text-align: right;
+  white-space: nowrap;
+}
+.ps-bill tr + tr {
+  border-top: 1px solid var(--line);
+}
+.ps-bill small {
+  font-size: 12.5px;
+}
+.ps-bill tr.ps-sum {
+  border-top-color: var(--fg);
+}
+.ps-sum > * {
+  font-weight: 600;
+}
+.ps-why {
+  margin-top: 0.75rem;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+.ps-others {
+  color: var(--muted);
+}
+.ps-others caption {
+  padding-bottom: 0.4rem;
+  text-align: left;
+  font-size: 13px;
+}
+.ps-others td span {
+  font-size: 13px;
+}
+.ps-others [data-best] {
+  color: var(--fg);
+}
+.ps-others [data-best] > * {
+  font-weight: 600;
+}
+.ps-note {
+  max-width: 52rem;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+/* On a tablet the scale is beside what's put on it, and the bill under both. */
+@media (min-width: 48rem) and (max-width: 79.99rem) {
+  .ps-month {
+    grid-template-columns: 20rem minmax(0, 1fr);
+  }
+  .ps-bill {
+    grid-column: 1 / -1;
+    columns: 2;
+    column-gap: 4rem;
+  }
+  .ps-bill > * {
+    break-inside: avoid;
+  }
+  .ps-bill .ps-others {
+    margin-top: 0;
+    break-before: column;
+  }
+  .ps-note {
+    grid-column: 1 / -1;
+  }
+}
+@media (min-width: 80rem) {
+  .ps-month {
+    grid-template-columns: minmax(0, 21rem) minmax(0, 1fr) minmax(0, 19rem);
+    gap: 0 clamp(1.5rem, 3vw, 3.5rem);
+  }
+  .ps-bill {
+    padding-top: 5rem;
+  }
+  .ps-note {
+    grid-column: 1 / -1;
+    margin-top: 3rem;
+  }
+}
+/* On a phone the scale comes before what's put on it, so it's seen moving. */
+@media (max-width: 47.99rem) {
+  .ps-month {
+    gap: 2.5rem;
+  }
+  .ps-put {
+    display: contents;
+  }
+  .ps-put h2 {
+    margin-top: 5rem;
+  }
+  .ps-put > div {
+    order: 1;
+    margin-top: 1.5rem;
+  }
+  .ps-bill {
+    order: 2;
+  }
+  .ps-note {
+    order: 3;
+  }
+  .ps-scale {
+    max-width: 22rem;
+    padding-top: 1.5rem;
+  }
+  .ps-rope {
+    height: 2rem;
+  }
+}
+
+/* ── every price ── */
+.ps-sizes {
+  margin-top: 3rem;
+}
+.ps-sizes thead th {
+  padding: 0 1.5rem 0.75rem 0;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 400;
+}
+.ps-sizes tbody tr {
+  border-top: 1px solid var(--line);
+}
+.ps-sizes tbody :is(th, td) {
+  padding: 1rem 1.5rem 1rem 0;
+  vertical-align: middle;
+}
+.ps-sizes tbody th {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  font-size: 1.25rem;
+  letter-spacing: -0.025em;
+}
+.ps-sizes tbody th > span:first-child {
+  display: grid;
+  place-items: center;
+  flex: none;
+  height: 5.25rem;
+}
+.ps-sizes small {
+  letter-spacing: 0;
+}
+.ps-sizes td {
+  font-size: clamp(1.25rem, 2.2vw, 1.75rem);
+  letter-spacing: -0.04em;
+  color: var(--muted);
+}
+.ps-sizes td b {
+  color: var(--fg);
+  font-weight: 600;
+}
+.ps-list {
+  margin-top: 1.5rem;
+}
+.ps-list tr {
+  border-top: 1px solid var(--line);
+}
+.ps-list :is(th, td) {
+  padding: 1.1rem 2rem 1.1rem 0;
+  vertical-align: baseline;
+  font-size: 15px;
+}
+.ps-list th {
+  width: 14%;
+  font-size: 17px;
+  letter-spacing: -0.02em;
+}
+.ps-list td:nth-child(2) {
+  width: 26%;
+  font-weight: 500;
+}
+.ps-list td:last-child {
+  padding-right: 0;
+  color: var(--muted);
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+.ps-rates {
+  margin-top: 2.5rem;
+  border-block: 1px solid var(--line);
+}
+.ps-rates summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-block: 1.1rem;
+  border-radius: 6px;
+  font-size: 15px;
+  font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+}
+.ps-rates summary::-webkit-details-marker {
+  display: none;
+}
+.ps-rates summary svg {
+  color: var(--muted);
+  transition: rotate 200ms;
+}
+.ps-rates[open] summary svg {
+  rotate: 180deg;
+}
+.ps-rates table {
+  font-size: 14px;
+}
+.ps-rates :is(th, td) {
+  padding: 0.55rem 1.5rem 0.55rem 0;
+  vertical-align: baseline;
+}
+.ps-rates tr {
+  border-top: 1px solid var(--line);
+}
+.ps-rates td:last-child {
+  color: var(--muted);
+}
+.ps-rates p {
+  max-width: 46rem;
+  padding-block: 1rem 1.25rem;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+@media (max-width: 47.99rem) {
+  .ps-rates :is(th, td) {
+    padding-right: 0.75rem;
+  }
+  .ps-sizes thead {
+    display: none;
+  }
+  .ps-sizes tbody,
+  .ps-list tbody {
+    display: block;
+  }
+  .ps-sizes tbody tr {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    column-gap: 0.75rem;
+    padding-bottom: 1rem;
+  }
+  .ps-sizes tbody th {
+    grid-column: 1 / -1;
+    padding-block: 0.75rem 0.25rem;
+  }
+  .ps-sizes tbody td {
+    padding: 0;
+    font-size: 1.15rem;
+  }
+  .ps-sizes td::before {
+    content: attr(data-of);
+    display: block;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 400;
+    letter-spacing: 0;
+  }
+  .ps-list tr {
+    display: block;
+    padding-block: 1.1rem;
+  }
+  .ps-list :is(th, td) {
+    display: block;
+    width: auto !important;
+    padding: 0 0 0.35rem;
+  }
+}
+
+/* ── the spend cap ── */
+.ps-track {
+  margin-top: 4rem;
+  container-type: inline-size;
+}
+.ps-lane {
+  position: relative;
+  width: calc(var(--share) * 100%);
+  min-width: 11rem;
+  height: 12rem;
+  border-bottom: 2px solid var(--line-2);
+  transition: width 500ms var(--ease-out-soft);
+}
+.ps-fill {
+  position: absolute;
+  inset: auto auto -2px 0;
+  width: calc(var(--far) * 100%);
+  height: 2px;
+  background: var(--accent);
+}
+.ps-lane::after {
+  content: "";
+  position: absolute;
+  bottom: -0.6rem;
+  left: calc(var(--paid) * 100%);
+  width: 2px;
+  height: 1.1rem;
+  background: var(--fg);
+}
+.ps-runner {
+  position: absolute;
+  bottom: -1.1rem;
+  left: calc(var(--far) * (100% - 9.5rem));
+  width: 9.5rem;
+}
+.ps-runner i {
+  font-size: 1.25rem;
+}
+.ps-wall {
+  position: absolute;
+  inset: 0 -0.75rem -2px auto;
+  width: 0.75rem;
+  border-radius: 3px 3px 0 0;
+  background: var(--fg);
+}
+/* What a month would have gone on to. */
+.ps-track {
+  background: repeating-linear-gradient(90deg, var(--line-2) 0 6px, transparent 6px 14px) 0 calc(12rem - 2px) / 100% 2px no-repeat;
+}
+.ps-legs {
+  white-space: nowrap;
+  display: grid;
+  grid-template-columns: calc(var(--paid) * 100%) minmax(0, 1fr);
+  width: calc(var(--share) * 100%);
+  min-width: 11rem;
+  margin-top: 1rem;
+  color: var(--muted);
+  font-size: 14px;
+  transition: width 500ms var(--ease-out-soft);
+}
+.ps-legs span {
+  padding-right: 0.75rem;
+}
+.ps-legs span + span {
+  text-align: right;
+  padding-right: 0;
+}
+.ps-facts {
+  display: grid;
+  gap: 2rem 3rem;
+  margin-top: 4rem;
+}
+@media (min-width: 40rem) {
+  .ps-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (min-width: 80rem) {
+  .ps-facts {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+.ps-facts dt,
+.ps-asked h3 {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+.ps-facts dd,
+.ps-asked p {
+  margin-top: 0.5rem;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.6;
+  text-wrap: pretty;
+}
+.ps-asked > div {
+  padding-block: 1.5rem;
+  border-top: 1px solid var(--line);
+}
+@media (min-width: 64rem) {
+  .ps-asked > div {
+    display: grid;
+    grid-template-columns: 2fr 3fr;
+    gap: 2rem;
+  }
+  .ps-asked p {
+    margin-top: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ps-page :is(.ps-load > *, .ps-head, .ps-head i, .ps-runner i) {
+    animation: none;
+  }
+  .ps-page :is(.ps-lane, .ps-legs) {
+    transition: none;
+  }
+}

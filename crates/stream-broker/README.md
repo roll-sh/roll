@@ -210,7 +210,8 @@ reads and a GET per log object it has to read, whatever the size of the stream.
 **Handoff** (a drain, rebalancing): the stream's connections close at random moments over up to a
 second (so its clients don't all reconnect at once) while the owner keeps serving; requests in
 flight finish (within 2 s, except produce: what waits for a group's other members or a long poll doesn't
-hold up the move, nor does a client that takes nothing of its answers for a second, or not all in five); the owner writes the
+hold up the move, nor does a client that takes nothing of its answers for a second, or not all in five: it has up to 30 s
+more for them beside the move, with pauses of up to 10, and about 10 s in all if its node stops); the owner writes the
 last write-ahead log object and uploads its partitions; only then is the lease released. A client sees its connection close and reconnects to the same
 hostname, which reaches the new owner (librdkafka and the Java client do this on their own; an
 idempotent producer neither loses nor duplicates anything: it sends what has no answer again. Any other

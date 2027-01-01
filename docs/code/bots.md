@@ -773,8 +773,12 @@ direction.
 There's a new rule in `Code::blockers` (`crates/code-control/src/queue.rs:225`), next to
 `untrusted`:
 
-- **`bot_authored`**: the change's author is a bot, or any commit since the merge base was
-  pushed by a bot caller. It is lifted by an approving review from a person with write access.
+- **`bot_authored`**: a bot opened the change or gave it the head it has, or any of its own
+  commits (those the branch it's into doesn't have, by whichever parent) was brought by a bot
+  caller. All the commits a push brings are noted before they're stored. A commit somebody else
+  brought first stays theirs, whoever names it or pushes it again; "Update branch" carries the
+  note over to the commits it makes. A bot's suggestion that a person applies is the person's. Past 5,000 commits of its own, in a repo bots write in, a
+  change waits too. It is lifted by an approving review from a person with write access.
   With `owner_bot_settings.second_person`, that person can't be the session's asker.
 - Message: "Written by @rev: a person with write access must approve it." With
   `second_person`: "…must approve it, and not @ana, who asked for it."
@@ -1988,7 +1992,8 @@ didn't name it:
 Endpoints are as they are today: sealed to the daemon, opened only there, and given to the
 provider processes that use them (docs/code/agents.md, "Endpoints"; AGENTS.md).
 
-**On the model gateway** (`code-control/src/bots/gateway.rs`). The owner's gateway is the bot's
+**On the model gateway** (`code-control/src/bots/gateway.rs`; the owner's own, or the one a person
+who runs the org uses in it, gateway.md "In an organization"). The owner's gateway is the bot's
 owner's: a person's bot runs on that person's, an org's on the org's. Once the home is known,
 `bot.prepare` reads the gateway now (`gateway::dispatch`):
 - **An account for the bot's provider.** The host's last `hello` must show an account of it
@@ -2071,7 +2076,8 @@ turn N (a different asker, or a fallback):
 The owner has decided that an org can gather its members' subscriptions and run its bots on
 them. The design makes that easy. It adds no gates, and it keeps three things absolute:
 - the control plane never holds a provider credential,
-- nothing is shared across owners,
+- nothing is shared across owners (but a person's own model gateway with the orgs they run: keys,
+  never a sign-in; gateway.md, "In an organization"),
 - a key is sealed end to end.
 
 **What it is.** One CLIProxyAPI instance per org (MIT; Appendix B), running on the org's own

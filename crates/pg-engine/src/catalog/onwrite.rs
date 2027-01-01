@@ -16,6 +16,21 @@ impl<T> OnWrite<T> {
     }
 }
 
+/// Which value an `OnWrite` was, without keeping it. (Its place isn't given to another while this is there.)
+#[derive(Debug)]
+pub struct Seen<T>(std::sync::Weak<T>);
+
+impl<T> OnWrite<T> {
+    pub fn seen(&self) -> Seen<T> {
+        Seen(Arc::downgrade(&self.0))
+    }
+
+    /// Whether it is still the value seen.
+    pub fn is_seen(&self, o: &Seen<T>) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.0), o.0.as_ptr())
+    }
+}
+
 impl<T> Clone for OnWrite<T> {
     fn clone(&self) -> Self {
         OnWrite(self.0.clone())

@@ -195,6 +195,14 @@ async fn play(deleted: bool, second: Second) -> (bool, Vec<bool>) {
     assert!(theirs.iter().all(|k| !stored.contains(k.as_str())), "that state is stored, without them");
     let passed = one.log().collect_garbage().await.unwrap();
     let left = keys().await;
+    assert!(theirs.iter().all(|k| left.contains(k)), "the branch let go of them only now");
+    if deleted {
+        // A collection of an earlier release, which may have its turn while nodes are replaced, deletes them at once.
+        for k in &theirs {
+            plain.delete(k).await.unwrap();
+        }
+    }
+    let left = keys().await;
     let there = theirs.iter().all(|k| left.contains(k));
     way.how.store(0, SeqCst);
     // (A database that says that it can't go on is opened again, as sqlite-control does.)

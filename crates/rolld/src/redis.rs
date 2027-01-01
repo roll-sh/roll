@@ -62,7 +62,7 @@ impl Redis {
         if clustered && matches!(storage, StorageConfig::Local(_)) {
             anyhow::bail!("Redis in a cluster needs S3 (--s3-bucket): the other nodes can't read a local directory");
         }
-        let objects = redis_server::persist::Objects::new(storage)?;
+        let objects = redis_server::persist::Objects::new_durable(storage)?;
         let control = match catalog(args, clustered)? {
             Some(store) => redis_control::Control::with_store(rcfg, objects, store).await?,
             None => redis_control::Control::new(rcfg, objects).await?,

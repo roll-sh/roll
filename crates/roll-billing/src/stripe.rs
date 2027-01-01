@@ -27,18 +27,37 @@ pub struct Checkout {
     pub account: String,
     pub success_url: String,
     pub cancel_url: String,
+    /// roll's terms, which the buyer agrees to before paying.
+    pub terms_url: String,
+    /// When the next month begins (Unix seconds): plans renew with it.
+    pub renews: i64,
+    /// Too little of this month is left to charge for: the plan starts, and is first paid, then.
+    pub starts_then: bool,
+    /// When the page stops working.
+    pub expires: Option<i64>,
+    /// Said above the button: what's paid now, and how usage past the plan's is charged.
+    pub note: String,
 }
 
-/// A month's overage, added to the customer's next invoice.
+/// Usage past what a plan includes, charged by itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InvoiceItem {
+pub struct Charge {
     pub customer: String,
     pub cents: i64,
     pub description: String,
     pub account: String,
     pub period: String,
-    /// One per account and period: Stripe answers a repeat with the first item.
+    /// What the subscription is paid with; without it, the customer's own default.
+    pub payment_method: Option<String>,
+    /// One per account, month and charge: a retry is the same invoice.
     pub idempotency_key: String,
+}
+
+/// The invoice a [`Charge`] made, and whether the money came.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Charged {
+    pub invoice: String,
+    pub paid: bool,
 }
 
 #[async_trait]
@@ -53,8 +72,10 @@ pub trait Stripe: Send + Sync {
     async fn checkout(&self, c: &Checkout) -> Result<String, StripeError>;
     /// A billing portal session's URL.
     async fn portal(&self, customer: &str, return_url: &str) -> Result<String, StripeError>;
-    /// The invoice item's id.
-    async fn invoice_item(&self, item: &InvoiceItem) -> Result<String, StripeError>;
+    /// Invoices usage and takes the payment at once.
+    async fn charge(&self, c: &Charge) -> Result<Charged, StripeError>;
+    /// Whose payment a charge (`ch_…`) was: a dispute names only that.
+    async fn customer_of(&self, charge: &str) -> Result<Option<String>, StripeError>;
 }
 
 /// `ROLL_STRIPE_*`: both secrets or neither, and the paid plans' prices.
@@ -64,6 +85,9 @@ pub struct StripeConfig {
     pub webhook_secret: String,
     /// Plan id → Stripe price id (`ROLL_STRIPE_PRICE_PRO`, `_TEAM`, `_SCALE`).
     pub prices: BTreeMap<String, String>,
+    /// The billing portal's configuration (`ROLL_STRIPE_PORTAL`, `bpc_…`); without it, the
+    /// Stripe account's default.
+    pub portal: Option<String>,
     /// `https://api.stripe.com`, or `ROLL_STRIPE_API_URL`.
     pub api_url: String,
 }
@@ -107,6 +131,7 @@ impl StripeConfig {
                     secret_key,
                     webhook_secret,
                     prices,
+                    portal: val("ROLL_STRIPE_PORTAL"),
                     // A stand-in only for local development (docs/billing.md, "Local
                     // development"): the operator's setting, never a tenant's.
                     api_url: val("ROLL_STRIPE_API_URL")
@@ -158,9 +183,17 @@ pub fn sign(secret: &str, body: &[u8], t: i64) -> String {
 
 const MAX_BODY: usize = 1 << 20;
 
+/// roll's mark on Checkout's page, which Stripe fetches.
+const ICON: &str = "https://roll.sh/apple-touch-icon.png";
+
+/// The version of Stripe's API these calls are written for, whatever the account's default is.
+/// The webhook endpoint is made with the same one (docs/billing.md, "Turning it on").
+pub const API_VERSION: &str = "2026-12-16.endive";
+
 /// Stripe's API, form-encoded, with the secret key as bearer.
 pub struct Http {
     secret_key: String,
+    portal: Option<String>,
     api_url: String,
     http: reqwest::Client,
 }
@@ -175,6 +208,7 @@ impl Http {
             .map_err(|e| e.to_string())?;
         Ok(Http {
             secret_key: c.secret_key.clone(),
+            portal: c.portal.clone(),
             api_url: c.api_url.trim_end_matches('/').to_string(),
             http,
         })
@@ -192,12 +226,16 @@ impl Http {
         let mut req = self
             .http
             .post(format!("{}{path}", self.api_url))
-            .bearer_auth(&self.secret_key)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(body);
         if let Some(k) = idempotency_key {
             req = req.header("idempotency-key", k);
         }
+        self.send(req).await
+    }
+
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<Value, StripeError> {
+        let req = req.bearer_auth(&self.secret_key).header("stripe-version", API_VERSION);
         let failed =
             |e: reqwest::Error| StripeError(format!("Stripe is unreachable: {}", e.without_url()));
         let mut resp = req.send().await.map_err(failed)?;
@@ -248,7 +286,7 @@ impl Stripe for Http {
     }
 
     async fn checkout(&self, c: &Checkout) -> Result<String, StripeError> {
-        let form = [
+        let mut form = vec![
             ("mode", "subscription".to_string()),
             ("customer", c.customer.clone()),
             ("line_items[0][price]", c.price.clone()),
@@ -256,42 +294,111 @@ impl Stripe for Http {
             ("success_url", c.success_url.clone()),
             ("cancel_url", c.cancel_url.clone()),
             ("client_reference_id", c.account.clone()),
+            // No list of ways to pay: Stripe shows every one that's on and works for the buyer
+            // (`scripts/stripe-setup.mjs` turns them on).
+            // In dollars, as the prices and the overage are: not in the buyer's own currency with
+            // Stripe's conversion fee on top.
+            ("adaptive_pricing[enabled]", "false".into()),
+            ("branding_settings[display_name]", "roll".into()),
+            ("branding_settings[icon][type]", "url".into()),
+            ("branding_settings[icon][url]", ICON.into()),
+            ("branding_settings[background_color]", "#000000".into()),
+            ("branding_settings[button_color]", "#000000".into()),
+            ("branding_settings[border_style]", "rounded".into()),
+            // Paid plans are for businesses (the terms, "Paying for roll"): the buyer names theirs,
+            // gives its VAT number if it has one, and agrees to the terms.
+            ("name_collection[business][enabled]", "true".into()),
+            ("tax_id_collection[enabled]", "true".into()),
+            ("billing_address_collection", "required".into()),
+            ("customer_update[name]", "auto".into()),
+            ("customer_update[address]", "auto".into()),
+            ("consent_collection[terms_of_service]", "required".into()),
+            (
+                "custom_text[terms_of_service_acceptance][message]",
+                format!("I'm buying this for a business, and I agree to [roll's terms]({}).", c.terms_url),
+            ),
+            // Plans run with the calendar month, as usage does: the first payment is for the days
+            // left of this one.
+            ("subscription_data[billing_cycle_anchor]", c.renews.to_string()),
+            ("subscription_data[proration_behavior]", if c.starts_then { "none" } else { "create_prorations" }.into()),
+            ("custom_text[submit][message]", c.note.clone()),
             (
                 "subscription_data[metadata][roll_account]",
                 c.account.clone(),
             ),
         ];
+        if let Some(at) = c.expires {
+            form.push(("expires_at", at.to_string()));
+        }
         let v = self.post("/v1/checkout/sessions", &form, None).await?;
         Self::field(&v, "url")
     }
 
     async fn portal(&self, customer: &str, return_url: &str) -> Result<String, StripeError> {
-        let v = self
-            .post(
-                "/v1/billing_portal/sessions",
-                &[
-                    ("customer", customer.to_string()),
-                    ("return_url", return_url.to_string()),
-                ],
-                None,
-            )
-            .await?;
+        let mut form = vec![("customer", customer.to_string()), ("return_url", return_url.to_string())];
+        if let Some(c) = &self.portal {
+            form.push(("configuration", c.clone()));
+        }
+        let v = self.post("/v1/billing_portal/sessions", &form, None).await?;
         Self::field(&v, "url")
     }
 
-    async fn invoice_item(&self, i: &InvoiceItem) -> Result<String, StripeError> {
-        let form = [
-            ("customer", i.customer.clone()),
-            ("amount", i.cents.to_string()),
+    async fn charge(&self, c: &Charge) -> Result<Charged, StripeError> {
+        let mut form = vec![
+            ("customer", c.customer.clone()),
             ("currency", "usd".into()),
-            ("description", i.description.clone()),
-            ("metadata[roll_account]", i.account.clone()),
-            ("metadata[roll_period]", i.period.clone()),
+            // Stripe tries again by itself when it isn't paid.
+            ("auto_advance", "true".into()),
+            ("collection_method", "charge_automatically".into()),
+            ("pending_invoice_items_behavior", "exclude".into()),
+            ("metadata[roll_account]", c.account.clone()),
+            ("metadata[roll_period]", c.period.clone()),
         ];
-        let v = self
-            .post("/v1/invoiceitems", &form, Some(&i.idempotency_key))
-            .await?;
-        Self::field(&v, "id")
+        if let Some(pm) = &c.payment_method {
+            form.push(("default_payment_method", pm.clone()));
+        }
+        let made = match self.post("/v1/invoices", &form, Some(&c.idempotency_key)).await {
+            // What the plan was paid with was taken off since: the customer's default pays, or
+            // nothing does and it's owed.
+            Err(StripeError(why)) if c.payment_method.is_some() && why.starts_with("Stripe answered 400") => {
+                form.retain(|(k, _)| *k != "default_payment_method");
+                self.post("/v1/invoices", &form, Some(&format!("{}-default", c.idempotency_key))).await?
+            }
+            made => made?,
+        };
+        let invoice = Self::field(&made, "id")?;
+        let item = [
+            ("customer", c.customer.clone()),
+            ("invoice", invoice.clone()),
+            ("amount", c.cents.to_string()),
+            ("currency", "usd".into()),
+            ("description", c.description.clone()),
+            ("metadata[roll_account]", c.account.clone()),
+            ("metadata[roll_period]", c.period.clone()),
+        ];
+        self.post("/v1/invoiceitems", &item, Some(&format!("{}-item", c.idempotency_key))).await?;
+        // A card that's refused is an error here, and so is an invoice an earlier try already
+        // paid: what it is now says which.
+        let tried = self.post(&format!("/v1/invoices/{invoice}/pay"), &[("off_session", "true".into())], None).await;
+        let now = match tried {
+            Ok(v) => v,
+            Err(e) => {
+                let v = self.send(self.http.get(format!("{}/v1/invoices/{invoice}", self.api_url))).await?;
+                if v["status"] == "draft" || (v["status"] == "open" && v["attempt_count"].as_i64().unwrap_or(0) == 0) {
+                    return Err(e);
+                }
+                v
+            }
+        };
+        Ok(Charged { invoice, paid: now["status"] == "paid" })
+    }
+
+    async fn customer_of(&self, charge: &str) -> Result<Option<String>, StripeError> {
+        if !charge.starts_with("ch_") && !charge.starts_with("py_") || !charge.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Ok(None);
+        }
+        let v = self.send(self.http.get(format!("{}/v1/charges/{charge}", self.api_url))).await?;
+        Ok(v["customer"].as_str().map(String::from))
     }
 }
 

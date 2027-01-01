@@ -371,7 +371,8 @@ impl Broker {
     }
 
     fn build(config: Config, store: Store, fleet: Option<Fleet>) -> anyhow::Result<Arc<Self>> {
-        let objects = Objects::new(&config.storage)?;
+        // (A partition drops its local segments once they are uploaded.)
+        let objects = Objects::new_durable(&config.storage)?;
         let (flush_tx, flush_rx) = mpsc::unbounded_channel();
         let broker = Arc::new(Self {
             remote: RemoteCache { max: config.remote_cache_bytes, inner: Mutex::default() },

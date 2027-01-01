@@ -3,7 +3,8 @@
 //! the bot's own, so the gateway's accounts pay for it and its usage is the bot's ("who used what").
 //!
 //! - **Which gateway.** The bot's owner's: a person's bot runs on that person's, an org's on the
-//!   org's. [`running`] is whether it has one now (`auto` means it, §3.1), read fresh every turn.
+//!   org's, or on a person's who runs the org and shared theirs with it
+//!   (`agents::gateway_share`: reached at its address, its keys rows of that person's). [`running`] is whether it has one now (`auto` means it, §3.1), read fresh every turn.
 //! - **Its address, from the home.** The host's loopback on the host itself; the URL a member
 //!   already reaches it by; one of the plan's URLs; otherwise a port roll's relay forwards to the
 //!   host (`forward.listen`, target `gateway`, no endpoint), which `tunnel.rs` lets through for a
@@ -28,6 +29,7 @@
 //!   connected to the gateway; the dashboard draws the blocker that opens its Accounts.
 
 use super::BotRow;
+use crate::agents::gateway_share::{Serving, on_host};
 use crate::agents::store::{self as machines, MachineRow};
 use crate::db::now;
 use crate::model::OwnerKind;
@@ -54,6 +56,8 @@ CREATE TABLE IF NOT EXISTS bot_gateway_clients (
     client_id TEXT NOT NULL,
     seal_key TEXT NOT NULL,
     created_at INTEGER NOT NULL,
+    -- Whose gateway it is, where it isn't the bot's owner's (one shared with an org).
+    gateway_id TEXT,
     PRIMARY KEY (bot_id, machine_id, person)
 );
 CREATE INDEX IF NOT EXISTS bot_gateway_clients_owner ON bot_gateway_clients (owner_id, machine_id);
@@ -74,6 +78,10 @@ pub(crate) const TOKENS_PER_USD: f64 = 10_000_000.0;
 
 /// The owner's gateway, when it has one now: its host, and what the host last said of it.
 pub(crate) struct Running {
+    /// Whose gateway it is: the owner's, or the person's who shared theirs with it.
+    pub owner_id: String,
+    pub plan: GatewayPlan,
+    pub shared: bool,
     pub host: MachineRow,
     pub info: Option<GatewayInfo>,
 }
@@ -81,9 +89,8 @@ pub(crate) struct Running {
 /// Whether `owner_id` has a running model gateway now: a plan whose host is still the owner's,
 /// and that host's gateway on (as it last said; a host that hasn't said is taken at its plan).
 pub(crate) fn running(code: &Code, owner_id: &str) -> Option<Running> {
-    let db = code.db.sql();
-    let plan = crate::agents::gateway::plan(db, owner_id).ok()??;
-    let host = machines::machine(db, &plan.host.0).ok()??;
+    let Serving { owner_id, plan, shared } = crate::agents::gateway_share::serving(code, owner_id).ok()??;
+    let host = machines::machine(code.db.sql(), &plan.host.0).ok()??;
     if host.revoked || host.owner_id != owner_id {
         return None;
     }
@@ -91,7 +98,7 @@ pub(crate) fn running(code: &Code, owner_id: &str) -> Option<Running> {
     if info.as_ref().is_some_and(|g| !g.settings.enabled) {
         return None;
     }
-    Some(Running { host, info })
+    Some(Running { owner_id, plan, shared, host, info })
 }
 
 /// The gateway's word for a bot's provider, and the upstream kinds that serve it with a key;
@@ -138,6 +145,10 @@ pub(crate) fn holds_key(db: &code_sql::Db, owner_id: &str, machine: &str) -> cod
 /// own day; the owner, its admins and work no one waits for run under the bot's own key.
 pub(crate) fn limited_asker(code: &Code, bot: &BotRow, t: &super::turn::TurnRow) -> Result<Option<String>> {
     let Some(asker) = t.asked_by.as_deref().filter(|a| t.paid_as_attended() && !a.starts_with("bot_") && *a != super::OPERATOR && *a != bot.owner_id) else { return Ok(None) };
+    // On a person's gateway only they run without: it's theirs to spend.
+    if let Some(s) = crate::agents::gateway_share::serving(code, &bot.owner_id)?.filter(|s| s.shared) {
+        return Ok((s.owner_id != asker).then(|| asker.to_string()));
+    }
     Ok(match crate::agents::gateway_people::role_now(code, &bot.owner_id, asker)? {
         Some(GatewayRole::Owner | GatewayRole::Admin) => None,
         _ => Some(asker.to_string()),
@@ -170,20 +181,21 @@ pub(crate) fn wanted_limits(code: &Code, bot: &BotRow, plan: &GatewayPlan, perso
 /// day whose tokens they've used, with their own keys and the bots' keys for their turns, as the
 /// host counts them. `(reason, words)`. The gateway holds to both on every request too.
 pub(crate) async fn over_member_limits(code: &Code, bot: &BotRow, person: &str) -> Result<Option<(&'static str, String)>> {
-    let Some(plan) = crate::agents::gateway::plan(code.db.sql(), &bot.owner_id)? else { return Ok(None) };
+    let Some(Serving { owner_id: gateway, plan, shared }) = crate::agents::gateway_share::serving(code, &bot.owner_id)? else { return Ok(None) };
     let limits = &plan.member_limits;
+    let fixer = if shared { code.fixer(&gateway, true) } else { code.fixer(&bot.owner_id, true) };
     let who = code.owner_name_of(person);
     if let Some(m) = bot.model.as_deref()
         && !limits.allows(m)
     {
-        let text = format!("{m} isn't one of the models {}'s members use on its model gateway, so @{} can't run it for @{who}. {} can change @{}'s model, or the members' limits.", code.owner_name_of(&bot.owner_id), bot.handle, code.fixer(&bot.owner_id, true), bot.handle);
+        let text = format!("{m} isn't one of the models {}'s members use on its model gateway, so @{} can't run it for @{who}. {fixer} can change @{}'s model, or the members' limits.", code.owner_name_of(&gateway), bot.handle, bot.handle);
         return Ok(Some(("gateway_model", text)));
     }
     let Some(budget) = limits.daily_tokens else { return Ok(None) };
     let Some(Running { host, .. }) = running(code, &bot.owner_id) else { return Ok(None) };
     let db = code.db.sql();
-    let mut clients: Vec<String> = db.query("SELECT client_id FROM agent_gateway_keys WHERE owner_id = ? AND created_by = ? ORDER BY created_at DESC", params![bot.owner_id, person], |r| r.get(0))?;
-    clients.extend(db.query::<String>("SELECT client_id FROM bot_gateway_clients WHERE owner_id = ? AND person = ? AND client_id != ''", params![bot.owner_id, person], |r| r.get(0))?);
+    let mut clients: Vec<String> = db.query("SELECT client_id FROM agent_gateway_keys WHERE owner_id = ? AND created_by = ? ORDER BY created_at DESC", params![gateway, person], |r| r.get(0))?;
+    clients.extend(db.query::<String>("SELECT client_id FROM bot_gateway_clients WHERE coalesce(gateway_id, owner_id) = ? AND person = ? AND client_id != ''", params![gateway, person], |r| r.get(0))?);
     clients.dedup();
     clients.truncate(gateway_limits::USAGE_CLIENTS);
     if clients.is_empty() {
@@ -191,16 +203,16 @@ pub(crate) async fn over_member_limits(code: &Code, bot: &BotRow, person: &str) 
     }
     let (day, ..) = super::limits::today_and_month();
     let cmd = Command::GatewayUsage { from: (day * 1000) as u64, to: code_sql::now_ms().max(0) as u64, by: UsageBy::Client, bucket: UsageBucket::Day, clients };
-    let Reply::GatewayUsage(r) = code.agents.command_quiet(&host.id, format!("bot-gw-day-{}", crate::agents::api::random_hex(8)), super::OPERATOR.into(), cmd).await else { return Ok(None) };
+    let Reply::GatewayUsage(r) = on_host(code, &host, format!("bot-gw-day-{}", crate::agents::api::random_hex(8)), cmd, true).await else { return Ok(None) };
     let used: u64 = r.rows.iter().map(|r| r.input_tokens + r.output_tokens + r.cache_read_tokens + r.cache_write_tokens).sum();
-    Ok((used >= budget).then(|| ("gateway_limit", format!("@{who} has used their {budget} tokens for today on {}'s model gateway, so @{} can't run this for them until tomorrow (UTC).", code.owner_name_of(&bot.owner_id), bot.handle))))
+    Ok((used >= budget).then(|| ("gateway_limit", format!("@{who} has used their {budget} tokens for today on {}'s model gateway, so @{} can't run this for them until tomorrow (UTC).", code.owner_name_of(&gateway), bot.handle))))
 }
 
 /// What the bot's keys cost on the gateway this month, as its host counts them (every key the bot
 /// made, revoked ones too): `None` when the host doesn't say.
 pub(crate) async fn month_usd(code: &Code, bot: &BotRow) -> Option<f64> {
-    let Running { host, .. } = running(code, &bot.owner_id)?;
-    let mut clients: Vec<String> = code.db.sql().query("SELECT client_id FROM agent_gateway_keys WHERE owner_id = ? AND created_by = ? ORDER BY created_at DESC", params![bot.owner_id, bot.id], |r| r.get(0)).ok()?;
+    let Running { owner_id: gateway, host, .. } = running(code, &bot.owner_id)?;
+    let mut clients: Vec<String> = code.db.sql().query("SELECT client_id FROM agent_gateway_keys WHERE owner_id = ? AND created_by = ? ORDER BY created_at DESC", params![gateway, bot.id], |r| r.get(0)).ok()?;
     clients.dedup();
     clients.truncate(gateway_limits::USAGE_CLIENTS);
     if clients.is_empty() {
@@ -208,7 +220,7 @@ pub(crate) async fn month_usd(code: &Code, bot: &BotRow) -> Option<f64> {
     }
     let (_, month, ..) = super::limits::today_and_month();
     let cmd = Command::GatewayUsage { from: (month * 1000) as u64, to: code_sql::now_ms().max(0) as u64, by: UsageBy::Client, bucket: UsageBucket::Day, clients };
-    match code.agents.command_quiet(&host.id, format!("bot-gw-month-{}", crate::agents::api::random_hex(8)), super::OPERATOR.into(), cmd).await {
+    match on_host(code, &host, format!("bot-gw-month-{}", crate::agents::api::random_hex(8)), cmd, true).await {
         Reply::GatewayUsage(r) => Some(r.rows.iter().map(|r| r.cost_micros).sum::<u64>() as f64 / 1e6),
         _ => None,
     }
@@ -246,7 +258,7 @@ pub(crate) fn revoke_on(c: &Conn<'_>, keys: Keys<'_>) -> code_sql::Result<bool> 
 }
 
 fn revoke_rows(c: &Conn<'_>, filter: &str, args: Vec<String>) -> code_sql::Result<bool> {
-    let rows: Vec<(String, String)> = c.query(&format!("SELECT owner_id, client_id FROM bot_gateway_clients WHERE {filter}"), args.clone(), |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let rows: Vec<(String, String)> = c.query(&format!("SELECT coalesce(gateway_id, owner_id), client_id FROM bot_gateway_clients WHERE {filter}"), args.clone(), |r| Ok((r.get(0)?, r.get(1)?)))?;
     let at = code_sql::now_ms();
     for (owner, client) in rows.iter().filter(|(_, c)| !c.is_empty()) {
         c.execute("UPDATE agent_gateway_keys SET revoked_at = coalesce(revoked_at, ?), revoke_pending = 1 WHERE owner_id = ? AND client_id = ?", params![at, owner, client])?;
@@ -262,13 +274,14 @@ impl Code {
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
         let (code, owner_id) = (self.clone(), owner_id.to_string());
         rt.spawn(async move {
-            let Some(Running { host, .. }) = running(&code, &owner_id) else { return };
-            if host.sandbox.is_none() && !code.agents.online(&host.id) {
+            let Some(Running { owner_id: gateway, host, shared, .. }) = running(&code, &owner_id) else { return };
+            // (A shared one's link may be another node's: that node says whether it's there.)
+            if host.sandbox.is_none() && !shared && code.cluster().is_none() && !code.agents.online(&host.id) {
                 return;
             }
-            let pending = crate::agents::gateway::pending_revocations(code.db.sql(), &owner_id).unwrap_or_default();
+            let pending = crate::agents::gateway::pending_revocations(code.db.sql(), &gateway).unwrap_or_default();
             for client in pending {
-                crate::agents::gateway::send_revoke(&code, &owner_id, &host, &client, super::OPERATOR).await;
+                crate::agents::gateway::send_revoke(&code, &gateway, &host, &client, super::OPERATOR).await;
             }
         });
     }
@@ -297,7 +310,7 @@ pub(crate) fn dropped(code: &Arc<Code>, owner_id: &str, home: &str, clients: &[S
     }
 }
 
-/// Every key of the owner's bots on the gateway takes the limits it should have now (members'
+/// Every bot's key on `owner_id`'s gateway takes the limits it should have now (members'
 /// limits, the bot's budget), as the host last reported them: those that differ are changed there.
 /// Best effort; the rest are as the host next connects, or as a turn next uses the key.
 pub(crate) async fn sync_limits(code: &Code, owner_id: &str, host: &MachineRow) {
@@ -307,7 +320,7 @@ pub(crate) async fn sync_limits(code: &Code, owner_id: &str, host: &MachineRow) 
         return;
     }
     let clients = host.info.as_ref().and_then(|i| i.settings.as_ref()).and_then(|s| s.gateway.as_deref()).map(|g| g.clients.clone()).unwrap_or_default();
-    let rows: Vec<(String, String, String)> = match db.query("SELECT bot_id, person, client_id FROM bot_gateway_clients WHERE owner_id = ? AND client_id != ''", [owner_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) {
+    let rows: Vec<(String, String, String)> = match db.query("SELECT bot_id, person, client_id FROM bot_gateway_clients WHERE coalesce(gateway_id, owner_id) = ? AND client_id != ''", [owner_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) {
         Ok(r) => r,
         Err(e) => return tracing::warn!(owner = owner_id, error = %e, "bots: reading the bots' gateway keys"),
     };
@@ -318,7 +331,7 @@ pub(crate) async fn sync_limits(code: &Code, owner_id: &str, host: &MachineRow) 
             continue;
         }
         let set = Command::GatewayClientLimits { client: client.clone(), name: None, limits: wanted };
-        match code.machine_command(host, format!("bot-gw-limits-{client}-{}", crate::agents::api::random_hex(6)), super::OPERATOR.into(), set, None).await {
+        match on_host(code, host, format!("bot-gw-limits-{client}-{}", crate::agents::api::random_hex(6)), set, false).await {
             Reply::Ok => {}
             other => tracing::info!(client, reply = ?other, "bots: a bot's gateway key takes its limits as the gateway's machine next connects"),
         }
@@ -332,7 +345,7 @@ pub(crate) async fn sync_limits(code: &Code, owner_id: &str, host: &MachineRow) 
 pub(crate) async fn dispatch(code: &Code, bot: &BotRow, turn: &str, home: &MachineRow, person: &str) -> Result<OnGateway> {
     let retry = Duration::from_secs(30);
     let fixer = code.fixer(&bot.owner_id, true);
-    let Some(Running { host, info }) = running(code, &bot.owner_id) else {
+    let Some(Running { owner_id: gateway, plan, shared, host, info }) = running(code, &bot.owner_id) else {
         return hold("no_gateway", format!("{} has no model gateway running. {fixer} can start it, or choose another way to pay in Settings → Bots.", code.owner_name_of(&bot.owner_id)), retry);
     };
     if let Some(info) = &info {
@@ -340,19 +353,28 @@ pub(crate) async fn dispatch(code: &Code, bot: &BotRow, turn: &str, home: &Machi
             return hold("gateway_unreachable", format!("The model gateway isn't running on {}: {error}", host.name), retry);
         }
         if let Some(name) = missing_account(info, &bot.provider) {
-            return hold(NO_ACCOUNT, format!("Connect {name} to the model gateway: @{} runs on it, and it has no {name} account.", bot.handle), Duration::from_secs(60));
+            let text = match shared {
+                true => format!("@{} runs on @{}'s model access, which has no {name} account: they can connect one in their own space.", bot.handle, code.owner_name_of(&gateway)),
+                false => format!("Connect {name} to the model gateway: @{} runs on it, and it has no {name} account.", bot.handle),
+            };
+            return hold(NO_ACCOUNT, text, Duration::from_secs(60));
         }
     }
-    if host.sandbox.is_none() && !code.agents.online(&host.id) {
+    if host.sandbox.is_none() && !shared && !code.agents.online(&host.id) {
         return hold("gateway_unreachable", format!("The model gateway's computer, {}, is offline. The turn starts when it's back.", host.name), retry);
     }
     let Some(seal_key) = home.info.as_ref().and_then(|i| i.seal_key.clone()) else {
         return hold("gateway_unreachable", format!("{} hasn't connected with a roll that seals keys yet.", home.name), retry);
     };
     let db = code.db.sql();
-    let plan = crate::agents::gateway::plan(db, &bot.owner_id)?.ok_or_else(crate::agents::gateway::no_plan)?;
     let member = plan.member(&MachineId(home.id.clone())).filter(|m| m.client.is_some() && !m.url.is_empty()).cloned();
-    let base_url = if home.id == host.id {
+    let base_url = if shared {
+        // A person's, from an org's home: at its address, whichever nodes the two are linked to.
+        match crate::agents::gateway_share::address(code, &plan) {
+            Some(url) => url,
+            None => return hold("gateway_unreachable", format!("@{}'s model access has no address this roll serves.", code.owner_name_of(&gateway)), retry),
+        }
+    } else if home.id == host.id {
         crate::agents::gateway::loopback_url(&host)
     } else if let Some(m) = member {
         // The way it already reaches the gateway: a URL of the owner's network, or its forward.
@@ -375,31 +397,34 @@ pub(crate) async fn dispatch(code: &Code, bot: &BotRow, turn: &str, home: &Machi
     let wanted = wanted_limits(code, bot, &plan, person);
     // The key this home keeps for the bot and person, while the host still lists it and the home
     // can open it (the seal key it went to is the home's now).
-    let kept: Option<(String, String, i64)> = db
+    let kept: Option<(String, String, i64, String)> = db
         .query_row(
-            "SELECT client_id, seal_key, created_at FROM bot_gateway_clients WHERE bot_id = ? AND machine_id = ? AND person = ? AND client_id != ''",
+            "SELECT client_id, seal_key, created_at, coalesce(gateway_id, owner_id) FROM bot_gateway_clients WHERE bot_id = ? AND machine_id = ? AND person = ? AND client_id != ''",
             params![bot.id, home.id, person],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    if let Some((client, sealed_to, issued_at)) = &kept {
+    if let Some((client, sealed_to, issued_at, of)) = &kept {
         let listed = info.as_ref().map(|i| i.clients.iter().find(|x| &x.id == client));
         let gone = listed.is_some_and(|c| c.is_none()) && now() - issued_at > LISTED_WITHIN_S;
-        if !gone && *sealed_to == seal_key {
+        if !gone && *sealed_to == seal_key && *of == gateway {
             if let Some(Some(c)) = listed
                 && c.limits != wanted
             {
                 let set = Command::GatewayClientLimits { client: client.clone(), name: None, limits: wanted.clone() };
-                if !matches!(code.machine_command(&host, format!("bot-gw-limits-{turn}"), super::OPERATOR.into(), set, None).await, Reply::Ok) {
+                if !matches!(on_host(code, &host, format!("bot-gw-limits-{turn}"), set, false).await, Reply::Ok) {
                     return hold("gateway_unreachable", format!("The model gateway didn't take @{}'s key's limits.", bot.handle), retry);
                 }
             }
             return Ok(OnGateway::Run(BotGateway { base_url, client: client.clone(), sealed: None }));
         }
-        // Gone from the host, or sealed to a key the home no longer has: ended, and another issued.
+        // Gone from the host, sealed to a key the home no longer has, or another gateway's: ended,
+        // and another issued.
         let stale = [client.clone()];
         code.db.sql().write(|c| revoke_on(c, Keys::Clients { owner: &bot.owner_id, machine: &home.id, clients: &stale }))?;
-        crate::agents::gateway::send_revoke(code, &bot.owner_id, &host, client, super::OPERATOR).await;
+        if *of == gateway {
+            crate::agents::gateway::send_revoke(code, &gateway, &host, client, super::OPERATOR).await;
+        }
         record_home(code, bot, home, person)?;
     }
     let name = match person {
@@ -414,14 +439,18 @@ pub(crate) async fn dispatch(code: &Code, bot: &BotRow, turn: &str, home: &Machi
         limits: wanted,
         by: Some(bot.id.clone()),
     };
-    let issued = match code.machine_command(&host, format!("bot-gw-issue-{turn}"), super::OPERATOR.into(), issue, None).await {
+    let issued = match on_host(code, &host, format!("bot-gw-issue-{turn}"), issue, false).await {
         Reply::GatewayClient(i) => i,
         Reply::Error(e) => return hold("gateway_unreachable", format!("The model gateway didn't give @{} a key: {}", bot.handle, e.message), retry),
         _ => return hold("gateway_unreachable", format!("The model gateway didn't give @{} a key.", bot.handle), retry),
     };
     // Its hash is what lets roll revoke it later: a host that keeps none can't run bots.
-    if !crate::agents::gateway::remember_key(code, &bot.owner_id, &issued, false, Some(&bot.id), None)? {
-        crate::agents::gateway::send_revoke(code, &bot.owner_id, &host, &issued.client.id, super::OPERATOR).await;
+    let remembered = match shared {
+        true => crate::agents::gateway_share::remember(code, &gateway, &bot.owner_id, &issued, &bot.id)?,
+        false => crate::agents::gateway::remember_key(code, &gateway, &issued, false, Some(&bot.id), None)?,
+    };
+    if !remembered {
+        crate::agents::gateway::send_revoke(code, &gateway, &host, &issued.client.id, super::OPERATOR).await;
         return hold("gateway_unreachable", format!("{} runs a roll from before bots used the model gateway: update roll there.", host.name), retry);
     }
     let client = issued.client.id.clone();
@@ -431,18 +460,18 @@ pub(crate) async fn dispatch(code: &Code, bot: &BotRow, turn: &str, home: &Machi
             .query_row("SELECT client_id FROM bot_gateway_clients WHERE bot_id = ? AND machine_id = ? AND person = ? AND client_id != ''", params![bot.id, home.id, person], |r| r.get(0))
             .optional()?;
         if other.is_some() {
-            c.execute("UPDATE agent_gateway_keys SET revoked_at = coalesce(revoked_at, ?), revoke_pending = 1 WHERE owner_id = ? AND client_id = ?", params![code_sql::now_ms(), bot.owner_id, client])?;
+            c.execute("UPDATE agent_gateway_keys SET revoked_at = coalesce(revoked_at, ?), revoke_pending = 1 WHERE owner_id = ? AND client_id = ?", params![code_sql::now_ms(), gateway, client])?;
             return Ok(false);
         }
         c.execute(
-            "INSERT INTO bot_gateway_clients (bot_id, machine_id, person, owner_id, client_id, seal_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT (bot_id, machine_id, person) DO UPDATE SET client_id = excluded.client_id, seal_key = excluded.seal_key, owner_id = excluded.owner_id, created_at = excluded.created_at",
-            params![bot.id, home.id, person, bot.owner_id, client, seal_key, now()],
+            "INSERT INTO bot_gateway_clients (bot_id, machine_id, person, owner_id, client_id, seal_key, created_at, gateway_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (bot_id, machine_id, person) DO UPDATE SET client_id = excluded.client_id, seal_key = excluded.seal_key, owner_id = excluded.owner_id, created_at = excluded.created_at, gateway_id = excluded.gateway_id",
+            params![bot.id, home.id, person, bot.owner_id, client, seal_key, now(), shared.then_some(gateway.as_str())],
         )?;
         Ok(true)
     })?;
     if !ours {
-        crate::agents::gateway::send_revoke(code, &bot.owner_id, &host, &client, super::OPERATOR).await;
+        crate::agents::gateway::send_revoke(code, &gateway, &host, &client, super::OPERATOR).await;
         return Ok(OnGateway::Again(Duration::from_secs(2)));
     }
     Ok(OnGateway::Run(BotGateway { base_url, client, sealed: Some(issued.sealed) }))

@@ -1,0 +1,443 @@
+/* /tools: a bench with ten tools lying on it. Nothing here has a frame but what would have one on a bench. */
+.tl-bench {
+  --dots: radial-gradient(circle, currentColor 1.1px, transparent 1.6px) 50% 0 / 22px 22px;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: color-mix(in oklab, var(--fg) 5%, var(--bg));
+  /* The edge of the bench. */
+  box-shadow: inset 0 -12px 0 color-mix(in oklab, var(--fg) 11%, var(--bg)), inset 0 -13px 0 var(--line-2);
+}
+.tl-bench::before,
+.tl-bench::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 13px;
+  background: var(--dots);
+  color: color-mix(in oklab, var(--fg) 20%, transparent);
+}
+.tl-bench::after {
+  color: color-mix(in oklab, var(--accent) 80%, var(--fg));
+  mask: radial-gradient(circle 150px at var(--x, -200px) var(--y, -200px), #000, transparent);
+}
+.tl-bench-top {
+  display: grid;
+  gap: 3.5rem 2rem;
+  padding-top: 2.5rem;
+  padding-bottom: 5.5rem;
+}
+.tl-bench-left,
+.tl-bench-right {
+  display: contents;
+}
+.tl-bench-name h1 {
+  font-size: clamp(3.2rem, 15vw, 6.6rem);
+  font-weight: 600;
+  letter-spacing: -0.06em;
+  line-height: 0.93;
+  text-wrap: balance;
+}
+.tl-bench-name p {
+  max-width: 27rem;
+  margin-top: 1.25rem;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+
+.tl-thing {
+  display: block;
+  min-width: 0;
+  border-radius: 14px;
+  outline-offset: 10px;
+}
+.tl-thing h2 {
+  margin-top: 1.15rem;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+}
+.tl-thing > p {
+  margin-top: 0.15rem;
+  color: var(--muted);
+  font-size: 14.5px;
+}
+.tl-thing-art {
+  transform: rotate(var(--lie, 0deg));
+  transition: transform 300ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.tl-thing:is(:hover, :focus-visible) .tl-thing-art {
+  transform: translateY(-5px) rotate(calc(var(--lie, 0deg) * 0.3));
+}
+
+/* Where each lies */
+@media (min-width: 48rem) {
+  .tl-bench-top {
+    grid-template-columns: 1fr 1fr;
+    align-items: start;
+  }
+  .tl-bench-name,
+  .tl-thing[data-tool="ai-crawlers"] {
+    grid-column: 1 / -1;
+  }
+}
+@media (min-width: 70rem) {
+  .tl-bench-top {
+    grid-template-columns: minmax(0, 2.55fr) minmax(0, 1fr);
+    gap: 0 clamp(2.5rem, 4.5vw, 6rem);
+    padding-top: 3.25rem;
+  }
+  .tl-bench-left {
+    display: grid;
+    grid-template-columns: repeat(20, minmax(0, 1fr));
+    align-items: start;
+    gap: 3.25rem 0;
+  }
+  .tl-bench-right {
+    display: grid;
+    gap: 3.25rem;
+  }
+  .tl-bench-name {
+    grid-area: 1 / 1 / 2 / 13;
+  }
+  .tl-thing[data-tool="mcp-config"] {
+    grid-area: 2 / 1 / 3 / 12;
+    align-self: end;
+  }
+  .tl-thing[data-tool="cron"] {
+    grid-area: 1 / 13 / 3 / 21;
+    margin-top: 0.75rem;
+  }
+  .tl-thing[data-tool="github-actions-cost"] {
+    --lie: 2.2deg;
+  }
+  .tl-thing[data-tool="ai-crawlers"] {
+    grid-area: 3 / 1 / 4 / 21;
+  }
+  .tl-thing[data-tool="redis-memory"] {
+    --lie: -1.6deg;
+    margin-left: -2rem;
+  }
+  .tl-thing[data-tool="env-checker"] {
+    --lie: -2.2deg;
+    grid-area: 4 / 1 / 6 / 10;
+  }
+  .tl-thing[data-tool="secret-generator"] {
+    grid-area: 4 / 11 / 5 / 21;
+  }
+  .tl-thing[data-tool="jwt-decoder"] {
+    --lie: 1.2deg;
+    grid-area: 5 / 11 / 6 / 20;
+  }
+  .tl-thing[data-tool="llms-txt"] {
+    --lie: -1.4deg;
+    margin-left: 1.5rem;
+  }
+}
+
+/* Cron */
+.tl-thing .tl-dial {
+  width: min(100%, 23rem);
+  margin: 0;
+}
+.tl-thing:is(:hover, :focus-visible) .tl-dial-hand {
+  transform: rotate(487.5deg) !important;
+}
+.tl-thing .tl-dial-hand {
+  transition-duration: 900ms;
+}
+
+/* The receipt */
+.tl-thing .tl-receipt {
+  max-width: 24rem;
+}
+
+/* MCP */
+.tl-b-strip {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  max-width: 30rem;
+  padding: 0.9rem;
+  border-radius: 99px;
+  background: color-mix(in oklab, var(--tl) 30%, var(--panel));
+  box-shadow: inset 0 0 0 1.5px color-mix(in oklab, var(--tl) 45%, transparent), 0 14px 26px rgb(0 0 0 / 0.2);
+}
+.tl-b-strip > span {
+  flex: 1;
+  max-width: 88px;
+  aspect-ratio: 1;
+  padding: 8px;
+  border-radius: 99px;
+  background: color-mix(in oklab, var(--tl) 14%, var(--bg));
+  box-shadow: inset 0 4px 10px rgb(0 0 0 / 0.3);
+}
+.tl-b-strip b {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--fg);
+  color: var(--bg);
+  box-shadow: 0 5px 12px rgb(0 0 0 / 0.35);
+  transition: transform 260ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.tl-b-strip > span:nth-child(2) b { transition-delay: 50ms; }
+.tl-b-strip > span:nth-child(3) b { transition-delay: 100ms; }
+.tl-b-strip > span:nth-child(4) b { transition-delay: 150ms; }
+.tl-thing:is(:hover, :focus-visible) .tl-b-strip b {
+  transform: translateY(-7px) scale(1.04);
+}
+
+/* The crawlers */
+.tl-b-gate > div {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 0.5rem clamp(0.4rem, 0.9vw, 1rem);
+}
+@media (min-width: 48rem) {
+  .tl-b-gate > div {
+    grid-template-columns: repeat(13, minmax(0, 1fr));
+  }
+}
+.tl-b-gate > div:first-child {
+  padding: 0 0.5rem 0.15rem;
+}
+.tl-b-gate > div:last-child {
+  padding: 1.15rem 0.5rem 0;
+}
+.tl-b-gate > i {
+  position: relative;
+  display: block;
+  height: 3rem;
+  margin-top: -0.7rem;
+  background:
+    linear-gradient(color-mix(in oklab, var(--tl) 62%, var(--bg)) 0 0) 0 36% / 100% 4px no-repeat,
+    linear-gradient(color-mix(in oklab, var(--tl) 62%, var(--bg)) 0 0) 0 78% / 100% 4px no-repeat,
+    repeating-linear-gradient(to right, color-mix(in oklab, var(--tl) 78%, var(--bg)) 0 9px, transparent 9px 26px);
+  font-style: normal;
+}
+.tl-b-gate > i > b {
+  position: absolute;
+  top: 50%;
+  right: 2rem;
+  padding: 0.55rem 0.95rem;
+  border-radius: 7px;
+  background: color-mix(in oklab, var(--tl) 62%, var(--fg));
+  color: var(--bg);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1;
+  transform: translateY(-50%) rotate(-1.5deg);
+}
+.tl-b-gate > div > span {
+  transition: transform 260ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.tl-thing:is(:hover, :focus-visible) .tl-b-gate > div:first-child > span {
+  transform: translateY(-9px);
+}
+.tl-b-gate > div:first-child > span:nth-child(3n) { transition-delay: 70ms; }
+.tl-b-gate > div:first-child > span:nth-child(3n + 1) { transition-delay: 130ms; }
+
+/* Redis */
+.tl-b-chip {
+  max-width: 24rem;
+  padding: 1.15rem;
+  border-radius: 12px;
+  background: color-mix(in oklab, var(--tl) 17%, var(--panel));
+  box-shadow: 0 14px 26px rgb(0 0 0 / 0.2);
+}
+.tl-b-chip p {
+  margin-bottom: 0.9rem;
+  color: var(--muted);
+  font-size: 13px;
+}
+.tl-b-chip b {
+  display: block;
+  color: var(--fg);
+  font-size: 2.6rem;
+  font-weight: 600;
+  letter-spacing: -0.055em;
+  line-height: 1.1;
+}
+.tl-thing .tl-bytes-round,
+.tl-thing .tl-bytes-kept {
+  transition: opacity 260ms;
+}
+.tl-thing:is(:hover, :focus-visible) :is(.tl-bytes-kept, .tl-bytes-round) {
+  opacity: 0.35;
+}
+
+/* .env */
+.tl-b-env {
+  position: relative;
+  max-width: 29rem;
+  padding: 1.35rem 0 1.6rem;
+  background: var(--tl-paper);
+  color: var(--tl-print);
+  font: 13px/2.05 var(--font-mono);
+  clip-path: polygon(0 0, calc(100% - 26px) 0, 100% 26px, 100% 100%, 0 100%);
+}
+.tl-b-env::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 26px;
+  height: 26px;
+  background: var(--tl-fold);
+}
+.tl-b-env p {
+  overflow: hidden;
+  padding-right: 1rem;
+  color: var(--tl-fade);
+  white-space: pre;
+}
+.tl-b-env p > i {
+  display: inline-block;
+  width: 2.6rem;
+  padding-right: 0.9rem;
+  font-style: normal;
+  text-align: right;
+}
+.tl-b-env p > b {
+  color: var(--tl-print);
+  font-weight: 500;
+}
+.tl-b-env p[data-level] {
+  background: linear-gradient(to right, color-mix(in oklab, var(--kind-search-mark) 50%, transparent), color-mix(in oklab, var(--kind-search-mark) 50%, transparent)) 2.3rem 50% / calc(100% - 3.2rem) 1.35em no-repeat;
+}
+.tl-b-env p:is([data-level="bad"], [data-level="leak"]) {
+  background-image: linear-gradient(to right, color-mix(in oklab, var(--danger) 46%, transparent), color-mix(in oklab, var(--danger) 46%, transparent));
+}
+.tl-b-env em {
+  position: absolute;
+  right: 1.1rem;
+  bottom: 1rem;
+  padding: 0.3rem 0.7rem;
+  border: 2px solid var(--danger);
+  border-radius: 99px;
+  color: color-mix(in oklab, var(--danger) 82%, var(--tl-print));
+  font: 600 15px/1.2 var(--font-sans);
+  transform: rotate(-5deg);
+}
+
+/* The wheels */
+.tl-b-wheels {
+  display: flex;
+  overflow: hidden;
+  max-width: 32rem;
+  height: 10rem;
+  padding: 0 0.6rem;
+  border-radius: 16px;
+  background: color-mix(in oklab, var(--tl) 38%, var(--panel));
+  box-shadow: 0 14px 26px rgb(0 0 0 / 0.2);
+}
+.tl-b-wheels span {
+  flex: 1;
+  margin: 0.6rem 2px;
+  overflow: hidden;
+  border-radius: 7px;
+  background: linear-gradient(color-mix(in oklab, var(--tl) 12%, var(--bg)), color-mix(in oklab, var(--tl) 34%, var(--bg)) 50%, color-mix(in oklab, var(--tl) 12%, var(--bg)));
+  mask: linear-gradient(#0008, #000 34% 66%, #0008);
+}
+.tl-b-wheels b {
+  display: grid;
+  place-items: center;
+  height: 3.6rem;
+  font: 500 clamp(1.5rem, 7vw, 2.3rem) / 1 var(--font-mono);
+  transform: translateY(-0.9rem);
+  transition: transform 500ms cubic-bezier(0.23, 1, 0.32, 1) calc(var(--i) * 45ms);
+}
+.tl-thing:is(:hover, :focus-visible) .tl-b-wheels b {
+  transform: translateY(-4.5rem);
+}
+
+/* The token */
+.tl-b-jwt {
+  display: flex;
+  max-width: 34rem;
+  filter: drop-shadow(0 12px 16px rgb(0 0 0 / 0.22));
+}
+.tl-b-jwt span {
+  --part: var(--kind-stream-mark);
+  flex: 1.1;
+  padding: 0.8rem 0.9rem 1rem;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--part) 44%, var(--bg));
+  color: var(--fg);
+  font: 12.5px/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+  transition: transform 260ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.tl-b-jwt span + span {
+  border-left: 2px dashed var(--bg);
+}
+.tl-b-jwt span:nth-child(2) {
+  --part: var(--viz-2);
+  flex: 1.9;
+}
+.tl-b-jwt span:nth-child(3) {
+  --part: var(--kind-nosql-mark);
+  flex: 1.2;
+}
+.tl-b-jwt small {
+  display: block;
+  margin-bottom: 0.25rem;
+  font: 600 13px var(--font-sans);
+}
+.tl-thing:is(:hover, :focus-visible) .tl-b-jwt span:first-child { transform: translateX(-7px) rotate(-1.5deg); }
+.tl-thing:is(:hover, :focus-visible) .tl-b-jwt span:last-child { transform: translateX(7px) rotate(1.5deg); }
+
+/* The container */
+.tl-b-ship {
+  padding: 1.15rem 1.15rem;
+  border-radius: 6px;
+  background: repeating-linear-gradient(to right, color-mix(in oklab, var(--tl) 80%, var(--bg)) 0 11px, color-mix(in oklab, var(--tl) 58%, var(--bg)) 11px 22px);
+  box-shadow: inset 0 0 0 5px color-mix(in oklab, var(--tl) 88%, var(--fg)), 0 18px 30px rgb(0 0 0 / 0.24);
+}
+.tl-b-ship pre {
+  overflow: hidden;
+  padding: 0.9rem 1rem;
+  border-radius: 4px;
+  background: color-mix(in oklab, var(--tl) 13%, var(--bg));
+  color: var(--muted);
+  font: 12.5px/1.75 var(--font-mono);
+}
+.tl-b-ship b {
+  color: var(--fg);
+  font-weight: 500;
+}
+
+/* The card */
+.tl-b-card {
+  filter: drop-shadow(0 12px 16px rgb(0 0 0 / 0.2));
+}
+.tl-b-card > b {
+  display: inline-block;
+  padding: 0.5rem 1.1rem 0.35rem;
+  border-radius: 10px 10px 0 0;
+  background: color-mix(in oklab, var(--tl) 66%, var(--tl-paper));
+  color: var(--tl-print);
+  font: 500 14px var(--font-mono);
+}
+.tl-b-card pre {
+  overflow: hidden;
+  padding: 0.55rem 1rem 0.9rem;
+  border-radius: 0 10px 10px 10px;
+  background: repeating-linear-gradient(transparent 0 calc(1.9em - 1px), color-mix(in oklab, var(--tl-print) 15%, transparent) calc(1.9em - 1px) 1.9em) 0 0.55rem, color-mix(in oklab, var(--tl) 30%, var(--tl-paper));
+  color: var(--tl-print);
+  font: 12px/1.9 var(--font-mono);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tl-thing * {
+    transition: none !important;
+  }
+  .tl-thing:is(:hover, :focus-visible) .tl-dial-hand {
+    transform: rotate(127.5deg) !important;
+  }
+}

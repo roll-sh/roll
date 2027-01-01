@@ -29,9 +29,11 @@ import { loadOrgs } from "@/lib/org-scope";
 import { confirmAction } from "../confirm-dialog";
 import { whenOpened } from "../lazy-dialogs";
 import { NameHint, useOwnerName } from "../code/names";
+import { NameProof } from "../orgs/name-proof";
 import { btn, Connecting, CopyButton, danger, ErrorNote, input, primary, useCopy } from "../ui";
 import { useSiteHost } from "@/lib/site";
 import { workspaceApi, type Group } from "@/lib/workspace-api";
+import { AffiliatedOrgs } from "./affiliated";
 import { OrgTokens } from "./org-tokens";
 import type { Goes } from "./out-of-org";
 
@@ -94,6 +96,7 @@ export function OrgSettings({ org, onChanged, place }: { org: Org; onChanged: ()
           <GroupLinks org={org} reloadMembers={reload} />
         </>
       )}
+      {place === "affiliated" && <AffiliatedOrgs org={org} />}
       {place === "agents" && managesOrg(org.role) && <OrgTokens org={org} />}
       {place === "more" && (
         <>
@@ -137,8 +140,10 @@ export function Members({ org, members, reload, brief }: { org: Org; members: Or
           {shown.map((m) => {
             const mine = m.user === me;
             const may = !mine && coversOrgRole(org.role, m.role);
-            // Kept in by a linked group: their identity provider takes them out (the API's 403 `managed`).
+            // Kept in by a linked group or the org this one is affiliated with: they leave there (the API's 403 `managed`).
             const kept = (m.via ?? []).length > 0;
+            // What they're given here can only be more than they have there.
+            const roles = grantable.filter((r) => (m.via ?? []).every((v) => coversOrgRole(r, v.role) || r === v.role));
             return (
               <li key={m.user} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
                 <Portrait name={m.handle} size={30} />
@@ -155,13 +160,13 @@ export function Members({ org, members, reload, brief }: { org: Org; members: Or
                     </span>
                   )}
                 </span>
-                {may ? (
+                {may && roles.length > 1 ? (
                   <Select
                     label={`${m.handle}'s role`}
                     value={m.role}
                     disabled={busy !== null}
                     onChange={(r) => r !== m.role && void run(`role:${m.user}`, () => orgsApi.setRole(org.id, m.user, r))}
-                    options={roleOptions(grantable)}
+                    options={roleOptions(roles)}
                     className={ROLE_SELECT}
                   />
                 ) : (
@@ -510,7 +515,7 @@ function BasePermissions({ org, onChanged }: { org: Org; onChanged: () => void }
   );
 }
 
-/** A new name: the old one keeps leading here (301 at the API, 308 for pages) until someone takes it. */
+/** A new name: the old one keeps leading here (301 at the API, 308 for pages) until someone takes it, 90 days from now at the earliest. */
 function Rename({ org }: { org: Org }) {
   const navigate = useNavigate();
   const site = useSiteHost();
@@ -518,7 +523,7 @@ function Rename({ org }: { org: Org }) {
   const status = useOwnerName(name === org.name ? "" : name);
   const { busy, error, run } = useAction(async () => {});
   return (
-    <Section id="rename" title="Rename" lead={`${site}/${org.name} and its repositories' old addresses redirect to the new name until someone takes the old one.`}>
+    <Section id="rename" title="Rename" lead={`${site}/${org.name} and its repositories' old addresses redirect to the new name. ${org.name} stays yours for 90 days; after that somebody else can take it.`}>
       <form
         className="flex flex-wrap items-start gap-2 rounded-xl border border-line bg-panel p-4"
         onSubmit={(e) => {
@@ -531,12 +536,12 @@ function Rename({ org }: { org: Org }) {
           });
         }}
       >
-        <span className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1">
           <input aria-label="New name" className={`${input} h-8 w-full font-mono`} value={name} placeholder={org.name} onChange={(e) => setName(e.target.value.toLowerCase())} spellCheck={false} autoComplete="off" />
-          <span className="mt-1 block">
-            <NameHint status={status} available={`${site}/${name} is free`} />
-          </span>
-        </span>
+          <div className="mt-1">
+            {status.domain ? <NameProof key={name} name={name} domain={status.domain} onProved={status.again} /> : <NameHint status={status} available={`${site}/${name} is free`} />}
+          </div>
+        </div>
         <button type="submit" className={`${btn} h-8`} disabled={status.state !== "available" || busy !== null}>
           {busy ? "Renaming…" : "Rename"}
         </button>
@@ -552,7 +557,7 @@ function DeleteOrg({ org }: { org: Org }) {
   const [typed, setTyped] = useState("");
   const { busy, error, run } = useAction(async () => {});
   return (
-    <Section id="danger" title="Delete" lead="Only an empty organisation can go: move or delete its repositories and projects first. Its members and invites go with it, and its name is free again.">
+    <Section id="danger" title="Delete" lead="Only an empty organisation can go: move or delete its repositories and projects first. Its members and invites go with it. Its name stays yours for 90 days; after that somebody else can take it.">
       <form
         className="flex flex-wrap items-end gap-2 rounded-xl border border-danger/30 bg-panel p-4"
         onSubmit={(e) => {

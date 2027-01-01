@@ -1,5 +1,5 @@
 import { useLocation, useRouter } from "@tanstack/react-router";
-import { ArrowUpRight, Building2, ChartNoAxesColumn, CirclePlay, CreditCard, GitBranch, KeyRound, Link2, MessageSquareCode, PencilLine, ShieldCheck, UserRound, Users, type LucideIcon } from "lucide-react";
+import { ArrowUpRight, Building2, ChartNoAxesColumn, CirclePlay, CreditCard, GitBranch, KeyRound, Link2, MessageSquareCode, Network, PencilLine, ShieldCheck, UserRound, Users, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useAction } from "@/components/code/shared";
 import { OwnerPanels } from "@/components/code/owner";
@@ -121,6 +121,7 @@ const places = (owner: string, org: Org | null): Place[] => [
     ? [
         { id: "people", title: "People", icon: Users, says: `Who is in ${owner}, and who is invited.`, holds: ["members", "invites"] },
         { id: "permissions", title: "Permissions", icon: ShieldCheck, says: "What every member can do before anything else is given to them.", holds: ["base", "groups"] },
+        { id: "affiliated", title: "Affiliated organisations", icon: Network, says: `Organisations that belong together. Each keeps its own name, page and people.` },
       ]
     : []),
   { id: "git", title: "Git hosts", icon: GitBranch, says: "Where repositories come from, and where roll keeps a copy of them.", gap: true },

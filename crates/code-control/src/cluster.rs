@@ -928,6 +928,11 @@ pub(crate) fn internal_routes(code: Arc<Code>, cluster: Arc<Cluster>) -> Router 
     // A bot's turn lowered from another node (whatever this node's switch: a turn may still run in
     // full access, `bots::lower::active`).
     let r = r.route("/internal/code/repos/{id}/lower", post(internal_lower));
+    // A model gateway shared with an org: its keys, where its machine's link is, and the org's
+    // machines, where theirs are (`agents::gateway_share`).
+    let r = r
+        .route("/internal/code/repos/{id}/gateway", post(internal_gateway))
+        .route("/internal/code/repos/{id}/gateway_share", post(internal_gateway_share));
     r.layer(axum::extract::DefaultBodyLimit::max(32 << 20))
         .route_layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::require_signed))
         .with_state(code)
@@ -957,6 +962,14 @@ async fn internal_search(State(code): State<Arc<Code>>, Path(id): Path<String>, 
 
 async fn internal_lower(State(code): State<Arc<Code>>, Path(id): Path<String>, req: Request) -> Response {
     internal(code, id, "lower", req).await
+}
+
+async fn internal_gateway(State(code): State<Arc<Code>>, Path(id): Path<String>, req: Request) -> Response {
+    internal(code, id, "gateway", req).await
+}
+
+async fn internal_gateway_share(State(code): State<Arc<Code>>, Path(id): Path<String>, req: Request) -> Response {
+    internal(code, id, "gateway_share", req).await
 }
 
 /// An internal request, on the repo's owner.
@@ -990,6 +1003,16 @@ async fn internal_local(code: Arc<Code>, repo_id: String, what: &'static str, re
                 return Error::Invalid("machine and turn".into()).into_response();
             };
             if crate::bots::lower::lower_here(&code, machine, turn).await { StatusCode::NO_CONTENT.into_response() } else { StatusCode::BAD_GATEWAY.into_response() }
+        }
+        "gateway" => match crate::agents::gateway_share::asked(code.clone(), repo_id.clone(), body.to_vec()).await {
+            Ok(reply) => axum::Json(reply).into_response(),
+            Err(e) => e.into_response(),
+        },
+        "gateway_share" => {
+            if let Some(org) = repo_id.strip_prefix(AGENTS_KEY) {
+                tokio::spawn(crate::agents::gateway_share::settle(code.clone(), org.to_string()));
+            }
+            StatusCode::NO_CONTENT.into_response()
         }
         "github" => {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
