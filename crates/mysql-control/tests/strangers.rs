@@ -32,15 +32,23 @@ async fn stranger(addr: SocketAddr) -> std::io::Result<()> {
     refused(TcpStream::connect(addr).await?, &format!("app.my-{:020}", NTH.fetch_add(1, Relaxed))).await.map(drop)
 }
 
+static UNGREETED: AtomicUsize = AtomicUsize::new(0);
+
 /// How long `user` waits for the answer, with a password that is wrong.
 async fn refused(mut io: TcpStream, user: &str) -> std::io::Result<Duration> {
-    packet(&mut io).await?;
+    // (More may connect at once than the system keeps for the listener. One that it lets go counts as connected here, and nobody at the node
+    // has heard of it: a client has to have a time limit for the greeting.)
+    let Ok(greeting) = tokio::time::timeout(Duration::from_secs(10), packet(&mut io)).await else {
+        UNGREETED.fetch_add(1, Relaxed);
+        return Err(std::io::ErrorKind::TimedOut.into());
+    };
+    greeting?;
     let caps = 0x200u32 | 0x8000 | 0x8_0000;
     let body = [&caps.to_le_bytes()[..], &(1u32 << 24).to_le_bytes(), &[255], &[0; 23], user.as_bytes(), &[0, 32], &[7; 32], b"caching_sha2_password\0"].concat();
     let whole = [&(body.len() as u32 | 1 << 24).to_le_bytes()[..], &body].concat();
     let began = Instant::now();
     io.write_all(&whole).await?;
-    let said = packet(&mut io).await?;
+    let said = tokio::time::timeout(Duration::from_secs(20), packet(&mut io)).await.expect("the node ends a login by itself after 10 s")?;
     assert_eq!((said[0], u16::from_le_bytes([said[1], said[2]])), (0xff, 1045));
     Ok(began.elapsed())
 }
@@ -143,6 +151,7 @@ async fn strangers_slow_nobody_else_down() {
     for t in all {
         t.await.unwrap();
     }
+    println!("STRANGERS {} were connected and never greeted", UNGREETED.load(Relaxed));
     let most = [Duration::from_millis(500), Duration::from_millis(500), Duration::from_millis(100)];
     assert!(p99[1].iter().zip(most).all(|(p, most)| *p < most), "{p99:?}");
 }

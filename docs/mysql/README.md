@@ -595,8 +595,8 @@ compared, and only a wrong one costs it:
 - **Who guesses elsewhere is in nobody's way**, and a user or a database that doesn't exist counts like any other. Who waits or is refused costs the
   catalog nothing, and no wrong password wakes a database.
 - **An old worker that goes on with the password from before a change** hears 1045 like everybody, and it costs the good ones beside it nothing. The
-  node remembers for that the last two passwords (what `caching_sha2_password` checks with) that were right from there. It's in memory only: after each
-  of roll's releases such a worker counts as one who guesses, and the good ones behind its address wait, until it's stopped.
+  catalog keeps for that what checks the last password before this one, until nobody has tried it for a week (docs/databases/mysql-users.md, "Passwords"). A user that is
+  locked has none: who tries to log in as one counts as somebody who guesses.
 - **65,536 users and databases are counted at most, 1,024 of one network**, by a hash and without their names, and apart from them as many right
   logins. When there are too many, those counts go that have used least, and the oldest right logins. Right ones never push out wrong ones, nor the other
   way round. What was used within a day is kept, also of a database that sleeps: some 200 bytes, without a timer.

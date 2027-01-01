@@ -8,7 +8,7 @@ use budget::Who;
 use budget::cores::Tells;
 use futures::future::BoxFuture;
 use kv_store::Store;
-use mysql_engine::{Options, Work};
+use mysql_engine::{Before, Options, Work};
 use mysql_proto::response::Change;
 use mysql_server::engine::Interrupt;
 use mysql_server::{Config, Connections, Field, Known, Node, OpenError, Prepared, Results, Sent, Served, Settings, SqlError, Start};
@@ -161,6 +161,14 @@ impl mysql_server::Catalog for Logins {
         Box::pin(async move {
             let known = |logins: Option<_>| logins.map_or_else(Known::default, |logins| Known { logins, max_connections: MAX_CONNECTIONS });
             Ok(self.users.records_of(&of)?.into_iter().map(known).collect())
+        })
+    }
+
+    fn tried_old<'a>(&'a self, db: &'a str, id: u64, before: &'a Before) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(e) = self.users.tried_old(db, id, before) {
+                tracing::warn!(db, error = %e, "mysql: that an old password is still in use couldn't be written");
+            }
         })
     }
 
@@ -496,6 +504,10 @@ impl tenant_control::Engine for Engine {
 
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()> {
         users::forget(c, id)
+    }
+
+    fn tidy(&self) -> Result<()> {
+        self.users.forget_old()
     }
 
     fn inherit(&self, from: &str, to: &str) -> Result<()> {
