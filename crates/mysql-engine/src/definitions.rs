@@ -20,7 +20,7 @@ use crate::online::{self, Maker};
 use crate::engine::Engine;
 use crate::rows::Rows;
 use crate::session::{Session, now_micros, unknown_database};
-use kv_store::{Isolation, LockMode, ScanOptions};
+use kv_store::{Direction, Isolation, LockMode, ScanOptions};
 use mysql_parser::ast::{self, DatabaseOption, StatementKind as S};
 use crate::exec::Cx;
 use mysql_types::{Collation, Env, Error, Kind, Result, Type, Value, cast};
@@ -437,7 +437,7 @@ impl Session {
                     row.push(v);
                 }
                 if let Some(at) = auto {
-                    row[at] = dml::next_number(&row[at], &to.types[at], &counter)?;
+                    row[at] = dml::next_number(&row[at], &to.types[at], &counter, self.vars.has_mode("NO_AUTO_VALUE_ON_ZERO"))?;
                 }
                 dml::fill_defaults(&mut cx, &to, &rules, &sources, &mut row).await?;
                 dml::derive(&mut cx, &to, &rules, &mut row).await?;
@@ -727,7 +727,7 @@ impl Session {
             x.table.id = engine.catalog.new_table_id(&self.killer).await?;
         }
         change.tx.reads_with(crate::exec::work::Budget::reads(engine, &self.killer));
-        let m = Maker::new(engine, old, x, rules).await?;
+        let m = Maker::new(engine, old, x, rules, self.vars.has_mode("NO_AUTO_VALUE_ON_ZERO")).await?;
         let mut none = crate::kept::UserVars::default();
         let rows = {
             let mut cx = Cx::new(&change.tx, env, &mut none, &self.killer, engine);
@@ -780,11 +780,51 @@ impl Session {
         if x.copy {
             self.count_on(&[old], &[&x.table]).await?;
         }
-        if let Some(n) = x.auto_increment.filter(|n| *n > 1) {
+        if let Some(n) = x.auto_increment {
             let counter = self.engine.db.counter(x.table.id as u64).await.map_err(from_store)?;
-            counter.set(n.max(counter.next()));
+            // (It goes back too, to right behind the largest that a row has. A column that only now counts has just numbered them.)
+            let least = match self.largest_number(old).await? {
+                Some(n) => n.saturating_add(1),
+                None if old.auto_increment().is_some() => 1,
+                None => counter.next(),
+            };
+            counter.set(n.max(least));
         }
         Ok(())
+    }
+
+    /// The largest AUTO_INCREMENT number among a table's rows. Nobody else may be writing any.
+    async fn largest_number(&self, t: &Table) -> Result<Option<u64>> {
+        let Some(at) = t.columns.iter().position(|c| c.auto_increment) else { return Ok(None) };
+        let rows = Rows::new(Arc::new(t.clone()))?;
+        // Some index begins with it, or a table isn't made. (Where there are partitions each has its entries by itself, behind its number.)
+        let first = t.partitioning.is_some() as usize;
+        let Some((index, part)) = rows.indexes.iter().enumerate().find_map(|(n, e)| e.parts.get(first).filter(|(c, _)| *c == at).map(|(_, p)| (n, p))) else {
+            return Err(Error::new(1075, "Incorrect table definition; there can be only one auto column and it must be defined as a key"));
+        };
+        let starts: Vec<Vec<u8>> = match &t.partitioning {
+            Some(p) => p.ids().map(|id| crate::partitions::prefix(t.id, t.indexes[index].id, id)).collect(),
+            None => vec![rows.indexes[index].span.start.to_vec()],
+        };
+        let tx = self.engine.db.begin(kv_store::TxOptions::default()).map_err(from_store)?;
+        let mut largest = None;
+        for start in starts {
+            let from = start.len();
+            let options = ScanOptions { direction: if part.desc { Direction::Forward } else { Direction::Backward }, limit_hint: 1, keys_only: true };
+            let mut scan = tx.scan(kv_store::Span::prefix(start).into(), options).map_err(from_store)?;
+            let batch = scan.next_batch().await.map_err(from_store)?;
+            if batch.is_empty() {
+                continue;
+            }
+            let n = match mysql_types::codec::decode_key(&mut &batch.key(0)[from..], part)? {
+                Some(Value::UInt(n)) => n,
+                Some(Value::Int(n)) => n.max(0) as u64,
+                Some(Value::Real(r)) => r as u64,
+                _ => 0,
+            };
+            largest = largest.max(Some(n));
+        }
+        Ok(largest)
     }
 
     /// Rows of the tables `from` are now in those of `to`: none of these gives a number, of AUTO_INCREMENT or of a

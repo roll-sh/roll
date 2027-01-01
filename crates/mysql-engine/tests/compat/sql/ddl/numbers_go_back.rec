@@ -1,0 +1,709 @@
+>>> fc3cdf81 s1 CREATE TABLE n1 (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+  ok 0
+>>> 6f30e54a s1 INSERT INTO n1 (v) VALUES (1), (2), (3)
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2bb8107e s1 DELETE FROM n1
+  ok 3
+>>> a7f64902 s1 ALTER TABLE n1 AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a328e6a0 s1 SHOW CREATE TABLE n1
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  n1 | CREATE TABLE `n1` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `v` int DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 79b77204 s1 INSERT INTO n1 (v) VALUES (4)
+  ok 1 id 1
+>>> 9185c23b s1 SELECT * FROM n1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n1
+# v long(11) charset 63 from test.n1
+  = id | v
+  1 | 4
+  rows 1
+>>> a36b2b63 s1 INSERT INTO n1 VALUES (10, 1)
+  ok 1 id 10
+>>> ebbc7cd6 s1 ALTER TABLE n1 AUTO_INCREMENT = 5
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a428e833 s1 SHOW CREATE TABLE n1
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  n1 | CREATE TABLE `n1` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `v` int DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB AUTO_INCREMENT=11 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 87586729 s1 INSERT INTO n1 (v) VALUES (5)
+  ok 1 id 11
+>>> 9085c0a8 s1 SELECT * FROM n1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n1
+# v long(11) charset 63 from test.n1
+  = id | v
+  1 | 4
+  10 | 1
+  11 | 5
+  rows 3
+>>> 09a885f7 s1 DELETE FROM n1 WHERE id > 1
+  ok 2
+>>> ecbc7e69 s1 ALTER TABLE n1 AUTO_INCREMENT = 5
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 64a02d32 s1 INSERT INTO n1 (v) VALUES (6)
+  ok 1 id 5
+>>> 9385c561 s1 SELECT * FROM n1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n1
+# v long(11) charset 63 from test.n1
+  = id | v
+  1 | 4
+  5 | 6
+  rows 2
+>>> 08a88464 s1 DELETE FROM n1 WHERE id > 1
+  ok 1
+>>> a6dc978d s1 ALTER TABLE n1 AUTO_INCREMENT = 0
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> d89481f7 s1 INSERT INTO n1 (v) VALUES (7)
+  ok 1 id 2
+>>> 9285c3ce s1 SELECT * FROM n1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n1
+# v long(11) charset 63 from test.n1
+  = id | v
+  1 | 4
+  2 | 7
+  rows 2
+>>> dcc466d2 s1 ALTER TABLE n1 AUTO_INCREMENT = 100
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 1376d928 s1 INSERT INTO n1 (v) VALUES (8)
+  ok 1 id 100
+>>> e4ba57fa s1 DELETE FROM n1 WHERE id = 100
+  ok 1
+>>> e0553484 s1 ALTER TABLE n1 AUTO_INCREMENT = 50, ALGORITHM=INPLACE
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b99dfc5d s1 INSERT INTO n1 (v) VALUES (9)
+  ok 1 id 50
+>>> f6dbb6cc s1 DELETE FROM n1 WHERE id >= 50
+  ok 1
+>>> 057dc680 s1 ALTER TABLE n1 AUTO_INCREMENT = 20, ALGORITHM=COPY
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3b3fa259 s1 INSERT INTO n1 (v) VALUES (10)
+  ok 1 id 20
+>>> 730ecdbf s1 ALTER TABLE n1 AUTO_INCREMENT = 7, ADD c INT
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 73f1da74 s1 INSERT INTO n1 (v) VALUES (11)
+  ok 1 id 21
+>>> e7f0d162 s1 DELETE FROM n1 WHERE id > 2
+  ok 2
+>>> 63b37085 s1 ALTER TABLE n1 AUTO_INCREMENT = 7, ADD KEY (v)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 536d84a7 s1 INSERT INTO n1 (v) VALUES (12)
+  ok 1 id 7
+>>> e8f0d2f5 s1 DELETE FROM n1 WHERE id > 2
+  ok 1
+>>> d66eaa07 s1 ALTER TABLE n1 ADD d INT
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a52dc2e2 s1 INSERT INTO n1 (v) VALUES (13)
+  ok 1 id 8
+>>> e5f0ce3c s1 DELETE FROM n1 WHERE id > 2
+  ok 1
+>>> db638fbe s1 ALTER TABLE n1 ENGINE=InnoDB
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> da8e73b5 s1 INSERT INTO n1 (v) VALUES (14)
+  ok 1 id 9
+>>> e6f0cfcf s1 DELETE FROM n1 WHERE id > 2
+  ok 1
+>>> 9caff32b s1 ALTER TABLE n1 FORCE, ALGORITHM=COPY
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5f20e420 s1 INSERT INTO n1 (v) VALUES (15)
+  ok 1 id 10
+>>> 9585c887 s1 SELECT * FROM n1
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n1
+# v long(11) charset 63 multiple_key part_key from test.n1
+# c long(11) charset 63 from test.n1
+# d long(11) charset 63 from test.n1
+  = id | v | c | d
+  1 | 4 | \N | \N
+  10 | 15 | \N | \N
+  2 | 7 | \N | \N
+  rows 3
+>>> a528e9c6 s1 SHOW CREATE TABLE n1
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  n1 | CREATE TABLE `n1` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `v` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  `d` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `v` (`v`)\n) ENGINE=InnoDB AUTO_INCREMENT=11 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> e654eef6 s1 DROP TABLE n1
+  ok 0
+>>> 668b2802 s1 CREATE TABLE n2 (id INT, v INT)
+  ok 0
+>>> 9186371d s1 ALTER TABLE n2 AUTO_INCREMENT = 5
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 7fdd32e1 s1 SHOW CREATE TABLE n2
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  n2 | CREATE TABLE `n2` (\n  `id` int DEFAULT NULL,\n  `v` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 876e094b s1 DROP TABLE n2
+  ok 0
+>>> 13702f57 s1 CREATE TABLE n3 (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+  ok 0
+>>> 27be7b5a s1 INSERT INTO n3 VALUES (-5, 1)
+  ok 1 id 18446744073709551611
+>>> e216a4c0 s1 ALTER TABLE n3 AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 4f63e32e s1 INSERT INTO n3 (v) VALUES (4)
+  ok 1 id 1
+>>> 6eb45c31 s1 SELECT * FROM n3
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n3
+# v long(11) charset 63 from test.n3
+  = id | v
+  -5 | 1
+  1 | 4
+  rows 2
+>>> 87e85700 s1 DROP TABLE n3
+  ok 0
+>>> 66c1fc51 s1 CREATE TABLE n4 (id FLOAT AUTO_INCREMENT PRIMARY KEY, v INT)
+  error 1063 42000 Incorrect column specifier for column 'id'
+>>> 7400cf6d s1 INSERT INTO n4 (v) VALUES (4), (5)
+  error 1146 42S02 Table 'test.n4' doesn't exist
+>>> bfa38b3e s1 DELETE FROM n4 WHERE id = 2
+  error 1146 42S02 Table 'test.n4' doesn't exist
+>>> 9c19392f s1 ALTER TABLE n4 AUTO_INCREMENT = 1
+  error 1146 42S02 Table 'test.n4' doesn't exist
+>>> 53e207e1 s1 INSERT INTO n4 (v) VALUES (4)
+  error 1146 42S02 Table 'test.n4' doesn't exist
+>>> 4e39dc1c s1 SELECT * FROM n4
+  error 1146 42S02 Table 'test.n4' doesn't exist
+>>> a037d52d s1 DROP TABLE n4
+  error 1051 42S02 Unknown table 'test.n4'
+>>> e9bf2cae s1 CREATE TABLE n5 (id INT AUTO_INCREMENT PRIMARY KEY, v INT) PARTITION BY HASH (id) PARTITIONS 3
+  ok 0
+>>> 52919b4d s1 INSERT INTO n5 (v) VALUES (1), (2), (3), (4)
+  ok 4 id 1 Records: 4  Duplicates: 0  Warnings: 0
+>>> 4012637e s1 DELETE FROM n5 WHERE id > 2
+  ok 2
+>>> 3ce60ece s1 ALTER TABLE n5 AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 2f51aae1 s1 INSERT INTO n5 (v) VALUES (9)
+  ok 1 id 3
+>>> 944e7b01 s1 SELECT * FROM n5 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n5
+# v long(11) charset 63 from test.n5
+  = id | v
+  1 | 1
+  2 | 2
+  3 | 9
+  rows 3
+>>> 2150bd22 s1 DROP TABLE n5
+  ok 0
+>>> ad1ee649 s1 CREATE TEMPORARY TABLE n6 (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+  ok 0
+>>> 42bf5cfb s1 INSERT INTO n6 (v) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 130d380c s1 INSERT INTO n6 (v) VALUES (3)
+  ok 1 id 3
+>>> dea7cd7d s1 ALTER TABLE n6 AUTO_INCREMENT = 1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> df064aeb s1 INSERT INTO n6 (v) VALUES (4)
+  ok 1 id 4
+>>> 083a63e9 s1 COMMIT
+  ok 0
+>>> ca6bd698 s1 DELETE FROM n6 WHERE id > 1
+  ok 3
+>>> dda7cbea s1 ALTER TABLE n6 AUTO_INCREMENT = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f7b850a6 s1 INSERT INTO n6 (v) VALUES (5)
+  ok 1 id 2
+>>> 2b687612 s1 SELECT * FROM n6
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n6
+# v long(11) charset 63 from test.n6
+  = id | v
+  1 | 1
+  2 | 5
+  rows 2
+>>> 430871b7 s1 DROP TABLE n6
+  ok 0
+>>> 94c1ac05 s1 CREATE TABLE n7 (v INT)
+  ok 0
+>>> f704ff85 s1 INSERT INTO n7 VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 97804c25 s1 ALTER TABLE n7 ADD id INT AUTO_INCREMENT PRIMARY KEY, AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 38d0a2cd s1 INSERT INTO n7 (v) VALUES (3)
+  ok 1 id 3
+>>> 8fea96eb s1 ALTER TABLE n7 AUTO_INCREMENT = 9, DROP COLUMN v
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 51920e2a s1 INSERT INTO n7 () VALUES ()
+  ok 1 id 9
+>>> 56442f9f s1 SELECT * FROM n7 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n7
+  = id
+  1
+  2
+  3
+  9
+  rows 4
+>>> c38388ec s1 DROP TABLE n7
+  ok 0
+>>> 17ce85dc s1 CREATE TABLE p (id INT PRIMARY KEY)
+  ok 0
+>>> 8abd25a2 s1 CREATE TABLE n8 (id INT AUTO_INCREMENT PRIMARY KEY, v INT, FOREIGN KEY (v) REFERENCES p (id))
+  ok 0
+>>> 2f3caede s1 INSERT INTO n8 (v) VALUES (NULL), (NULL)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> b3698e31 s1 DELETE FROM n8
+  ok 2
+>>> fe58c1eb s1 ALTER TABLE n8 AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> baa58142 s1 INSERT INTO n8 (v) VALUES (NULL)
+  ok 1 id 1
+>>> 09d44488 s1 SELECT * FROM n8
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n8
+# v long(11) charset 63 multiple_key part_key from test.n8
+  = id | v
+  1 | \N
+  rows 1
+>>> 28a10c54 s1 TRUNCATE n8
+  ok 0
+>>> bba582d5 s1 INSERT INTO n8 (v) VALUES (NULL)
+  ok 1 id 1
+>>> 0ad4461b s1 SELECT * FROM n8
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n8
+# v long(11) charset 63 multiple_key part_key from test.n8
+  = id | v
+  1 | \N
+  rows 1
+>>> f3848847 s1 DROP TABLE n8, p
+  ok 0
+>>> a2a0f8d2 s1 CREATE TEMPORARY TABLE n9 (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+  ok 0
+>>> 426e56d6 s1 INSERT INTO n9 (v) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 21bb4b6b s1 INSERT INTO n9 (v) VALUES (3)
+  ok 1 id 3
+>>> cf9c7afa s1 ALTER TABLE n9 AUTO_INCREMENT = 1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 55c2388c s1 INSERT INTO n9 (v) VALUES (4)
+  ok 1 id 4
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> e81c8ff3 s1 SELECT * FROM n9
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n9
+# v long(11) charset 63 from test.n9
+  = id | v
+  1 | 1
+  2 | 2
+  3 | 3
+  4 | 4
+  rows 4
+>>> 5cebef0e s1 DROP TABLE n9
+  ok 0
+>>> 341a998a s1 CREATE TEMPORARY TABLE n10 (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+  ok 0
+>>> ebbf7b52 s1 INSERT INTO n10 (v) VALUES (1), (2)
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 59b8b1f3 s1 DELETE FROM n10 WHERE id > 1
+  ok 1
+>>> 5d0fb7b8 s1 ALTER TABLE n10 AUTO_INCREMENT = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f6f7cd55 s1 INSERT INTO n10 (v) VALUES (5)
+  ok 1 id 2
+>>> d1fd9c11 s1 SELECT * FROM n10
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n10
+# v long(11) charset 63 from test.n10
+  = id | v
+  1 | 1
+  2 | 5
+  rows 2
+>>> 0f210672 s1 DROP TABLE n10
+  ok 0
+>>> 1ec8463d s1 CREATE TABLE n11 (id INT AUTO_INCREMENT PRIMARY KEY, v INT) PARTITION BY HASH (id) PARTITIONS 3
+  ok 0
+>>> 49834e5a s1 INSERT INTO n11 (v) VALUES (1), (2), (3), (4)
+  ok 4 id 1 Records: 4  Duplicates: 0  Warnings: 0
+>>> 912a63bb s1 DELETE FROM n11 WHERE id > 2
+  ok 2
+>>> 67577e49 s1 ALTER TABLE n11 AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 7f4dbb80 s1 INSERT INTO n11 (v) VALUES (9)
+  ok 1 id 3
+>>> ecb814e0 s1 SELECT * FROM n11 ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n11
+# v long(11) charset 63 from test.n11
+  = id | v
+  1 | 1
+  2 | 2
+  3 | 9
+  rows 3
+>>> 0d69843d s1 DROP TABLE n11
+  ok 0
+>>> 9e9212bf s1 CREATE TABLE n12 (v INT)
+  ok 0
+>>> 8b67f255 s1 INSERT INTO n12 VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1ab7d547 s1 ALTER TABLE n12 ADD id INT AUTO_INCREMENT PRIMARY KEY, AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f391cd9b s1 SELECT * FROM n12
+# v long(11) charset 63 from test.n12
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n12
+  = v | id
+  1 | 1
+  2 | 2
+  rows 2
+>>> 30b537fc s1 DROP TABLE n12
+  ok 0
+>>> 42548494 s1 CREATE TABLE n13 (v INT)
+  ok 0
+>>> 8f54b572 s1 INSERT INTO n13 VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> daf9bc85 s1 ALTER TABLE n13 ADD id INT AUTO_INCREMENT PRIMARY KEY
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> f4ab7f10 s1 SELECT * FROM n13
+# v long(11) charset 63 from test.n13
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n13
+  = v | id
+  1 | 1
+  2 | 2
+  rows 2
+>>> af9c5007 s1 DROP TABLE n13
+  ok 0
+>>> 4666bfa6 s1 CREATE TABLE n14 (v INT, x INT)
+  ok 0
+>>> 183bb20a s1 INSERT INTO n14 VALUES (1, 4), (2, 7)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fd4f49e3 s1 ALTER TABLE n14 MODIFY x INT AUTO_INCREMENT PRIMARY KEY, AUTO_INCREMENT = 1
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 840d73f3 s1 INSERT INTO n14 (v) VALUES (3)
+  ok 1 id 8
+>>> 8cfa33bd s1 SELECT * FROM n14
+# v long(11) charset 63 from test.n14
+# x long(11) charset 63 not_null pri_key auto_increment part_key from test.n14
+  = v | x
+  1 | 4
+  2 | 7
+  3 | 8
+  rows 3
+>>> 53869e06 s1 DROP TABLE n14
+  ok 0
+>>> bb0c84e2 s1 CREATE TABLE n15 (v INT)
+  ok 0
+>>> f10d8e80 s1 INSERT INTO n15 VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 72fde2f3 s1 ALTER TABLE n15 ADD id INT NOT NULL AUTO_INCREMENT PRIMARY KEY
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 8eb1b5f2 s1 SELECT * FROM n15
+# v long(11) charset 63 from test.n15
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n15
+  = v | id
+  1 | 1
+  2 | 2
+  rows 2
+>>> 526cec91 s1 DROP TABLE n15
+  ok 0
+>>> 5f5d967b s1 CREATE TABLE n16 (v INT)
+  ok 0
+>>> 678cb2a9 s1 INSERT INTO n16 VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> d1584256 s1 ALTER TABLE n16 ADD id INT AUTO_INCREMENT PRIMARY KEY
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 2f2cff87 s1 SELECT * FROM n16
+# v long(11) charset 63 from test.n16
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n16
+  = v | id
+  1 | 1
+  2 | 2
+  rows 2
+>>> 751acf90 s1 DROP TABLE n16
+  ok 0
+>>> a4cb66b0 s1 CREATE TABLE n17 (v INT)
+  ok 0
+>>> a80a5fc6 s1 INSERT INTO n17 VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 615a0b07 s1 ALTER TABLE n17 ADD COLUMN id INT AUTO_INCREMENT PRIMARY KEY FIRST
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b045e77c s1 SELECT * FROM n17
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n17
+# v long(11) charset 63 from test.n17
+  = id | v
+  1 | 1
+  2 | 2
+  rows 2
+>>> 74011e1b s1 DROP TABLE n17
+  ok 0
+>>> 25db62c1 s1 CREATE TABLE n18 (v INT)
+  ok 0
+>>> eded256f s1 INSERT INTO n18 VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 654704e1 s1 ALTER TABLE n18 ADD COLUMN id INT AUTO_INCREMENT, ADD PRIMARY KEY (id)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> a8953349 s1 SELECT * FROM n18
+# v long(11) charset 63 from test.n18
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n18
+  = v | id
+  1 | 1
+  2 | 2
+  rows 2
+>>> 85b8068a s1 DROP TABLE n18
+  ok 0
+>>> b3c71d9e s1 CREATE TABLE n19 (v INT)
+  ok 0
+>>> f5031c64 s1 INSERT INTO n19 VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> aa28a3f9 s1 ALTER TABLE n19 ADD COLUMN id INT AUTO_INCREMENT UNIQUE
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ca4ce7de s1 SELECT * FROM n19
+# v long(11) charset 63 from test.n19
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n19
+  = v | id
+  1 | 1
+  2 | 2
+  rows 2
+>>> e49eec35 s1 DROP TABLE n19
+  ok 0
+>>> 89e7636d s1 CREATE TABLE n20 (v INT PRIMARY KEY)
+  ok 0
+>>> 56caee38 s1 INSERT INTO n20 VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 039bc5a9 s1 ALTER TABLE n20 ADD COLUMN id INT AUTO_INCREMENT UNIQUE
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e4b509e2 s1 SELECT * FROM n20
+# v long(11) charset 63 not_null pri_key no_default_value part_key from test.n20
+# id long(11) charset 63 not_null unique_key auto_increment part_key from test.n20
+  = v | id
+  1 | 1
+  2 | 2
+  rows 2
+>>> fbcbc7e1 s1 DROP TABLE n20
+  ok 0
+>>> 9dde0762 s1 CREATE TABLE n21 (v INT PRIMARY KEY)
+  ok 0
+>>> 6e3332f3 s1 INSERT INTO n21 VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> d5399868 s1 ALTER TABLE n21 DROP PRIMARY KEY, ADD COLUMN id SERIAL PRIMARY KEY
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 639c21ed s1 SELECT * FROM n21
+# v long(11) charset 63 not_null no_default_value from test.n21
+# id longlong(20) charset 63 not_null pri_key unique_key unsigned auto_increment part_key from test.n21
+  = v | id
+  1 | 1
+  2 | 2
+  rows 2
+>>> fc461596 s1 DROP TABLE n21
+  ok 0
+>>> f5866141 s1 CREATE TABLE n22 (v INT, x INT)
+  ok 0
+>>> 2afc2bdd s1 INSERT INTO n22 VALUES (1, 0), (2, NULL), (3, 9), (4, 0)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0b9eb9a5 s1 ALTER TABLE n22 MODIFY x INT AUTO_INCREMENT, ADD KEY (x)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 86e7d5ac s1 SELECT * FROM n22
+# v long(11) charset 63 from test.n22
+# x long(11) charset 63 not_null multiple_key auto_increment part_key from test.n22
+  = v | x
+  1 | 1
+  2 | 2
+  3 | 9
+  4 | 10
+  rows 4
+>>> 9d5f2feb s1 DROP TABLE n22
+  ok 0
+>>> 89437183 s1 SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'
+  ok 0
+>>> 3dd8d710 s1 CREATE TABLE n23 (v INT, x INT)
+  ok 0
+>>> 7d51970b s1 INSERT INTO n23 VALUES (1, 0), (2, NULL), (3, 9)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4baa5318 s1 ALTER TABLE n23 MODIFY x INT AUTO_INCREMENT, ADD KEY (x)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 066cbe77 s1 SELECT * FROM n23
+# v long(11) charset 63 from test.n23
+# x long(11) charset 63 not_null multiple_key auto_increment part_key from test.n23
+  = v | x
+  1 | 0
+  2 | 1
+  3 | 9
+  rows 3
+>>> fa2408b4 s1 ALTER TABLE n23 DROP COLUMN x
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 3d5a700a s1 ALTER TABLE n23 ADD id INT AUTO_INCREMENT PRIMARY KEY
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 056cbce4 s1 SELECT * FROM n23
+# v long(11) charset 63 from test.n23
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n23
+  = v | id
+  1 | 1
+  2 | 2
+  3 | 3
+  rows 3
+>>> 0da6a820 s1 SET SESSION sql_mode = DEFAULT
+  ok 0
+>>> 1f177ba0 s1 DROP TABLE n23
+  ok 0
+>>> 44e9684a s1 CREATE TABLE n24 (id INT AUTO_INCREMENT PRIMARY KEY, v INT)
+  ok 0
+>>> 62a6d1e0 s1 INSERT INTO n24 VALUES (-3, 1), (2, 2)
+  ok 2 id 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 88436ff0 s1 SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'
+  ok 0
+>>> e299ffe7 s1 INSERT INTO n24 VALUES (0, 3)
+  ok 1
+>>> 0ea6a9b3 s1 SET SESSION sql_mode = DEFAULT
+  ok 0
+>>> 5ac126ee s1 ALTER TABLE n24 ADD c INT, ALGORITHM=COPY
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a9b93bb6 s1 SELECT * FROM n24
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n24
+# v long(11) charset 63 from test.n24
+# c long(11) charset 63 from test.n24
+  = id | v | c
+  -3 | 1 | \N
+  0 | 3 | \N
+  2 | 2 | \N
+  rows 3
+>>> 3e59fcc7 s1 ALTER TABLE n24 MODIFY id BIGINT AUTO_INCREMENT
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> aab93d49 s1 SELECT * FROM n24
+# id longlong(20) charset 63 not_null pri_key auto_increment part_key from test.n24
+# v long(11) charset 63 from test.n24
+# c long(11) charset 63 from test.n24
+  = id | v | c
+  -3 | 1 | \N
+  0 | 3 | \N
+  2 | 2 | \N
+  rows 3
+>>> 0fa6ab46 s1 SET SESSION sql_mode = DEFAULT
+  ok 0
+>>> b766304d s1 DROP TABLE n24
+  ok 0
+>>> 216c0c9e s1 CREATE TABLE n25 (id INT AUTO_INCREMENT PRIMARY KEY) SELECT 0 id, 5 v UNION SELECT 7, 6 UNION SELECT
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2800f001 s1 SELECT * FROM n25
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n25
+# v longlong(2) charset 63 not_null from test.n25
+  = id | v
+  1 | 5
+  7 | 6
+  8 | 8
+  rows 3
+>>> fad1c890 s1 CREATE TABLE z (id INT AUTO_INCREMENT PRIMARY KEY) SELECT v FROM n25
+  ok 3 id 1 Records: 3  Duplicates: 0  Warnings: 0
+>>> 0e7bbd9c s1 SELECT * FROM z
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.z
+# v longlong(2) charset 63 not_null from test.z
+  = id | v
+  1 | 5
+  2 | 6
+  3 | 8
+  rows 3
+>>> 73d88c47 s1 DROP TABLE z
+  ok 0
+>>> 8b4374a9 s1 SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'
+  ok 0
+>>> 93a6eb0d s1 CREATE TABLE z (id INT AUTO_INCREMENT PRIMARY KEY) SELECT 0 id, 5 v UNION SELECT NULL, 8
+  ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0f7bbf2f s1 SELECT * FROM z
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.z
+# v longlong(2) charset 63 not_null from test.z
+  = id | v
+  0 | 5
+  1 | 8
+  rows 2
+>>> 72d88ab4 s1 DROP TABLE z
+  ok 0
+>>> 10a6acd9 s1 SET SESSION sql_mode = DEFAULT
+  ok 0
+>>> b87fe1c2 s1 DROP TABLE n25
+  ok 0
+>>> e79bfee5 s1 CREATE TABLE n26 (v INT) PARTITION BY HASH (v) PARTITIONS 2
+  ok 0
+>>> d9b91c86 s1 INSERT INTO n26 VALUES (1), (2), (3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> adaf7918 s1 ALTER TABLE n26 ADD id INT AUTO_INCREMENT, ADD KEY (id)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 304e2482 s1 SELECT * FROM n26 ORDER BY id
+# v long(11) charset 63 from test.n26
+# id long(11) charset 63 not_null multiple_key auto_increment part_key from test.n26
+  = v | id
+  2 | 1
+  1 | 2
+  3 | 3
+  rows 3
+>>> 122b3048 s1 DELETE FROM n26 WHERE id > 1
+  ok 2
+>>> a64d761f s1 ALTER TABLE n26 AUTO_INCREMENT = 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 70bf083a s1 INSERT INTO n26 (v) VALUES (9)
+  ok 1 id 2
+>>> 314e2615 s1 SELECT * FROM n26 ORDER BY id
+# v long(11) charset 63 from test.n26
+# id long(11) charset 63 not_null multiple_key auto_increment part_key from test.n26
+  = v | id
+  2 | 1
+  9 | 2
+  rows 2
+>>> d8fa61d7 s1 DROP TABLE n26
+  ok 0
+>>> 809364f3 s1 CREATE TABLE n27 (v INT)
+  ok 0
+>>> 8fc00c7b s1 INSERT INTO n27 VALUES (1), (2), (3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9cdc92bb s1 ALTER TABLE n27 ADD id INT AUTO_INCREMENT PRIMARY KEY, AUTO_INCREMENT = 100
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> caafcec5 s1 SELECT * FROM n27 ORDER BY id
+# v long(11) charset 63 from test.n27
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n27
+  = v | id
+  1 | 100
+  2 | 101
+  3 | 102
+  rows 3
+>>> 4a845b22 s1 INSERT INTO n27 (v) VALUES (4)
+  ok 1 id 103
+>>> c9afcd32 s1 SELECT * FROM n27 ORDER BY id
+# v long(11) charset 63 from test.n27
+# id long(11) charset 63 not_null pri_key auto_increment part_key from test.n27
+  = v | id
+  1 | 100
+  2 | 101
+  3 | 102
+  4 | 103
+  rows 4
+>>> dab1e40c s1 DROP TABLE n27
+  ok 0
+>>> 6143b60d s1 CREATE TEMPORARY TABLE n28 (v INT)
+  ok 0
+>>> 6d799d9c s1 INSERT INTO n28 VALUES (1), (2), (3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 41fe4092 s1 ALTER TABLE n28 ADD id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY FIRST
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 60d01214 s1 SELECT * FROM n28 ORDER BY id
+# id longlong(20) charset 63 not_null pri_key unsigned auto_increment part_key from test.n28
+# v long(11) charset 63 from test.n28
+  = id | v
+  1 | 1
+  2 | 2
+  3 | 3
+  rows 3
+>>> 3e876887 s1 SELECT LAST_INSERT_ID()
+# LAST_INSERT_ID() longlong(21) charset 63 not_null unsigned binary
+  = LAST_INSERT_ID()
+  103
+  rows 1
+>>> 52629599 s1 DROP TABLE n28
+  ok 0
+>>> 2bd86269 s1 CREATE TABLE n29 (v INT)
+  ok 0
+>>> 50b7a231 s1 INSERT INTO n29 VALUES (1), (2), (3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f9f23342 s1 ALTER TABLE n29 ADD id TINYINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, ADD d INT DEFAULT 4
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 854f5037 s1 SELECT * FROM n29 ORDER BY id
+# v long(11) charset 63 from test.n29
+# id tiny(3) charset 63 not_null pri_key unsigned auto_increment part_key from test.n29
+# d long(11) charset 63 from test.n29
+  = v | id | d
+  1 | 1 | 4
+  2 | 2 | 4
+  3 | 3 | 4
+  rows 3
+>>> 741a4a2e s1 DROP TABLE n29
+  ok 0

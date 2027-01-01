@@ -345,17 +345,27 @@ struct Copy<'a> {
     rules: &'a Rules,
     /// Where a column's value is in the old row.
     sources: Vec<Option<usize>>,
-    auto: Option<(usize, Counter)>,
+    /// With whether a 0 stays one: in a column that counted before, or by the mode.
+    auto: Option<(usize, Counter, bool)>,
     hidden: Counter,
 }
 
 impl<'a> Maker<'a> {
-    pub async fn new(engine: &Engine, old: &Table, x: &Altered, rules: &'a Rules) -> Result<Maker<'a>> {
+    /// `zeros`: NO_AUTO_VALUE_ON_ZERO
+    pub async fn new(engine: &Engine, old: &Table, x: &Altered, rules: &'a Rules, zeros: bool) -> Result<Maker<'a>> {
         let (from, to) = (Rows::new(Arc::new(old.clone()))?, Rows::new(Arc::new(x.table.clone()))?);
         if x.copy {
             let id = x.table.id as u64;
             let auto = match x.table.columns.iter().position(|c| c.auto_increment) {
-                Some(at) => Some((at, engine.db.counter(id).await.map_err(from_store)?)),
+                Some(at) => {
+                    let counted = alter::source(x, old, &x.table.columns[at]).is_some_and(|c| c.auto_increment);
+                    let counter = engine.db.counter(id).await.map_err(from_store)?;
+                    // (Rows that get their numbers now begin with what is asked for.)
+                    if let Some(n) = x.auto_increment.filter(|_| !counted) {
+                        counter.set(n.max(counter.next()));
+                    }
+                    Some((at, counter, counted || zeros))
+                }
                 None => None,
             };
             let copy = Copy {
@@ -448,8 +458,10 @@ impl<'a> Maker<'a> {
                 return Err(alter::invalid_null());
             }
         }
-        if let Some((at, counter)) = &c.auto {
-            row[*at] = dml::next_number(&row[*at], &to.types[*at], counter)?;
+        if let Some((at, counter, zeros)) = &c.auto {
+            // (A column that is added has no numbers yet, not that of its type's zero either.)
+            let its = if c.sources[*at].is_some() { &row[*at] } else { &Value::Null };
+            row[*at] = dml::next_number(its, &to.types[*at], counter, *zeros)?;
         }
         dml::fill_defaults(cx, to, c.rules, &c.sources, &mut row).await?;
         dml::derive(cx, to, c.rules, &mut row).await?;
@@ -699,7 +711,7 @@ impl Session {
 
     #[allow(clippy::too_many_arguments)]
     async fn make_and_wait<'c>(&self, engine: &'c Engine, name: &Name, old: &Table, x: &Altered, rules: &Rules, lock: Mode, env: &mut Env, held: &mut Vec<Held>) -> Result<(Change<'c>, u64)> {
-        let m = Maker::new(engine, old, x, rules).await?;
+        let m = Maker::new(engine, old, x, rules, self.vars.has_mode("NO_AUTO_VALUE_ON_ZERO")).await?;
         let mut none = crate::kept::UserVars::default();
         // From here on writers note what they change; and all that was changed before is in the snapshot.
         let watch = Watch::new(engine, old.id);

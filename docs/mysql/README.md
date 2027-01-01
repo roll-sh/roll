@@ -1158,6 +1158,12 @@ Some more are refused here than there: `id IN (1, LOG(0))`, where a row is found
 reached, and in rows in an IF that isn't asked, `HAVING MAX(i) = MAX(s)`. Where a time or a year is written beside something odd, MySQL finds rows that the condition doesn't
 mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it. That isn't copied.
 
+**`ALTER TABLE … AUTO_INCREMENT = n`** goes back as in MySQL, to right behind the largest number that a row has (`ddl/numbers_go_back`). Two cases differ. With a key that has
+the column as `DESC` MySQL looks at the wrong end, and gives a number a second time; here it's the next free one. And `auto_increment_increment` counts for new
+rows only: the rows that a table has are numbered 1, 2, 3 when the column is added.
+
+**A `BEFORE` trigger that sets an `ENUM NOT NULL` to NULL**, `SET NEW.e = NULL`, where it has no default: the row gets the first member here, and is refused there (1048).
+
 **A zero date is refused** in strict mode (1292, NO_ZERO_DATE) also when it's copied from another table or comes from a function, as in MySQL. A
 table that has some keeps them, and what mysqldump writes of it loads, as a dump sets a mode of its own (`types/zero_dates_loaded`).
 
