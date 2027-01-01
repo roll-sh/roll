@@ -197,11 +197,12 @@ expect:
 
 - **It can arrive twice,** as with SQS standard queues. That happens after a server failed. It also happens if a
   publish was answered with no, or its connection was lost, and you send it again: "no" means that roll can't
-  promise it, and the first one may still arrive. If a job mustn't be done twice, give each message an id of your
-  own and skip those you've had.
-- **It can be late.** While another server takes over, nothing is delivered. In our tests messages came up to 11
-  seconds late when one server was killed, and up to 22 when two were, one after the other. Many queues being
-  declared and deleted in the same vhost delay it too: by up to 1.8 s with some 90 of them a second.
+  promise it. The first one may still be taken in some seconds later, and arrive after the second. If a job mustn't
+  be done twice, give each message an id of your own and skip those you've had.
+- **It can be late.** The delay counts from when roll takes the message in, not from when you sent it. While another
+  server takes over from one that failed, nothing is taken in and nothing is delivered. In our tests confirmed
+  messages came up to 12 seconds late when one server was killed, and up to 22 when two were, one after the other.
+  Many queues being declared and deleted in the same vhost delay it too: by up to 1.8 s with some 90 of them a second.
 
 `DelaySeconds` maps to an `x-delayed-message` exchange. Declare it once and bind the queue:
 
