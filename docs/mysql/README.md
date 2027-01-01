@@ -755,7 +755,8 @@ a thousand statements of one customer have the time of one customer, and one cus
 The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
 else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
 in use for 2 ms stays empty until its thread has done whatever else was ready, so a point read waits for the statements
-that compute, not for those that want to. If that thread is in a long call meanwhile, another one that sleeps is asked after
+that compute, not for those that want to. Where the node is full, all that was ready takes long, and then the places have as long
+in a row, up to 100 ms, in slices of 5 to 20 ms: what needs a place has about half of a full node's time, and not what is left of it. If that thread is in a long call meanwhile, another one that sleeps is asked after
 20 ms, and after 200 ms the next has the place whatever the threads do. (A thread of its own sees to that. It begins with the
 first place that somebody waits for, stays, and sleeps without a timer while none is on its way.) (That is for a place on its way. Whoever has one keeps it for as
 long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not
