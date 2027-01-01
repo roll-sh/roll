@@ -4636,6 +4636,469 @@
   rows 1
 >>> f0de3fab s1 TRUNCATE TABLE y2
   ok 0
+>>> 8f7af0e2 s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM big WHERE big.id BETWEEN 3 AND 3 GROUP BY big.i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 7267c013 s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM big WHERE big.id BETWEEN 3 AND 3 GROUP BY big.i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> e79a75a3 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  rows 0
+>>> efde3e18 s1 TRUNCATE TABLE y2
+  ok 0
+>>> f292d6cd s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.id BETWEEN 3 AND 3 GROUP
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4d16bf56 s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.id BETWEEN 3 AND 3 GROUP
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e89a7736 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  \N | 2024
+  20240105 | \N
+  rows 2
+>>> f2de42d1 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 64f1874b s1 INSERT INTO y2 (j, x) SELECT DISTINCT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.id BETWEEN 3 AN
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4ff0b0f2 s1 INSERT INTO y2 (j, y) SELECT DISTINCT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.id BETWEEN 3 AN
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e99a78c9 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  \N | 2024
+  20240105 | \N
+  rows 2
+>>> f1de413e s1 TRUNCATE TABLE y2
+  ok 0
+>>> 5ad05522 s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM big WHERE big.i BETWEEN 3 AND 3 GROUP BY big.i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> c19e2a49 s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM big WHERE big.i BETWEEN 3 AND 3 GROUP BY big.i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f29a86f4 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  rows 0
+>>> ecde395f s1 TRUNCATE TABLE y2
+  ok 0
+>>> 5f3e76c1 s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.i BETWEEN 3 AND 3 GROUP 
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 6c9227c8 s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.i BETWEEN 3 AND 3 GROUP 
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> f39a8887 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  20240103000000 | \N
+  20240105000000 | \N
+  20240108000000 | \N
+  rows 3
+>>> ebde37cc s1 TRUNCATE TABLE y2
+  ok 0
+>>> df19050b s1 INSERT INTO y2 (j, x) SELECT DISTINCT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.i BETWEEN 3 AND
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> b009245c s1 INSERT INTO y2 (j, y) SELECT DISTINCT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.i BETWEEN 3 AND
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 7483fa4b s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  20240103000000 | \N
+  20240105000000 | \N
+  20240108000000 | \N
+  rows 3
+>>> dab94c30 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 859d962c s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM big WHERE big.u = 3 AND big.g BETWEEN 3 AND 3 GROU
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 90cafc2f s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM big WHERE big.u = 3 AND big.g BETWEEN 3 AND 3 GROU
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 7383f8b8 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  rows 0
+>>> dbb94dc3 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 83102ae3 s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.u = 3 AND big.g BETWEEN 
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e73d07f6 s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.u = 3 AND big.g BETWEEN 
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7683fd71 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  \N | 2024
+  20240105 | \N
+  rows 2
+>>> dcb94f56 s1 TRUNCATE TABLE y2
+  ok 0
+>>> fdca62a5 s1 INSERT INTO y2 (j, x) SELECT DISTINCT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.u = 3 AND big.g
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8ef44752 s1 INSERT INTO y2 (j, y) SELECT DISTINCT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.u = 3 AND big.g
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7583fbde s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  \N | 2024
+  20240105 | \N
+  rows 2
+>>> ddb950e9 s1 TRUNCATE TABLE y2
+  ok 0
+>>> ca98449d s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM big WHERE (big.id, big.i) = (3, 3) GROUP BY big.i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 88bb9f18 s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM big WHERE (big.id, big.i) = (3, 3) GROUP BY big.i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 78840097 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  rows 0
+>>> deb9527c s1 TRUNCATE TABLE y2
+  ok 0
+>>> 5e912d28 s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM big WHERE (big.id, big.i) = (3, 3) GRO
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 95835153 s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM big WHERE (big.id, big.i) = (3, 3) GRO
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7783ff04 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  \N | 2024
+  20240105 | \N
+  rows 2
+>>> dfb9540f s1 TRUNCATE TABLE y2
+  ok 0
+>>> 15d6c4b6 s1 INSERT INTO y2 (j, x) SELECT DISTINCT 1, big.d + INTERVAL 1 DAY k FROM big WHERE (big.id, big.i) = (
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e8d3dce3 s1 INSERT INTO y2 (j, y) SELECT DISTINCT 1, big.d + INTERVAL 1 DAY k FROM big WHERE (big.id, big.i) = (
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7a8403bd s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  \N | 2024
+  20240105 | \N
+  rows 2
+>>> e0b955a2 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 985fa409 s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM big WHERE big.id BETWEEN 3 AND 4 GROUP BY big.i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 68ac9360 s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM big WHERE big.id BETWEEN 3 AND 4 GROUP BY big.i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 7984022a s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  20240104000000 | \N
+  20240105000000 | \N
+  rows 2
+>>> e1b95735 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 18db026c s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.id BETWEEN 3 AND 4 GROUP
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> afaf93fb s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.id BETWEEN 3 AND 4 GROUP
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 6c83edb3 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  20240105000000 | \N
+  20240106000000 | \N
+  rows 2
+>>> e2b958c8 s1 TRUNCATE TABLE y2
+  ok 0
+>>> fed43b22 s1 INSERT INTO y2 (j, x) SELECT DISTINCT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.id BETWEEN 3 AN
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> b4d0c89b s1 INSERT INTO y2 (j, y) SELECT DISTINCT 1, big.d + INTERVAL 1 DAY k FROM big WHERE big.id BETWEEN 3 AN
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 6b83ec20 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  20240105000000 | \N
+  20240106000000 | \N
+  rows 2
+>>> e3b95a5b s1 TRUNCATE TABLE y2
+  ok 0
+>>> 30e7f297 s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.id < 9 GR
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> c155b180 s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.id < 9 GR
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 6e81b242 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  rows 0
+>>> e0bb9439 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 0337005e s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4b465497 s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6f81b3d5 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  \N | 2024
+  20240105 | \N
+  rows 2
+>>> dfbb92a6 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 732757ed s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.i <> 9 GR
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 1186040a s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.i <> 9 GR
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 6c81af1c s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  rows 0
+>>> debb9113 s1 TRUNCATE TABLE y2
+  ok 0
+>>> fd1d52b0 s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 819868dd s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6d81b0af s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  \N | 2024
+  20240105 | \N
+  rows 2
+>>> ddbb8f80 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 9f443176 s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.i IS NOT 
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 2fd7beff s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.i IS NOT 
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 6a81abf6 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  rows 0
+>>> e4bb9a85 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 8899be8d s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d85000fe s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6b81ad89 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  \N | 2024
+  20240105 | \N
+  rows 2
+>>> e3bb98f2 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 8c7a234e s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.i > 0 OR 
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> eaf1bef5 s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.i > 0 OR 
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 6881a8d0 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  rows 0
+>>> e2bb975f s1 TRUNCATE TABLE y2
+  ok 0
+>>> 42fc1d29 s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5aa8b348 s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6981aa63 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  \N | 2024
+  20240105 | \N
+  rows 2
+>>> e1bb95cc s1 TRUNCATE TABLE y2
+  ok 0
+>>> 5ca70cf3 s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE NOT big.i = 9
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 3b5dfe82 s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE NOT big.i = 9
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 7681beda s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  rows 0
+>>> e8bba0d1 s1 TRUNCATE TABLE y2
+  ok 0
+>>> f9b41436 s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE N
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8180eb95 s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE N
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7781c06d s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  \N | 2024
+  20240105 | \N
+  rows 2
+>>> e7bb9f3e s1 TRUNCATE TABLE y2
+  ok 0
+>>> a68122a5 s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.i IN (3, 
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 5036f7f8 s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.i IN (3, 
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 1e7a4f0a s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  rows 0
+>>> e31c38e5 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 7b3f6f60 s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 39f0684b s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1f7a509d s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  \N | 2024
+  20240105 | \N
+  rows 2
+>>> e21c3752 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 806b0121 s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE EXISTS (SELEC
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 6735a8a4 s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE EXISTS (SELEC
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 1c7a4be4 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  rows 0
+>>> e11c35bf s1 TRUNCATE TABLE y2
+  ok 0
+>>> 3c7e3ef8 s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE E
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c3d9bf23 s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE E
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1d7a4d77 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  \N | 2024
+  20240105 | \N
+  rows 2
+>>> e01c342c s1 TRUNCATE TABLE y2
+  ok 0
+>>> 44c886be s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.i <=> 3 G
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 6eae6ca3 s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.i <=> 3 G
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 1a7a48be s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  rows 0
+>>> df1c3299 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 7af6686d s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8a2acb2a s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 1b7a4a51 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  20240105000000 | \N
+  rows 1
+>>> de1c3106 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 6cf5a47f s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE COALESCE(big.
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4680e978 s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE COALESCE(big.
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 187a4598 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  20240104000000 | \N
+  rows 1
+>>> dd1c2f73 s1 TRUNCATE TABLE y2
+  ok 0
+>>> a5de9906 s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE C
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f7672d9f s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE C
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 197a472b s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  20240105000000 | \N
+  rows 1
+>>> dc1c2de0 s1 TRUNCATE TABLE y2
+  ok 0
+>>> 106009ff s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.i IS NULL
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 517fc590 s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE big.i IS NULL
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 167a4272 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  20240104000000 | \N
+  rows 1
+>>> eb1c457d s1 TRUNCATE TABLE y2
+  ok 0
+>>> 31e2040e s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> dbe3eb0f s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE b
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 177a4405 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  20240105000000 | \N
+  rows 1
+>>> ea1c43ea s1 TRUNCATE TABLE y2
+  ok 0
+>>> 01ad5333 s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE sm.a < 9 GROU
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 644ee2fc s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 WHERE sm.a < 9 GROU
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 847d2e33 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  20240104000000 | \N
+  rows 1
+>>> dd19f0dc s1 TRUNCATE TABLE y2
+  ok 0
+>>> 496324ce s1 INSERT INTO y2 (j, x) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE s
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ad7d09df s1 INSERT INTO y2 (j, y) SELECT 1, big.d + INTERVAL 1 DAY k FROM sm LEFT JOIN big ON big.id = 3 WHERE s
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 837d2ca0 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  20240105000000 | \N
+  rows 1
+>>> de19f26f s1 TRUNCATE TABLE y2
+  ok 0
+>>> b7adc500 s1 INSERT INTO y2 (j, x) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 JOIN nk ON nk.a = b
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> c4f18f23 s1 INSERT INTO y2 (j, y) SELECT 1, MAX(big.d) k FROM sm LEFT JOIN big ON big.id = 3 JOIN nk ON nk.a = b
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 867d3159 s1 SELECT x, y FROM y2 WHERE j IS NULL OR j < 9 ORDER BY x, y LIMIT 3
+# x longlong(20) charset 63 from test.y2
+# y year(4) charset 63 unsigned zerofill from test.y2
+  = x | y
+  rows 0
+>>> df19f402 s1 TRUNCATE TABLE y2
+  ok 0
 >>> d37dcc0d s1 DROP VIEW vm, one
   ok 0
 >>> ff7cbd43 s1 DROP TABLE big, sm, nk, o1, y2

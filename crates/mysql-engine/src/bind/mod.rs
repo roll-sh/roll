@@ -383,6 +383,8 @@ struct Block {
     by_key: bool,
     /// [`Query::settled`](crate::plan::Query::settled)
     settled: crate::digits::Settled,
+    /// `a STRAIGHT_JOIN b`
+    straight: bool,
     gathers: bool,
     otherwise: bool,
     unmerged: Vec<String>,

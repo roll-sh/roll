@@ -564,9 +564,11 @@ impl Binder<'_> {
             digits::of_groups(&mut exprs, &mut having, keys.len(), &aggregates);
         }
         let mut written = plan::Written::Yes;
-        if exprs.iter().any(|e| e.ty.is_temporal()) {
-            b.settled = digits::settled(&from, &b.subqueries);
-            written = if shown { digits::are_written(&from, &keys, &b.settled) } else { written };
+        // (Of a query inside one that stores, which has no dates itself, it's asked too.)
+        let has_dates = exprs.iter().any(|e| e.ty.is_temporal());
+        if has_dates || self.types.env.writing {
+            b.settled = digits::settled(&from, &b.subqueries, b.straight || s.options.straight_join);
+            written = if shown && has_dates { digits::are_written(&from, &keys, &b.settled) } else { written };
         }
         // (MySQL looks for a key in the table that is named, and not in one behind a view or a derived table.)
         let named = groups || from.items.len() == 1 && b.tables.iter().all(|t| t.merged.is_none());
@@ -947,6 +949,7 @@ impl Binder<'_> {
                 for t in optional {
                     self.block().tables[t].optional = true;
                 }
+                self.block().straight |= j.kind == JoinKind::Straight;
                 let (left, right, kind) = match j.kind {
                     JoinKind::Right => (right, left, Join::Left),
                     JoinKind::Left => (left, right, Join::Left),

@@ -29,7 +29,7 @@
 //!
 //! [`Subquery::shown`]: crate::plan::Subquery::shown
 
-use crate::plan::{Aggregate, Compare, Expr, ExprKind, Join, Node, Op, Query, SetOp, Subquery, Written};
+use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, Join, Node, Op, Query, SetOp, Subquery, Written};
 use crate::bind::depends::slots_of;
 use crate::planner::{self, From, Item, Tree};
 use mysql_types::agg::Kinds;
@@ -143,6 +143,8 @@ pub struct Settled {
     all: bool,
     /// And the slots of others that WHERE says the value of.
     slots: BTreeSet<usize>,
+    /// STRAIGHT_JOIN: to DISTINCT they are like any other.
+    straight: bool,
 }
 
 impl Settled {
@@ -155,39 +157,47 @@ impl Settled {
 
 /// A table is one of them if a whole unique key of it is given, by what is known before or by others of them, whatever a subquery there does; and if it's made by a
 /// query that gives one row. A side of a join that may be missing is, once all of the other side are.
-pub fn settled(f: &From, subqueries: &[Subquery]) -> Settled {
-    let asked: BTreeSet<usize> = f.filter.iter().flat_map(equal_to).map(|(n, _)| n).collect();
-    let mut out = Settled::default();
-    // (What is equal to a number is no key of texts.)
-    let mut keys: BTreeSet<(usize, bool)> = BTreeSet::new();
+pub fn settled(f: &From, subqueries: &[Subquery], straight: bool) -> Settled {
+    // What is asked of all rows that are left, and what an EXISTS compares with them.
+    let (asked, mut compared): (Vec<&Expr>, _) = (f.filter.iter().collect(), BTreeSet::new());
+    for e in &f.filter {
+        if let ExprKind::Exists(n) = e.kind {
+            around(&subqueries[n].query.root, &mut compared);
+        }
+    }
+    let mut out = Settled { straight, ..Settled::default() };
+    let same = of_one_value(f);
     loop {
         let (mut items, mut on) = (vec![], f.filter.iter().collect());
         if let Some(t) = &f.tree {
-            in_sight(f, t, &asked, &out, &mut items, &mut on);
+            in_sight(f, t, (&asked, &compared), &out, &mut items, &mut on);
         }
         let before = (out.of.len(), out.slots.len());
-        for (slot, to) in on.into_iter().flat_map(equal_to) {
-            let is_known = is_constant(to, subqueries) || to.slots().iter().all(|s| out.slots.contains(s)) && !to.any(&mut |e| matches!(e.kind, ExprKind::Outer(..) | ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. }));
-            if is_known && !varies(to) {
-                out.slots.insert(slot);
-                keys.extend(to.ty.is_string().then_some((slot, true)));
-                keys.insert((slot, false));
-            }
-        }
+        let is_known = |e: &Expr, out: &Settled| !varies(e) && (is_constant(e, subqueries)
+            || e.slots().iter().all(|s| out.slots.contains(s)) && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..) | ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. })));
+        let mut equal = vec![];
+        on.into_iter().for_each(|e| equalities(e, &mut equal));
+        equal.extend(same.iter().cloned());
+        equal.retain(|(_, to, ..)| is_known(to, &out));
+        out.slots.extend(equal.iter().map(|(slot, ..)| *slot));
         for item in items {
             let its = slots_of(item);
             let is_one = match item {
                 _ if out.of.contains(&its) => false,
                 Item::Table { table, first_slot, .. } => {
-                    let has = |id: u32| table.columns.iter().position(|c| c.id == id).is_some_and(|at| keys.contains(&(first_slot + at, table.columns[at].ty.to_type().is_ok_and(|t| t.is_string()))));
-                    table.indexes.iter().any(|i| i.is_key() && table.parts(i).iter().all(|p| p.prefix.is_none() && has(p.column)))
+                    // (As an index can be asked for it: a text in another collation is no key. Nor is `<=> NULL`, which several rows may meet.)
+                    let gives = |c: &crate::catalog::Column, at: usize| c.ty.to_type().is_ok_and(|ty| equal.iter().any(|(slot, to, by, null_safe)| {
+                        *slot == first_slot + at && !(*null_safe && c.nullable && to.nullable)
+                            && (planner::same_order(by.0.by, &ty, to) == Some(true) || by.0.by == mysql_types::compare::As::DateTime && ty.has_date() && to.ty.has_date())
+                    }));
+                    let has = |id: u32| table.columns.iter().enumerate().any(|(at, c)| c.id == id && gives(c, at));
+                    table.indexes.iter().any(|i| i.is_key() && table.parts(i).iter().all(|p| has(p.column)))
                 }
                 Item::Derived { query, lateral: false, .. } => is_alone(&query.root, &query.settled),
                 _ => false,
             };
             if is_one {
                 out.slots.extend(its.clone());
-                keys.extend(its.clone().flat_map(|s| [(s, false), (s, true)]));
                 out.of.push(its);
             }
         }
@@ -198,26 +208,107 @@ pub fn settled(f: &From, subqueries: &[Subquery]) -> Settled {
     }
 }
 
+type Equal<'e> = (usize, &'e Expr, &'e crate::plan::By, bool);
+
+/// What slots are equal to where the condition holds, how that is compared, and whether by `<=>`.
+fn equalities<'e>(e: &'e Expr, out: &mut Vec<Equal<'e>>) {
+    let mut pair = |a: &'e Expr, b: &'e Expr, by: &'e crate::plan::By, null_safe: bool| {
+        for (a, b) in [(a, b), (b, a)] {
+            if let ExprKind::Slot(n) = a.kind {
+                out.push((n, b, by, null_safe));
+            }
+        }
+    };
+    match &e.kind {
+        ExprKind::Compare(op @ (Compare::Eq | Compare::NullSafeEq), a, b, by) => pair(a, b, by, *op == Compare::NullSafeEq),
+        ExprKind::CompareRows(op @ (Compare::Eq | Compare::NullSafeEq), pairs) => pairs.iter().for_each(|(a, b, by)| pair(a, b, by, *op == Compare::NullSafeEq)),
+        ExprKind::In(a, list, _) if list.len() == 1 => pair(a, &list[0].0, &list[0].1, false),
+        ExprKind::Holds(a, of) => if let [(Compare::Ge, l, by), (Compare::Le, h, _)] = &of[..] && l == h { pair(a, l, by, false) },
+        ExprKind::And(l) => l.iter().for_each(|e| crate::walk::deeper(|| equalities(e, out))),
+        ExprKind::Or(l) if l.windows(2).all(|two| two[0] == two[1]) => if let Some(e) = l.first() { crate::walk::deeper(|| equalities(e, out)) },
+        _ => {}
+    }
+}
+
+/// `id BETWEEN 4 AND 4` is `id >= 4 AND id <= 4` in WHERE.
+fn of_one_value(f: &From) -> Vec<Equal<'_>> {
+    let mut least: Vec<(usize, &Expr)> = vec![];
+    let mut out = vec![];
+    for e in &f.filter {
+        let ExprKind::Compare(op, a, b, by) = &e.kind else { continue };
+        let ExprKind::Slot(n) = a.kind else { continue };
+        match op {
+            Compare::Ge => least.push((n, b)),
+            Compare::Le if least.iter().any(|(slot, l)| *slot == n && **l == **b) => out.push((n, &**b, by, false)),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The tables of this part of a join whose rows aren't missing for all that is known, and what is asked of them. Whether all of it is settled.
-fn in_sight<'f>(f: &'f From, t: &'f Tree, asked: &BTreeSet<usize>, known: &Settled, items: &mut Vec<&'f Item>, on: &mut Vec<&'f Expr>) -> bool {
+fn in_sight<'f>(f: &'f From, t: &'f Tree, (asked, compared): (&[&'f Expr], &BTreeSet<usize>), known: &Settled, items: &mut Vec<&'f Item>, on: &mut Vec<&'f Expr>) -> bool {
     match t {
         Tree::Item(i) => f.items.get(*i).is_none_or(|i| {
             items.push(i);
             known.of.contains(&slots_of(i))
         }),
         Tree::Join { left, right, kind, on: its } => crate::walk::deeper(|| {
-            let is_settled = in_sight(f, left, asked, known, items, on);
-            // (None is missing where WHERE asks for one of its values.)
+            // (No row that misses what an inner join asks for is left after it.)
+            let asked = if *kind == Join::Inner { [asked, &its.iter().collect::<Vec<_>>()].concat() } else { asked.to_vec() };
+            let is_settled = in_sight(f, left, (&asked, compared), known, items, on);
             let (mut others, mut theirs) = (vec![], vec![]);
-            let right = in_sight(f, right, asked, known, &mut others, &mut theirs);
-            if *kind == Join::Inner || is_settled || others.iter().any(|i| asked.range(slots_of(i)).next().is_some()) {
+            let all = in_sight(f, right, (&asked, compared), known, &mut others, &mut theirs);
+            // (None is missing where WHERE asks for one of its values. And MySQL doesn't look into a join in brackets there.)
+            let isnt_missing = |its: &Range<usize>| compared.range(its.clone()).next().is_some() || asked.iter().any(|e| rejects(e, its));
+            let is_there = *kind == Join::Inner || others.iter().any(|i| isnt_missing(&slots_of(i)));
+            if is_there || is_settled && matches!(**right, Tree::Item(_)) {
                 items.extend(others);
                 on.extend(theirs);
                 on.extend(its);
             }
-            is_settled && right
+            is_settled && all
         }),
     }
+}
+
+/// It isn't true of a row that has nothing but NULL in these slots.
+fn rejects(e: &Expr, its: &Range<usize>) -> bool {
+    match &e.kind {
+        ExprKind::Or(l) => l.iter().all(|e| crate::walk::deeper(|| rejects(e, its))),
+        ExprKind::And(l) => l.iter().any(|e| crate::walk::deeper(|| rejects(e, its))),
+        _ => {
+            let mut out = BTreeSet::new();
+            planner::rejects(e, &mut out);
+            out.range(its.clone()).next().is_some()
+        }
+    }
+}
+
+/// The slots of the row around it that an EXISTS compares with something.
+fn around(n: &Node, out: &mut BTreeSet<usize>) {
+    let slot = |e: &Expr| if let ExprKind::Outer(1, n) = e.kind { Some(n) } else { None };
+    let compared = |on: &[Expr], out: &mut BTreeSet<usize>| for e in on {
+        if let ExprKind::Compare(op, a, b, _) = &e.kind && *op != Compare::NullSafeEq {
+            out.extend([a, b].into_iter().filter_map(|e| slot(e)));
+        }
+    };
+    crate::walk::deeper(|| match &n.op {
+        Op::Scan(s) => {
+            compared(&s.filter, out);
+            match &s.access {
+                Access::Points(keys) if keys.len() == 1 => out.extend(keys[0].iter().filter_map(slot)),
+                Access::Ranges(of) if of.len() == 1 && !of[0].null_safe.contains(&true) => out.extend(of[0].prefix.iter().filter_map(slot)),
+                _ => {}
+            }
+        }
+        Op::Filter { input, on, .. } => {
+            compared(on, out);
+            around(input, out);
+        }
+        Op::Project { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } | Op::Distinct { input, .. } => around(input, out),
+        _ => {}
+    })
 }
 
 /// It may be another value each time it's asked for.
@@ -293,7 +384,9 @@ fn is_alone(n: &Node, known: &Settled) -> bool {
         Op::Limit { input, limit } | Op::Sort { input, top: Some(limit), .. } => is_one(limit) && !is_union(input) || is_alone(input, known),
         Op::Filter { input, .. } | Op::Sort { input, .. } | Op::Project { input, .. } | Op::Distinct { input, .. } | Op::Window { input, .. } => is_alone(input, known),
         Op::Aggregate { input, keys, rollup, written, .. } => keys.is_empty() || !rollup && (*written == Written::No || keys.iter().all(is_same) || is_alone(input, known)),
-        Op::Set { .. } | Op::Recursive { .. } => false,
+        // (`VALUES ROW(1)`)
+        Op::Set { first, rest } => rest.is_empty() && is_alone(&first.root, &first.settled),
+        Op::Recursive { .. } => false,
         _ => known.all || n.is_one_row(),
     }
 }
@@ -837,9 +930,9 @@ impl Query {
                 false => kept && !constant(e),
             };
             if c.ty.is_temporal() {
-                let alone = is_alone(input, &known);
+                let alone = if distinct && known.straight { input.is_one_row() } else { is_alone(input, &known) };
                 // (Behind groups its slots are theirs.)
-                let is_settled = distinct && of_groups_in(input, &known).is_none() && known.has(e);
+                let is_settled = distinct && !known.straight && of_groups_in(input, &known).is_none() && known.has(e);
                 let origin = if shown && !alone && !constant(e) && !is_settled { Origin::Stored } else { origin(e, input, &known) };
                 (c.ty.stored, c.ty.dated) = (origin == Origin::Stored, origin == Origin::Handed);
             }
