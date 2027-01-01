@@ -112,7 +112,7 @@ pub struct EdgeArgs {
     /// Seconds a stopping node keeps its public listeners serving after `/healthz` starts failing,
     /// so the NLB takes it out first: 2 failed checks 5 s apart, then the time the NLB takes to act
     /// on them everywhere. It still sent connections 21 s in (23 December 2026), and one that comes
-    /// later isn't refused under a supervisor, which holds the socket: it hangs.
+    /// later is refused.
     #[arg(long = "edge-drain-delay", env = "ROLL_EDGE_DRAIN_DELAY", default_value_t = 40)]
     pub drain_delay_s: u64,
     /// The dashboard (`roll.sh`), proxied with WebSockets: `http://127.0.0.1:3000` in the task.

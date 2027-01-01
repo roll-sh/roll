@@ -276,6 +276,36 @@ fn edge_env(certs: &Path) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// A node that stops: once its rolld takes no more connections, one that still comes is refused at once, while the process goes on
+/// with what it has (here a connection that says nothing, for some seconds).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_stops_refuses_what_comes_too_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = edge_env(&dir.path().join("certs"));
+    env.push(("ROLL_EDGE_DRAIN_DELAY", "1".into()));
+    let mut node = start(dir.path(), "tasks", ",ROLL_EDGE_HTTPS=127.0.0.1:0", &env).await;
+    let https = node.shared["ROLL_EDGE_HTTPS"].as_str().unwrap().to_string();
+    let _silent = tokio::net::TcpStream::connect(&https).await.unwrap();
+    unsafe { libc::kill(node.child.id() as libc::pid_t, libc::SIGTERM) };
+    let began = Instant::now();
+    let refused = loop {
+        match tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(&https)).await {
+            Ok(Err(e)) => break e,
+            _ => assert!(began.elapsed() < Duration::from_secs(60), "still taken after a minute\n{}", tail(dir.path())),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    // (A process that ends lets go of its sockets a moment before it's gone.)
+    let at = Instant::now();
+    while node.child.try_wait().unwrap().is_none() {
+        assert!(began.elapsed() < Duration::from_secs(60), "still there after a minute\n{}", tail(dir.path()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    println!("refused after {:?}, gone {:?} later", at - began, at.elapsed());
+    assert!(at.elapsed() > Duration::from_secs(1), "refused only as the process went, {:?} before", at.elapsed());
+}
+
 /// A disposable, otherwise empty Postgres 18 database, shared only by these
 /// nodes (deploy/cloud/README.md, "Swaps"). Run explicitly: it locks a table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

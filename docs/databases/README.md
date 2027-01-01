@@ -238,15 +238,17 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
 | Budget | Node | Owner | Database | Where |
 | --- | ---: | ---: | ---: | --- |
 | Bytes in rolld for clients, all together | 1 GiB | 512 MiB | 256 MiB | `sqlite_worker::Config::memory`, which `Room` splits: |
-| … what they sent: bodies, values, queued messages, stored SQL | 415 MiB | 104 MiB | 64 MiB | the rest |
+| … what they sent: bodies, values, queued messages, stored SQL | 388 MiB | 97 MiB | 64 MiB | the rest |
 | … answers up to 128 KiB, until the client has them | 128 MiB | 32 MiB | 32 MiB | an eighth |
 | … answers up to 4 MiB | 128 MiB | 32 MiB | 16 MiB | an eighth |
-| … larger answers, up to 32 MiB | 7 | 1 | 1 | a quarter: 6 of a 24th each, or 7 |
+| … answers up to 12 MiB | 5 | 1 | 1 | a quarter together with the next, and three of it at least |
+| … larger answers, up to 32 MiB | 6 | 1 | 1 | the rest of that quarter: one with 4 GB, four with 8 |
 | … between rolld and workers: pages, copies of SQL | 128 MiB | 32 MiB | 16 MiB | an eighth |
 | Workers: databases in use | 512 | 64 | 4 (1 and those just ending) | `workers` |
+| Bytes in the workers: 8 MiB each, and what they asked for | 2 GiB | 1 GiB | 272 MiB | `held`; of a plan its part, and no less than 80 MiB |
 | Requests being served, until their answer is read | 4,096 | 256 | 128 | `sqlite_server::Config::requests` |
 | Streams of Hrana over HTTP, those between two requests too | 8,192 | 1,024 | 1,024 | `streams` |
-| WebSockets | 50,000 | 5,000 | 5,000 | `sockets` |
+| WebSockets | 50,000 | 5,000 | 5,000 | `sockets`: with 4 GB 5,000 and 1,260. One that rests holds 15 KB, with a stream open 28 KB (measured without TLS) |
 | WebSockets that haven't said who they are | 2,000 | | | `strangers`: 16 KB each, for 10 s; one more ends the oldest |
 
 - **A few owners don't fill a node.** The more an owner holds, the less of the node is open to them. Who holds
@@ -254,13 +256,13 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   and the last quarter is for the rest. An owner has one of the largest answers at a time. How many owners it
   takes, if each has all it gets, until one more is refused (`a_few_owners_never_fill_a_node`):
 
-  | Memory of the node | A request of 16 MiB | then 1 MiB | then 64 KiB | Answers up to 128 KiB | up to 4 MiB | larger, up to |
-  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-  | 4 GB | 1 | 6 | 120 | 86 | 6 | 6, 13 MiB |
-  | 8 GB | 2 | 17 | 251 | 180 | 8 | 6, 27 MiB |
-  | 16 GB | 2 | 19 | 279 | 274 | 11 | 7, 32 MiB |
+  | Memory of the node | A request of 16 MiB | then 1 MiB | then 64 KiB | Answers up to 128 KiB | up to 4 MiB | up to 12 MiB | up to 32 MiB |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 4 GB | 1 | 9 | 130 | 86 | 6 | 3 | 1 |
+  | 8 GB | 2 | 17 | 252 | 180 | 8 | 3 | 4 |
+  | 16 GB | 2 | 17 | 260 | 274 | 11 | 5 | 6 |
 
-  **On a node of 4 GB** a BLOB of the largest size (16 MiB) fits no answer of roll sqlite yet, and one owner can keep the others from sending 16 MiB at once.
+  **On a node of 4 GB** one owner can keep the others from sending 16 MiB at once, or from reading it.
 - **Who computes, when several want to** (`sqlite-worker/src/turns.rs`, places from `budget::cores`). A worker is a
   process with a thread for each statement, and the kernel shares the cores by threads: an owner with many statements at
   work would have nearly all of it. So rolld looks at a worker every 5 ms while it has statements for longer than that.
@@ -369,11 +371,11 @@ than one database may have. A database that no account pays for, such as the ope
 products together may hold up to two fifths of it, whatever clients ask. Beside what is in the table roll mysql has a
 32nd of the memory (128 MB to 1 GB) to write tables in: flushes, merges and large transactions wait for their part of it.
 
-| Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Each cache (pages, blocks, unflushed commits) | roll mysql, sessions asleep apart: node, owner, database | … asleep |
-| --- | --- | --- | --- | --- | --- |
-| 4 GB (the fleet's `t4g.medium`, `c7g.large`) | 316, 158, 128 MB | 59, 14 | 79 MB | 237, 96, 96 MB | 59 MB |
-| 8 GB | 666, 333, 166 MB | 125, 31 | 166 MB | 500, 125, 96 MB | 125 MB |
-| 16 GB | 1,024, 512, 256 MB | 250, 62 | 256 MB | 1,000, 250, 125 MB | 250 MB |
+| Memory of the node | Bytes for clients: node, owner, database | Workers: node, owner | Bytes in them: node, owner, database | Each cache (pages, blocks, unflushed commits) | roll mysql, sessions asleep apart: node, owner, database | … asleep |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 GB (the fleet's `t4g.medium`, `c7g.large`) | 316, 158, 128 MB | 59, 14 | 475, 272, 272 MB | 79 MB | 237, 96, 96 MB | 59 MB |
+| 8 GB | 666, 333, 166 MB | 125, 31 | 1,000, 500, 272 MB | 166 MB | 500, 125, 96 MB | 125 MB |
+| 16 GB | 1,024, 512, 256 MB | 250, 62 | 2,000, 1,000, 272 MB | 256 MB | 1,000, 250, 125 MB | 250 MB |
 
 **What is left, and what gives way first.** With everything above in use at once, 38% of a node of 8 GB is theirs (35% of 16 GB), and
 40% while uploads hang (work that takes over 5 seconds makes room for others, up to half as much again); rolld's test `what_a_node_gives_away_fits_it` holds that under 40%. The rest, 5 GB of 8, is for rolld's other products, the
@@ -395,16 +397,30 @@ The caches don't shrink: they are bounded, not elastic.
 1.3 GB beside the other products', and while a release swaps rolld for the next one there are two of these. So before roll mysql's memory is given away, rolld looks at how much of the node is
 free, and keeps back
 
-- **room for a second rolld**: 1 GB, or what this one holds of its own (without its program's file) and 64 MB if that's more, and 128 MB for what is given away when nothing is free. The supervisor asks for just that before it starts a release beside this one, so the databases are never in its way.
+- **room for a second rolld**: 1 GB, or what this one holds of its own (without its program's file) and 64 MB if that's more, and what the budgets give away when nothing is free: 128 MB for roll mysql, 64 for roll sqlite. The supervisor asks for just that before it starts a release beside this one, so the databases are never in its way.
   While the next one runs beside it it's what that one still lacks of 1 GB, and 256 MB. For the next one itself, while the one before leaves, and where no supervisor is, it's 256 MB;
 - **what never asks**: the caches, sleeping sessions, the log, and what writes tables, up to their bounds. That is work that frees memory, so it mustn't wait for any.
 
 It goes by the instance's memory or the container's limit, whichever leaves less. The files' cache counts as free, but for what isn't on disk yet. It's read when somebody asks for memory, ten times a second at most, and never
 otherwise. What is left then is the node's bound for everybody: statements go to disk earlier, who waits hears within 50 ms of memory that others gave back, and who fits goes past one who doesn't.
-Small statements get in all the same, 64 MB of them, and as much is never taken away from the others. (roll sqlite doesn't go by it yet.)
+Small statements get in all the same, 64 MB of them, and as much is never taken away from the others. roll sqlite goes by the same for what its clients send and for its workers.
 
-A worker counts as 8 MB in the table, what one of a small database takes; it may take up to its `Limits`. **Until what they really hold is counted, roll sqlite needs nodes with 8 GB**
-([sqlite-on.md](sqlite-on.md)). Of roll mysql's memory a plan's
+**A worker holds what is counted for it, and asks before it takes more** (`sqlite-worker/src/worker/memory.rs`). It begins with 8 MB, what one of a small database takes. SQLite's heap, the pages it keeps, large requests
+and large rows all count. When that isn't enough it says so to rolld, which answers at its next look at the worker, within 5 ms: with at least twice as much if that is there, else with what is needed, else with no. So
+nothing is promised that isn't taken off what's free. On a node of 4 GB of the fleet that is
+little: from some 40 small databases in use at a time down to 8, which there is always room for. It depends on what rolld and the dashboard hold: 1,270 to 1,610 MB as means of six hours on 1 January 2027, and
+up to 2,580 in a release, which leaves room for the 8 alone (reckoned, with 350 MB for the system, which nobody has measured). One more database waits for up to 5 s then, and is told to try again; nobody who is
+there is sent away for it. Large answers are in rolld's own part and don't need any of it.
+
+- **After a no** the worker drops the pages it keeps, and asks again for up to a second. That's a request's only second of waiting, and after one has waited in vain the others of the database don't. Then the statement ends with `SQLITE_BUSY`: it can be tried again. If
+  SQLite rolled back a transaction that was open, it's `SQLITE_ABORT_ROLLBACK`: the transaction has to be begun again. What is more than the database may ever have ends with `SQLITE_NOMEM`, at once.
+  A commit that waits longer than 5 s for storage ends in the same two ways.
+- **When the node has nothing left**, the workers that nobody uses end at once instead of after 3 s, and a new one waits for room up to 5 s. Nobody's statement is ended for somebody else's.
+- **What was needed once goes back** with a later request's end, a second or more after it, when nothing else of the database runs; after a no at once. What
+  the process really has is counted until it has given it to the system, as far as there is room: an allocator keeps some. A database that nobody asks anything keeps what it has until its worker ends.
+- **A worker that isn't itself any more** asks for nothing. rolld reads from the kernel what its process really has, every 5 ms while it works, and ends one that has more than one and a half times what it was ever given, and 64 MB, for 200 ms (or 192 MB more than that, at once). What others hold makes no difference to that. Its `RLIMIT_DATA` is for the time until that look: it counts addresses, 2 GB of them, for an allocator sets many aside.
+
+Of roll mysql's memory a plan's
 part counts for one database too, down to 32 MB: with 8 GB a `free` account has 32 MB in all, `pro` 62, the whole 125. The
 disk caches are 2 GB each (`ROLL_SQLITE_CACHE_MB`, `ROLL_MYSQL_CACHE_MB`)
 of a node's 30 GB; `ROLL_MYSQL_SCRATCH_MB` (4 GB) bounds large transactions, the same again sorts and temporary
@@ -428,6 +444,7 @@ and no such limit by address, for any product's HTTP.
 | A WebSocket that stored SQL and asks for nothing | 60 s, then it's closed. Others may be silent |
 | A statement | 30 s, without what it waits for its turn on the cores (at most as long again); then it's told to stop, and 2 s later its worker is ended: a function that runs on in one step (a long LIKE) hears nothing else |
 | All statements of a request, or a cursor | 120 s |
+| An UPDATE or DELETE, and the open transaction before it | some 120 MB of pages that were there before (60 MB of a `free` account on a node of 4 GB): SQLite keeps them in its memory for a rollback, and ends with `SQLITE_NOMEM` beyond. New rows don't count |
 | The write lock in an interactive transaction | 5 s without a request, 30 s in all, within a request too |
 | A write that waits for the one before it | 5 s |
 | An answer that a client reads slowly | 30 s for a piece of 64 KiB; 30 s and a second for each megabyte for all of it |

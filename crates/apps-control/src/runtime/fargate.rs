@@ -170,6 +170,22 @@ fn stopped_reason(t: &Task) -> String {
     why
 }
 
+/// `ask`, up to three times, a moment apart (beside the SDK's own tries).
+async fn again<T, F: Future<Output = anyhow::Result<T>>>(ask: impl Fn() -> F) -> anyhow::Result<T> {
+    for wait in [250, 1000] {
+        if let Ok(t) = ask().await {
+            return Ok(t);
+        }
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    ask().await
+}
+
+/// Whether the app runs in it, and nobody asked it to stop: one a new owner keeps.
+fn stays_up(t: &Task) -> bool {
+    t.last_status() == Some("RUNNING") && t.desired_status() != Some("STOPPED") && container(t, APP).is_none_or(|c| c.last_status() != Some("STOPPED"))
+}
+
 fn stopped(t: &Task) -> bool {
     t.last_status() == Some("STOPPED")
 }
@@ -206,9 +222,9 @@ pub struct Fargate {
     /// once register it once.
     defs: tokio::sync::Mutex<HashMap<String, String>>,
     instances: Mutex<HashMap<String, Instance>>,
-    /// Tasks `list` found that no instance here started (an earlier process's): `remove` stops
+    /// Tasks `list` found that no instance here started (an earlier process's), as it read them: `remove` stops
     /// them.
-    found: Mutex<HashMap<String, Vec<String>>>,
+    found: Mutex<HashMap<String, Vec<(String, Task)>>>,
     /// Tasks given to another node ([`Runtime::release`]) and when: their logs are no longer
     /// followed (kept an hour, for a follow that's between looks).
     released: Mutex<HashMap<String, Instant>>,
@@ -412,8 +428,9 @@ impl Fargate {
         Ok(arn)
     }
 
+    /// The task, with its tags (ECS says them only when asked).
     async fn describe(&self, arn: &str) -> anyhow::Result<Option<Task>> {
-        let out = self.ecs.describe_tasks().cluster(&self.cfg.cluster).tasks(arn).send().await.context("DescribeTasks")?;
+        let out = self.ecs.describe_tasks().cluster(&self.cfg.cluster).tasks(arn).include(TaskField::Tags).send().await.context("DescribeTasks")?;
         Ok(out.tasks.and_then(|t| t.into_iter().next()))
     }
 
@@ -507,7 +524,9 @@ impl Fargate {
                     break;
                 }
             }
-            if last_look || self.released.lock().remove(&arn).is_some() {
+            // Given up: its mark is for who followed it until then (`drained`'s other end went with it), not for who
+            // does since the service came back here.
+            if last_look || (drained.is_closed() && self.released.lock().remove(&arn).is_some()) {
                 break;
             }
             match self.describe(&arn).await {
@@ -728,7 +747,7 @@ impl Runtime for Fargate {
         let _ = self.stop(name, Duration::ZERO).await;
         self.instances.lock().remove(name);
         let found = self.found.lock().remove(name).unwrap_or_default();
-        for arn in found {
+        for (arn, _) in found {
             self.stop_task(&arn, "roll: not one of this node's instances").await;
         }
     }
@@ -761,12 +780,21 @@ impl Runtime for Fargate {
     /// A task `list` found from another process (a node that died): its newest one that's
     /// RUNNING becomes this instance's, its log followed from now; the rest of its tasks stop.
     async fn adopt(&self, spec: &InstanceSpec, log: LogSink) -> Option<super::Adopted> {
-        let arns = self.found.lock().get(&spec.name).cloned()?;
-        // The newest RUNNING one of the deployment its name says.
+        let tasks = self.found.lock().get(&spec.name).cloned()?;
+        // The newest one that runs of the deployment its name says.
         let mut keep: Option<(String, Task)> = None;
-        for arn in &arns {
-            if let Ok(Some(t)) = self.describe(arn).await
-                && t.last_status() == Some("RUNNING")
+        for (arn, listed) in &tasks {
+            // Many services move at once at a release, when ECS may not answer: a look that failed says nothing about the task, which
+            // is then as `list` read it a moment ago ([`Runtime::running`] looks again).
+            let now = match again(|| self.describe(arn)).await {
+                Ok(now) => now,
+                Err(e) => {
+                    warn!(task = arn, error = %format!("{e:#}"), "apps: a running task couldn't be looked at; it's kept as it was listed");
+                    Some(listed.clone())
+                }
+            };
+            if let Some(t) = now
+                && stays_up(&t)
                 && tag(&t, "sh.roll.apps.deployment") == Some(spec.deployment.as_str())
                 && keep.as_ref().is_none_or(|(_, k)| t.started_at() > k.started_at())
             {
@@ -782,7 +810,7 @@ impl Runtime for Fargate {
         let task_def = t.task_definition_arn().unwrap_or_default().to_string();
         let (drained_tx, drained) = watch::channel(false);
         self.instances.lock().insert(spec.name.clone(), Instance { spec: spec.clone(), task_def, task: Some(Started { arn: arn.clone(), env_key: None, addr, seen: Some((Instant::now(), true)), drained }) });
-        let rest: Vec<String> = self.found.lock().remove(&spec.name).unwrap_or_default().into_iter().filter(|a| *a != arn).collect();
+        let rest: Vec<String> = self.found.lock().remove(&spec.name).unwrap_or_default().into_iter().map(|(a, _)| a).filter(|a| *a != arn).collect();
         for a in rest {
             self.stop_task(&a, "roll: not one of this node's instances").await;
         }
@@ -947,7 +975,8 @@ impl Runtime for Fargate {
     /// (`remove` stops those).
     async fn list(&self, service: Option<&str>) -> Vec<String> {
         let mut names: Vec<String> = self.instances.lock().iter().filter(|(_, i)| service.is_none_or(|s| i.spec.service == s)).map(|(n, _)| n.clone()).collect();
-        let tasks = match self.tasks(service.map(started_by).as_deref()).await {
+        let by = service.map(started_by);
+        let tasks = match again(|| self.tasks(by.as_deref())).await {
             Ok(t) => t,
             Err(e) => {
                 warn!(error = %format!("{e:#}"), "apps: listing tasks");
@@ -961,9 +990,10 @@ impl Runtime for Fargate {
             if service.is_some_and(|s| s != svc) || ours.iter().any(|a| a == arn) {
                 continue;
             }
-            let arns = found.entry(name.to_string()).or_default();
-            if !arns.iter().any(|a| a == arn) {
-                arns.push(arn.to_string());
+            let known = found.entry(name.to_string()).or_default();
+            match known.iter_mut().find(|(a, _)| a == arn) {
+                Some((_, was)) => *was = t.clone(),
+                None => known.push((arn.to_string(), t.clone())),
             }
             if !names.iter().any(|n| n == name) {
                 names.push(name.to_string());
@@ -992,6 +1022,15 @@ impl Runtime for Fargate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_on_its_way_out_isnt_kept() {
+        let task = |last: &str, desired: &str, app: &str| Task::builder().last_status(last).desired_status(desired).containers(Container::builder().name(APP).last_status(app).build()).build();
+        assert!(stays_up(&task("RUNNING", "RUNNING", "RUNNING")));
+        for (last, desired, app) in [("RUNNING", "STOPPED", "RUNNING"), ("RUNNING", "RUNNING", "STOPPED"), ("PENDING", "RUNNING", "PENDING"), ("STOPPING", "STOPPED", "RUNNING")] {
+            assert!(!stays_up(&task(last, desired, app)), "{last} {desired} {app}");
+        }
+    }
 
     #[test]
     fn sizes_env_files_and_image_references() {

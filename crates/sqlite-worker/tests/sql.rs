@@ -296,6 +296,25 @@ async fn large_transactions() {
     assert_eq!(one(&mut other, "PRAGMA integrity_check").await, text("ok"));
 }
 
+/// A commit that the database can't store in time is busy, as SQLite says it: nothing of it is there, and it can be made again.
+#[tokio::test]
+async fn a_commit_that_waits_too_long_is_busy() {
+    let db = open(|c| c.wait = Duration::from_millis(300)).await;
+    let mut c = db.connect().await.unwrap();
+    run(&mut c, "CREATE TABLE t(n)").await.unwrap();
+    let other = db.store().write(None, Duration::from_secs(1)).await.unwrap();
+    let e = run(&mut c, "INSERT INTO t VALUES (1)").await.unwrap_err();
+    assert_eq!((code_name(e.code), e.message.as_str()), ("SQLITE_BUSY", "the database has more writes than it can store at the moment: try again"));
+    // To try COMMIT again wouldn't bring back what was in the transaction: that isn't "busy".
+    run(&mut c, "BEGIN").await.unwrap();
+    run(&mut c, "INSERT INTO t VALUES (2)").await.unwrap();
+    let e = run(&mut c, "COMMIT").await.unwrap_err();
+    assert_eq!((code_name(e.code), e.message.as_str()), ("SQLITE_ABORT_ROLLBACK", "the database has more writes than it can store at the moment: the transaction was rolled back, begin it again"));
+    drop(other);
+    run(&mut c, "INSERT INTO t VALUES (3)").await.unwrap();
+    assert_eq!(one(&mut c, "SELECT group_concat(n) FROM t").await, text("3"));
+}
+
 #[tokio::test]
 async fn a_connection_leaves_nothing_to_the_next() {
     let db = open(|c| c.limits.connections = 1).await;

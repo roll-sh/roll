@@ -607,6 +607,15 @@ void vtab_set_error(sqlite3_vtab *pVTab, const char *zFormat, ...) {
   pVTab->zErrMsg = sqlite3_vmprintf(zFormat, args);
   va_end(args);
 }
+/* roll: without a text there was no memory for one. */
+static void vec_result_error(sqlite3_context *context, const char *zErr) {
+  if (zErr) {
+    sqlite3_result_error(context, zErr, -1);
+  } else {
+    sqlite3_result_error_nomem(context);
+  }
+}
+
 struct Array {
   size_t element_size;
   size_t length;
@@ -766,7 +775,7 @@ static int fvec_from_value(sqlite3_value *value, f32 **vector,
 
     while (offset < source_len) {
       char *ptr = (char *)&source[offset];
-      char *endptr;
+      char *endptr = NULL;
 
       errno = 0;
       double result = strtod(ptr, &endptr);
@@ -904,7 +913,7 @@ static int int8_vec_from_value(sqlite3_value *value, i8 **vector,
 
     while (offset < source_len) {
       char *ptr = (char *)&source[offset];
-      char *endptr;
+      char *endptr = NULL;
 
       errno = 0;
       long result = strtol(ptr, &endptr, 10);
@@ -1099,10 +1108,10 @@ static void vec_f32(sqlite3_context *context, int argc, sqlite3_value **argv) {
   f32 *vector = NULL;
   size_t dimensions;
   fvec_cleanup cleanup;
-  char *errmsg;
+  char *errmsg = NULL;
   rc = fvec_from_value(argv[0], &vector, &dimensions, &cleanup, &errmsg);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, errmsg, -1);
+    vec_result_error(context, errmsg);
     sqlite3_free(errmsg);
     return;
   }
@@ -1117,10 +1126,10 @@ static void vec_bit(sqlite3_context *context, int argc, sqlite3_value **argv) {
   u8 *vector;
   size_t dimensions;
   vector_cleanup cleanup;
-  char *errmsg;
+  char *errmsg = NULL;
   rc = bitvec_from_value(argv[0], &vector, &dimensions, &cleanup, &errmsg);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, errmsg, -1);
+    vec_result_error(context, errmsg);
     sqlite3_free(errmsg);
     return;
   }
@@ -1134,10 +1143,10 @@ static void vec_int8(sqlite3_context *context, int argc, sqlite3_value **argv) {
   i8 *vector;
   size_t dimensions;
   vector_cleanup cleanup;
-  char *errmsg;
+  char *errmsg = NULL;
   rc = int8_vec_from_value(argv[0], &vector, &dimensions, &cleanup, &errmsg);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, errmsg, -1);
+    vec_result_error(context, errmsg);
     sqlite3_free(errmsg);
     return;
   }
@@ -1153,12 +1162,12 @@ static void vec_length(sqlite3_context *context, int argc,
   void *vector;
   size_t dimensions;
   vector_cleanup cleanup;
-  char *errmsg;
+  char *errmsg = NULL;
   enum VectorElementType elementType;
   rc = vector_from_value(argv[0], &vector, &dimensions, &elementType, &cleanup,
                          &errmsg);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, errmsg, -1);
+    vec_result_error(context, errmsg);
     sqlite3_free(errmsg);
     return;
   }
@@ -1173,12 +1182,12 @@ static void vec_distance_cosine(sqlite3_context *context, int argc,
   void *a = NULL, *b = NULL;
   size_t dimensions;
   vector_cleanup aCleanup, bCleanup;
-  char *error;
+  char *error = NULL;
   enum VectorElementType elementType;
   rc = ensure_vector_match(argv[0], argv[1], &a, &b, &elementType, &dimensions,
                            &aCleanup, &bCleanup, &error);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, error, -1);
+    vec_result_error(context, error);
     sqlite3_free(error);
     return;
   }
@@ -1215,12 +1224,12 @@ static void vec_distance_l2(sqlite3_context *context, int argc,
   void *a = NULL, *b = NULL;
   size_t dimensions;
   vector_cleanup aCleanup, bCleanup;
-  char *error;
+  char *error = NULL;
   enum VectorElementType elementType;
   rc = ensure_vector_match(argv[0], argv[1], &a, &b, &elementType, &dimensions,
                            &aCleanup, &bCleanup, &error);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, error, -1);
+    vec_result_error(context, error);
     sqlite3_free(error);
     return;
   }
@@ -1256,12 +1265,12 @@ static void vec_distance_l1(sqlite3_context *context, int argc,
   void *a, *b;
   size_t dimensions;
   vector_cleanup aCleanup, bCleanup;
-  char *error;
+  char *error = NULL;
   enum VectorElementType elementType;
   rc = ensure_vector_match(argv[0], argv[1], &a, &b, &elementType, &dimensions,
                            &aCleanup, &bCleanup, &error);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, error, -1);
+    vec_result_error(context, error);
     sqlite3_free(error);
     return;
   }
@@ -1297,12 +1306,12 @@ static void vec_distance_hamming(sqlite3_context *context, int argc,
   void *a = NULL, *b = NULL;
   size_t dimensions;
   vector_cleanup aCleanup, bCleanup;
-  char *error;
+  char *error = NULL;
   enum VectorElementType elementType;
   rc = ensure_vector_match(argv[0], argv[1], &a, &b, &elementType, &dimensions,
                            &aCleanup, &bCleanup, &error);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, error, -1);
+    vec_result_error(context, error);
     sqlite3_free(error);
     return;
   }
@@ -1349,12 +1358,12 @@ static void vec_type(sqlite3_context *context, int argc, sqlite3_value **argv) {
   void *vector;
   size_t dimensions;
   vector_cleanup cleanup;
-  char *pzError;
+  char *pzError = NULL;
   enum VectorElementType elementType;
   int rc = vector_from_value(argv[0], &vector, &dimensions, &elementType,
                              &cleanup, &pzError);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, pzError, -1);
+    vec_result_error(context, pzError);
     sqlite3_free(pzError);
     return;
   }
@@ -1367,12 +1376,12 @@ static void vec_quantize_binary(sqlite3_context *context, int argc,
   void *vector;
   size_t dimensions;
   vector_cleanup vectorCleanup;
-  char *pzError;
+  char *pzError = NULL;
   enum VectorElementType elementType;
   int rc = vector_from_value(argv[0], &vector, &dimensions, &elementType,
                              &vectorCleanup, &pzError);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, pzError, -1);
+    vec_result_error(context, pzError);
     sqlite3_free(pzError);
     return;
   }
@@ -1436,11 +1445,11 @@ static void vec_quantize_int8(sqlite3_context *context, int argc,
   f32 *srcVector;
   size_t dimensions;
   fvec_cleanup srcCleanup;
-  char *err;
+  char *err = NULL;
   i8 *out = NULL;
   int rc = fvec_from_value(argv[0], &srcVector, &dimensions, &srcCleanup, &err);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, err, -1);
+    vec_result_error(context, err);
     sqlite3_free(err);
     return;
   }
@@ -1483,12 +1492,12 @@ static void vec_add(sqlite3_context *context, int argc, sqlite3_value **argv) {
   void *a = NULL, *b = NULL;
   size_t dimensions;
   vector_cleanup aCleanup, bCleanup;
-  char *error;
+  char *error = NULL;
   enum VectorElementType elementType;
   rc = ensure_vector_match(argv[0], argv[1], &a, &b, &elementType, &dimensions,
                            &aCleanup, &bCleanup, &error);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, error, -1);
+    vec_result_error(context, error);
     sqlite3_free(error);
     return;
   }
@@ -1540,12 +1549,12 @@ static void vec_sub(sqlite3_context *context, int argc, sqlite3_value **argv) {
   void *a = NULL, *b = NULL;
   size_t dimensions;
   vector_cleanup aCleanup, bCleanup;
-  char *error;
+  char *error = NULL;
   enum VectorElementType elementType;
   rc = ensure_vector_match(argv[0], argv[1], &a, &b, &elementType, &dimensions,
                            &aCleanup, &bCleanup, &error);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, error, -1);
+    vec_result_error(context, error);
     sqlite3_free(error);
     return;
   }
@@ -1599,13 +1608,13 @@ static void vec_slice(sqlite3_context *context, int argc,
   void *vector;
   size_t dimensions;
   vector_cleanup cleanup;
-  char *err;
+  char *err = NULL;
   enum VectorElementType elementType;
 
   int rc = vector_from_value(argv[0], &vector, &dimensions, &elementType,
                              &cleanup, &err);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, err, -1);
+    vec_result_error(context, err);
     sqlite3_free(err);
     return;
   }
@@ -1714,13 +1723,13 @@ static void vec_to_json(sqlite3_context *context, int argc,
   void *vector;
   size_t dimensions;
   vector_cleanup cleanup;
-  char *err;
+  char *err = NULL;
   enum VectorElementType elementType;
 
   int rc = vector_from_value(argv[0], &vector, &dimensions, &elementType,
                              &cleanup, &err);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, err, -1);
+    vec_result_error(context, err);
     sqlite3_free(err);
     return;
   }
@@ -1764,13 +1773,13 @@ static void vec_normalize(sqlite3_context *context, int argc,
   void *vector;
   size_t dimensions;
   vector_cleanup cleanup;
-  char *err;
+  char *err = NULL;
   enum VectorElementType elementType;
 
   int rc = vector_from_value(argv[0], &vector, &dimensions, &elementType,
                              &cleanup, &err);
   if (rc != SQLITE_OK) {
-    sqlite3_result_error(context, err, -1);
+    vec_result_error(context, err);
     sqlite3_free(err);
     return;
   }
@@ -1945,8 +1954,8 @@ int vec0_parse_table_option(const char *source, int source_length,
   int rc;
   struct Vec0Scanner scanner;
   struct Vec0Token token;
-  char *key;
-  char *value;
+  char *key = NULL;
+  char *value = NULL;
   int keyLength, valueLength;
 
   vec0_scanner_init(&scanner, source, source_length);
@@ -2342,7 +2351,7 @@ int vec0_parse_vector_column(const char *source, int source_length,
   struct Vec0Scanner scanner;
   struct Vec0Token token;
 
-  char *name;
+  char *name = NULL;
   int nameLength;
   enum VectorElementType elementType;
   enum Vec0DistanceMetrics distanceMetric = VEC0_DISTANCE_METRIC_L2;
@@ -2573,7 +2582,7 @@ static int vec_eachFilter(sqlite3_vtab_cursor *pVtabCursor, int idxNum,
     pCur->vector = NULL;
   }
 
-  char *pzErrMsg;
+  char *pzErrMsg = NULL;
   int rc = vector_from_value(argv[0], &pCur->vector, &pCur->dimensions,
                              &pCur->vector_type, &pCur->cleanup, &pzErrMsg);
   if (rc != SQLITE_OK) {
@@ -3852,8 +3861,10 @@ int vec0_get_chunk_position(vec0_vtab *p, i64 rowid, sqlite3_value **id,
   rc = SQLITE_OK;
 
 cleanup:
-  sqlite3_reset(p->stmtRowidsGetChunkPosition);
-  sqlite3_clear_bindings(p->stmtRowidsGetChunkPosition);
+  if (p->stmtRowidsGetChunkPosition) {
+    sqlite3_reset(p->stmtRowidsGetChunkPosition);
+    sqlite3_clear_bindings(p->stmtRowidsGetChunkPosition);
+  }
   return rc;
 }
 
@@ -3876,7 +3887,7 @@ int vec0_get_id_value_from_rowid(vec0_vtab *pVtab, i64 rowid,
 int vec0_rowid_from_id(vec0_vtab *p, sqlite3_value *valueId, i64 *rowid) {
   sqlite3_stmt *stmt = NULL;
   int rc;
-  char *zSql;
+  char *zSql = NULL;
   zSql = sqlite3_mprintf("SELECT rowid"
                          " FROM " VEC0_SHADOW_ROWIDS_NAME " WHERE id = ?",
                          p->schemaName, p->tableName);
@@ -4473,7 +4484,7 @@ cleanup:
  */
 int vec0_new_chunk(vec0_vtab *p, sqlite3_value ** partitionKeyValues, i64 *chunk_rowid) {
   int rc;
-  char *zSql;
+  char *zSql = NULL;
   sqlite3_stmt *stmt;
   i64 rowid;
 
@@ -4892,8 +4903,8 @@ static int vec0_init(sqlite3 *db, void *pAux, int argc, const char *const *argv,
 
     // Scenario #4: Constructor argument is a table-level option, ie `chunk_size`
 
-    char *key;
-    char *value;
+    char *key = NULL;
+    char *value = NULL;
     int keyLength, valueLength;
     rc = vec0_parse_table_option(argv[i], strlen(argv[i]), &key, &keyLength,
                                  &value, &valueLength);
@@ -5138,7 +5149,7 @@ static int vec0_init(sqlite3 *db, void *pAux, int argc, const char *const *argv,
     sqlite3_finalize(stmt);
 
     // create the _rowids shadow table
-    char *zCreateShadowRowids;
+    char *zCreateShadowRowids = NULL;
     if (pNew->pkIsText) {
       // adds a "text unique not null" constraint to the id column
       zCreateShadowRowids = sqlite3_mprintf(VEC0_SHADOW_ROWIDS_CREATE_PK_TEXT,
@@ -5841,7 +5852,7 @@ static int vec0BestIndex(sqlite3_vtab *pVTab, sqlite3_index_info *pIdxInfo) {
   pIdxInfo->idxStr = sqlite3_str_finish(idxStr);
   idxStr = NULL;
   if (!pIdxInfo->idxStr) {
-    rc = SQLITE_OK;
+    rc = SQLITE_NOMEM;
     goto done;
   }
   pIdxInfo->needToFreeIdxStr = 1;
@@ -6392,7 +6403,7 @@ int vec0_metadata_filter_text(vec0_vtab * p, sqlite3_value * value, const void *
 
       int nPrefix;
       char * sPrefix;
-      char *sFull;
+      char *sFull = NULL;
       int nFull;
       u8 * view;
       for(int i = 0; i < size; i++) {
@@ -6650,6 +6661,8 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
   i32 *chunk_topk_idxs = NULL;    // memory: k * 4
   u8 *bmRowids = NULL;            // memory: chunk_size / 8
   u8 *bmMetadata = NULL;            // memory: chunk_size / 8
+  sqlite3_blob * metadataBlobs[VEC0_MAX_METADATA_COLUMNS];
+  memset(metadataBlobs, 0, sizeof(sqlite3_blob*) * VEC0_MAX_METADATA_COLUMNS);
   //                        // total: a lot???
 
   // 6 * (k * 4) + (k * 2) + (chunk_size / 8) + (chunk_size * dimensions * 4)
@@ -6720,8 +6733,6 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
     goto cleanup;
   }
 
-  sqlite3_blob * metadataBlobs[VEC0_MAX_METADATA_COLUMNS];
-  memset(metadataBlobs, 0, sizeof(sqlite3_blob*) * VEC0_MAX_METADATA_COLUMNS);
 
   bmMetadata = bitmap_new(p->chunk_size);
   if(!bmMetadata) {
@@ -7042,7 +7053,7 @@ int vec0Filter_knn(vec0_cursor *pCur, vec0_vtab *p, int idxNum,
   size_t dimensions;
   enum VectorElementType elementType;
   vector_cleanup queryVectorCleanup = vector_cleanup_noop;
-  char *pzError;
+  char *pzError = NULL;
   knn_data = sqlite3_malloc(sizeof(*knn_data));
   if (!knn_data) {
     return SQLITE_NOMEM;
@@ -7316,7 +7327,7 @@ cleanup:
 
 int vec0Filter_fullscan(vec0_vtab *p, vec0_cursor *pCur) {
   int rc;
-  char *zSql;
+  char *zSql = NULL;
   struct vec0_query_fullscan_data *fullscan_data;
 
   fullscan_data = sqlite3_malloc(sizeof(*fullscan_data));
@@ -7596,7 +7607,7 @@ static int vec0Column_fullscan(vec0_vtab *pVtab, vec0_cursor *pCur,
         pVtab->metadata_columns[metadata_idx].name, rowid
       );
       if(zErr) {
-        sqlite3_result_error(context, zErr, -1);
+        vec_result_error(context, zErr);
         sqlite3_free((void *) zErr);
       }else {
         sqlite3_result_error_nomem(context);
@@ -7680,7 +7691,7 @@ static int vec0Column_point(vec0_vtab *pVtab, vec0_cursor *pCur,
         pVtab->metadata_columns[metadata_idx].name, rowid
       );
       if(zErr) {
-        sqlite3_result_error(context, zErr, -1);
+        vec_result_error(context, zErr);
         sqlite3_free((void *) zErr);
       }else {
         sqlite3_result_error_nomem(context);
@@ -7758,7 +7769,7 @@ static int vec0Column_knn(vec0_vtab *pVtab, vec0_cursor *pCur,
         pVtab->metadata_columns[metadata_idx].name, rowid
       );
       if(zErr) {
-        sqlite3_result_error(context, zErr, -1);
+        vec_result_error(context, zErr);
         sqlite3_free((void *) zErr);
       }else {
         sqlite3_result_error_nomem(context);
@@ -7992,6 +8003,10 @@ done:
       goto cleanup;
     }
     *bufferChunksValidity = sqlite3_malloc(validitySize);
+    if (!*bufferChunksValidity) {
+      rc = SQLITE_NOMEM;
+      goto cleanup;
+    }
     rc = sqlite3_blob_read(*blobChunksValidity, (void *)*bufferChunksValidity,
                            validitySize, 0);
     if (rc != SQLITE_OK) {
@@ -8402,7 +8417,7 @@ int vec0Update_Insert(sqlite3_vtab *pVTab, int argc, sqlite3_value **argv,
     sqlite3_value *valueVector = argv[2 + VEC0_COLUMN_USERN_START + i];
     size_t dimensions;
 
-    char *pzError;
+    char *pzError = NULL;
     enum VectorElementType elementType;
     rc = vector_from_value(valueVector, &vectorDatas[vector_column_idx], &dimensions,
                            &elementType, &cleanups[vector_column_idx], &pzError);
@@ -8764,7 +8779,7 @@ int vec0Update_Delete_DeleteChunkIfEmpty(vec0_vtab *p, i64 chunk_id,
   }
 
   // All validity bits are zero — delete this chunk and its associated data
-  char *zSql;
+  char *zSql = NULL;
   sqlite3_stmt *stmt;
 
   // Delete from _chunks
@@ -9076,7 +9091,7 @@ int vec0Update_UpdateVectorColumn(vec0_vtab *p, i64 chunk_id, i64 chunk_offset,
 
   sqlite3_blob *blobVectors = NULL;
 
-  char *pzError;
+  char *pzError = NULL;
   size_t dimensions;
   enum VectorElementType elementType;
   void *vector;
@@ -9853,7 +9868,7 @@ static int vec_static_blob_entriesFilter(sqlite3_vtab_cursor *pVtabCursor,
     size_t dimensions;
     enum VectorElementType elementType;
     vector_cleanup cleanup;
-    char *err;
+    char *err = NULL;
     int rc = vector_from_value(argv[0], &queryVector, &dimensions, &elementType,
                                &cleanup, &err);
     if (rc != SQLITE_OK) {

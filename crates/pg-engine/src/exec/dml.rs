@@ -8120,6 +8120,12 @@ impl super::Rest for Left<'_> {
             w.keep_batch(batch, left);
         }
     }
+
+    fn end(&mut self, read: crate::storage::rewrite::Marks) {
+        if let Some(w) = self.0.borrow_mut().as_mut() {
+            w.read(read);
+        }
+    }
 }
 
 /// A DELETE whose rows nothing reads but its own index entries' deletes (`DeleteNode::
@@ -8721,7 +8727,7 @@ impl DeleteNode {
                 self.delete_batch(&mut bulk, &rewriting, ctx)?;
                 bulk.dels.put(ctx)?;
                 if let Some(w) = rewriting.into_inner() {
-                    self.rewrite = w.finish();
+                    self.rewrite = w.finish_read();
                 }
                 Ok(true)
             }
@@ -8792,7 +8798,7 @@ impl DeleteNode {
         // deletion leave a newer version behind.)
         if let Some(w) = rewriting.borrow_mut().as_mut() {
             match gone.len() == n && newer.is_empty() {
-                true => w.deleted(n as u64),
+                true => w.deleted_rows(&keys),
                 false => w.stop("a row changed since the snapshot"),
             }
             // (Deletions that make the compaction due at commit need no filters: their runs

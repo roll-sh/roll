@@ -19,6 +19,10 @@ pub enum Order {
     Connect { id: u64 },
     /// Stop the connection's request of this number, if it still runs.
     Interrupt { id: u64, request: u64 },
+    /// The answer to what it wanted last ([`wants`]): all that it may hold from now on.
+    May { number: u64, bytes: u64 },
+    /// The same when that was more than the database may ever have: `most`. What it may have stays as it is.
+    Never { number: u64, most: u64 },
 }
 
 const SIZE: usize = 24;
@@ -26,6 +30,11 @@ const SIZE: usize = 24;
 /// What the nursery answers to [`Order::Fork`]: which process it is.
 pub fn forked(id: u64, pid: u32) -> [u8; 16] {
     ((u128::from(pid) << 64) | u128::from(id)).to_le_bytes()
+}
+
+/// What the nursery says of a worker that had ended by itself when it was told to end it, and not as it should: how (`waitpid`'s status).
+pub fn fell(id: u64, how: i32) -> [u8; 16] {
+    ((u128::from(how as u32) << 96) | u128::from(id)).to_le_bytes()
 }
 
 /// What a worker says once it can obey, of which its start took `us` of processor time. (Why it can't begins with no zero.)
@@ -48,8 +57,25 @@ pub fn start(from: &UnixStream) -> Option<u64> {
     }
 }
 
-/// What [`forked`] says that has arrived, of `bytes`, which keeps the beginning of the next one; and whether the nursery has ended.
-pub fn processes(from: &UnixStream, bytes: &mut Vec<u8>) -> (Vec<(u64, u32)>, bool) {
+/// What a worker says when it needs to hold so much, or no more than that from now on.
+pub fn wants(number: u64, bytes: u64) -> [u8; 16] {
+    ((u128::from(bytes) << 64) | u128::from(number)).to_le_bytes()
+}
+
+/// The last that [`wants`] said of what has arrived. `bytes` keeps the beginning of the next one. (One that says more than that at a time is heard
+/// at the next looks.)
+pub fn wanted(from: &UnixStream, bytes: &mut Vec<u8>) -> Option<(u64, u64)> {
+    let mut piece = [0; 1024];
+    let (n, _) = rustix::net::recv(from, &mut piece[..], RecvFlags::DONTWAIT).ok()?;
+    bytes.extend(&piece[..n]);
+    let whole = bytes.len() / 16 * 16;
+    let last = bytes[..whole].last_chunk::<16>().map(|b| u128::from_le_bytes(*b));
+    bytes.drain(..whole);
+    last.map(|n| (n as u64, (n >> 64) as u64))
+}
+
+/// What [`forked`] (0 then) and [`fell`] say that has arrived, of `bytes`, which keeps the beginning of the next one; and whether the nursery has ended.
+pub fn processes(from: &UnixStream, bytes: &mut Vec<u8>) -> (Vec<(u64, u32, i32)>, bool) {
     let mut piece = [0; 1024];
     let ended = loop {
         match rustix::net::recv(from, &mut piece[..], RecvFlags::DONTWAIT) {
@@ -62,7 +88,12 @@ pub fn processes(from: &UnixStream, bytes: &mut Vec<u8>) -> (Vec<(u64, u32)>, bo
         }
     };
     let whole = bytes.len() / 16 * 16;
-    (bytes.drain(..whole).collect::<Vec<_>>().as_chunks::<16>().0.iter().map(|b| u128::from_le_bytes(*b)).map(|n| (n as u64, (n >> 64) as u32)).collect(), ended)
+    (said(&bytes.drain(..whole).collect::<Vec<_>>()), ended)
+}
+
+/// The same of bytes that are there.
+pub fn said(bytes: &[u8]) -> Vec<(u64, u32, i32)> {
+    bytes.as_chunks::<16>().0.iter().map(|b| u128::from_le_bytes(*b)).map(|n| (n as u64, (n >> 64) as u32, (n >> 96) as i32)).collect()
 }
 
 /// Waits as long as the socket lets it: a process that doesn't take its orders is as good as gone.
@@ -73,6 +104,8 @@ pub fn send(to: &UnixStream, order: Order, socket: Option<BorrowedFd<'_>>) -> io
         Order::Interrupt { id, request } => (3, id, request),
         Order::Fork { id } => (4, id, 0),
         Order::End { id } => (5, id, 0),
+        Order::May { number, bytes } => (6, number, bytes),
+        Order::Never { number, most } => (7, number, most),
     };
     let mut bytes = [0; SIZE];
     for (to, n) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([kind, a, b]) {
@@ -118,6 +151,8 @@ pub fn receive(from: &UnixStream) -> io::Result<(Order, Option<OwnedFd>)> {
         (3, id, request) => Order::Interrupt { id, request },
         (4, id, _) => Order::Fork { id },
         (5, id, _) => Order::End { id },
+        (6, number, bytes) => Order::May { number, bytes },
+        (7, number, most) => Order::Never { number, most },
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
     Ok((order, socket))

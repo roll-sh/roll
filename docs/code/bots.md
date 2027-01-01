@@ -502,6 +502,23 @@ everywhere in agents (AGENTS.md, "The daemon owns the truth"). The control plane
 - the intent (turns, requests),
 - what it promised (tracking comments, events).
 
+### 2.4 A copy in another owner
+
+Whoever manages two owners (their personal space and an org, or two orgs) copies a bot from one to
+the other: **Copy to** in its menu, one yes. It's a new bot there, and the original stays as it is.
+
+- **Along go** its name, face, colour and role, whether it's a manager, its instructions, its model,
+  what it remembers that isn't about one repo (as private and as trusted as it was), and its
+  repeating routines, turned off so nothing runs twice, as the routines of whoever copied it. A
+  routine about a repo, one that waits for a condition and one that waits to be confirmed stay.
+- **It starts fresh in** what belongs to an owner: its computer (the other owner's default), its
+  credential, its repositories (Full access there), its manager, and its chats.
+- A model or provider the other owner's computer doesn't have becomes that computer's own.
+- It's a person's, in their session: what the bot remembers goes to other people.
+
+A move is a copy and then deleting the original: its chats are about the old owner's work, with the
+people there, so they never go along.
+
 ---
 
 ## 3. Settings: who decides which credential
@@ -3342,6 +3359,7 @@ its own catalogue row: today the prefix row `/v1/code/agents/{owner}/` decides b
 | `PATCH …/bots/{handle}/memory/{id}` | admin, in their session | `{text}` → `MemoryEntry` | 403 `needs_session`, 404 | ADMIN, `session_only` |
 | `POST …/bots/{handle}/memory/{id}/confirm` | admin, in their session | `{owner_wide?}` → `MemoryEntry` | 400, 403 `needs_session`, 404 | ADMIN, `session_only` |
 | `DELETE …/bots/{handle}/memory/{id}` | admin, person | → 204 | 404 | ADMIN |
+| `POST …/bots/{handle}/copy` | admin of both owners, in their session | `{to, handle?}` → 201 `Bot` (§2.4) | 400, 403 `needs_session`, 404, 409 `handle_taken` | ADMIN, `session_only` |
 | `GET …/bots/{handle}/access` | member | → `BotAccess[]`, or `BotAccessSettings` with `?view=settings` | 404 | R |
 | `PUT …/bots/{handle}/access` | admin, person | `BotAccessInput` → `BotAccess[]` | 403 `beyond_your_rights` (a person can't grant past their own access, nor a personal bot past its person's), `personal_bots_off` | ADMIN |
 | `GET …/bots/{handle}/usage?month=2026-12` | member | → `BotUsage` | 404 | R |
