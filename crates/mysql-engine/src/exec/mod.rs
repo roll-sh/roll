@@ -44,7 +44,7 @@ use scan::ScanCursor;
 pub use scan::{Place, place};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Sort in one piece, and let others have the thread meanwhile. (Rows of ORDER BY go to a thread of their own.)
 fn sort_by<T>(all: &mut [T], work: &mut mysql_types::Work, mut compare: impl FnMut(&T, &T) -> std::cmp::Ordering) -> Result<()> {
