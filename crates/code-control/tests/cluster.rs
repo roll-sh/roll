@@ -1416,9 +1416,14 @@ async fn github_deliveries_survive_their_owner_dying() {
     let o = net.owner(&repo_id).unwrap();
     let p = (o + 1) % 3;
     let q = (o + 2) % 3;
-    // Through a node that doesn't own the repo, handled on the owner.
-    assert_eq!(github_hook(&net.http, &net.nodes[p].url, "issues", "d-1", &issue_opened(1)).await, StatusCode::OK);
-    assert_eq!(issue_items(&net, q, 1).await, 1);
+    // Through a node that doesn't own the repo, handled on the owner. (202: it took over a second, and goes on.)
+    let taken = github_hook(&net.http, &net.nodes[p].url, "issues", "d-1", &issue_opened(1)).await;
+    assert!(matches!(taken, StatusCode::OK | StatusCode::ACCEPTED), "{taken}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while issue_items(&net, q, 1).await != 1 {
+        assert!(Instant::now() < deadline, "the owner never handled it");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(github_hook(&net.http, &net.nodes[q].url, "issues", "d-1", &issue_opened(1)).await, StatusCode::OK, "a redelivery");
     // The owner gets stuck handling the next one, then dies.
     net.nodes[o].code.github_hang_deliveries(true);
@@ -1437,7 +1442,13 @@ async fn github_deliveries_survive_their_owner_dying() {
         if issue_items(&net, p, 2).await == 1 && issue_items(&net, p, 3).await == 1 {
             break;
         }
-        assert!(Instant::now() < deadline, "the recorded deliveries were never handled");
+        if Instant::now() >= deadline {
+            let sql = net.nodes[p].code.db.sql();
+            let kept: Vec<String> = sql
+                .query("SELECT state, attempts, next_at FROM github_inbox ORDER BY created_at", (), |r| Ok(format!("{} tried {} times, due at {}", r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+                .unwrap();
+            panic!("the recorded deliveries were never handled: {kept:?}, now {}; the repo is with node {:?}, it was with {o}", sql.now_ms().unwrap(), net.owner(&repo_id));
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let n = net.owner(&repo_id).expect("a survivor owns it");
