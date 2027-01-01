@@ -558,7 +558,7 @@ pub fn second_needs(least: u64, own: u64) -> u64 {
 pub enum Another {
     /// The next: how many bytes it holds of its own by now.
     Next(u64),
-    /// The one before, which only gives memory back.
+    /// The one before: once this one serves, that only gives memory back.
     Before,
 }
 
