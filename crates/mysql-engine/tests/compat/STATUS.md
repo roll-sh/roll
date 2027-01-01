@@ -34,7 +34,7 @@ In capitals: rows that are wrong.
 | 2 | 7 | 13 | column definitions: length of var_string, no no_default_value, table | apps/pma: `SHOW SESSION VARIABLES LIKE 'character_set_server'` |
 | 2 | 5 | 7 | column definitions: extra binary, length of var_string, no no_default_value, … | apps/hibernate: `select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made,c1_0.name` |
 | 2 | 5 | 5 | answer: columns' names or how many | apps/metabase: `SHOW GRANTS FOR CURRENT_USER()` |
-| 2 | 4 | 7 | column definitions: no no_default_value | apps/django: `SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'shopap` |
+| 2 | 3 | 6 | column definitions: no no_default_value | apps/django: `SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'shopap` |
 | 2 | 3 | 5 | column definitions: extra binary, extra multiple_key, extra part_key | apps/hibernate: `select c1_0.name,count(o1_0.id),sum(o1_0.total) from customers c1_0 left join orders o1_0 on c1_0.id=o1_0.cust` |
 | 2 | 3 | 5 | column definitions: extra no_default_value, length of blob, length of longlong, … | apps/gorm: `SELECT column_name, column_default, is_nullable = 'YES', data_type, character_maximum_length, column_type, col` |
 | 2 | 2 | 34 | column definitions: length of var_string, no not_null, type blob is var_string, … | apps/tools: `show fields from `a`` |
@@ -45,7 +45,7 @@ In capitals: rows that are wrong.
 | 1 | 22 | 1116 | column definitions: type medium_blob is blob | apps/tools: `CHECK TABLE `a`` |
 | 1 | 20 | 508 | answer: a warning's text or how many | apps/hibernate: `update orders o1_0 set total=(o1_0.total*1.1),kind='PAID' where o1_0.total>1` |
 | 1 | 15 | 59 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
-| 1 | 11 | 91 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
+| 1 | 12 | 92 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
 | 1 | 6 | 23 | column definitions: length of newdecimal | apps/wordpress: `SELECT SUM(data_length) AS data_length, SUM(index_length) AS index_length FROM information_schema.TABLES where` |
 | 1 | 5 | 7 | column definitions: extra zerofill | apps/hibernate: `select year(o1_0.at),month(o1_0.at),cast(o1_0.at as date),hour(o1_0.at),timestampadd(day,1,o1_0.at),coalesce(o` |
 | 1 | 5 | 6 | column definitions: extra no_default_value, length of blob, length of longlong | apps/drizzle: `select * from information_schema.columns where table_schema = 'drizzle' and table_name != '__drizzle_migration` |
@@ -96,7 +96,7 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: extra multiple_key, no pri_key | apps/prisma: `SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma`.`_PostTo` |
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
-| 0 | 25 | 1019 | answer: affected rows, id or info | query/all_and_any_quotients: `UPDATE t SET z = 1 / 3 IN (SELECT r.n / r.k FROM r WHERE r.id < 3)` |
+| 0 | 26 | 1022 | answer: affected rows, id or info | ddl/defaults_of_a_query: `CREATE TABLE y20 AS SELECT q.*, @n := id FROM (SELECT id, dd FROM f) q` |
 | 0 | 17 | 435 | 1292 22007 Incorrect datetime value: '…' | query/date_ranges_sent: `DELETE FROM k WHERE d BETWEEN ? AND ?` |
 | 0 | 14 | 129 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
 | 0 | 13 | 190 | answer: no warning 1292 | query/day_of_a_query: `SELECT id FROM a WHERE d = (SELECT y FROM b WHERE id = 1) ORDER BY id` |
@@ -246,7 +246,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 40846 of 44254 answers right (2922 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 41132 of 44543 answers right (2922 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -482,6 +482,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | basic/writes | 47 | 50 | 0 |
 | ddl/alter | 31 | 32 | 0 |
 | ddl/columns_of_a_query | 86 | 89 | 0 |
+| ddl/defaults_of_a_query | 286 | 289 | 1 |
 | ddl/foreign_keys | 34 | 34 | 0 |
 | ddl/fulltext | 27 | 30 | 1 |
 | ddl/handlers | 81 | 81 | 5 |
@@ -534,7 +535,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/subqueries | 40 | 40 | 8 |
 | query/texts_as_keys | 720 | 735 | 119 |
 | query/variables_row_by_row | 176 | 177 | 2 |
-| query/with_changes | 23 | 23 | 1 |
+| query/with_changes | 23 | 23 | 0 |
 | query/without_a_key | 19 | 19 | 6 |
 | review/random_finds | 23 | 83 | 1 |
 | review/refused | 129 | 162 | 1 |

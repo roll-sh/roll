@@ -223,6 +223,8 @@ pub fn duplicate(rows: &Rows, index: usize, row: &[Value], env: &Env) -> Error {
 /// '0000-00-00', which a strict mode refuses, and its rows can be changed all the same.
 struct Defaults {
     values: Vec<Result<Value>>,
+    /// It takes NULL and has no default, not that one either: `ALTER COLUMN a DROP DEFAULT`.
+    lacks: Vec<bool>,
 }
 
 impl Defaults {
@@ -236,11 +238,11 @@ impl Defaults {
                 // The row's rules give these, from the row.
                 Some(DefaultValue::Expr(_)) => Ok(Value::Null),
                 _ if c.generated.is_some() => Ok(Value::Null),
-                None if c.nullable => Ok(Value::Null),
                 None => Err(Error::new(1364, format!("Field '{}' doesn't have a default value", c.name))),
             })
         }).collect::<Result<_>>()?;
-        Ok(Defaults { values })
+        let lacks = t.columns.iter().map(|c| c.nullable && c.default.is_none() && c.generated.is_none()).collect();
+        Ok(Defaults { values, lacks })
     }
 
     /// The default, or NULL where there is none: what a BEFORE trigger sees, and may still change.
@@ -260,6 +262,11 @@ impl Defaults {
                 Ok(zero(ty))
             }
         }
+    }
+
+    /// That of a new row: NULL where the column takes it.
+    fn of_new(&self, at: usize, ty: &Type, env: &mut Env) -> Result<Value> {
+        self.of(at, ty, env).map(|v| if self.lacks[at] { Value::Null } else { v })
     }
 }
 
@@ -438,7 +445,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 continue;
             }
             if !given[at] {
-                row[at] = if fires { defaults.or_null(at)? } else { defaults.of(at, &types[at], cx.env)? };
+                row[at] = if fires { defaults.or_null(at)? } else { defaults.of_new(at, &types[at], cx.env)? };
             } else if explicit_null[at] && !fires {
                 row[at] = if nulls.contains(&at) { zero(&types[at]) } else { not_null(Value::Null, c, &types[at], single, cx.env)? };
                 if row[at] != Value::Null && matches!(i.source, Source::Values(_)) && !nulls.contains(&at) {
@@ -461,7 +468,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
             cx.fire(me, true, RowEvent::Insert, None, Some(&mut row)).await?;
             for at in 0..row.len() {
                 if !given[at] && Some(at) != auto && row[at].is_null() && table.columns[at].generated.is_none() {
-                    row[at] = defaults.of(at, &types[at], cx.env)?;
+                    row[at] = defaults.of_new(at, &types[at], cx.env)?;
                 }
             }
             required(&table, types, &mut row, single, cx.env)?;

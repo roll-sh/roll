@@ -206,7 +206,7 @@ impl Binder<'_> {
                 for of in beside.chunk_by(|a, b| from(a.0) == from(b.0)) {
                     let n = of[0].0;
                     let columns = of.iter().map(|(n, o)| Column {
-                        name: n.name.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: o.source.clone(), hidden: true,
+                        name: n.name.name.clone(), ty: o.ty.clone(), strength: o.strength, nullable: o.nullable, source: o.source.clone(), hidden: true, handed: None,
                     }).collect();
                     let alias = n.table.as_ref().map_or(BESIDE, |t| &t.name).to_string();
                     self.add(n.schema.as_ref().map(|s| s.name.clone()), alias, columns)?;
@@ -461,7 +461,7 @@ impl Binder<'_> {
         self.through_view = through_view;
         self.all_found()?;
         // Only how many there are counts here: each slot is a column.
-        let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), strength: mysql_types::Coercibility::Ignorable, nullable: true, source: None, origin: Origin::Computed };
+        let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), strength: mysql_types::Coercibility::Ignorable, nullable: true, source: None, origin: Origin::Computed, handed: None };
         let mut root = root;
         if self.assigns {
             root.row_by_row(&|name| self.given_vars.contains_key(name));

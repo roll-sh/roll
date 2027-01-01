@@ -1683,6 +1683,7 @@ impl<'a> What<'a> {
             What::View(q, naming) => {
                 b.shared = naming == Naming::Free;
                 b.makes_columns = naming == Naming::Read;
+                b.hands_defaults = b.makes_columns.then_some(!b.has_assignments());
                 b.naming = naming;
                 b.resolved = Some(Resolved::default());
                 let columns = b.query(q)?.columns;
@@ -1796,7 +1797,7 @@ pub(crate) fn column(o: &Output, results: Option<Collation>) -> Column {
         flags.set(ColumnFlags::MULTIPLE_KEY, of(K::Plain).any(first) || of(K::Unique).any(|i| first(i) && t.parts(i).len() > 1));
         flags.set(ColumnFlags::PART_KEY, t.indexes.iter().any(has));
         flags.set(ColumnFlags::AUTO_INCREMENT, c.auto_increment);
-        flags.set(ColumnFlags::NO_DEFAULT_VALUE, c.default.is_none() && !c.nullable && !c.auto_increment);
+        flags.set(ColumnFlags::NO_DEFAULT_VALUE, c.default.is_none() && !c.auto_increment && (!c.nullable || c.generated.is_none()));
         flags.set(ColumnFlags::TIMESTAMP, c.on_update_now.is_some());
         flags.set(ColumnFlags::ON_UPDATE_NOW, c.on_update_now.is_some());
     }
@@ -1833,16 +1834,16 @@ fn width(t: &Type, results: Charset) -> u32 {
 /// A column of a SHOW: text of so many characters.
 pub(crate) fn text_column(name: &str, characters: u32) -> Column {
     let ty = Type::varchar(characters, Collation::DEFAULT);
-    column(&Output { name: name.into(), strength: crate::typing::strength(&ty), ty, nullable: false, source: None, origin: Origin::Computed }, Some(Collation::DEFAULT))
+    column(&Output { name: name.into(), strength: crate::typing::strength(&ty), ty, nullable: false, source: None, origin: Origin::Computed, handed: None }, Some(Collation::DEFAULT))
 }
 
 /// A time as SHOW CREATE TRIGGER has one.
 pub(crate) fn time_column(name: &str) -> Column {
-    let c = column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type { scale: 2, ..Type::new(Kind::Timestamp) }, nullable: false, source: None, origin: Origin::Computed }, None);
+    let c = column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type { scale: 2, ..Type::new(Kind::Timestamp) }, nullable: false, source: None, origin: Origin::Computed, handed: None }, None);
     // It says it has none, and shows its hundredths.
     Column { length: 0, decimals: 0, ..c }
 }
 
 pub(crate) fn int_column(name: &str) -> Column {
-    column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type::int(Kind::BigInt, true), nullable: true, source: None, origin: Origin::Computed }, None)
+    column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type::int(Kind::BigInt, true), nullable: true, source: None, origin: Origin::Computed, handed: None }, None)
 }

@@ -328,6 +328,49 @@ pub struct Output {
     /// The table column it is, unchanged: its alias, its table, and its position there.
     pub source: Option<Source>,
     pub origin: Origin,
+    /// Only where a table is to be made of it: what the column has for a default that it comes from.
+    pub handed: Option<Box<Handed>>,
+}
+
+/// The default of a table's column, where a query in FROM or a view hands the column on. `CREATE TABLE … SELECT` gives the new column the same.
+#[derive(Clone, Debug)]
+pub struct Handed {
+    /// `None`: it has none, and a row that says nothing of the column is refused.
+    pub default: Option<crate::catalog::DefaultValue>,
+    /// By a query that MySQL takes into the one around it. Of a value that was written there is only left that there is one.
+    pub merged: bool,
+}
+
+impl Handed {
+    fn of(table: &Table, column: usize) -> Option<Handed> {
+        let c = &table.columns[column];
+        let default = match &c.generated {
+            _ if c.auto_increment => return None,
+            Some(_) if c.nullable => return None,
+            Some(_) => None,
+            None => c.default.clone(),
+        };
+        Some(Handed { default, merged: false })
+    }
+
+    /// Handed on once more.
+    pub fn on(self, merged: bool) -> Option<Box<Handed>> {
+        match self.default {
+            // (A moment isn't handed on.)
+            Some(crate::catalog::DefaultValue::Now(_)) => None,
+            default => Some(Box::new(Handed { default, merged })),
+        }
+    }
+}
+
+impl Output {
+    pub fn handed(&self) -> Option<Handed> {
+        match &self.source {
+            _ if self.handed.is_some() => self.handed.as_deref().cloned(),
+            Some(s) if s.view.is_none() => Handed::of(&s.table, s.column),
+            _ => None,
+        }
+    }
 }
 
 /// Where a column that a query answers comes from. `CREATE TABLE … SELECT` makes its columns by it: [`crate::ddl`].

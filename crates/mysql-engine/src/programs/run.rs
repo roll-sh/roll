@@ -206,7 +206,7 @@ impl Session {
                 Target::Local(base, name) => self.assign(base, name, &value, &ty)?,
                 Target::Param(n) => match using.as_ref().map(|u| u.get(n as usize)) {
                     Some(v) => self.give(&IntoVar::User(v.ok_or_else(broken)?.clone()), value, ty)?,
-                    None => for_client.push((Output { name, strength: Coercibility::Implicit, ty, nullable: true, source: None, origin: Origin::Computed }, value)),
+                    None => for_client.push((Output { name, strength: Coercibility::Implicit, ty, nullable: true, source: None, origin: Origin::Computed, handed: None }, value)),
                 },
             }
         }
