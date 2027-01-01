@@ -1,6 +1,6 @@
 import { CI_MINUTE } from "./ci-ran";
 import { APP_HOUR, APP_RATES, APPS_FREE_USD, productBySlug, PRODUCTS, SANDBOX_RATE } from "./marketing";
-import { FREE_SANDBOX_HOURS, PLAN, planOffers, PLANS, PLANS_OPEN, type Plan } from "./plans";
+import { FREE_SANDBOX_HOURS, PLAN, planOffers, PLANS, PLANS_OPEN, SANDBOXES_TODAY, type Plan } from "./plans";
 import { demoSandboxPrice, HOURS_A_MONTH, MACHINE_RATES, WORK_HOURS_A_MONTH } from "./sandbox-sizes";
 import { breadcrumbs, faqPage, organization, SITE, type Family } from "./site-family";
 import { TEAM_MAIL } from "./team-mail";
@@ -9,8 +9,6 @@ import { TEAM_MAIL } from "./team-mail";
 
 /** Whether every customer has CI (`CiActionsOwners`, deploy/cloud/aws). */
 export const CI_OPEN = false;
-/** Sandboxes an account may have while billing is off (`ROLL_SANDBOX_MAX_PER_OWNER`'s default): plans' own limits come with billing. */
-const SANDBOXES_TODAY = 5;
 
 export const money = (usd: number) => `$${usd.toLocaleString("en-US", usd % 1 ? { minimumFractionDigits: 2, maximumFractionDigits: 2 } : {})}`;
 /** To the cent, as on a bill. */

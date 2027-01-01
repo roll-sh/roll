@@ -1,9 +1,10 @@
 // The pictures a link to a marketing page is shown with in a chat or a post (`og:image`, lib/site-pages.ts):
 // the home page's crew at work, the All products page's shelves, the pricing page's scale, and every product's own drawing from
-// its card on the home page with what the card says. The documentation's is a command of its own. Run it again after changing one of those, and look at each
-// at 400 px wide, which is how Discord shows it:
+// its card on the home page with what the card says. The documentation's is a command of its own, and the comparison
+// pages' the companies on their line. Run it again after changing one of those, and look at each at 400 px wide, which is
+// how Discord shows it:
 //
-//   NODE_PATH=/tmp/roll-pw/node_modules DASH_URL=http://localhost:3000 node apps/dashboard/scripts/marketing-shots/link-cards.mjs [home products docs redis …]
+//   NODE_PATH=/tmp/roll-pw/node_modules DASH_URL=http://localhost:3000 node apps/dashboard/scripts/marketing-shots/link-cards.mjs [home products docs compare redis …]
 //
 // Chats keep a picture by its address: to replace one that was shared already, give it another name there.
 
@@ -139,6 +140,25 @@ if (wanted("pricing")) {
   });
   await page.waitForTimeout(500);
   await save(page, "pricing");
+}
+if (wanted("compare")) {
+  const page = await open("/compare");
+  await words(page, { text: "What do you\nuse today?", size: 104, ground: "#000" });
+  // Seven of them on the line, one from each need or two, and roll under it.
+  await page.evaluate(() => {
+    const og = document.querySelector(".og");
+    og.querySelector("p").style.top = "122px";
+    const row = og.appendChild(document.createElement("div"));
+    row.style.cssText = "position:absolute;left:0;right:0;top:0;height:498px;padding:0 64px 26px;display:flex;align-items:flex-end;justify-content:space-between;border-bottom:2px solid #ededed";
+    for (const slug of ["heroku", "vercel", "railway", "e2b", "upstash", "algolia", "doppler"]) {
+      const mark = document.querySelector(`.cp-shelf a[href$="roll-vs-${slug}"] svg`).cloneNode(true);
+      mark.style.cssText += "width:88px;height:88px";
+      row.append(mark);
+    }
+    const mark = og.appendChild(window.ogMark.cloneNode(true));
+    mark.style.cssText = "position:absolute;left:50%;top:520px;width:84px;height:84px;translate:-50% 0";
+  });
+  await save(page, "compare");
 }
 const slugs = Object.keys(PRODUCTS).filter(wanted);
 if (slugs.length) {

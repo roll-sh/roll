@@ -26,6 +26,8 @@ export interface Plan {
 
 /** Whether somebody can buy a paid plan: true once billing is on at api.roll.sh (`GET /v1/billing/plans` answers 503 until then). */
 export const PLANS_OPEN = false as boolean;
+/** Sandboxes an account may have while billing is off (`ROLL_SANDBOX_MAX_PER_OWNER`'s default): plans' own limits come with billing. */
+export const SANDBOXES_TODAY = 5;
 
 export const PLANS: readonly Plan[] = [
   { id: "free", name: "Free", usd: 0, cap: 0, awake: 1, sandboxes: 2, largest: [2, 4], disk: 8, asleepGb: 16, ciMinutes: 2_000, ciVcpus: 16 },

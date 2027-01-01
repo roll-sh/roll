@@ -1,3 +1,4 @@
+import { compareFamily } from "./compare/pages";
 import { COMPANY, LEGAL, legalHref, legalPage } from "./company";
 import { DOCS_FAMILY } from "./docs";
 import { CARD, pageHead, titled } from "./head";
@@ -17,7 +18,7 @@ import { breadcrumbs, faqPage, HOME_PICTURE, organization, SITE, textHref, type 
 export { SITE };
 
 /** The families of pages beside the products. A new one adds its pages here and its text to `TEXTS` (lib/site-text.ts). */
-export const FAMILIES: Family[] = [PRICING, DOCS_FAMILY];
+export const FAMILIES: Family[] = [PRICING, DOCS_FAMILY, compareFamily];
 
 /** A product's title and description, without "not open yet": that comes from its `status`. */
 const ABOUT: Record<string, { title: string; description: string; alt: string }> = {

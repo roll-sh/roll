@@ -17,6 +17,9 @@ import { Route as PricingRouteImport } from './routes/pricing'
 import { Route as SigninRouteImport } from './routes/signin'
 import { Route as OwnerIndexRouteImport } from './routes/$owner/index'
 import { Route as OwnerRepoRouteRouteImport } from './routes/$owner/$repo/route'
+import { Route as AlternativesSlugRouteImport } from './routes/alternatives/$slug'
+import { Route as CompareIndexRouteImport } from './routes/compare/index'
+import { Route as ComparePairRouteImport } from './routes/compare/$pair'
 import { Route as DashboardIndexRouteImport } from './routes/dashboard/index'
 import { Route as DashboardAccountRouteImport } from './routes/dashboard/account'
 import { Route as DashboardChatLinkRouteImport } from './routes/dashboard/chat-link'
@@ -180,6 +183,21 @@ const OwnerIndexRoute = OwnerIndexRouteImport.update({
 const OwnerRepoRouteRoute = OwnerRepoRouteRouteImport.update({
   id: '/$owner/$repo',
   path: '/$owner/$repo',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AlternativesSlugRoute = AlternativesSlugRouteImport.update({
+  id: '/alternatives/$slug',
+  path: '/alternatives/$slug',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const CompareIndexRoute = CompareIndexRouteImport.update({
+  id: '/compare/',
+  path: '/compare/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ComparePairRoute = ComparePairRouteImport.update({
+  id: '/compare/$pair',
+  path: '/compare/$pair',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardIndexRoute = DashboardIndexRouteImport.update({
@@ -832,6 +850,8 @@ export interface FileRoutesByFullPath {
   '/pricing': typeof PricingRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
+  '/alternatives/$slug': typeof AlternativesSlugRoute
+  '/compare/$pair': typeof ComparePairRoute
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
@@ -866,6 +886,7 @@ export interface FileRoutesByFullPath {
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
   '/$owner/': typeof OwnerIndexRoute
+  '/compare/': typeof CompareIndexRoute
   '/dashboard/': typeof DashboardIndexRoute
   '/products/': typeof ProductsIndexRoute
   '/v2/': typeof V2IndexRoute
@@ -965,6 +986,8 @@ export interface FileRoutesByTo {
   '/explore': typeof ExploreRoute
   '/pricing': typeof PricingRoute
   '/signin': typeof SigninRoute
+  '/alternatives/$slug': typeof AlternativesSlugRoute
+  '/compare/$pair': typeof ComparePairRoute
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
@@ -999,6 +1022,7 @@ export interface FileRoutesByTo {
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
   '/$owner': typeof OwnerIndexRoute
+  '/compare': typeof CompareIndexRoute
   '/dashboard': typeof DashboardIndexRoute
   '/products': typeof ProductsIndexRoute
   '/v2': typeof V2IndexRoute
@@ -1100,6 +1124,8 @@ export interface FileRoutesById {
   '/pricing': typeof PricingRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
+  '/alternatives/$slug': typeof AlternativesSlugRoute
+  '/compare/$pair': typeof ComparePairRoute
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
@@ -1134,6 +1160,7 @@ export interface FileRoutesById {
   '/share/$id': typeof ShareIdRoute
   '/v2/$': typeof V2SplatRoute
   '/$owner/': typeof OwnerIndexRoute
+  '/compare/': typeof CompareIndexRoute
   '/dashboard/': typeof DashboardIndexRoute
   '/products/': typeof ProductsIndexRoute
   '/v2/': typeof V2IndexRoute
@@ -1236,6 +1263,8 @@ export interface FileRouteTypes {
     | '/pricing'
     | '/signin'
     | '/$owner/$repo'
+    | '/alternatives/$slug'
+    | '/compare/$pair'
     | '/dashboard/account'
     | '/dashboard/chat-link'
     | '/dashboard/client-errors'
@@ -1270,6 +1299,7 @@ export interface FileRouteTypes {
     | '/share/$id'
     | '/v2/$'
     | '/$owner/'
+    | '/compare/'
     | '/dashboard/'
     | '/products/'
     | '/v2/'
@@ -1369,6 +1399,8 @@ export interface FileRouteTypes {
     | '/explore'
     | '/pricing'
     | '/signin'
+    | '/alternatives/$slug'
+    | '/compare/$pair'
     | '/dashboard/account'
     | '/dashboard/chat-link'
     | '/dashboard/client-errors'
@@ -1403,6 +1435,7 @@ export interface FileRouteTypes {
     | '/share/$id'
     | '/v2/$'
     | '/$owner'
+    | '/compare'
     | '/dashboard'
     | '/products'
     | '/v2'
@@ -1503,6 +1536,8 @@ export interface FileRouteTypes {
     | '/pricing'
     | '/signin'
     | '/$owner/$repo'
+    | '/alternatives/$slug'
+    | '/compare/$pair'
     | '/dashboard/account'
     | '/dashboard/chat-link'
     | '/dashboard/client-errors'
@@ -1537,6 +1572,7 @@ export interface FileRouteTypes {
     | '/share/$id'
     | '/v2/$'
     | '/$owner/'
+    | '/compare/'
     | '/dashboard/'
     | '/products/'
     | '/v2/'
@@ -1638,6 +1674,8 @@ export interface RootRouteChildren {
   PricingRoute: typeof PricingRoute
   SigninRoute: typeof SigninRoute
   OwnerRepoRouteRoute: typeof OwnerRepoRouteRouteWithChildren
+  AlternativesSlugRoute: typeof AlternativesSlugRoute
+  ComparePairRoute: typeof ComparePairRoute
   DashboardAccountRoute: typeof DashboardAccountRoute
   DashboardChatLinkRoute: typeof DashboardChatLinkRoute
   DashboardClientErrorsRoute: typeof DashboardClientErrorsRoute
@@ -1672,6 +1710,7 @@ export interface RootRouteChildren {
   ShareIdRoute: typeof ShareIdRoute
   V2SplatRoute: typeof V2SplatRoute
   OwnerIndexRoute: typeof OwnerIndexRoute
+  CompareIndexRoute: typeof CompareIndexRoute
   DashboardIndexRoute: typeof DashboardIndexRoute
   ProductsIndexRoute: typeof ProductsIndexRoute
   V2IndexRoute: typeof V2IndexRoute
@@ -1790,6 +1829,27 @@ declare module '@tanstack/react-router' {
       path: '/$owner/$repo'
       fullPath: '/$owner/$repo'
       preLoaderRoute: typeof OwnerRepoRouteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/alternatives/$slug': {
+      id: '/alternatives/$slug'
+      path: '/alternatives/$slug'
+      fullPath: '/alternatives/$slug'
+      preLoaderRoute: typeof AlternativesSlugRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/compare/': {
+      id: '/compare/'
+      path: '/compare'
+      fullPath: '/compare/'
+      preLoaderRoute: typeof CompareIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/compare/$pair': {
+      id: '/compare/$pair'
+      path: '/compare/$pair'
+      fullPath: '/compare/$pair'
+      preLoaderRoute: typeof ComparePairRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/': {
@@ -2775,6 +2835,8 @@ const rootRouteChildren: RootRouteChildren = {
   PricingRoute: PricingRoute,
   SigninRoute: SigninRoute,
   OwnerRepoRouteRoute: OwnerRepoRouteRouteWithChildren,
+  AlternativesSlugRoute: AlternativesSlugRoute,
+  ComparePairRoute: ComparePairRoute,
   DashboardAccountRoute: DashboardAccountRoute,
   DashboardChatLinkRoute: DashboardChatLinkRoute,
   DashboardClientErrorsRoute: DashboardClientErrorsRoute,
@@ -2809,6 +2871,7 @@ const rootRouteChildren: RootRouteChildren = {
   ShareIdRoute: ShareIdRoute,
   V2SplatRoute: V2SplatRoute,
   OwnerIndexRoute: OwnerIndexRoute,
+  CompareIndexRoute: CompareIndexRoute,
   DashboardIndexRoute: DashboardIndexRoute,
   ProductsIndexRoute: ProductsIndexRoute,
   V2IndexRoute: V2IndexRoute,

@@ -1,3 +1,4 @@
+import { compareText } from "./compare/text";
 import { apiCatalog, CATALOG_PATH, OPENAPI_PATH, openApi } from "./docs-openapi";
 import { docsList, docText } from "./docs-text";
 import { AGENT_PROMPT, INSTALL, MCP_URL, PRODUCTS, productHref } from "./marketing";
@@ -14,7 +15,7 @@ import { textHref } from "./site-family";
  */
 
 /** What a page says below its title and description, for each family in `FAMILIES`: nothing for a path that isn't its own. */
-const TEXTS: ((path: string) => string | undefined)[] = [pricingText, docText];
+const TEXTS: ((path: string) => string | undefined)[] = [pricingText, docText, compareText];
 
 const START = `## Start
 
