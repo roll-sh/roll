@@ -484,6 +484,7 @@ impl Databases {
             mysql: mysql.as_ref().map(|m| (m.signals(), mysql_server::worst_since_last())),
             store_wait: log.waiting_for().unwrap_or_default(),
             garbage_stopped_ms: controls.iter().filter_map(|(_, c)| c.catalog.garbage_stopped_ms().ok().flatten()).min(),
+            restoring: controls.iter().filter_map(|(_, c)| c.catalog.restoring_now().ok()).fold((0, None), |(n, since), (more, its)| (n + more as u64, since.into_iter().chain(its).min())),
         }
     }
 

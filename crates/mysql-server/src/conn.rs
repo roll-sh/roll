@@ -588,6 +588,8 @@ impl<E: Engine> Conn<E> {
             None => tokio::select! {
                 biased;
                 l = self.node.open(&self.db) => l.map_err(|e| not_open(&self.node, &self.db, e, login))?,
+                // (The open goes on. And it's no failure that somebody is to hear of: `told.rs`.)
+                () = restoring(&self.node, &self.db) => return Err(Stop::Sql(SqlError { own: true, ..try_again(" is being restored", login) })),
                 _ = closed.cancelled() => return Err(Stop::Close(None)),
             },
         };
@@ -1048,6 +1050,14 @@ async fn leaving<E: Engine>(node: &Node<E>, db: &str, lease: &Option<Lease<E>>) 
     match lease {
         Some(lease) => lease.leaving().await,
         None => node.left(db).await,
+    }
+}
+
+/// Resolves once a client has waited so long for a database that is being restored that it's better told.
+async fn restoring<E: Engine>(node: &Node<E>, db: &str) {
+    tokio::time::sleep(node.cfg.restoring_after).await;
+    if !node.engine.is_restoring(db).await {
+        std::future::pending().await
     }
 }
 

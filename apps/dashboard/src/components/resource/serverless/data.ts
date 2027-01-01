@@ -100,6 +100,8 @@ export function usePage() {
   if (!here) throw new Error("usePage is for a serverless database's own page");
   return here;
 }
+/** What it says beside its name while it's being restored: it can be used, and answers once that's done. */
+export const restoringOf = (d: Pick<Db, "restoring_ms" | "restoring_failed_ms">) => (!d.restoring_ms ? "" : d.restoring_failed_ms ? "Couldn't be restored yet, trying again" : "Being restored");
 /** It has no environment of its own: its mark alone says whether it's one that only admins change. */
 export const markOf = (d: Pick<Db, "protected">) => ({ name: d.protected ? "protected" : "open" });
 
@@ -156,6 +158,12 @@ export function useDatabase(p: Product, ref: string, may: Can) {
     },
     [again, say],
   );
+  const isRestoring = !!db?.restoring_ms && db.deleted_ms === null;
+  useEffect(() => {
+    if (!isRestoring) return;
+    const timer = setInterval(() => void again(), 3000);
+    return () => clearInterval(timer);
+  }, [isRestoring, again]);
   const open = useRef(db?.id);
   open.current = db?.id;
   useEffect(() => setDraft(null), [db?.id]);

@@ -58,6 +58,23 @@ async fn a_database_unloads_under_its_idle_connections_and_wakes_with_a_query() 
     assert_eq!(a.query("get").await.unwrap(), ["kept", "shop", "app", "false"]);
 }
 
+/// Who waits for a database that is being restored is told so before they give up by themselves, at a login and when a session wakes. The
+/// session stays as it was, and goes on with the next statement once the database is there.
+#[tokio::test]
+async fn who_waits_for_a_restored_database_is_told() {
+    let s = server(Config { restoring_after: Duration::from_millis(50), ..quick() }, None).await;
+    let mut a = Client::connect(s.addr, "app.my-1").await;
+    a.query("set kept").await.unwrap();
+    asleep(&s).await;
+    s.counts.restoring.store(true, SeqCst);
+    assert_eq!(a.query("get").await.unwrap_err(), (1105, "#HY000The database is being restored just now: try again".into()));
+    let e = Client::log_in(s.addr, "app.my-1", PASSWORD).await.err().unwrap();
+    assert_eq!(error(&e), (1105, "#08S01The database is being restored just now: try again".into()));
+    s.counts.restoring.store(false, SeqCst);
+    assert_eq!(a.query("get").await.unwrap()[0], "kept");
+    Client::connect(s.addr, "app.my-1").await;
+}
+
 /// Sleeping costs a database nothing, so what it may leave in memory has an end.
 #[tokio::test]
 async fn sessions_that_hold_too_much_arent_kept_asleep() {

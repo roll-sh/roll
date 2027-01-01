@@ -56,6 +56,8 @@ pub struct Config {
     pub max_wait: Duration,
     /// For everything up to the password.
     pub handshake_timeout: Duration,
+    /// So long a client waits for a database that is being restored before it's told: many give up by themselves after ten seconds.
+    pub restoring_after: Duration,
     /// Clients logging in at once; when one more comes, the oldest is turned away.
     pub max_handshakes: usize,
     /// Of those, from one network (an IPv4 address, an IPv6 /64); its others wait for their turn.
@@ -101,6 +103,7 @@ impl Default for Config {
             turn: Duration::from_secs(10),
             max_wait: Duration::from_secs(86_400),
             handshake_timeout: Duration::from_secs(10),
+            restoring_after: Duration::from_secs(8),
             max_handshakes: 1024,
             max_handshakes_each: 64,
             grace: Duration::from_secs(10),
