@@ -269,6 +269,17 @@ impl Job {
         self.above.len() + usize::from(!self.under.is_empty())
     }
 
+    /// From the first to the last key of all it merges. Those of its level reach beyond `from..to`, which is where something comes down.
+    fn reach(&self) -> Option<(&Bytes, Bytes)> {
+        Some((self.tables().map(|t| &t.meta.first).min()?, crate::after(self.tables().map(|t| &t.meta.last).max()?)))
+    }
+
+    /// Whether anything in `levels` lies below it that may be deleted by what it merges: then its deletions stay. For a key that it doesn't
+    /// come across there they'd be gone, and what they delete would be back.
+    pub fn has_below(&self, levels: &Levels) -> bool {
+        self.reach().is_some_and(|(from, to)| levels.deep.iter().skip(self.level + 1).flat_map(|r| r.iter()).any(|t| t.overlaps(from, &to)))
+    }
+
     /// Nothing to merge with: the table only moves.
     pub fn is_move(&self, drops: &[Dropped]) -> bool {
         self.under.is_empty() && self.above.len() == 1 && self.level > 0 && !drops.iter().any(|d| d.from < self.to && self.from < d.to)

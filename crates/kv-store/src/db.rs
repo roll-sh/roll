@@ -471,6 +471,15 @@ impl Db {
         }
     }
 
+    /// How many tables are in each level, level 0 first: for tests that need a certain shape. None while tables are merged, which begins
+    /// before a flush that gives cause for it returns.
+    #[doc(hidden)]
+    pub fn shape(&self) -> Option<Vec<usize>> {
+        let merging = self.0.merging.lock();
+        let l = &self.0.tree().levels;
+        (!merging.running).then(|| std::iter::once(l.level0.iter().map(|r| r.len()).sum()).chain(l.deep.iter().map(|r| r.len())).collect())
+    }
+
     /// Transactions open now: with none, the database may be closed.
     pub fn open_transactions(&self) -> usize {
         self.0.txs.lock().len()
@@ -1192,8 +1201,7 @@ impl DbInner {
             job.above[0].to_vec()
         } else {
             // Flushes only add on top, and there is one merge at a time: this stays true.
-            let below = tree.levels.deep.iter().skip(job.level + 1).flat_map(|r| r.iter()).any(|t| t.overlaps(&job.from, &job.to));
-            let keep = Keep { snapshots: self.moments(), drops: tree.levels.drops.clone(), bottom: !below };
+            let keep = Keep { snapshots: self.moments(), drops: tree.levels.drops.clone(), bottom: !job.has_below(&tree.levels) };
             let window = self.store.work.window(job.runs());
             let heads = job.above.iter().cloned().chain((!job.under.is_empty()).then(|| Arc::new(job.under.clone()))).map(|r| Head::whole_run(r, window)).collect();
             let tenant = self.tenant()?;
