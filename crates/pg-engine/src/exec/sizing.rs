@@ -6919,11 +6919,15 @@ pub fn clustered_estimate(t: &Table, rows: &[(Vec<u8>, Vec<Value>)], ctx: &ExecC
     let mut tids = Vec::with_capacity(rows.len());
     for (k, r) in rows {
         ctx.check()?;
-        let raw = write_len(t, r, Some(k), ctx);
-        let len = unpinned_layout(t, r, ctx, raw).0;
-        tids.push(layout.place(k, len)?);
+        tids.push(layout.place(k, clustered_len(t, k, r, ctx))?);
     }
     Ok(Some((tids, layout.finish(t, ctx))))
+}
+
+/// The tuple length CLUSTER's copy `r` takes under key `k`.
+pub(crate) fn clustered_len(t: &Table, k: &[u8], r: &[Value], ctx: &ExecCtx) -> usize {
+    let raw = write_len(t, r, Some(k), ctx);
+    unpinned_layout(t, r, ctx, raw).0
 }
 
 /// The physical heap respects fillfactor. The live-page count for
@@ -7219,6 +7223,18 @@ pub fn detach(t: &Table, db: &Database) -> Detached {
         heap,
         btrees,
         toast,
+    }
+}
+
+/// The models `detach` took from table `rel` put back as they were: what took its rows' place was undone.
+pub fn put_back(rel: u32, d: Detached, db: &Database) {
+    let Some(heap) = d.heap else { return };
+    heap.sizes.bump();
+    let mut rf = db.relfiles.of(rel).write();
+    rf.heaps.insert(rel, heap);
+    rf.btrees.extend(d.btrees);
+    if let Some(t) = d.toast {
+        rf.toast.insert(rel, t);
     }
 }
 

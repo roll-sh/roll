@@ -17,7 +17,7 @@ import { cn } from "../ui";
 import { Connecting } from "../../loading";
 import { DialogSheet, DialogTitle } from "../ui/dialog";
 import { useAgents } from "../use-agents";
-import { gatewayEntries, ManageLine, UpdateGatewayLine, useGatewayManage } from "./manage";
+import { gatewayEntries, ManageLine, MoveToOrg, UpdateGatewayLine, useGatewayManage } from "./manage";
 import { GatewayRows, type GatewayPart } from "./section";
 import { message, Problem, smallBtn, useGatewayPlan, usePoll, type GatewayState } from "./shared";
 import { ConnectPane, MemberLimits } from "./keys";
@@ -217,7 +217,12 @@ function GatewayPopup({ tab }: { tab: GatewayTab }) {
               </>
             )
           ) : tab === "orgs" ? (
-            services?.gateway && <OrgShares gw={services.gateway} owner={owner} shares={shares} onLimits={() => setTab("machines")} />
+            services?.gateway && (
+              <>
+                <OrgShares gw={services.gateway} owner={owner} shares={shares} onLimits={() => setTab("machines")} />
+                <MoveToOrg all={shares.all} />
+              </>
+            )
           ) : ROWS[tab] ? (
             <div className="px-1 pb-4 sm:px-3">
               {tab === "machines" && <GuestAccess view={view} />}

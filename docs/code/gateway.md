@@ -481,6 +481,28 @@ Gateway settings and its bots' settings.
   sandboxes drop the endpoint the same way. Both are in the organization's audit log
   (`gateway.shared`, `gateway.unshared`).
 
+### To an organization
+
+A person can also hand their gateway over, for good: the popup's **Organizations** › Move it to an
+organization › Move to…. It asks first, rents a small sandbox in the organization (billed to it),
+and then it's the organization's own: `POST …/gateway/move {to, org}`, `to` being one of the
+organization's machines (`code-control/src/agents/gateway_handover.rs`).
+
+- **Who may.** Only the person, signed in, to an organization they run that has no gateway of its
+  own. An organization's gateway doesn't move out of it: other people's accounts may be on it.
+- **How it goes** is "Moving it" above, step for step: sealed by the old machine to the seal key in
+  the new one's own `hello`, only ciphertext through roll, and a failure before the new machine took
+  it in changes nothing.
+- **What goes with it.** The accounts, upstream keys and settings; the members' limits; and the
+  public address with the keys and guest links made for it, so a tool set up with one keeps working.
+  The organization's admins manage all of it from then on.
+- **Who stays on it.** The organization's sandboxes that used it through a share become its own
+  members. Its bots get a key of the new machine's at their next turn.
+- **Who stops.** The person's own machines and bots, and every other organization it was shared with,
+  now or as they next connect. To use one gateway in several places, share it instead.
+- **An account stays its person's.** Leaving the organization pauses it there, as for anyone.
+- It's in the organization's audit log (`gateway.moved_here`).
+
 ## Reachability
 
 Machines connect out to roll, and roll never opens a port on them to the outside (agents.md).

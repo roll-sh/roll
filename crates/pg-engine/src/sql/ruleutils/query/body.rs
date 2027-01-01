@@ -36,7 +36,7 @@ pub(crate) fn bind_body(b: &mut Binder, f: &Function) -> crate::Result<()> {
     let args: Vec<Expr> = f.args.iter().map(|(_, t)| Expr::Const(crate::types::Value::Null, t.clone())).collect();
     for raw in &crate::sql::parse::parse_body(f)? {
         let Some(n) = raw.stmt.as_deref() else { continue };
-        let one = Function { body: crate::sql::parse::stmt_text(&f.body, raw).trim_end_matches(';').to_string(), body_at: crate::sql::parse::stmt_offset(&f.body, raw), config: Vec::new(), ..f.clone() };
+        let one = Function { body: crate::sql::parse::stmt_text(&f.body, raw).trim_end_matches(';').into(), body_at: crate::sql::parse::stmt_offset(&f.body, raw), config: Vec::new(), ..f.clone() };
         // (As one that is running: a SECURITY DEFINER one isn't looked into where it is called.)
         (b.body_here, b.sql_fn_statement) = (true, true);
         match b.bind_written_body(&one, n, &args) {
@@ -59,7 +59,7 @@ pub(crate) fn body_every_way<'b, 'a>(
     let args: Vec<Expr> = f.args.iter().map(|(_, t)| Expr::Const(crate::types::Value::Null, t.clone())).collect();
     // (A statement alone, as `bind_user_body` binds it; its SET clauses don't hold while it is made.)
     let alone = |raw: &pb::RawStmt| Function {
-        body: crate::sql::parse::stmt_text(&f.body, raw).trim_end_matches(';').to_string(),
+        body: crate::sql::parse::stmt_text(&f.body, raw).trim_end_matches(';').into(),
         body_at: crate::sql::parse::stmt_offset(&f.body, raw),
         config: Vec::new(),
         ..f.clone()

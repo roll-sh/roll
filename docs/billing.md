@@ -44,6 +44,18 @@ An account's row is made on first use (`Billing::ensure_account`, a usage item, 
 `free`. One without a row is on `free`. roll's own accounts are on `internal` whatever their row
 says ([below](#rolls-own-accounts)).
 
+### Affiliated organisations
+
+An org can pay for the orgs affiliated with it (docs/orgs.md, "Affiliated organisations"). Each keeps its
+own account, and roll's machines go on billing it; `Billing::payer` says who pays for an account now, and
+that one's plan, quotas, free CI and spend cap are the ones that count, for all of them together. An item is
+charged to whoever paid when it was used (`Directory::payers`, never cached), so late usage goes where it
+belongs; `billing_usage.org` names the org that used it. At the cap, or 7 days past due, the machines of
+every org it pays for sleep too.
+
+The payer's summary and statement say what each org used. The org that's paid for reads its own usage and
+whose plan it's on, never the payer's bill, and has no cap, Checkout or portal of its own (409).
+
 ### Plans
 
 | plan | price / month | included usage | free while asleep | spend cap by default | bought |
@@ -502,7 +514,7 @@ owed (a big VM's 10 minutes) is the month's, not a day's.
 
 ```json
 {
-  "account": "org_…", "kind": "org", "plan": "pro", "plan_name": "Pro",
+  "account": "org_…", "kind": "org", "paid_for": false, "paid_by": null, "orgs": [], "plan": "pro", "plan_name": "Pro",
   "price_usd": "20.000000000", "included_usd": "20.000000000", "asleep_free_gb": 40, "period": "2026-12",
   "usage_usd": "23.100000000", "included_applied_usd": "20.000000000", "overage_usd": "3.100000000",
   "cap_usd": "40.000000000", "cap_default": true, "capped": false, "subscribed": true,
@@ -522,13 +534,21 @@ it is (`null` without a subscription). `past_due_since` is since when an invoice
 `ci` is the plan's free CI minutes a month, the minutes used so far (of a 2 vCPU check, the free ones
 first) and how many vCPUs may work at once (`null`: no limit).
 
+`paid_for` says another org pays: then `plan` is that one's, price, included and overage are 0, `cap_usd` is
+`null`, and `usage_usd` is what this one used. `paid_by` is that org (`{account, name, display_name}`, `null`
+for somebody who may not know of it). `orgs` is what each org on this account's bill used, its own first
+(`{account, name, display_name, usage_usd}`; those the reader may not know of are one entry of `null`s), and
+empty when it pays for nobody.
+
 `internal` is why the account is roll's own (`roll`, `admin`, `operator`, `marked`) or `null`;
 then `plan` is `internal` (`"Internal"`), price, overage and due are 0, `cap_usd` is `null` and
 `capped` false. `internal_mark` is the operator's mark (`true`, `false`, or `null`). The operator's
 list (`GET /v1/billing/accounts`) has `internal` too.
 
 **Statement**: `account, period, plan, state` (`open` | `settled`), `lines` (`product, resource,
-description, quantity, unit, amount_usd, free_usd`: `free_usd` is already off `amount_usd`),
+description, quantity, unit, amount_usd, free_usd, org, paid`: `free_usd` is already off `amount_usd`; `org`
+is whose it is when this account pays for another's; `paid` lines are this org's that another paid for, in no
+total but `paid_usd`), `orgs` (as the summary's), `paid_usd`,
 `asleep_free_gb, asleep_free_usd` (the plan's free sleeping disk, and the lines' `free_usd` added up), `usage_usd, price_usd, included_usd,
 included_applied_usd, overage_usd, cap_usd, capped, overage_due_usd, total_due_usd, charged_usd` (the
 overage charged so far), and `invoice` (`{state: "charged" | "manual"}` once settled with something
@@ -556,6 +576,8 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
 - **Where it went**: each product, dearest first, and under it what it was spent on, by name (a
   computer's, a repository's). What's no longer in the account's lists is one line with its sum,
   never an id.
+- **By organisation**: what each org on its bill used, its own first. An org that's paid for shows its usage and
+  who pays, with no plan, cap or upgrade.
 - **Statements**: past months, each opening to its lines and totals as the API gives them (shown to
   the cent, exact in the title), and a CSV of the same.
 - **States**: a payment that failed, a plan that starts next month, held at the cap, and billing not set up (503
@@ -585,7 +607,7 @@ The CLI is `roll billing` (`show`, `statement [PERIOD]`, `cap USD|default`, `pla
 | table | |
 | --- | --- |
 | `billing_accounts` | id, plan, the operator's price / included / quotas, cap, big VMs, CI vCPUs at once, Stripe customer and subscription, the subscription that ended last, what it's paid with, unpaid since, fell back, suspended, what was last pushed, the operator's `internal` mark |
-| `billing_usage` | line items by key: account, period, product, resource, description, quantity, unit, amount, sleeping GB-milliseconds |
+| `billing_usage` | line items by key: account, period, product, resource, description, quantity, unit, amount, sleeping GB-milliseconds, the org that used it when another pays |
 | `billing_floors` | minimums by key (a big VM's run): quantity so far, the minimum, the rate |
 | `billing_cursors` | each feed's cursor |
 | `billing_stripe_events` | webhook events applied, by id |

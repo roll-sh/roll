@@ -209,11 +209,8 @@ pub fn set_models_ahead_bytes(bytes: usize) {
 
 /// Every shared cache's footprint, by name.
 pub fn footprints() -> Vec<(&'static str, Footprint)> {
-    vec![
-        crate::sql::parse::parsed_footprint(),
-        crate::sql::literals::templates_footprint(),
-        crate::plpgsql::compiled_footprint(),
-    ]
+    let [compiled, texts] = crate::plpgsql::footprints();
+    vec![crate::sql::parse::parsed_footprint(), crate::sql::literals::templates_footprint(), compiled, texts]
 }
 
 #[cfg(test)]

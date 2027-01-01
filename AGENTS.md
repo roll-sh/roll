@@ -729,7 +729,10 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     - **In an organization** (`code-control/src/agents/gateway_share.rs`, gateway.md "In an
       organization"; the user's request): a person's gateway may run the bots and sandboxes of the
       organizations they run. That's the one thing shared across owners: keys, never a sign-in, each
-      standing only while the person still runs the organization, asked on every use.
+      standing only while the person still runs the organization, asked on every use. They can also
+      hand theirs over for good (`gateway_handover.rs`, "To an organization"; the user's request):
+      sign-ins go sealed machine to machine as in any move, and the gateway is the organization's
+      from then on.
     - **Its people** (`code-control/src/agents/gateway_people.rs`, gateway.md "Members' limits",
       "Leaving"): a key of someone who doesn't manage the gateway has the plan's members' limits
       (a daily budget per person, on the host), never limits they chose; a public key works only

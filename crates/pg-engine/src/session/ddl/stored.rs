@@ -1958,7 +1958,7 @@ impl Ddl<'_, '_> {
                     continue;
                 }
                 let one = crate::catalog::Function {
-                    body: text.to_string(),
+                    body: text.into(),
                     body_at: crate::sql::parse::stmt_offset(&f.body, raw),
                     config: Vec::new(),
                     security_definer: false,
@@ -2007,7 +2007,7 @@ impl Ddl<'_, '_> {
                 && cur.body == f.body
             {
                 let mut nf = (*cur).clone();
-                nf.body = body;
+                nf.body = body.into();
                 if f.uses.is_made() {
                     let after = Arc::new(self.cat.clone());
                     let uses = follow(
@@ -2990,7 +2990,7 @@ impl Ddl<'_, '_> {
             let start = (raw.stmt_location.max(0) as usize).min(f.body.len());
             let lead = f.body[start..].len() - f.body[start..].trim_start().len();
             let text = crate::sql::parse::stmt_text(&f.body, raw).trim_end_matches(';');
-            let one = crate::catalog::Function { body: text.to_string(), config: Vec::new(), security_definer: false, ..f.clone() };
+            let one = crate::catalog::Function { body: text.into(), config: Vec::new(), security_definer: false, ..f.clone() };
             let bind = |b: &mut Binder, n: &pg_query::protobuf::Node| {
                 b.body_here = true;
                 b.bind_written_body(&one, n, &args).map(|_| ())
@@ -3000,7 +3000,7 @@ impl Ddl<'_, '_> {
                 edits.push(Edit { start: start + lead, end: start + lead + text.len(), text: stored });
             }
         }
-        let body = if edits.is_empty() { f.body.clone() } else { apply(&f.body, edits) };
+        let body = if edits.is_empty() { f.body.clone() } else { apply(&f.body, edits).into() };
         let written = f.clone();
         // (Read as written from here on.)
         let f = crate::catalog::Function { body, uses: Arc::new(Decisions::recording()), ..f };
@@ -3072,7 +3072,7 @@ impl Ddl<'_, '_> {
         };
         let over = self.over(self.ctx, cat);
         for (w, s) in a.iter().zip(&b) {
-            decisions::as_written(&over, cat, &|| f.body.clone(), &|b| shown(b, w), &|b| b.with_mode(decisions::Mode::of(&f.uses), |b| shown(b, s)).0)?;
+            decisions::as_written(&over, cat, &|| f.body.to_string(), &|b| shown(b, w), &|b| b.with_mode(decisions::Mode::of(&f.uses), |b| shown(b, s)).0)?;
         }
         Ok(())
     }

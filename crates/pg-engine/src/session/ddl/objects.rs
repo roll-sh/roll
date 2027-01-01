@@ -1800,15 +1800,14 @@ impl Ddl<'_, '_> {
         // (Its indexes' rebuilds report no CREATE INDEX progress: reindex_relation's.)
         let sess = self.ctx.sess;
         let _progress = super::idxprogress::command(&sess.index_progress, 0);
-        let n = v.columns.len();
-        let rows: Vec<crate::exec::Row> = if s.skip_data {
-            Vec::new()
+        let rows = if s.skip_data {
+            crate::exec::heldrows::HeldRows::new(self.ctx)
         } else {
             let mut bq = self.binder().bind_def(&v.query)?;
             // (AcquireRewriteLocks: the query's relations. It still reads the snapshot from
             // before the wait, over the tables as they are now.)
             let kept = self.ctx.txn.borrow().keep_snapshot();
-            let (v, query) = (v.oid, v.query.clone());
+            let (v, query, columns) = (v.oid, v.query.clone(), v.columns.len());
             bq = self.locked_query(bq, |me| {
                 // (Its text too: a column or table it reads may have another name by now.)
                 let now = me.cat.views.get(&v).map_or_else(|| query.clone(), |v| v.query.clone());
@@ -1826,13 +1825,7 @@ impl Ddl<'_, '_> {
             // (As the view's owner: the rights on what it reads are theirs.)
             crate::sql::binder::perms::check(&bq.perms, self.ctx)?;
             crate::sql::binder::perms::check_row_security(&bq.perms, self.ctx)?;
-            self.run_query(&bq)?
-                .into_iter()
-                .map(|mut r| {
-                    r.truncate(n);
-                    r
-                })
-                .collect()
+            self.run_query_held(&bq, columns)?
         };
         // refresh_by_match_merge looks for the unique index again (the query may have
         // dropped it).
@@ -1860,12 +1853,12 @@ impl Ddl<'_, '_> {
         let mut nv = (**v).clone();
         nv.populated = !s.skip_data;
         if s.concurrent {
-            self.refresh_concurrently(v, storage, bixs, rows)?;
+            self.refresh_concurrently(v, storage, bixs, rows.into_rows()?)?;
             self.cat.put_view(nv);
             return Ok(());
         }
         crate::exec::dml::truncate(storage, self.ctx)?;
-        self.write_new_rows(storage, rows, false)?;
+        self.write_held_rows(storage, rows)?;
         // The new heap is unmeasured; rebuilding its indexes measures them (and it).
         self.reset_stats(storage);
         for b in bixs {
@@ -3271,7 +3264,7 @@ impl Ddl<'_, '_> {
         }
         let cols: Vec<usize> = (0..t.columns.len()).filter(|&i| !t.columns[i].dropped && to.within(&t.columns[i].ty)).collect();
         if !cols.is_empty() && self.has_rows(t)? {
-            self.rewrite(t, &nt, |mut r| {
+            self.rewrite(t, &nt, false, |mut r| {
                 for &i in &cols {
                     to.value(&mut r[i], &t.columns[i].ty);
                 }
@@ -4249,7 +4242,7 @@ impl Ddl<'_, '_> {
             ret,
             returns_set,
             language,
-            body,
+            body: body.into(),
             volatility,
             strict,
             defaults,
@@ -4421,7 +4414,7 @@ impl Ddl<'_, '_> {
                         .to_string();
                     let own = if written { Some(ast::parse_written_stmt(&text)?) } else { None };
                     let one = Function {
-                        body: text,
+                        body: text.into(),
                         config: Vec::new(),
                         security_definer: false,
                         ..f.clone()

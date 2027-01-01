@@ -105,7 +105,7 @@ afterEach(() => {
   history.replaceState(null, "", "/");
 });
 
-const shares = (over: Partial<GatewaySharesApi>): GatewaySharesApi => ({ list: vi.fn(async () => ({ shares: [], orgs: [] })), put: vi.fn(), remove: vi.fn(), shared: vi.fn(async () => null), leave: vi.fn(), ...over });
+const shares = (over: Partial<GatewaySharesApi>): GatewaySharesApi => ({ list: vi.fn(async () => ({ shares: [], orgs: [] })), put: vi.fn(), remove: vi.fn(), shared: vi.fn(async () => null), leave: vi.fn(), machines: vi.fn(async () => []), move: vi.fn(), ...over });
 
 describe("one person's gateway in their organizations", () => {
   it("is a switch per organization, off again only after asking; one with its own can't be turned on", async () => {

@@ -1652,10 +1652,13 @@ pub struct GatewayImported {
     pub left: Vec<MoveLeft>,
 }
 
-/// `POST …/gateway/move`: run the gateway on another of the owner's machines.
+/// `POST …/gateway/move`: run the gateway on another of the owner's machines, or hand a person's
+/// to an organization they run (`org`, its name), on one of its machines.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayMove {
     pub to: MachineId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
 }
 
 /// The move's answer: the plan on its new machine, what couldn't move, and whether the old

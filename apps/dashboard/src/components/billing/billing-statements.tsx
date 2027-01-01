@@ -1,7 +1,7 @@
 import { ChevronRight, Download } from "lucide-react";
 import { useState } from "react";
 import { formatUsd, type Statement } from "@/lib/billing-api";
-import { csvName, monthName, nanos, quantity, statementCsv } from "@/lib/billing-view";
+import { csvName, monthName, nanos, orgSaid, quantity, statementCsv } from "@/lib/billing-view";
 import { productSaid } from "@/lib/home-money";
 import { Collapse } from "../agents/animated-height";
 import { btn } from "../ui";
@@ -43,6 +43,8 @@ export function Statements({ statements, failed = 0, onRetry, names = new Map() 
         <ul className="border-t border-line">
           {statements.map((s) => {
             const shown = open === s.period;
+            // Another organisation paid for all of it: what was used, with nothing due here.
+            const paid = nanos(s.paid_usd) > 0n && nanos(s.total_due_usd) === 0n;
             return (
               <li key={s.period} className="border-b border-line last:border-b-0">
                 <button
@@ -55,13 +57,13 @@ export function Statements({ statements, failed = 0, onRetry, names = new Map() 
                   <span className="min-w-0 flex-1">
                     <span className="block text-[13px] font-medium">{monthName(s.period)}</span>
                     <span className="block truncate text-[12.5px] text-subtle">
-                      {s.plan} · {STATE[s.state]}
+                      {paid ? "paid for by another organisation" : `${s.plan} · ${STATE[s.state]}`}
                       {s.invoice ? ` · ${INVOICE[s.invoice.state] ?? s.invoice.state}` : ""}
                     </span>
                   </span>
                   <span className="text-right">
-                    <span className="block text-[13.5px] font-medium tabular-nums">{formatUsd(s.total_due_usd)}</span>
-                    <span className="block text-[12px] text-subtle">due</span>
+                    <span className="block text-[13.5px] font-medium tabular-nums">{formatUsd(paid ? s.paid_usd! : s.total_due_usd)}</span>
+                    <span className="block text-[12px] text-subtle">{paid ? "used, nothing due" : "due"}</span>
                   </span>
                 </button>
                 <Collapse open={shown}>
@@ -87,6 +89,7 @@ export function Statements({ statements, failed = 0, onRetry, names = new Map() 
 /** One month's lines and totals. */
 export function StatementDetail({ s, names = new Map() }: { s: Statement; names?: Map<string, string> }) {
   const applied = nanos(s.included_applied_usd);
+  const orgs = new Map((s.orgs ?? []).map((o) => [o.account, orgSaid(o)]));
   return (
     <div className="pb-5 pl-[26px] max-sm:pl-0" data-statement={s.period}>
       <div className="overflow-hidden rounded-lg border border-line">
@@ -107,6 +110,7 @@ export function StatementDetail({ s, names = new Map() }: { s: Statement; names?
                   <td className="px-3 py-1.5">
                     <Resource line={l} names={names} />
                     {l.product !== "ci" && <span className="block text-[12px] text-subtle">{l.description}</span>}
+                    {(l.org || l.paid) && <span className="block text-[12px] text-muted">{l.paid ? "paid for by another organisation" : orgs.get(l.org!) ?? l.org}</span>}
                     <span className="block text-[12px] text-subtle sm:hidden">
                       {productSaid(l.product)}, {quantity(l)}
                     </span>
@@ -134,6 +138,8 @@ export function StatementDetail({ s, names = new Map() }: { s: Statement; names?
         </p>
       )}
       <dl className="mt-3 ml-auto max-w-xs space-y-1 text-[12.5px]">
+        {nanos(s.paid_usd) > 0n && <Total label="Paid for by others" amount={s.paid_usd!} hint="not in this total" />}
+        {s.orgs && s.orgs.length > 1 && s.orgs.map((o) => <Total key={o.account ?? "others"} label={orgSaid(o)} amount={o.usage_usd} />)}
         <Total label="Usage" amount={s.usage_usd} />
         <Total label="Included usage" amount={applied > 0n ? `-${s.included_applied_usd}` : s.included_applied_usd} />
         <Total label="Overage" amount={s.overage_usd} hint={s.capped ? "held at the cap" : undefined} />
