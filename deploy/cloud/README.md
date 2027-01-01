@@ -832,8 +832,9 @@ stack update's change reaches the nodes even if a deploy got in its way.
 ## Scaling
 
 - Nodes: service auto scaling keeps between `Nodes` (the floor, one per zone) and `MaxNodes`. It
-  scales out on CPU (60%), memory (75%) and NLB flows per node (`ConnectionsPerNode`). Scale-in
-  waits 10 minutes.
+  scales out on CPU (60%), memory (75%) and NLB flows per node (`ConnectionsPerNode`), and with
+  roll sqlite or roll mysql on for how long they had no memory to give away (docs/databases/README.md,
+  "More than three nodes hold"). Scale-in waits 10 minutes.
 - Instances follow the nodes: the ECS capacity provider adds and removes them. Keep
   `MaxInstances` at least `MaxNodes + 2`: a deploy needs a spare instance, and so does the canary. An
   update after which no node fits today's instances (a larger `NodeMemory`) needs `2 × MaxNodes`: empty

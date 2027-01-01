@@ -23,6 +23,8 @@ use tokio::net::TcpListener;
 
 pub struct Databases {
     log: Arc<Log>,
+    /// What others leave of the node's memory.
+    free: Arc<budget::free::Free>,
     pub sqlite: Option<Arc<Sqlite>>,
     pub mysql: Option<Arc<Mysql>>,
     /// rolld's own port of the data API, bound at start, until it's served.
@@ -266,7 +268,7 @@ impl Databases {
         } else {
             None
         };
-        let me = Databases { log, sqlite, mysql, sqlite_listener, mysql_engine, mysql_front, mysql_listener, own: Arc::default() };
+        let me = Databases { log, free, sqlite, mysql, sqlite_listener, mysql_engine, mysql_front, mysql_listener, own: Arc::default() };
         if clustered {
             me.controls().iter().for_each(|(_, c)| c.join(cluster.clone()));
         }
@@ -510,8 +512,9 @@ impl Databases {
 
     /// What whoever runs roll has to hear of (docs/databases/README.md, "What to watch"). Asks the catalog.
     pub fn signals(&self) -> impl Fn() -> crate::logs::DatabaseSignals + Send + Sync + 'static {
-        let (log, controls, mysql) = (self.log.clone(), self.controls(), self.mysql_engine.clone());
+        let (log, free, controls, mysql) = (self.log.clone(), self.free.clone(), self.controls(), self.mysql_engine.clone());
         move || crate::logs::DatabaseSignals {
+            node_full: free.full_since_last(),
             mysql: mysql.as_ref().map(|m| (m.signals(), mysql_server::worst_since_last())),
             store_wait: log.waiting_for().unwrap_or_default(),
             garbage_stopped_ms: controls.iter().filter_map(|(_, c)| c.catalog.garbage_stopped_ms().ok().flatten()).min(),

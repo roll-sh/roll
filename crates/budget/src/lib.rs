@@ -348,8 +348,15 @@ impl Budget {
                 }
             };
             if !self.make_room(who, n) {
+                self.was_full(who, full, Instant::now());
                 return Err(full);
             }
+        }
+    }
+
+    fn was_full(&self, who: &Who, why: Full, since: Instant) {
+        if let (Full::Node, Some(free)) = (why, &self.free) {
+            free.was_full(&who.owner, since);
         }
     }
 
@@ -482,8 +489,9 @@ impl Budget {
             if h.waiting.len() >= most || until <= Instant::now() || theirs() >= each {
                 return self.add(&mut h, who, n, all, false).map(|little| self.hold(who, n, little));
             }
+            let why = self.allows(&h.all, who, n).err();
             h.waiting.push_back(Waiting { who: who.clone(), n, all, to, place });
-            InLine { of: self, got, waits: true }
+            InLine { of: self, got, waits: true, who, why, since: Instant::now() }
         };
         self.grant();
         loop {
@@ -690,10 +698,17 @@ struct InLine<'a> {
     of: &'a Arc<Budget>,
     got: oneshot::Receiver<Hold>,
     waits: bool,
+    who: &'a Who,
+    /// Why they had to, and since when they do.
+    why: Option<Full>,
+    since: Instant,
 }
 
 impl Drop for InLine<'_> {
     fn drop(&mut self) {
+        if let Some(why) = self.why {
+            self.of.was_full(self.who, why, self.since);
+        }
         if self.waits {
             self.got.close();
             self.of.grant();

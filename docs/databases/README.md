@@ -463,6 +463,24 @@ An imported SQLite file is looked at by SQLite in such a worker before it's comm
 
 This is read from the template, the image and the code. It hasn't been tried on an instance of the fleet.
 
+### More than three nodes hold
+
+The service adds a node by processor time, memory, connections, and by what the two products lack:
+
+- **Their need isn't in the node's memory.** They take only what others leave, so customers may wait on a node that looks half empty. So rolld counts `DatabasesNodeFull`, and the template's rule
+  (`NodeDatabasesScaling`) adds one node when that was over 10 s in each of three minutes running, on average over the nodes.
+- **One account alone can't bring it about.** What it may have is its plan's, and who is at their own bound isn't counted; on a node with only 64 MB left an account with more may still be refused alone, and that isn't
+  counted either. At least two have to lack memory in the same minute. And as it's the average of all nodes, one full node of three has to be so for half of each minute. Several accounts can bring it about together:
+  `MaxNodes` (4) is the bound then.
+- **Connections** have a bound by the node's memory, 10,134 with 4 GB. A client whose database is at another node takes a place at both. So the template's target is 4,500 flows a node while one of the two products is on
+  (`DatabaseConnectionsPerNode`), not the 20,000 of before: it has to be reached before clients hear 1040.
+- **Until it helps** it takes some six to fifteen minutes by the parts: three minutes over the mark, then an instance that starts, and rolld on it. (Not tried for this rule. On 10 December 2026 a node had no
+  instance yet after eleven minutes.) Then it takes over the databases that are opened, or
+  that have rested for 30 s, a quarter of them. One that works without a pause stays where it is, and so does what waits there.
+- **Back to three** when every rule has been well below its mark for 15 minutes: the node hands its databases over as at a deploy.
+- **What it costs:** a `t4g.medium` is $0.0336 an hour, about $0.81 a day, with its disk and address some $1 a day for as long as it's there. The metric and its alarms are about a dollar a month
+  (to be checked against the bill). Without need it costs nothing more.
+
 ### What to watch
 
 rolld writes these metrics once a minute (namespace `RollCloud`, dimension `service` = `rolld`; docs/cloud/README.md):
@@ -470,6 +488,8 @@ rolld writes these metrics once a minute (namespace `RollCloud`, dimension `serv
 - **`StoreWait`**: how long the oldest write has been waiting for object storage, in ms. Some milliseconds are
   ordinary. From about 10,000 on, this node can't store commits: clients wait, and are then told that nobody
   knows what became of theirs.
+- **`DatabasesNodeFull`**: for how many ms of the minute somebody waited for memory or was refused because this node had none, though their
+  own plan left them some. It's 0 when it was one account alone. The fleet grows by it ("More than three nodes hold").
 - **`GarbageStoppedHours`**: for how long something hasn't been collected ([garbage.md](garbage.md)). A pass that
   failed because of storage counts from its first failure, so only a day of it is worth waking anybody for.
 - **What roll mysql told its clients** in the last minute, on this node (where roll mysql is on, as all that follow):
