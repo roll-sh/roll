@@ -6158,6 +6158,58 @@ async fn a_shared_cluster_is_its_people_s_as_far_as_it_s_shared_and_nothing_else
     assert_eq!(d.call(&cys, Method::GET, c, None).await.0, gone);
 }
 
+/// What's at home in a project moves to another one, whoever owns that, by whoever runs both: its old
+/// people are out and its new ones in, its old canvas has no card of it, and nobody else moves it.
+#[tokio::test]
+async fn an_admin_of_both_moves_one_thing_to_another_owners_project() {
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_ada", "ada"), ("usr_bob", "bob"), ("usr_cy", "cy"), ("usr_dee", "dee"), ("usr_eve", "eve")] {
+        d.people.add(u, h);
+    }
+    let made = async |who: &str, name: &str| d.as_user(who, Method::POST, "/v1/workspace/projects", Some(json!({ "name": name }))).await.1["id"].as_str().unwrap().to_string();
+    let invite = async |by: &str, to: &str, who: &str, role: &str| {
+        let (s, inv) = d.as_user(by, Method::POST, &format!("/v1/workspace/projects/{to}/invites"), Some(json!({ "email": format!("{who}@acme.test"), "role": role }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{inv}");
+        let token = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+        assert_eq!(d.as_user(&format!("usr_{who}"), Method::POST, &format!("/v1/workspace/invites/{token}/accept"), None).await.0, StatusCode::OK);
+    };
+    let (from, to, eves) = (made("usr_ada", "web").await, made("usr_dee", "team").await, made("usr_eve", "eves").await);
+    invite("usr_dee", &to, "ada", "admin").await;
+    invite("usr_dee", &to, "cy", "admin").await;
+    invite("usr_ada", &from, "cy", "developer").await;
+    invite("usr_ada", &from, "bob", "viewer").await;
+    let search = roll_workspace::Kind::Search;
+    for r in ["cl_home", "cl_other"] {
+        d.workspace.place(roll_workspace::Scope::All, &from, search, r, 0.0, 0.0).unwrap();
+        d.workspace.set_home(&roll_workspace::Actor::operator(), &from, search, r, false).unwrap();
+    }
+    let home = |p: &str| format!("/v1/workspace/projects/{p}/homes/search/cl_home");
+    let sees = async |who: &str| d.as_user(who, Method::GET, "/v1/search/clusters/cl_home", None).await.0;
+    let (ok, no, gone) = (StatusCode::OK, StatusCode::FORBIDDEN, StatusCode::NOT_FOUND);
+
+    // A stranger, by their session or a token that names everything; who only works in its project;
+    // and who only runs the one it would go to.
+    assert_eq!(d.as_user("usr_eve", Method::PUT, &home(&eves), None).await.0, no);
+    assert_eq!(d.call(&d.everything("usr_eve").await, Method::PUT, &home(&eves), None).await.0, no);
+    assert_eq!(d.as_user("usr_cy", Method::PUT, &home(&to), None).await.0, no);
+    assert_eq!(d.as_user("usr_dee", Method::PUT, &home(&to), None).await.0, no);
+    // Nor to a project its admin isn't in, nor by a token of theirs that reaches only the other one.
+    assert_ne!(d.as_user("usr_ada", Method::PUT, &home(&eves), None).await.0, ok);
+    let (s, t) = d.as_user("usr_ada", Method::POST, "/v1/access/tokens", Some(json!({ "name": "team", "rules": [{ "product": "workspace", "resources": [{ "project": to }], "actions": { "admin": "allow" } }] }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    assert_eq!(d.call(t["token"].as_str().unwrap(), Method::PUT, &home(&to), None).await.0, no);
+    assert_eq!((sees("usr_bob").await, sees("usr_dee").await), (ok, gone));
+
+    assert_eq!(d.as_user("usr_ada", Method::PUT, &home(&to), None).await.0, ok);
+    assert_eq!((sees("usr_bob").await, sees("usr_dee").await, sees("usr_ada").await), (gone, ok, ok));
+    let cards = |p: &str| d.workspace.get(roll_workspace::Scope::All, p).unwrap().resources.iter().map(|r| r.r#ref.clone()).collect::<Vec<_>>();
+    assert_eq!(cards(&from), ["cl_other"]);
+    assert_eq!(cards(&to), ["cl_home"]);
+    // It's the other project's now: who only ran the one it left doesn't take it back.
+    invite("usr_dee", &to, "bob", "developer").await;
+    assert_eq!(d.as_user("usr_bob", Method::PUT, &home(&from), None).await.0, no);
+}
+
 /// What the gate tells a product a caller may do beside the route's own action (`Capable`: SQL runs
 /// as more than a writer, and drops things) is its person's role's too, whatever their token's
 /// rules say.

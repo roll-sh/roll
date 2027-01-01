@@ -69,6 +69,7 @@ export function CardMenuAt({ on, of, connects, does, close }: { on: MenuAt | und
   const gone = view?.state === "missing" || view?.state === "off" || view?.state === "closed";
   const places = says && !gone && opensPage(says.kind) ? placesOf(says.kind, does.may.card(says.kind, key)).filter((p) => !p.more).slice(1) : [];
   const to = (!gone && view && does.goesTo?.(key)) || [];
+  const owners = new Set(to.map((p) => p.owner ?? "")).size;
   const deploys = !!does.deploy && !!view?.toDeploy?.some((env) => does.may.deploys(key, env));
   const off = does.takeOff?.(key);
   const lets = !gone && view ? does.letIn?.(key) : undefined;
@@ -181,7 +182,8 @@ export function CardMenuAt({ on, of, connects, does, close }: { on: MenuAt | und
                 <MenuSubPopup>
                   {to.map((p) => (
                     <MenuItem key={p.id} onClick={opens(() => does.move!(key, p))}>
-                      {p.name}
+                      <span className="truncate">{p.name}</span>
+                      {owners > 1 && p.org && <span className="ml-auto truncate pl-4 text-muted">{p.org.display_name || p.org.name}</span>}
                     </MenuItem>
                   ))}
                 </MenuSubPopup>

@@ -1318,10 +1318,13 @@ pub fn find(method: &str, route: &str, path: &str) -> Option<Found> {
     by_path(method, path)
 }
 
+/// Makes a project the home of a resource.
+pub const HOME_ROUTE: &str = "/v1/workspace/projects/{id}/homes/{kind}/{ref}";
+
 /// A workspace membership change (`PUT`/`DELETE …/projects/{id}/resources/{kind}/{ref}`): the
 /// product and id of the resource being moved, which the evaluator also checks.
 pub fn placement(row: &Row, params: &[(String, String)]) -> Option<(&'static str, String)> {
-    if !matches!(row.route, "/v1/workspace/projects/{id}/resources/{kind}/{ref}" | "/v1/workspace/projects/{id}/homes/{kind}/{ref}") {
+    if !matches!(row.route, "/v1/workspace/projects/{id}/resources/{kind}/{ref}" | HOME_ROUTE) {
         return None;
     }
     let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
