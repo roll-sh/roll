@@ -395,13 +395,13 @@ The caches don't shrink: they are bounded, not elastic.
 1.3 GB beside the other products', and while a release swaps rolld for the next one there are two of these. So before roll mysql's memory is given away, rolld looks at how much of the node is
 free, and keeps back
 
-- **room for a second rolld**: 1 GB, or what this one holds if that's more. The supervisor asks for just that before it starts a release beside this one, so the databases are never in its way.
+- **room for a second rolld**: 1 GB, or what this one holds if that's more, and 128 MB for what is given away when nothing is free. The supervisor asks for just that before it starts a release beside this one, so the databases are never in its way.
   While a second one runs it's what that one still lacks of 1 GB, and 256 MB. Where no supervisor is, it's 256 MB;
-- **what never asks**: the caches, and what writes tables, up to their bounds. That is work that frees memory, so it mustn't wait for any.
+- **what never asks**: the caches, sleeping sessions, the log, and what writes tables, up to their bounds. That is work that frees memory, so it mustn't wait for any.
 
 It goes by the instance's memory or the container's limit, whichever leaves less. The files' cache counts as free, but for what isn't on disk yet. It's read when somebody asks for memory, ten times a second at most, and never
 otherwise. What is left then is the node's bound for everybody: statements go to disk earlier, who waits hears within 50 ms of memory that others gave back, and who fits goes past one who doesn't.
-Small statements get in all the same, and 64 MB are never taken away. (roll sqlite doesn't go by it yet.)
+Small statements get in all the same, 64 MB of them, and as much is never taken away from the others. (roll sqlite doesn't go by it yet.)
 
 A worker counts as 8 MB in the table, what one of a small database takes; it may take up to its `Limits`. **Until what they really hold is counted, roll sqlite needs nodes with 8 GB**
 ([sqlite-on.md](sqlite-on.md)). Of roll mysql's memory a plan's

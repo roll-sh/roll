@@ -1,6 +1,8 @@
 //! What is free of the node's memory. A budget's own bounds are what its holders may have at most; on a small node, or beside others
 //! who take much, there may be less. Budgets that are given a [`Free`] ([`crate::Budget::beside`]) give away no more than that, all of them together.
 //!
+//! What is given away and not used yet is forgotten at the next answer, and may be given away once more: never past a budget's share.
+//!
 //! It is asked when somebody wants memory, and not more often than every [`KNOWN`]: while nobody does, nothing happens here.
 
 use parking_lot::Mutex;

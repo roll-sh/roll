@@ -79,9 +79,9 @@ impl Room {
     }
 
     /// What of roll mysql's asks for no memory, as it frees some or is only bounded: its blocks, its commits that aren't in tables yet (there may be twice
-    /// as many), and what writes tables (half as much again while uploads hang).
+    /// as many), what writes tables (half as much again while uploads hang), and sessions that sleep.
     fn never_asks(&self) -> usize {
-        self.cache * 2 + self.work / 2 * 3
+        self.cache * 2 + self.work / 2 * 3 + self.mysql_asleep.node
     }
 }
 
@@ -90,10 +90,12 @@ impl Room {
 const MYSQL_LEAST: usize = 32 << 20;
 
 /// What stays free beside both products, so that a release can start a second rolld: that much, or what this one holds if that is more. It's what the
-/// supervisor asks for then ([`crate::supervise`]).
+/// supervisor asks for then ([`crate::supervise`]). What a budget gives away when nothing is free comes on top.
 const SECOND: usize = 1 << 30;
 /// And so much beside that, or where there never is one.
 const SPARE: usize = 256 << 20;
+/// What the one log of both may hold: what is on its way, and what it keeps for flushes and closings.
+const LOG: usize = 128 << 20;
 
 /// What the two may still be given of the node's memory: what is free of it now, without what has to stay free, and without what those take
 /// that don't ask (`rest`: the caches, and what writes tables, up to their bounds).
@@ -103,9 +105,11 @@ fn free(swaps: bool, rest: impl Fn() -> usize + Send + Sync + 'static) -> Arc<bu
             _ if !swaps => SPARE,
             // (It has only just begun, and takes the rest soon.)
             Some(holds) => SPARE + SECOND.saturating_sub(holds),
-            None => SECOND.max(crate::supervise::own_memory().unwrap_or(0)),
+            None => SECOND.max(crate::supervise::own_memory().unwrap_or(0)) + 2 * budget::FLOOR,
         };
-        Some(crate::supervise::free_memory()?.saturating_sub(stays + rest()))
+        // (Files that aren't on disk yet may lie in what stays for the second: they're there before it is.)
+        let (free, now) = crate::supervise::free_memory()?;
+        Some(free.saturating_sub(stays).min(now.saturating_sub(SPARE)).saturating_sub(rest()))
     })
 }
 
@@ -191,6 +195,9 @@ impl Databases {
         let node = if clustered { cluster.node_id().to_string() } else { args.node.clone() };
         let log = Log::start(&node, pg_storage::Objects::new(storage)?, LogConfig::default()).await?;
         let memory_mb = memory_mb.unwrap_or(16 << 10);
+        if on.on(Product::Sqlite) && memory_mb < 7_000 {
+            tracing::warn!(memory_mb, "roll sqlite on a node with less than 8 GB: what its workers hold isn't counted yet, and a few large statements can use it up");
+        }
         let room = Room::of(memory_mb);
         // What the two take without asking: up to their bounds, less what's there already.
         let rest: Arc<OnceLock<Weak<kv_store::Store>>> = Arc::default();
@@ -198,7 +205,7 @@ impl Databases {
         let sqlite_most = if on.on(Product::Sqlite) { room.cache } else { 0 };
         let free = free(crate::listen::supervised(), move || {
             let held = mysql_store.get().and_then(Weak::upgrade).map_or(0, |s| { let s = s.stats(); s.cache.memory_bytes + s.unflushed_bytes });
-            sqlite_most + mysql_most.saturating_sub(held)
+            LOG + sqlite_most + mysql_most.saturating_sub(held)
         });
         // One for both: an owner who is busy in the one has had as much less in the other.
         let cores = budget::cores::Cores::of_machine();

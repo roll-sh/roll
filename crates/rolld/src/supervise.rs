@@ -502,40 +502,39 @@ fn cached(stat: &str, prefix: &str) -> u64 {
 
 /// MiB of memory free for another process.
 fn free_memory_mb() -> Option<u64> {
-    memory(false).map(|free| free >> 20)
+    memory().map(|(free, _)| free >> 20)
 }
 
 /// Bytes of memory free for another process: the instance's (`MemAvailable`) or, when the container
 /// has a hard limit, what's left under it (its reclaimable page cache counted as free), whichever is
-/// less. None where the kernel doesn't say (not Linux). `now`: without what of the files' part isn't on disk yet, which is free only once
-/// it is.
-fn memory(now: bool) -> Option<u64> {
-    let unwritten = |text: &str, keys: &[&str]| if now { fields(text, keys) } else { 0 };
+/// less. None where the kernel doesn't say (not Linux). And the same without what of the files' part isn't on disk yet, which
+/// is free only once it is.
+fn memory() -> Option<(u64, u64)> {
+    let both = |free: u64, unwritten: u64| (free, free.saturating_sub(unwritten));
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let host = field(&info, "MemAvailable").map(|kb| kb.saturating_sub(unwritten(&info, &["Dirty", "Writeback"])) << 10);
+    let host = field(&info, "MemAvailable").map(|kb| both(kb << 10, fields(&info, &["Dirty", "Writeback"]) << 10));
     // cgroup v2, then v1 (whose "no limit" is a page-rounded i64::MAX).
     let cgroup = match std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
         Ok(max) => max.trim().parse::<u64>().ok().and_then(|max| {
             let used = read_u64("/sys/fs/cgroup/memory.current")?;
             let stat = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").unwrap_or_default();
-            let cache = cached(&stat, "").saturating_sub(unwritten(&stat, &["file_dirty", "file_writeback"]));
-            Some(max.saturating_sub(used.saturating_sub(cache)))
+            Some(both(max.saturating_sub(used.saturating_sub(cached(&stat, ""))), fields(&stat, &["file_dirty", "file_writeback"])))
         }),
         Err(_) => read_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes").filter(|max| *max < 1 << 60).and_then(|max| {
             let used = read_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes")?;
             let cache = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.stat").ok().map_or(0, |s| cached(&s, "total_"));
-            Some(max.saturating_sub(used.saturating_sub(cache)))
+            Some(both(max.saturating_sub(used.saturating_sub(cache)), 0))
         }),
     };
     match (host, cgroup) {
-        (Some(h), Some(c)) => Some(h.min(c)),
+        (Some(h), Some(c)) => Some((h.0.min(c.0), h.1.min(c.1))),
         (h, c) => h.or(c),
     }
 }
 
-/// Bytes that are free now.
-pub fn free_memory() -> Option<usize> {
-    memory(true).map(|free| free as usize)
+/// Bytes that are free, and that are free without waiting for the disk.
+pub fn free_memory() -> Option<(usize, usize)> {
+    memory().map(|(free, now)| (free as usize, now as usize))
 }
 
 /// Bytes this process holds.

@@ -26,8 +26,8 @@ const WAITING: usize = 1000;
 const WAITING_EACH: usize = 200;
 /// So often one that waits asks again for what can go, where anybody keeps such things.
 const LOOK: Duration = Duration::from_millis(50);
-/// What is never refused because the node has little left ([`Budget::beside`]): small things go on.
-const FLOOR: usize = 64 << 20;
+/// What is never refused because others leave little of the node ([`Budget::beside`]), and as much again for small things ([`Budget::little`]).
+pub const FLOOR: usize = 64 << 20;
 
 /// For whom something is held.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -577,10 +577,15 @@ impl Budget {
 
     /// Whether `n` gets in though their owner holds too much for that: `all` of the hold is next to nothing. Such holds go up to seven
     /// eighths of the node (the rest is for owners who hold next to nothing), and an owner has no more of them there than sixteen, and what
-    /// is kept for who must get in ([`Who::beyond`]). Where others leave less of the node than its share, all of them together have no more than [`FLOOR`].
+    /// is kept for who must get in ([`Who::beyond`]). Where others leave less of the node than its share, all of them together have no more than [`FLOOR`], and the last quarter of
+    /// that is for owners who hold next to nothing.
     fn is_little(&self, h: &Held, who: &Who, n: usize, all: usize) -> bool {
         let theirs = h.little.get(&who.owner).copied().unwrap_or(0);
-        let most = if self.node(h.all.node) < self.share.node { FLOOR } else { usize::MAX };
+        let most = match h.all.of(who).0.saturating_add(n) {
+            _ if self.node(h.all.node) >= self.share.node => usize::MAX,
+            owner if owner <= self.small => FLOOR,
+            _ => FLOOR / 4 * 3,
+        };
         self.little && h.littles + n <= most && all <= self.small && h.all.node + n <= self.share.node / 8 * 7 && theirs + n <= self.small * 16 + who.beyond
     }
 
@@ -995,6 +1000,15 @@ mod tests {
         let small: Vec<Hold> = (0..300).map_while(|n| b.take(&Who::new(&format!("s{n}"), &format!("s{n}")), 500 << 10).ok()).collect();
         assert_eq!(small.len(), (64 << 10) / 500, "but not without end");
         drop(small);
+        // Owners who take all they get leave room for a small thing of somebody new.
+        let many: Vec<Hold> = (0..20).flat_map(|o| {
+            let o = Who::new(&format!("o{o}"), &format!("o{o}"));
+            let large = b.take(&o, 32 * MB).ok();
+            let more: Vec<Hold> = (0..40).map_while(|_| b.take(&o, 500 << 10).ok()).collect();
+            large.into_iter().chain(more)
+        }).collect();
+        assert!(b.take(&a, 500 << 10).is_err() && (0..30).all(|n| b.take(&Who::new(&format!("n{n}"), "n"), 500 << 10).is_ok()));
+        drop(many);
         // What comes back can be had again. Others leave more: then there is more, up to the budget's own bounds.
         drop(first);
         drop(b.take(&c, 60 * MB).unwrap());
