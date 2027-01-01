@@ -850,6 +850,10 @@ impl TableHost for Database {
         })
     }
 
+    fn logged(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.shipper.wait_appended())
+    }
+
     fn sync_durability(&self) -> bool {
         self.config().durability == Durability::Sync
     }
