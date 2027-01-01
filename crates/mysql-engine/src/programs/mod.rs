@@ -607,7 +607,7 @@ impl Session {
     }
 
     async fn mentioned(&self, schema: &str, bodies: impl IntoIterator<Item = Arc<Named>>) -> Result<Mentioned> {
-        let (mut all, mut met) = (Mentioned::default(), std::collections::HashSet::new());
+        let (mut all, mut met, mut changed) = (Mentioned::default(), std::collections::HashSet::new(), std::collections::HashSet::new());
         let mut next: Vec<(String, Arc<Named>)> = bodies.into_iter().map(|b| (schema.to_string(), b)).collect();
         while let Some((schema, named)) = next.pop() {
             self.killer.check()?;
@@ -619,6 +619,19 @@ impl Session {
                         next.push((r.schema.clone(), r.program.named(&r.body)));
                     }
                 }
+            }
+            // What it changes has triggers of its own.
+            for (its, name) in &named.changed {
+                let key = (its.as_ref().unwrap_or(&schema).clone(), name.clone());
+                if changed.contains(&key) {
+                    continue;
+                }
+                match self.engine.catalog.relation(&key.0, &key.1).await?.as_deref() {
+                    Some(Relation::Table(t)) => next.extend(t.triggers.iter().map(|t| (key.0.clone(), t.program.named(&t.body)))),
+                    Some(Relation::View(v)) => next.push((v.schema.clone(), Arc::new(Named::of_view(&v.query)))),
+                    _ => {}
+                }
+                changed.insert(key);
             }
         }
         Ok(all)

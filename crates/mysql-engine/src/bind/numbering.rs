@@ -42,6 +42,8 @@ pub struct Named {
     /// Functions: a schema, if one is said, and a name.
     pub functions: BTreeSet<(Option<String>, String)>,
     pub procedures: BTreeSet<(Option<String>, String)>,
+    /// Tables and views that it changes: their triggers do their part.
+    pub changed: BTreeSet<(Option<String>, String)>,
 }
 
 /// User variables that a program gives a value, and those that it reads.
@@ -72,20 +74,34 @@ impl Mentioned {
 
 }
 
+/// Stands for a name in quotes, or with a schema, where the last word is asked for.
+const NAME: &str = "`";
+
 impl Named {
     /// What it takes in memory, about.
     pub fn bytes(&self) -> usize {
-        let calls = self.functions.iter().chain(&self.procedures).map(|(schema, name)| schema.as_ref().map_or(0, String::len) + name.len() + 64);
+        let calls = self.functions.iter().chain(&self.procedures).chain(&self.changed).map(|(schema, name)| schema.as_ref().map_or(0, String::len) + name.len() + 64);
         self.variables.given.iter().chain(&self.variables.read).map(|n| n.len() + 32).chain(calls).sum()
     }
 
     /// Of a body's text. (A variable that is compared with `=` counts as given too, and with INTO in the body all do.)
     pub fn of(body: &str) -> Named {
+        Named::gathered(body, false)
+    }
+
+    /// Of a view's query: what changes the view changes one of its tables.
+    pub fn of_view(query: &str) -> Named {
+        Named::gathered(query, true)
+    }
+
+    fn gathered(body: &str, view: bool) -> Named {
         let (b, mut at) = (body.as_bytes(), 0);
         let (mut named, mut into) = (Named::default(), false);
         let all = &mut named.variables;
         // The word right before, if nothing but spaces is between.
         let mut last = String::new();
+        // Here stand the tables that a statement changes.
+        let mut changes = false;
         let in_name = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'.') || c >= 0x80;
         // What is quoted ends with the same mark, and a doubled one doesn't end it.
         let quoted = |from: usize| {
@@ -155,6 +171,22 @@ impl Named {
                     let end = end.min(b.len());
                     let word = if c != b'`' && parts.len() == 1 { parts[0].to_ascii_lowercase() } else { String::new() };
                     into |= word == "into";
+                    match &*word {
+                        "" => {}
+                        "insert" | "delete" => changes = true,
+                        "replace" if b.get(spaces(end)) != Some(&b'(') => changes = true,
+                        "update" => changes = !matches!(&*before, "key" | "for"),
+                        "into" => changes &= matches!(&*before, "insert" | "replace" | "ignore" | "low_priority" | "high_priority" | "delayed"),
+                        "from" | "join" => changes |= view,
+                        "ignore" | "low_priority" | "high_priority" | "delayed" | "quick" | "inner" | "cross" | "left" | "right" | "outer" | "natural" | "straight_join" | "as" => {}
+                        w if mysql_parser::is_reserved(w) => changes = false,
+                        // (What stands behind a name is what else the table is called.)
+                        _ if changes && matches!(&*before, "" | "into" | "insert" | "replace" | "delete" | "update" | "from" | "join" | "straight_join" | "ignore" | "low_priority" | "high_priority" | "delayed" | "quick") => _ = named.changed.insert((None, word.clone())),
+                        _ => {}
+                    }
+                    if word.is_empty() && changes && !matches!(&*before, "as" | NAME) {
+                        named.changed.insert((parts.len().checked_sub(2).map(|n| parts[n].clone()), parts[parts.len() - 1].clone()));
+                    }
                     let called = b.get(spaces(end)) == Some(&b'(') && (word.is_empty() || !mysql_parser::is_grammars_call(&word) && !typing::Typing::is_builtin(&word));
                     let name = parts.pop().unwrap_or_default();
                     match &*before {
@@ -164,10 +196,13 @@ impl Named {
                         _ if called => _ = named.functions.insert((parts.pop(), name)),
                         _ => {}
                     }
-                    last = word;
+                    last = if word.is_empty() { NAME.to_string() } else { word };
                     at = end;
                 }
-                _ => at += 1,
+                c => {
+                    changes &= c == b',' || c == b'(' && matches!(&*before, "update" | "from" | "join");
+                    at += 1;
+                }
             }
         }
         if into {
@@ -185,15 +220,17 @@ impl Binder<'_> {
         if !self.assigns && behind.functions.is_empty() && behind.triggers.is_empty() {
             return None;
         }
+        // (And its number, or that of none: a view may read any.)
         let is_table = |name: &ObjectName| match self.name(name).ok().and_then(|name| self.relations.get(&Called { name, shared: false })?.as_deref()) {
-            Some(Relation::Table(t)) if t.indexes.len() == 1 && t.partitioning.is_none() => Table::Ordered,
-            Some(Relation::Table(t)) if t.partitioning.is_some() => Table::Parted,
-            Some(Relation::Table(_)) => Table::One,
-            _ => Table::Other,
+            Some(Relation::Table(t)) if t.indexes.len() == 1 && t.partitioning.is_none() => (Table::Ordered, t.id),
+            Some(Relation::Table(t)) if t.partitioning.is_some() => (Table::Parted, t.id),
+            Some(Relation::Table(t)) => (Table::One, t.id),
+            _ => (Table::Other, u32::MAX),
         };
         // (What is made anew for each row gives a variable its value as often as the plan asks for it.)
         let called = |name: &ObjectName| behind.functions.get(&self.name(name).ok().map(|n| crate::catalog::ProgramKind::Function.name(&n.schema, &n.name))?);
-        unsure(writes, &is_table, &called, targets.iter().filter_map(|t| behind.triggers.get(t)), self.lateral, alone)
+        let set_off = targets.iter().filter_map(|t| behind.triggers.get(t));
+        unsure(writes, Look { is_table: &is_table, called: &called, common: vec![], seen: vec![], shapes: 0, own: true, met: vec![], calls: vec![] }, behind.functions.values(), set_off, targets, self.lateral, alone)
     }
 }
 
@@ -221,7 +258,7 @@ enum Table {
 }
 
 struct Look<'a> {
-    is_table: &'a dyn Fn(&ObjectName) -> Table,
+    is_table: &'a dyn Fn(&ObjectName) -> (Table, u32),
     /// What a stored function does.
     called: &'a dyn Fn(&ObjectName) -> Option<&'a Mentioned>,
     /// Common tables in sight.
@@ -229,13 +266,18 @@ struct Look<'a> {
     /// Each variable, whether it is given a value there or read, and where.
     seen: Vec<(String, bool, Place)>,
     shapes: usize,
+    /// It isn't in a query in FROM or a common table. Those may be taken into the query around them, and a function in one is called for the rows
+    /// that stay there, and for each time that its column is named.
+    own: bool,
+    /// The tables that are read, by their numbers.
+    met: Vec<u32>,
+    /// What the functions do that are called in the text: a view may call others.
+    calls: Vec<&'a Mentioned>,
 }
 
 /// A variable that the statement gives a value and reads, not all in one of the shapes.
-fn unsure<'a>(
-    writes: Writes<'a>, is_table: &'a dyn Fn(&ObjectName) -> Table, called: &'a dyn Fn(&ObjectName) -> Option<&'a Mentioned>, triggers: impl Iterator<Item = &'a Mentioned>, lateral: bool, alone: bool,
-) -> Option<String> {
-    let mut l = Look { is_table, called, common: vec![], seen: vec![], shapes: 0 };
+fn unsure<'a>(writes: Writes<'a>, mut l: Look<'a>, functions: impl Iterator<Item = &'a Mentioned>, triggers: impl Iterator<Item = &'a Mentioned>, targets: &[u32], lateral: bool, alone: bool) -> Option<String> {
+    let inserts = matches!(writes, Writes::Insert(_));
     // What its triggers do belongs to the list that is written, or to SET.
     let written = match writes {
         Writes::Insert(i) => {
@@ -256,7 +298,7 @@ fn unsure<'a>(
             l.with(u.with.as_ref());
             let its = l.shape();
             let from = l.tables(&u.tables, its);
-            let sorted = !u.order_by.is_empty() || u.filter.is_none() && from != Table::Parted || from == Table::Ordered;
+            let sorted = orders(&u.order_by) || u.order_by.is_empty() && (u.filter.is_none() && from != Table::Parted || from == Table::Ordered);
             let place = if sorted && (from != Table::Other || alone) && !asks(u.filter.iter().chain(u.order_by.iter().map(|o| &o.expr))) { Place::Shape(its) } else { Place::List };
             u.set.iter().for_each(|a| l.expr(&a.value, place));
             l.apart(u.filter.iter().chain(&u.limit).chain(u.order_by.iter().map(|o| &o.expr)));
@@ -270,6 +312,11 @@ fn unsure<'a>(
             Place::List
         }
     };
+    for m in functions.filter(|m| !l.calls.iter().any(|c| std::ptr::eq(*c, *m))).collect::<Vec<_>>() {
+        l.mentioned(m, Place::Apart);
+    }
+    // (Of a table that is filled from itself all rows are read before the first is written.)
+    let from_itself = inserts && l.met.iter().any(|t| *t == u32::MAX || targets.contains(t));
     let mut all: BTreeMap<String, ([bool; 2], BTreeSet<Place>)> = BTreeMap::new();
     for (name, given, place) in l.seen {
         let (how, places) = all.entry(name).or_default();
@@ -280,7 +327,7 @@ fn unsure<'a>(
     triggers.for_each(|m| set_off.add(m));
     all.into_iter().find(|(name, ([read, given], places))| {
         let (gives, reads) = (set_off.given.contains(name), set_off.read.contains(name));
-        let apart = lateral || places.len() > 1 || !matches!(places.first(), Some(Place::Shape(_))) || (gives || reads) && places.first() != Some(&written);
+        let apart = lateral || places.len() > 1 || !matches!(places.first(), Some(Place::Shape(_))) || (gives || reads) && (from_itself || places.first() != Some(&written));
         (*given || gives) && (*read || reads) && apart
     }).map(|(name, _)| name)
 }
@@ -310,7 +357,8 @@ impl<'a> Look<'a> {
             A::UserVar(v) => self.seen.push((v.name.to_lowercase(), false, place)),
             A::Func { name, .. } => {
                 if let Some(m) = (self.called)(name) {
-                    self.mentioned(m, if m.given.is_empty() { place } else { given });
+                    self.calls.push(m);
+                    self.mentioned(m, if m.given.is_empty() || self.own { given } else { given.max(Place::List) });
                 }
             }
             A::AssignUserVar { name, .. } => self.seen.push((name.name.to_lowercase(), true, given)),
@@ -324,7 +372,9 @@ impl<'a> Look<'a> {
 
     fn with(&mut self, with: Option<&'a ast::With>) {
         for t in with.iter().flat_map(|w| &w.tables) {
+            let own = std::mem::take(&mut self.own);
             self.query(&t.query, true, Place::List);
+            self.own = own;
             let is = if with.is_some_and(|w| w.recursive) { Table::Other } else { self.is(&t.query) };
             self.common.push((&t.name.name, is));
         }
@@ -368,7 +418,7 @@ impl<'a> Look<'a> {
     fn select(&mut self, s: &'a ast::Select, order: &'a [ast::OrderItem], listed: bool, other: Place) -> Place {
         let its = self.shape();
         let from = self.tables(&s.from, its);
-        let sorted = from == Table::Ordered || matches!(from, Table::One | Table::Parted) && !order.is_empty();
+        let sorted = from == Table::Ordered || matches!(from, Table::One | Table::Parted) && orders(order);
         let sorted = sorted && !asks(s.filter.iter().chain(order.iter().map(|o| &o.expr)));
         let place = match () {
             // (What starts a variable belongs to the query around it, which says so.)
@@ -389,7 +439,7 @@ impl<'a> Look<'a> {
     /// Goes through what is in FROM, and says what it is together, but for what starts a variable beside it.
     fn tables(&mut self, all: &'a [TableRef], its: usize) -> Table {
         let mut met = vec![];
-        all.iter().for_each(|t| self.table(t, its, &mut met));
+        all.iter().for_each(|t| self.table(t, its, true, &mut met));
         match met[..] {
             [] => Table::Ordered,
             [one] => one,
@@ -397,24 +447,33 @@ impl<'a> Look<'a> {
         }
     }
 
-    fn table(&mut self, t: &'a TableRef, its: usize, met: &mut Vec<Table>) {
+    /// `crossed`: every row of it meets every row beside it. A variable is started once, before, only there.
+    fn table(&mut self, t: &'a TableRef, its: usize, crossed: bool, met: &mut Vec<Table>) {
         walk::deeper(|| match &t.kind {
             TableRefKind::Derived { lateral, query, .. } => {
-                let starts = !lateral && query.order_by.is_empty() && matches!(&query.body, QueryBody::Select(s) if is_start(s));
+                let starts = crossed && !lateral && query.order_by.is_empty() && matches!(&query.body, QueryBody::Select(s) if is_start(s));
+                let own = std::mem::take(&mut self.own);
                 self.query(query, !lateral, if starts { Place::Shape(its) } else { Place::List });
+                self.own = own;
                 if !starts {
                     met.push(self.is(query));
                 }
             }
-            TableRefKind::Table(t) => met.push(self.named(&t.name)),
+            TableRefKind::Table(t) => {
+                if !self.is_common(&t.name) {
+                    self.met.push((self.is_table)(&t.name).1);
+                }
+                met.push(self.named(&t.name));
+            }
             TableRefKind::JsonTable(j) => {
                 met.push(Table::Ordered);
                 self.expr(&j.doc, Place::Apart);
             }
-            TableRefKind::List(l) => l.iter().for_each(|t| self.table(t, its, met)),
+            TableRefKind::List(l) => l.iter().for_each(|t| self.table(t, its, crossed, met)),
             TableRefKind::Join(j) => {
-                self.table(&j.left, its, met);
-                self.table(&j.right, its, met);
+                let crossed = crossed && j.kind == ast::JoinKind::Inner && j.on.is_none() && !j.natural;
+                self.table(&j.left, its, crossed, met);
+                self.table(&j.right, its, crossed, met);
                 if let Some(ast::JoinOn::On(e)) = &j.on {
                     self.expr(e, Place::Apart);
                 }
@@ -424,7 +483,11 @@ impl<'a> Look<'a> {
 
     fn named(&self, name: &ObjectName) -> Table {
         let common = self.common.iter().rev().find(|(c, _)| name.schema.is_none() && same_name(c, &name.name.name));
-        common.map_or_else(|| (self.is_table)(name), |(_, is)| *is)
+        common.map_or_else(|| (self.is_table)(name).0, |(_, is)| *is)
+    }
+
+    fn is_common(&self, name: &ObjectName) -> bool {
+        name.schema.is_none() && self.common.iter().any(|(c, _)| same_name(c, &name.name.name))
     }
 
     /// What a query in FROM is: made before it is read, or the rows of one table in their order.
@@ -452,25 +515,32 @@ impl<'a> Look<'a> {
             QueryBody::SetOperation(_) => Table::One,
             QueryBody::Values(_) => Table::Ordered,
         });
-        if matches!(is, Table::One | Table::Parted) && !q.order_by.is_empty() { Table::Ordered } else { is }
+        let placed = |o: &ast::OrderItem| matches!(o.expr.kind, A::Literal(ast::Literal::Int(_)));
+        if matches!(is, Table::One | Table::Parted) && (orders(&q.order_by) || q.order_by.iter().any(placed)) { Table::Ordered } else { is }
     }
 }
 
 /// How many of its parts, from the left, are worked out whatever the others are, or only where MySQL's choice is plain: IF, CASE, IFNULL. Most
 /// others leave out what follows a NULL, and not all of them always: AND only in the condition of an IF, `n * (@n := x)` and not every function.
+/// LEAST and GREATEST work a DECIMAL out twice.
 fn always_asked(e: &ast::Expr) -> usize {
     use ast::BinaryOp as B;
     match &e.kind {
-        A::Case { operand: None, .. } | A::AssignUserVar { .. } | A::IsNull { .. } | A::Cast { .. } => usize::MAX,
+        A::Case { operand: None, .. } | A::AssignUserVar { .. } | A::IsNull { .. } | A::Cast { ty: ast::CastType::Char { .. } | ast::CastType::Decimal { .. } | ast::CastType::Signed | ast::CastType::Unsigned, .. } => usize::MAX,
         A::Binary { op: B::Eq | B::NullSafeEq | B::Ne | B::Lt | B::Le | B::Gt | B::Ge, .. } => usize::MAX,
         A::Binary { .. } => 1,
         A::Func { name, .. } if name.schema.is_none() => match &*name.name.name.to_ascii_lowercase() {
-            "if" | "ifnull" | "coalesce" | "concat" | "least" | "greatest" => usize::MAX,
+            "if" | "ifnull" | "coalesce" | "concat" => usize::MAX,
             "round" | "truncate" | "abs" | "floor" | "ceiling" | "lpad" | "rpad" | "format" => 1,
             _ => 0,
         },
         _ => 0,
     }
+}
+
+/// It goes by a column. (By a constant it's none.)
+fn orders(order: &[ast::OrderItem]) -> bool {
+    order.iter().any(|o| walk::any(&o.expr, &mut |e| matches!(e.kind, A::Column(_))))
 }
 
 /// There is a subquery in them: MySQL may make a join of it, whose rows come in an order of their own.

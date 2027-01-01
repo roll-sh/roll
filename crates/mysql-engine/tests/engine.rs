@@ -152,7 +152,9 @@ async fn only_what_numbers_one_table_stores_what_a_variable_has() {
         "SELECT id, @n := @n + 1, 0 FROM k WHERE g > 0", "SELECT id, @n := @n + 1, 0 FROM h", "SELECT id, @n := @n + 1, 0 FROM t WHERE id IN (SELECT g FROM k) ORDER BY id",
         "SELECT id, @n := @n + 1, 0 FROM (SELECT * FROM t WHERE id IN (SELECT g FROM k) ORDER BY id) v",
         // And where it may not be given one, as a NULL stands before it.
-        "SELECT id, IF(x > 5 AND (@n := x) > 0, 1, 0), @n FROM t", "SELECT id, x * (@n := x), @n FROM t", "SELECT id, x IN (1, @n := x), @n FROM t", "SELECT id, x BETWEEN 1 AND (@n := x), @n FROM t",
+        "SELECT id, IF(x > 5 AND (@n := x) > 0, 1, 0), @n FROM t", "SELECT id, x * (@n := x), @n FROM t", "SELECT id, x IN (1, @n := x), @n FROM t", "SELECT id, x BETWEEN 1 AND (@n := x), @n FROM t", "SELECT id, LEAST(@n := @n + 1, 5), @n FROM t",
+        // What starts a variable is joined otherwise than row by row, and an order that is none.
+        "SELECT id, @n := @n + 1, 0 FROM t LEFT JOIN (SELECT @n := 0) i ON 1 = 1 ORDER BY id DESC", "SELECT id, @n := @n + 1, 0 FROM t STRAIGHT_JOIN (SELECT @n := 0) i ORDER BY id DESC", "SELECT id, @n := @n + 1, 0 FROM k ORDER BY NULL",
     ] {
         for how in ["INSERT INTO w", "REPLACE INTO w", "CREATE TABLE c"] {
             let said = a.run(&format!("{how} {}", if how.starts_with("CREATE") { format!("SELECT * FROM ({q}) q (id, a, b)") } else { q.into() })).await;
@@ -162,7 +164,7 @@ async fn only_what_numbers_one_table_stores_what_a_variable_has() {
     }
     for q in [
         "DELETE FROM t WHERE (@n := @n + 1) > 2", "DELETE FROM t WHERE (@n := @n + 1) > 2 ORDER BY id DESC", "DELETE FROM t ORDER BY (@n := @n + 1) DESC LIMIT 1", "DELETE FROM t WHERE (SELECT @n := @n + 1) > 2", "DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE (@n := @n + 1) > 2) q)",
-        "UPDATE t SET x = (@n := @n + 1) WHERE @n < 2", "UPDATE k SET g = (@n := @n + 1) WHERE g > 0", "UPDATE t SET x = @n WHERE (@n := id) > 1", "UPDATE t JOIN t u ON u.g = t.g SET t.x = (@n := @n + 1)", "UPDATE t JOIN (SELECT g, @n := @n + SUM(x) s FROM t GROUP BY g) v USING (g) SET t.x = v.s",
+        "UPDATE t SET x = (@n := @n + 1) WHERE @n < 2", "UPDATE k SET g = (@n := @n + 1) WHERE g > 0", "UPDATE k SET g = (@n := @n + 1) WHERE g > 0 ORDER BY 1 + 1", "UPDATE k SET g = (@n := @n + 1) ORDER BY NULL", "UPDATE t SET x = @n WHERE (@n := id) > 1", "UPDATE t JOIN t u ON u.g = t.g SET t.x = (@n := @n + 1)", "UPDATE t JOIN (SELECT g, @n := @n + SUM(x) s FROM t GROUP BY g) v USING (g) SET t.x = v.s",
         "INSERT INTO w VALUES (1, (SELECT MAX(s) FROM (SELECT @n := @n + SUM(x) s FROM t GROUP BY g) v), 0)", "INSERT INTO w SELECT id, @n := @n + 1, 0 FROM t ON DUPLICATE KEY UPDATE a = @n",
     ] {
         assert!(a.run(q).await.starts_with("1235 "), "{q}");
@@ -194,9 +196,15 @@ async fn what_programs_do_with_a_variable_counts_too() {
     a.run("CREATE FUNCTION up(a INT) RETURNS INT NO SQL BEGIN SET @n = IFNULL(@n, 0) + a; RETURN @n; END; CREATE FUNCTION far(a INT) RETURNS INT NO SQL RETURN `up`(a) + 0; CREATE FUNCTION plain(a INT) RETURNS INT NO SQL RETURN a + @one /* @n = 1 */").await;
     a.run("CREATE TRIGGER g BEFORE INSERT ON tr FOR EACH ROW SET @n = @n + 1").await;
     a.run("CREATE PROCEDURE one_more() SET @n = @n + 1; CREATE TABLE tc LIKE tr; CREATE TRIGGER c BEFORE INSERT ON tc FOR EACH ROW CALL /* not seen in the trigger */ `test`.one_more").await;
+    a.run("CREATE VIEW numbered AS SELECT up(1) r, id, x FROM t; CREATE VIEW vtr AS SELECT * FROM tr; CREATE TABLE td LIKE tr; CREATE TRIGGER d AFTER INSERT ON td FOR EACH ROW INSERT INTO tr VALUES (NEW.id, 0); CREATE TABLE tv LIKE tr; CREATE TRIGGER e AFTER INSERT ON tv FOR EACH ROW INSERT INTO `vtr` (id, a) VALUES (NEW.id, 0)").await;
     for q in [
         "DELETE FROM t WHERE up(1) > 2", "DELETE FROM t WHERE far(1) > 2 ORDER BY id DESC", "DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE up(1) > 2) q)", "UPDATE t SET x = @n WHERE up(1) > 1", "UPDATE t SET x = up(1) WHERE @n < 2",
         "INSERT INTO w SELECT id, @n, up(1) FROM t WHERE up(0) < 20", "INSERT INTO w SELECT t.id, far(1), 0 FROM t JOIN t u ON u.x >= t.x", "INSERT INTO tr SELECT id, x FROM t WHERE @n < 2", "INSERT INTO tc SELECT id, x FROM t WHERE @n < 2", "INSERT INTO tr SELECT id, @n := @n + 1 FROM t WHERE @n < 9",
+        // A view or a derived table may be taken into the query around it, and the function is called then for the rows that stay.
+        "INSERT INTO w SELECT id, r, 0 FROM numbered WHERE x > 5", "INSERT INTO w SELECT id, r, 0 FROM (SELECT up(1) r, id, x FROM t ORDER BY x DESC) q WHERE x > 5", "INSERT INTO w WITH q AS (SELECT up(1) r, id FROM t) SELECT id, r, r FROM q",
+        "DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id, r FROM numbered) q WHERE r > 1)",
+        // A trigger that sets off another one, also through a view; and a table that is filled from itself.
+        "INSERT INTO td SELECT id, a FROM (SELECT id, @n a FROM t ORDER BY id) q", "INSERT INTO tv SELECT id, MAX(@n) FROM t GROUP BY id", "INSERT INTO tr SELECT id + 9, @n := @n + 1 FROM tr ORDER BY id",
     ] {
         assert!(a.run(q).await.starts_with("1235 @n given") || a.run(q).await.contains("@n given a value and read"), "{q}");
     }

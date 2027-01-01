@@ -347,6 +347,10 @@ impl Binder<'_> {
             A::Cast { expr, ty: written, .. } => {
                 let mut a = self.cast_operand(expr, written)?;
                 let mut ty = self.types.cast_type(written)?;
+                // (The DOUBLE that a variable is given here is cut.)
+                if matches!(expr.kind, A::AssignUserVar { .. }) && a.ty.is_real() && ty.is_integer() {
+                    a = self.types.call("truncate", vec![a, typing::constant(Value::Int(0), Type::int(Kind::BigInt, false))])?;
+                }
                 // (A new table's column is as wide as what is cast, if no length is said.)
                 if self.makes_columns && ty.length == u32::MAX && !a.ty.is_blob() && a.ty.kind != Kind::Json {
                     let bytes = if ty.is_binary() && (a.ty.is_string() || matches!(a.ty.kind, Kind::Enum | Kind::Set)) { a.ty.charset().max_len() } else { 1 };

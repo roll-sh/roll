@@ -940,6 +940,21 @@
   6 | same | 9.00
   6 | same | 9.00
   rows 24
+>>> 83eec125 s1 SELECT id, CAST(@v5 := x + 0e0 AS SIGNED), CAST(@v5 := x AS SIGNED), CAST(x + 0e0 AS SIGNED), CAST(@
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
+# CAST(@v5 := x + 0e0 AS SIGNED) longlong(21) charset 63 binary
+# CAST(@v5 := x AS SIGNED) longlong(21) charset 63 binary
+# CAST(x + 0e0 AS SIGNED) longlong(21) charset 63 binary
+# CAST(@v5 := -x - 0e0 AS UNSIGNED) longlong(21) charset 63 unsigned binary
+  = id | CAST(@v5 := x + 0e0 AS SIGNED) | CAST(@v5 := x AS SIGNED) | CAST(x + 0e0 AS SIGNED) | CAST(@v5 := -x - 0e0 AS UNSIGNED)
+  1 | 0 | 0 | 0 | 0
+  2 | 1 | 2 | 2 | 18446744073709551615
+  3 | 1 | 1 | 1 | 18446744073709551615
+  4 | 2 | 3 | 3 | 18446744073709551614
+  rows 4
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
 >>> 6a4d510f s1 SET @t = 0
   ok 0
 >>> 7a488b09 s1 PREPARE p FROM 'SELECT id, @t, @t := x FROM t ORDER BY id'

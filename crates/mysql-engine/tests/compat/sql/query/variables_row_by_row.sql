@@ -171,6 +171,8 @@ INSERT INTO q SELECT id, CASE WHEN @v2 = g THEN 'same' ELSE @v2 := g END, @v2 :=
 INSERT INTO q SELECT id, @v3 + 1, @v3 := s FROM o ORDER BY id;
 INSERT INTO q SELECT id, @v4 := @v4 + 1, @v4 := GREATEST(IFNULL(@v4, 0), x) FROM o ORDER BY id;
 SELECT * FROM q;
+-- An integer made of a DOUBLE right where a variable is given it is cut, and of a DECIMAL it's rounded.
+SELECT id, CAST(@v5 := x + 0e0 AS SIGNED), CAST(@v5 := x AS SIGNED), CAST(x + 0e0 AS SIGNED), CAST(@v5 := -x - 0e0 AS UNSIGNED) FROM o WHERE id < 5 ORDER BY id;
 -- A prepared statement takes a variable as what it was at PREPARE.
 SET @t = 0;
 PREPARE p FROM 'SELECT id, @t, @t := x FROM t ORDER BY id';

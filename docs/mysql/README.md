@@ -391,7 +391,7 @@ in `tests/compat/pending.txt`.
   there (`query/variables_row_by_row`). MySQL calls this deprecated and its order undefined: write window functions in new statements.
   - **Where the answer is stored, only what numbers or adds up the rows of one table is taken.** `INSERT … SELECT`, `REPLACE … SELECT`,
     `CREATE TABLE … SELECT`, `UPDATE` and `DELETE` that give a variable a value and read it may do that in
-    - the select list of a query over one table, or over one query in `FROM`, without groups, aggregates, windows, `DISTINCT` or
+    - the select list of a query over one table, or over one query in `FROM` (and `(SELECT @n := 0) i` beside it, behind a comma or `JOIN`), without groups, aggregates, windows, `DISTINCT` or
       `HAVING`, and with an `ORDER BY`: `INSERT INTO w SELECT id, @n := @n + 1 FROM t, (SELECT @n := 0) i ORDER BY x`. The query may itself be a
       derived table or a common table of the statement.
     - the `SET` of an `UPDATE` of one table with an `ORDER BY`, or without a `WHERE`
@@ -401,15 +401,17 @@ in `tests/compat/pending.txt`.
     is open, in MySQL as here, and with `ROW_NUMBER()` too: `ORDER BY score, id` settles it. **Everything else is refused with 1235**, as what MySQL stores
     then hangs on its plan: the variable in a `WHERE`, `ON`, `HAVING`, `GROUP BY`, `ORDER BY` or `LIMIT`, over a join, beside groups, in a subquery, or beside a subquery in the `WHERE` or `ORDER BY`,
     and where a `:=` stands behind a value that may be NULL, as in `n * (@a := x)` or `a AND (@b := y)`: MySQL doesn't always get there. (In `IF`, `CASE`, `IFNULL`,
-    `CONCAT`, `GREATEST`, a comparison, and first in a calculation, `LPAD` or `ROUND` it's taken.) What a function that is
-    called or a trigger of the table gives a variable counts as the statement's. To write it instead, number the rows first, in a derived
+    `CONCAT`, a comparison, and first in a calculation, `LPAD` or `ROUND` it's taken. In `LEAST` and `GREATEST` it isn't.) What a function that is
+    called, a trigger of the table, or a trigger behind that one gives a variable counts as the statement's. So a function that counts, `rownum()`, is taken in the statement's own
+    select list, in `SET` and in `VALUES`, but not in a view, a derived table or a common table, and a table whose trigger counts isn't filled from itself. To write it instead, number the rows first, in a derived
     table with an `ORDER BY` of its own, and join that: `… FROM t JOIN (SELECT id, @n := @n + 1 n FROM u, (SELECT @n := 0) i ORDER BY x) v USING (id)`,
     in `UPDATE … JOIN` too. Put groups in a query of their own and count around it: `SELECT g, s, @n := @n + 1 FROM (SELECT g, SUM(x) s FROM t
     GROUP BY g) v ORDER BY s`. Or write a window function. A variable that is only read (`WHERE id = @id`) or only given a value is taken
     anywhere, `SELECT … INTO @v` and `SET` are as ever, and a `:=` in an `UPDATE` or `DELETE` through a view is MySQL's error 1288.
   - **A plain `SELECT` shows an answer for all of these**, which may be another one than MySQL's: where a join, a group, a condition or a
     `HAVING` with an alias reads or gives the variable, where there is no `ORDER BY` (the rows come in the order of the plan, and are counted in
-    it). What a variable has after a statement that failed, or after `DISTINCT`, isn't the same
+    it), and where a function that gives a variable a value stands beside groups: MySQL calls it for each row. Names of variables that differ in an accent, `@é` and `@e`, are two
+    here and one in MySQL. What a variable has after a statement that failed, or after `DISTINCT`, isn't the same
     either.
   - **Stored otherwise than in MySQL, on purpose:** functions, procedures and triggers that count in a variable. There, a program keeps the type that a
     variable had when the connection first ran it, so a sum that began as an integer stays one and loses its decimals, until the next
