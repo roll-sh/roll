@@ -380,11 +380,12 @@ async fn serving_seen(api: axum::Router, observe: Option<Arc<dyn roll_edge::http
     (addr, connector(&[leaf(&cert)], None), drain)
 }
 
-/// A client that leaves before its answer begins is told of, with the route it waited at; one that got its answer isn't.
+/// A client that leaves before its answer begins is told of, with the route it waited at and whether the node was stopping; one that
+/// got its answer isn't, nor one whose handler panicked.
 #[tokio::test]
 async fn a_client_that_leaves_before_its_answer_is_told_of() {
     #[derive(Default)]
-    struct Left(std::sync::Mutex<Vec<(String, Option<String>, Duration)>>);
+    struct Left(std::sync::Mutex<Vec<(String, Option<String>, Duration, bool)>>);
     impl roll_edge::http::Observe for Left {
         fn name(&self, _: &Host) -> &'static str {
             "api"
@@ -392,8 +393,8 @@ async fn a_client_that_leaves_before_its_answer_is_told_of() {
         fn observe(&self, _: &Host, _: &axum::http::Method, _: std::time::Instant, resp: axum::response::Response) -> axum::response::Response {
             resp
         }
-        fn left(&self, _: &Host, method: &axum::http::Method, started: std::time::Instant, route: Option<&str>) {
-            self.0.lock().unwrap().push((method.to_string(), route.map(str::to_string), started.elapsed()));
+        fn left(&self, _: &Host, method: &axum::http::Method, started: std::time::Instant, route: Option<&str>, stopping: bool) {
+            self.0.lock().unwrap().push((method.to_string(), route.map(str::to_string), started.elapsed(), stopping));
         }
     }
     // (As rolld's access layer does.)
@@ -403,13 +404,18 @@ async fn a_client_that_leaves_before_its_answer_is_told_of() {
         }
         next.run(req).await
     });
-    let api = axum::Router::new().route("/", get(|| async { "answer" })).route("/slow/{id}", get(|| async { std::future::pending::<&str>().await })).layer(says);
+    let api = axum::Router::new().route("/", get(|| async { "answer" })).route("/slow/{id}", get(|| async { std::future::pending::<&str>().await }));
+    let api = api.route("/broken", get(|| async { if true { panic!("a handler's") } })).layer(says);
     let left = Arc::new(Left::default());
-    let (addr, c, _drain) = serving_seen(api, Some(left.clone())).await;
+    let (addr, c, drain) = serving_seen(api, Some(left.clone())).await;
+    let mut io = kept_open(addr, &c).await;
+    io.write_all(b"GET /broken HTTP/1.1\r\nHost: api.roll.test\r\n\r\n").await.unwrap();
+    let _ = io.read_to_end(&mut Vec::new()).await;
     let mut io = kept_open(addr, &c).await;
     io.write_all(b"GET /slow/hidden?also=hidden HTTP/1.1\r\nHost: api.roll.test\r\n\r\n").await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(left.0.lock().unwrap().is_empty(), "it still waits");
+    drain.start();
     drop(io);
     for _ in 0..200 {
         if !left.0.lock().unwrap().is_empty() {
@@ -420,7 +426,7 @@ async fn a_client_that_leaves_before_its_answer_is_told_of() {
     let left = left.0.lock().unwrap();
     assert_eq!(left.len(), 1, "{left:?}");
     assert_eq!((left[0].0.as_str(), left[0].1.as_deref()), ("GET", Some("/slow/{id}")));
-    assert!(left[0].2 >= Duration::from_millis(100), "{left:?}");
+    assert!(left[0].2 >= Duration::from_millis(100) && left[0].3, "{left:?}");
 }
 
 /// A connection that had an answer (to [`ASK`]) and stays open.

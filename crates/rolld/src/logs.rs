@@ -432,14 +432,14 @@ impl roll_edge::http::Observe for EdgeAccess {
         Access { listener: "https", method: method.clone(), route, product, forwarded: false, indexing, status, started, ttfb: started.elapsed(), step: step.unwrap_or_default() }.wrap(resp)
     }
 
-    fn left(&self, host: &roll_edge::Host, method: &Method, started: Instant, route: Option<&str>) {
+    fn left(&self, host: &roll_edge::Host, method: &Method, started: Instant, route: Option<&str>, stopping: bool) {
         let waited = started.elapsed();
         if waited < LEFT {
             return;
         }
         let (route, product) = route_at(host, route.map(str::to_string));
         let method = roll_net::said::method_name(method.as_str());
-        tracing::info!(method, route, product, waited_ms = waited.as_millis() as u64, "edge: a client left before its answer began");
+        tracing::info!(method, route, product, waited_ms = waited.as_millis() as u64, stopping, "edge: a client left before its answer began");
     }
 }
 
