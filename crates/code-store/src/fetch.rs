@@ -65,7 +65,7 @@ pub(crate) fn line_of_changesets() -> String {
 }
 
 impl Store {
-    fn git_rows<T: code_sql::FromValue>(&self, repo: &str, ids: &[Oid], table: &str, field: &str) -> anyhow::Result<HashMap<Oid, T>> {
+    pub(crate) fn git_rows<T: code_sql::FromValue>(&self, repo: &str, ids: &[Oid], table: &str, field: &str) -> anyhow::Result<HashMap<Oid, T>> {
         let mut rows = HashMap::new();
         for page in ids.chunks(PAGE) {
             let args = std::iter::once(Text(repo)).chain(page.iter().map(|o| Blob(&o.0))).collect::<Vec<_>>();

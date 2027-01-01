@@ -34,6 +34,9 @@ pub struct ImportReport {
 const CHUNK: usize = 2000;
 const CHUNK_BYTES: usize = 128 << 20;
 
+/// What one write of trees takes.
+const TREES_AT_ONCE: usize = 8 << 20;
+
 /// The most files and folders the commits of one import change together: this many, and so many
 /// more for each commit.
 const MAX_CHANGES: usize = 6_000_000;
@@ -83,7 +86,10 @@ impl Store {
             }
         }
 
+        // A client that finds nothing in common sends everything: what's there already is asked for, and never sent to the database again.
         report.blobs = blobs.len();
+        let there = self.blob_sizes(repo, &blobs.iter().map(|(oid, _)| *oid).collect::<Vec<_>>())?;
+        blobs.retain(|(oid, _)| !there.contains_key(oid));
         let mut uploads = futures::stream::iter(blobs.into_iter().map(|(oid, data)| self.put_blob_with_oid(repo, oid, data)))
             .buffer_unordered(32);
         while let Some(r) = uploads.next().await {
@@ -93,28 +99,31 @@ impl Store {
 
         report.trees = trees.len();
         report.tags = tags.len();
+        let there = self.git_rows::<Vec<u8>>(repo, &trees.iter().map(|(oid, _)| *oid).collect::<Vec<_>>(), "trees", "oid")?;
+        trees.retain(|(oid, _)| !there.contains_key(oid));
         for (_, data) in &trees {
             pieces.next().await;
             git::parse_tree(data)?;
         }
-        let mut steps = crate::db::Steps::default();
-        steps.trees(repo, trees.iter().map(|(o, d)| (o, d)));
-        steps.insert(
-            "INSERT OR IGNORE INTO git_raw (repo, oid, kind, data)",
-            "",
-            tags.iter().map(|(oid, data)| vec![ValueRef::Text(repo), ValueRef::Blob(&oid.0), ValueRef::Int(Kind::Tag.db_code()), ValueRef::Blob(data)]).collect(),
-        );
-        self.db.write(|c| steps.run(c))?;
-        drop(steps);
+        // (A tree without those under it is nobody's yet: a commit is only stored once all that it changes is there.)
+        let mut rest = &trees[..];
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let n = rest.iter().take_while(|(_, data)| { bytes += data.len(); bytes <= TREES_AT_ONCE }).count().max(1);
+            let (now, later) = rest.split_at(n);
+            let mut steps = crate::db::Steps::default();
+            steps.trees(repo, now.iter().map(|(o, d)| (o, d)));
+            self.db.write(|c| steps.run(c))?;
+            pieces.next().await;
+            rest = later;
+        }
         drop(trees);
 
         // Commits, parents first.
         let mut parsed: HashMap<Oid, git::CommitParts> = HashMap::new();
-        for (oid, data) in &commits {
+        let there = self.git_rows::<Vec<u8>>(repo, &commits.keys().copied().collect::<Vec<_>>(), "git_commits", "oid")?;
+        for (oid, data) in commits.iter().filter(|(oid, _)| !there.contains_key(oid)) {
             pieces.next().await;
-            if self.changeset_of_git(repo, oid)?.is_some() {
-                continue;
-            }
             parsed.insert(*oid, git::parse_commit(data).map_err(|e| invalid(format!("commit {oid}: {e}")))?);
         }
         let order = topo_order(&parsed);
@@ -205,6 +214,16 @@ impl Store {
             }
         }
         self.write_imported(repo, &mut rows)?;
+        // Last: a tag that's there has what it names.
+        if !tags.is_empty() {
+            let mut steps = crate::db::Steps::default();
+            steps.insert(
+                "INSERT OR IGNORE INTO git_raw (repo, oid, kind, data)",
+                "",
+                tags.iter().map(|(oid, data)| vec![ValueRef::Text(repo), ValueRef::Blob(&oid.0), ValueRef::Int(Kind::Tag.db_code()), ValueRef::Blob(data)]).collect(),
+            );
+            self.db.write(|c| steps.run(c))?;
+        }
         Ok(report)
     }
 
