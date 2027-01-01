@@ -236,7 +236,7 @@ fn valid_tag(tag: &str) -> bool {
 }
 
 /// Where releases and the record are read, and reports written.
-struct Source(Objects);
+struct Source(Objects, StorageConfig);
 
 impl Source {
     fn open(spec: &str) -> anyhow::Result<Self> {
@@ -253,7 +253,7 @@ impl Source {
             }
             None => StorageConfig::Local(PathBuf::from(spec)),
         };
-        Ok(Source(Objects::new(&config)?))
+        Ok(Source(Objects::new(&config)?, config))
     }
 
     async fn desired(&self) -> anyhow::Result<Option<Desired>> {
@@ -743,7 +743,7 @@ const GIVES_WAY_FOR: Duration = Duration::from_secs(60);
 /// seconds and more on each node before a swap, all nodes at once. So unless it's `urgent` it gives way to others, and rests ([`rests`]). If it isn't
 /// over after `most` it begins again like everything else: a release waits for every node. Each try has a file of its own, and nothing else that it
 /// writes: what is left of one that was given up may still be at that, and at reading it, for a moment.
-async fn fetch(from: &Objects, key: &str, to: &Path, urgent: bool, most: Duration) -> anyhow::Result<(u64, String)> {
+async fn fetch(source: &Source, key: &str, to: &Path, urgent: bool, most: Duration) -> anyhow::Result<(u64, String)> {
     async fn one(from: Objects, key: String, to: PathBuf) -> anyhow::Result<(u64, String)> {
         let out = tokio::fs::File::create(&to).await?;
         let bytes = from.download(&key, out).await.with_context(|| key.clone())?;
@@ -753,7 +753,10 @@ async fn fetch(from: &Objects, key: &str, to: &Path, urgent: bool, most: Duratio
         let mut aside = to.as_os_str().to_owned();
         aside.push(".aside");
         let aside = PathBuf::from(aside);
-        if let Some(r) = gives_way_for(most, one(from.clone(), key.into(), aside.clone())).await? {
+        // (With a client of its own: a connection belongs to the runtime that opened it. One of the supervisor's, which looks every two seconds what the
+        // fleet should run, would stand still as often as this thread rests, and end with it.)
+        let (config, name, file) = (source.1.clone(), key.to_string(), aside.clone());
+        if let Some(r) = gives_way_for(most, async move { one(Objects::new(&config)?, name, file).await }).await? {
             let got = r?;
             tokio::fs::rename(&aside, to).await?;
             return Ok(got);
@@ -761,7 +764,7 @@ async fn fetch(from: &Objects, key: &str, to: &Path, urgent: bool, most: Duratio
         info!(key, after_s = most.as_secs(), "supervise: a fetch wasn't over while it gave way, and begins again");
         let _ = tokio::fs::remove_file(&aside).await;
     }
-    one(from.clone(), key.into(), to.into()).await
+    one(source.0.clone(), key.into(), to.into()).await
 }
 
 /// `work` on a thread that gives way, if it's over within `most`. Otherwise it has ended when this says so, but for what it has on the runtime's threads
@@ -890,7 +893,7 @@ async fn prepare(ctx: Arc<Ctx>, tag: String, urgent: bool) -> anyhow::Result<Rel
         let got_file = tmp.join(c.file());
         let key = format!("releases/{tag}/{}", c.file());
         let started = Instant::now();
-        let (bytes, got) = fetch(&ctx.source.0, &key, &got_file, urgent, GIVES_WAY_FOR).await?;
+        let (bytes, got) = fetch(&ctx.source, &key, &got_file, urgent, GIVES_WAY_FOR).await?;
         anyhow::ensure!(got == want, "{key}: sha256 {got}, its manifest says {want}");
         if c == Component::Rolld {
             use std::os::unix::fs::PermissionsExt;
@@ -1417,10 +1420,10 @@ mod tests {
     #[tokio::test]
     async fn a_fetch_that_begins_again_leaves_one_whole_file() {
         let (source, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let objects = Objects::new(&StorageConfig::Local(source.path().into())).unwrap();
+        let objects = Source::open(source.path().to_str().unwrap()).unwrap();
         let bytes: Vec<u8> = (0..20_000_000u32).map(|i| (i % 251) as u8).collect();
         let want = hex(&Sha256::digest(&bytes));
-        objects.put("releases/x/rolld", bytes.clone().into()).await.unwrap();
+        objects.0.put("releases/x/rolld", bytes.clone().into()).await.unwrap();
         for (n, most) in [Duration::ZERO, Duration::from_millis(1), Duration::from_millis(5), Duration::from_millis(20), Duration::from_secs(100)].into_iter().enumerate() {
             let dir = to.path().join(n.to_string());
             std::fs::create_dir(&dir).unwrap();
