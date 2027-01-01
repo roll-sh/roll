@@ -4338,16 +4338,19 @@ impl Store {
     /// What somebody deployed that `deployment` runs: itself, or where roll moved it from, however
     /// often ([`crate::model::ROLL`]).
     pub(crate) fn moved_from(&self, deployment: &str) -> Result<String> {
-        Ok(self.db.query_row(
+        // (From the row's own id: a value that is sent has another collation than the columns on Postgres, which takes only one of
+        // them in a query like this.)
+        let from = self.db.query_row(
             "WITH RECURSIVE moved (id, n) AS (
-                SELECT CAST(? AS TEXT), 0
+                SELECT id, 0 FROM deployments WHERE id = ?
                 UNION ALL
                 SELECT d.rollback_of, moved.n + 1 FROM moved JOIN deployments d ON d.id = moved.id
                 WHERE d.cause = 'rollback' AND d.actor = 'roll' AND d.rollback_of IS NOT NULL AND moved.n < 10000
             ) SELECT id FROM moved ORDER BY n DESC LIMIT 1",
             params![deployment],
             |r| r.get(0),
-        )?)
+        );
+        Ok(from.optional()?.unwrap_or_else(|| deployment.to_string()))
     }
 
     /// What somebody deployed that `deployment` runs, and of that a rollback's (or promotion's)
@@ -9668,7 +9671,7 @@ mod tests {
     fn an_audit_entry_commits_with_the_change_it_records() {
         use crate::audit::{Audit, Pending};
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         let entries = |s: &Store| s.events(0, 100).unwrap().into_iter().filter(|e| e.kind.starts_with("audit.")).map(|e| e.kind).collect::<Vec<_>>();
         let p = std::sync::Arc::new(Pending::new(vec![Audit::project("signing.set", "prj_a", Some("ada".into()), serde_json::json!({ "keys": 1 }))]));
@@ -9696,7 +9699,7 @@ mod tests {
     fn a_target_follows_only_the_defaults_of_its_day() {
         use crate::notify::{DEFAULT_EVENTS, DEFAULTS_ADDED};
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         let (newest, _) = DEFAULTS_ADDED[DEFAULTS_ADDED.len() - 1];
         let before: Vec<&str> = DEFAULTS_ADDED[..DEFAULTS_ADDED.len() - 1].iter().flat_map(|g| g.1.iter().copied()).collect();
@@ -9736,7 +9739,7 @@ mod tests {
     #[test]
     fn only_a_branch_known_masked_under_todays_rules_opens_an_environment() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         s.execute("INSERT INTO services (id, project, name, source, build, run, created_at) VALUES ('svc_a', 'prj_a', 'api', '{\"kind\": \"upload\"}', '{}', '{}', 0)", params![]).unwrap();
         s.execute("INSERT INTO links (service, kind, ref, prefix) VALUES ('svc_a', 'postgres', 'db', '')", params![]).unwrap();
@@ -9767,7 +9770,7 @@ mod tests {
     #[test]
     fn left_link_keys_outlive_the_purge_and_are_claimed_once() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         s.execute("INSERT INTO services (id, project, name, source, build, run, created_at) VALUES ('svc_a', 'prj_new', 'api', '{}', '{}', '{}', 0)", params![]).unwrap();
         s.put_link_keys("svc_a", "production", LinkKind::Bucket, "assets", &LinkKeys { names: vec!["AWS_ACCESS_KEY_ID".into()], ..Default::default() }).unwrap();
@@ -9786,7 +9789,7 @@ mod tests {
     #[test]
     fn notifications_are_queued_once_and_claimed_once() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         s.set_state("notify", "0").unwrap();
         let page = [("ntf_a".to_string(), 1, "deploy.failed".to_string()), ("ntf_a".to_string(), 2, "crash_loop".to_string())];
@@ -9808,7 +9811,7 @@ mod tests {
     #[test]
     fn traffic_since_a_minute_counts_no_hour_before_it() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         let row = |minute: i64| crate::flows::TrafficRow { minute, peer: "svc_a".into(), conns: 1, bytes_in: 0, bytes_out: 0, resets: 0 };
         // 10:00 and 10:30 rolled up into hour 10, 11:00 into hour 11; 11:30 still a minute.
@@ -9825,7 +9828,7 @@ mod tests {
     #[test]
     fn a_landing_read_again_never_queues_an_older_revision() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         let at = |sha: &str| NewDeployment { trigger: Trigger::Push, revision: Some(sha.into()), message: String::new(), image: None, plan: None, rollback_of: None, run: Default::default(), upload: None, status: DeployStatus::Queued, actor: None, no_traffic: false, no_cache: false, git: None, expect_vars: None };
         let x = s.create_deployment("svc_a", "production", at("x"), "", None).unwrap();
@@ -9844,7 +9847,7 @@ mod tests {
     #[test]
     fn what_roll_moved_by_itself_is_still_what_was_deployed() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         s.db.execute("INSERT INTO environments (service, name, branch, ephemeral, active, slug, port, created_at) VALUES ('svc_a', 'mcp', NULL, 0, NULL, 'a', NULL, 0)", params![]).unwrap();
         let live = std::cell::RefCell::new(None::<String>);
@@ -9864,14 +9867,18 @@ mod tests {
         assert_eq!(s.live_deployment("svc_a", "mcp").unwrap(), ours);
         let back = goes_live(Trigger::Rollback, Some(&twice), "operator", None);
         assert_eq!(s.live_deployment("svc_a", "mcp").unwrap(), Some((back.clone(), None)));
-        goes_live(Trigger::Rollback, Some(&back), "roll", None);
-        assert_eq!(s.live_deployment("svc_a", "mcp").unwrap(), Some((back, None)));
+        let moved = goes_live(Trigger::Rollback, Some(&back), "roll", None);
+        assert_eq!(s.live_deployment("svc_a", "mcp").unwrap(), Some((back.clone(), None)));
+        // And what a rollback that names none goes back from.
+        let (live, of) = s.original_of(&moved).unwrap();
+        assert_eq!((live.id, of), (back, Some(made)));
+        assert_eq!(s.moved_from("dep_none").unwrap(), "dep_none");
     }
 
     #[test]
     fn a_node_with_an_older_lease_cannot_switch_after_a_newer_one_has() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Db::open_sqlite(&dir.path().join("apps.db"), Default::default()).unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("apps.db")), "apps").unwrap();
         let s = Store::new(db, Sealer::new(&"k".repeat(32)).unwrap()).unwrap();
         s.db.execute("INSERT INTO environments (service, name, branch, ephemeral, active, slug, port, created_at) VALUES ('svc_a', 'production', NULL, 0, NULL, 'a', NULL, 0)", params![]).unwrap();
         let sw = |from, to, epoch| Switch { service: "svc_a", env: "production", from, to, ready_ms: None, epoch: Some(epoch), vars_hash: None, snapshot: None, seed: None };
