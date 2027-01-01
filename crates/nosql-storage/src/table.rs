@@ -913,6 +913,8 @@ impl Table {
                 outputs.push(s);
             }
         }
+        #[cfg(test)]
+        crate::failpoint::turn(&format!("swap:{}", self.owner)).await;
         let (expired, gone) = {
             let mut st = self.state.write();
             if !task.inputs.iter().all(|i| is_one_of(i, &st.sstables)) {
@@ -958,6 +960,8 @@ impl Table {
         let strict = ctx.opts.strict_liveness;
         let cache = &self.env.cache;
         while let Some(h) = drive_blocking(&mut merger, cache, rt, |m| m.next_partition())? {
+            #[cfg(test)]
+            rt.block_on(crate::failpoint::turn(&format!("merge:{}", self.owner)));
             if !self.compactions_allowed() {
                 w.abandon().discard();
                 for (d, _) in out {
