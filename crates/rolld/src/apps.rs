@@ -1850,7 +1850,7 @@ pub async fn start(
     let objects = match storage {
         // A local directory is this node's alone: logs stay with it.
         pg_storage::StorageConfig::Local(_) if !single => None,
-        s => Some(pg_storage::Objects::new(s)?),
+        s => Some(pg_storage::Objects::new_durable(s)?),
     };
     // On the fleet (`ROLL_APPS_RUNTIME=fargate`): instances as Fargate tasks and builds in
     // CodeBuild, so no customer code runs on this node. Otherwise Docker on this host.
