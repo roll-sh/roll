@@ -1760,6 +1760,8 @@ async fn account_events_are_audited() {
     assert_eq!((rows[1]["actor"].as_str(), rows[1]["detail"]["refused"].as_str()), (Some("anonymous"), Some("bad_code")));
     assert_eq!((rows[2]["detail"]["method"].as_str(), rows[2]["ip"].as_str()), (Some("email"), Some("203.0.113.7")));
     assert_eq!(env.operator(Method::PATCH, &format!("/v1/accounts/users/{ada}"), json!({ "disabled": true })).await.status, StatusCode::OK);
+    // An unusual method is `other`.
+    env.operator(Method::from_bytes(b"UNUSUAL").unwrap(), &format!("/v1/accounts/users/{ada}"), json!({})).await;
 
     let got = events.0.lock().unwrap().clone();
     let find = |f: &dyn Fn(&roll_accounts::audit::AccountEvent) -> bool| got.iter().find(|e| f(e)).cloned().unwrap_or_else(|| panic!("{got:#?}"));
@@ -1778,8 +1780,9 @@ async fn account_events_are_audited() {
     // The disable says what it set.
     let off = find(&|e| e.action == "PATCH /v1/accounts/users/{id}");
     assert_eq!((off.actor.as_str(), off.target.as_deref(), off.detail["set"]["disabled"].as_bool()), ("operator", Some(ada.as_str()), Some(true)));
+    assert_eq!(find(&|e| e.method == "other").action, "other /v1/accounts/users/{id}");
     let all = serde_json::to_string(&got).unwrap();
-    assert!(!all.contains(&invite) && !all.contains(&newest_code(&env.outbox, "ada@example.com")), "never a token or a code");
+    assert!(!all.contains("UNUSUAL") && !all.contains(&invite) && !all.contains(&newest_code(&env.outbox, "ada@example.com")), "never a token or a code");
 }
 
 /// A passkey on a device, in software: a P-256 key, attestation `none`, its own sign count.

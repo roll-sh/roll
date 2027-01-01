@@ -25,7 +25,7 @@ export interface Plan {
 }
 
 /** Whether somebody can buy a paid plan: true once billing is on at api.roll.sh (`GET /v1/billing/plans` answers 503 until then). */
-export const PLANS_OPEN = false as boolean;
+export const PLANS_OPEN = true as boolean;
 /** Sandboxes an account may have while billing is off (`ROLL_SANDBOX_MAX_PER_OWNER`'s default): plans' own limits come with billing. */
 export const SANDBOXES_TODAY = 5;
 /** Whether every customer has CI (`CiActionsOwners`, deploy/cloud/aws). */

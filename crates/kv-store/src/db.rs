@@ -193,20 +193,41 @@ impl Store {
             waits: Mutex::default(),
             freeing: AtomicU8::new(0),
         });
+        // As much as an owner that died may leave, and a commit: who takes over from one waits for no table.
+        let in_memory = self.unflushed.share().database + self.options.tx_memory;
+        let mut wrote = false;
         while let Some(frame) = replay.next().await {
             let frame = frame?;
             let c = Commit::decode(&frame.payload)?;
-            let _order = db.order.lock();
-            db.apply(frame.lsn, c.rows.into_iter(), c.drops, db.no_room());
-            db.committed.store(frame.lsn, Release);
-            if !c.tables.is_empty() {
-                db.ahead.lock().push((frame.lsn, named(&c.tables)));
-                db.add_tables(frame.lsn, c.tables);
+            {
+                let _order = db.order.lock();
+                db.apply(frame.lsn, c.rows.into_iter(), c.drops, db.no_room());
+                db.committed.store(frame.lsn, Release);
+                if !c.tables.is_empty() {
+                    db.ahead.lock().push((frame.lsn, named(&c.tables)));
+                    db.add_tables(frame.lsn, c.tables);
+                }
+            }
+            // One that goes back to an earlier moment may have a lot to replay, and only so much of it is in memory.
+            if db.unflushed() > in_memory {
+                db.visible.store(db.committed(), Release);
+                db.freeze_in_order(None);
+                db.write_out(None).await?;
+                wrote = true;
             }
         }
         db.visible.store(db.committed.load(Acquire), Release);
+        if wrote {
+            // Not before: what a commit wrote ahead is only known once that is replayed, and a state without its names would let go of
+            // it. If this dies first, the next open finds all as it was.
+            db.publish(false).await?;
+        }
         self.dbs.lock().insert(id.into(), Arc::downgrade(&db));
         db.want_flush();
+        if wrote {
+            // Nobody else starts one before something is written, and all that was written here lies in level 0.
+            db.want_merge();
+        }
         db.carry_out_drops();
         Ok(Db(db))
     }

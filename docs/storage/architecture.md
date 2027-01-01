@@ -1832,11 +1832,13 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
   cache is one per node, kept across tenures (it's keyed by blob).
 - **Standbys.** The two nodes placement prefers and the node `Cluster::standby` picks in another
   zone keep a copy of the metadata current (`s3_store::Follower`): rebuilt from the newest
-  snapshot and the log once, then the next entry is read every 500 ms while nothing is new (one
-  GET, about $2 a month), and the pruned mark, gaps and snapshots every minute. A copy that
+  snapshot and the log once, then the next entry is read every 500 ms while there are some. After
+  each look that found none it waits twice as long, up to 5 seconds (one GET a look, about $0.20 a
+  month at rest). The pruned mark, gaps and snapshots are read every minute. A copy that
   falls behind the pruning is rebuilt. So whoever takes the lease next (the next node by
   placement when the owner dies or drains, the other zone's standby when its whole zone does)
-  reads only the entries since its last poll.
+  reads only the entries since its last look: after the longest wait, with a burst in it, it
+  opened 0.6 s later on average than after a short one, and 0.9 s at most (measured at 30 ms a request).
 - **A tenure** starts when the lease is granted: `Store::take_over` brings the standby's copy to
   the end of the log (or rebuilds it from a snapshot), writes the takeover entry, and the
   product's services are built on the store (`Open`: the S3 server with the events sink, the

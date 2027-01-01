@@ -921,7 +921,7 @@ is in the table below. It is a quarter of what the process has: the container's 
 | the gate, and `/v1/mcp`'s messages | 64 MiB |
 | what git hosts deliver to roll code | 256 MiB for one address |
 | roll code's long files and folder lists (`product` = `code-files`), until they're sent | 256 MiB, a file counting twice while it's read; without a sign-in 200 MiB for one address and seven sixteenths of the room for all of them together, of which long ones have half |
-| `/v1/code/mcp`'s messages | 128 MiB; without a valid token as in the next row, counted apart |
+| `/v1/code/mcp`'s messages, and the answers to them | 128 MiB; without a valid token as in the next row, counted apart (`product` = `code-mcp-unknown`) |
 | whoever nobody knows yet, on a public route: a sign-in, a token's request, a webhook | 8 MiB for one address (or IPv6 /48), and a thirty-second of the room for all of them together, at least 16 MiB |
 
 ## Redis on the fleet

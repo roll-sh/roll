@@ -480,6 +480,11 @@ basic/prepared 46cc81b8 answer
 basic/prepared 5bab1194 columns
 basic/prepared a18fb9c1 answer
 basic/prepared ee737be3 columns
+basic/rows_without_a_value 09cbdd2f columns
+basic/rows_without_a_value 956e97d0 answer
+basic/rows_without_a_value d2e18cb7 columns
+basic/rows_without_a_value e65aa2b0 columns
+basic/rows_without_a_value e75aa443 columns
 basic/tables 7d9a78fe columns
 basic/temporary 203d42fc answer
 basic/temporary 7d9a78fe columns
@@ -494,6 +499,10 @@ ddl/alter 72e6b047 answer
 ddl/columns_of_a_query 460bc556 answer
 ddl/columns_of_a_query 480bc87c answer
 ddl/columns_of_a_query 4a0bcba2 answer
+ddl/defaults_of_a_query 5e0266c2 answer
+ddl/defaults_of_a_query 99c6ace1 columns
+ddl/defaults_of_a_query ae7970ae answer
+ddl/defaults_of_a_query c75a912d answer
 ddl/fulltext 3e8d82b0 answer
 ddl/fulltext 68f36439 answer
 ddl/fulltext 7aa7ab02 columns
@@ -3496,7 +3505,6 @@ query/texts_as_keys fe851c6d columns
 query/variables_row_by_row 6973254e answer
 query/variables_row_by_row 83eec125 columns
 query/variables_row_by_row 9377f725 columns
-query/with_changes b2aed318 columns
 query/without_a_key 253b0898 columns
 query/without_a_key 453fc05f columns
 query/without_a_key 822598df columns

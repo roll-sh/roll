@@ -234,6 +234,9 @@ pub struct Binder<'a> {
     varying_ctes: usize,
     /// What is bound are the columns of a table that is to be made: `CREATE TABLE … SELECT`.
     pub makes_columns: bool,
+    /// So their defaults are asked for, of a view's too. `false`: there is a `:=` somewhere in the statement, and MySQL takes no query in
+    /// FROM and no view into the query around it then.
+    pub hands_defaults: Option<bool>,
     /// The statement has parameters at all, or variables that are like them.
     has_params: bool,
     /// What the open expression that is bound next is.
@@ -444,6 +447,8 @@ struct Column {
     source: Option<Source>,
     /// Not in `*`: an invisible column.
     hidden: bool,
+    /// As [`Output::handed`].
+    handed: Option<Box<crate::plan::Handed>>,
 }
 
 impl<'a> Binder<'a> {
@@ -459,12 +464,17 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, given: None, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, makes_columns: false, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, as_sent: false, looks_up: None, hands_out: false, valued: false, goes_into: GoesInto::default(), through: false, changes: None, asked: 0, row_by_row: false, stands: Stands::Within, unwritten: false, which: false, exists: Stands::Within, described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, opens: false, opened: false, vars: BTreeMap::new(), lateral: false, through_view: None, given_vars: BTreeMap::new(), naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, given: None, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, makes_columns: false, hands_defaults: None, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, as_sent: false, looks_up: None, hands_out: false, valued: false, goes_into: GoesInto::default(), through: false, changes: None, asked: 0, row_by_row: false, stands: Stands::Within, unwritten: false, which: false, exists: Stands::Within, described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, opens: false, opened: false, vars: BTreeMap::new(), lateral: false, through_view: None, given_vars: BTreeMap::new(), naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     /// The statement names a variable that never had a value: like a parameter it has its type from what stands beside it.
     pub fn open(&mut self) {
         (self.opened, self.has_params) = (true, true);
+    }
+
+    /// `:=` stands somewhere in the statement's text.
+    pub fn has_assignments(&self) -> bool {
+        self.settings.text.0.windows(2).any(|w| w == b":=")
     }
 
     fn block(&mut self) -> &mut Block {

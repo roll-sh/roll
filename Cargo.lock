@@ -2493,6 +2493,7 @@ name = "code-store"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bytes",
  "code-sql",
  "diffy",
@@ -6139,6 +6140,7 @@ dependencies = [
  "mq-amqp",
  "mq-core",
  "parking_lot",
+ "roll-net",
  "rumqttc",
  "serde_json",
  "tempfile",

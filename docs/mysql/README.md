@@ -761,6 +761,17 @@ first place that somebody waits for, stays, and sleeps without a timer while non
 long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not
 only statements.
 
+These first 5 ms count for that quarter, and not for where the owner stands in the line: everybody has them, and with them counted
+somebody whose other connections do small commands all the time would wait for a place without end.
+
+**Nobody waits without end** (`budget::cores::PATIENCE`). However much an owner had, they have a turn once six rounds have passed them
+by, a round being as many turns as owners wait, and so has each of an owner's databases among these. With 100 owners who all want to
+compute that's 590 turns at most: reckoned with 7 ms for each, 2.1 s on two processors and 3.4 s on 1.2. That's for one turn, and for who
+comes first in their owner's line: who has nine others of their own account before them waits for those too, and a statement that
+computes for 50 ms needs several turns. For one database of an owner the two multiply where both had far more than the others: with ten
+databases that want to compute it may then be minutes (reckoned, not seen). Whose single pieces are longer than six turns have more than their share by it: beside nine
+others 15 % and not 10 with pieces of 50 ms, and 35 % with 150 ms.
+
 Those who wait are kept in order, so that who is next is found in the same time however many they are: 0.7 µs with 50,000
 waiting on arm64 and 0.8 on x86-64, where a look at each of them took 13 and 8 ms under the node's one lock (optimised, GitHub's
 machines, 30 December 2026). Where an owner stands goes back while they wait if their other connections work, and comes forward when a
@@ -1163,6 +1174,11 @@ the column as `DESC` MySQL looks at the wrong end, and gives a number a second t
 rows only: the rows that a table has are numbered 1, 2, 3 when the column is added.
 
 **A `BEFORE` trigger that sets an `ENUM NOT NULL` to NULL**, `SET NEW.e = NULL`, where it has no default: the row gets the first member here, and is refused there (1048).
+
+**`LOAD DATA` gives a column its default** where a line has no field for it, or `\N` for one that takes no NULL. MySQL gives the zero of the type: 0 for an
+`INT NOT NULL DEFAULT 5`. The warnings are the same (1261, 1263). A column that isn't in the list gets its default in both.
+
+**A literal in parentheses** is a plain default in `ALTER TABLE … ALTER COLUMN c SET DEFAULT ('ab')`, as in MySQL, but for a `BINARY(n)`, where it stays an expression here. It stores the same.
 
 **A zero date is refused** in strict mode (1292, NO_ZERO_DATE) also when it's copied from another table or comes from a function, as in MySQL. A
 table that has some keeps them, and what mysqldump writes of it loads, as a dump sets a mode of its own (`types/zero_dates_loaded`).

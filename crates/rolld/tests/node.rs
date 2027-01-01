@@ -129,6 +129,14 @@ async fn json_access_lines_have_the_route_and_no_secrets() {
     assert!(["RuntimeLate", "late_over_50_ms", "stop_ms"].iter().all(|n| stopped[0][*n].is_u64()) && stopped[0]["_aws"].is_object(), "{}", stopped[0]);
 }
 
+/// Whether a request ended because the other side closed the connection while it was being sent.
+fn closed_on(e: &reqwest::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    std::iter::successors(Some(e as &dyn std::error::Error), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|e| [BrokenPipe, ConnectionAborted, ConnectionReset].contains(&e.kind()))
+}
+
 /// What a real node's requests take is of its one room: those to roll code's MCP server and what git hosts deliver show in its count,
 /// which a node writes once more as it stops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -151,8 +159,11 @@ async fn roll_codes_requests_take_from_the_nodes_room() {
     rolld.info(&http).await;
     let signature = format!("sha256={}", "ab".repeat(32));
     for (path, mib) in [("/v1/code/mcp", 17), ("/v1/code/github/webhook", 26)] {
-        let r = http.post(format!("{}{path}", rolld.api)).header("x-hub-signature-256", &signature).body(vec![b' '; mib << 20]).send().await.unwrap();
-        assert_eq!(r.status().as_u16(), 413, "{path}");
+        // (It's refused before all of it was sent. Who is still sending when the connection closes may hear that in place of the answer.)
+        match http.post(format!("{}{path}", rolld.api)).header("x-hub-signature-256", &signature).body(vec![b' '; mib << 20]).send().await {
+            Ok(r) => assert_eq!(r.status().as_u16(), 413, "{path}"),
+            Err(e) => assert!(closed_on(&e), "{path}: {e:?}"),
+        }
     }
     unsafe { libc::kill(rolld.child.id() as i32, libc::SIGTERM) };
     let exited = Instant::now();

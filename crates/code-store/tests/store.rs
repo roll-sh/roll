@@ -8,6 +8,7 @@ mod common;
 use bytes::Bytes;
 use code_store::{ChangesetId, ConflictKind, Edit, Expect, Kind, LandError, Mode, NewChangeset, Oid, RepoPath};
 use common::*;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 const REPO: &str = "repo_more";
 
@@ -324,13 +325,55 @@ async fn a_branch_squashes_to_one_changeset_with_its_heads_files() {
     assert_eq!(store.squash(REPO, &root, &root, sig(), &sig(), "x".into()).await.unwrap(), Ok(root));
 }
 
+/// Object storage that knows how many reads of it were under way at once, at most.
+#[derive(Debug)]
+struct Together {
+    of: std::sync::Arc<object_store::memory::InMemory>,
+    now: AtomicUsize,
+    most: std::sync::Arc<AtomicUsize>,
+}
+
+impl std::fmt::Display for Together {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "in memory")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for Together {
+    async fn put_opts(&self, at: &object_store::path::Path, p: object_store::PutPayload, o: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+        self.of.put_opts(at, p, o).await
+    }
+    async fn put_multipart_opts(&self, at: &object_store::path::Path, o: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.of.put_multipart_opts(at, o).await
+    }
+    async fn get_opts(&self, at: &object_store::path::Path, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        self.most.fetch_max(self.now.fetch_add(1, SeqCst) + 1, SeqCst);
+        // (Long enough for those that are asked for with it.)
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let read = self.of.get_opts(at, o).await;
+        self.now.fetch_sub(1, SeqCst);
+        read
+    }
+    fn delete_stream(&self, those: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.of.delete_stream(those)
+    }
+    fn list(&self, prefix: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.of.list(prefix)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+        self.of.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(&self, from: &object_store::path::Path, to: &object_store::path::Path, o: object_store::CopyOptions) -> object_store::Result<()> {
+        self.of.copy_opts(from, to, o).await
+    }
+}
+
 /// A diff's files are read together, not one after another: on object storage, where every read
 /// takes a while, 100 files took 200 reads' time (a compare of 300 answered in 40 s, 2026-12-25).
 /// The patches come in the files' order, and one over the limit has none.
 #[tokio::test]
 async fn a_diff_of_many_files_reads_them_together() {
-    use object_store::throttle::{ThrottleConfig, ThrottledStore};
-    const READ: std::time::Duration = std::time::Duration::from_millis(25);
     let dir = tempfile::tempdir().unwrap();
     let bucket = std::sync::Arc::new(object_store::memory::InMemory::new());
     let store = code_store::Store::open(dir.path(), pg_storage::Objects::over(bucket.clone(), "in memory")).unwrap();
@@ -351,18 +394,15 @@ async fn a_diff_of_many_files_reads_them_together() {
     let moved = commit(&store, REPO, Some(now), "moved", moves).await;
 
     // Another node, with nothing in its cache.
-    let slow = || {
-        let config = ThrottleConfig { wait_get_per_call: READ, ..Default::default() };
-        let objects = pg_storage::Objects::over(std::sync::Arc::new(ThrottledStore::new(bucket.clone(), config)), "slow");
-        code_store::Store::open_db(store.db().clone(), objects).unwrap()
+    let other = || {
+        let most = std::sync::Arc::new(AtomicUsize::new(0));
+        let objects = pg_storage::Objects::over(std::sync::Arc::new(Together { of: bucket.clone(), now: AtomicUsize::new(0), most: most.clone() }), "counted");
+        (code_store::Store::open_db(store.db().clone(), objects).unwrap(), most)
     };
-    let node = slow();
+    let (node, most) = other();
     let files = node.compare(REPO, &was, &now).unwrap();
-    let started = std::time::Instant::now();
     let patches = node.unified_diffs(REPO, &files, 1 << 20, ()).await.unwrap();
-    let took = started.elapsed();
-    println!("100 changed files at {READ:?} a read: {took:?}");
-    assert!(took < READ * 60, "200 reads took {took:?}");
+    assert!(most.load(SeqCst) >= 16, "both sides of many files at once, not {} reads", most.load(SeqCst));
     assert_eq!(patches.len(), files.len());
     for (d, p) in files.iter().zip(&patches) {
         match d.path.as_str() {
@@ -384,16 +424,13 @@ async fn a_diff_of_many_files_reads_them_together() {
         }
     }
 
-    let node = slow();
+    let (node, most) = other();
     let files = node.diff(REPO, &moved).unwrap();
     let of = |s| files.iter().filter(|d| d.status == s).filter_map(|d| d.new_oid.or(d.old_oid)).collect::<Vec<_>>();
     let (adds, dels) = (of(code_store::FileStatus::Added), of(code_store::FileStatus::Deleted));
-    let started = std::time::Instant::now();
     let pairs = node.similar_pairs(REPO, &adds, &dels, ()).await.unwrap();
-    let took = started.elapsed();
-    println!("15 edited moves at {READ:?} a read: {took:?}");
     assert_eq!(pairs.len(), 15);
-    assert!(took < READ * 15, "30 reads took {took:?}");
+    assert!(most.load(SeqCst) >= 16, "both sides of many moves at once, not {} reads", most.load(SeqCst));
 }
 
 /// A node that has read nothing yet asks once for a page of history, however long it is.

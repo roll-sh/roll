@@ -2080,7 +2080,7 @@ fn strip_roll_headers(h: &mut axum::http::HeaderMap) {
 pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, req: Request) -> Response {
     let (began, seen) = (Instant::now(), Seen::of(&req));
     let path = crate::model::normal_path(&seen.path);
-    let (method, raw_path) = (req.method().to_string(), req.uri().path().chars().take(300).collect::<String>());
+    let (method, raw_path) = (roll_net::said::method_start(req.method().as_str()), req.uri().path().chars().take(300).collect::<String>());
     let (mut passed, mut keeper) = (false, None);
     let r = proxy_inner(apps.clone(), service, env, deployment, req, &mut passed, &mut keeper).await;
     // roll's own answer: anything before the gate let the request in (an allow list's, the
@@ -3280,7 +3280,7 @@ impl Seen {
     fn of(req: &Request) -> Seen {
         let text = |h: header::HeaderName, n: usize| req.headers().get(h).map(|v| String::from_utf8_lossy(v.as_bytes()).chars().take(n).collect()).unwrap_or_default();
         Seen {
-            method: req.method().to_string(),
+            method: roll_net::said::method_start(req.method().as_str()),
             path: req.uri().path().chars().take(512).collect(),
             ip: crate::live::client_ip(roll_cluster::client_addr(req).as_deref()).map(|ip| ip.to_string()),
             ua: text(header::USER_AGENT, 256),

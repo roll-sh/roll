@@ -477,8 +477,8 @@ async fn a_batch_ends_once_its_answers_are_large_together() {
         assert!(out.iter().enumerate().all(|(n, a)| a["id"] == n), "each has its own answer");
         let ran = out.iter().take_while(|a| a["result"]["isError"] == false).count();
         assert!((least..=most).contains(&ran), "{token:?} {path}: {ran}");
-        // (Without a token what's left may be too little for this file, and enough for a shorter one.)
-        let full = |a: &Value| a["error"]["data"] == json!({ "code": "batch_full", "ran": false }) || token.is_none() && a["result"]["structuredContent"]["code"] == "answer_too_long";
+        // (Without a token what's left may be too little for this file, and enough for a shorter one; and so may the room there is.)
+        let full = |a: &Value| a["error"]["data"] == json!({ "code": "batch_full", "ran": false }) || token.is_none() && ["answer_too_long", "busy"].iter().any(|c| a["result"]["structuredContent"]["code"] == *c);
         assert!(out[ran..].iter().all(full), "{}", out[ran]);
     }
 }
