@@ -294,6 +294,12 @@ pub trait GitBackend: Send + Sync {
         crate::walk::plan_fetch(self, repo, req, cost).await
     }
 
+    /// Whether planning `req` is known to take long before it's planned ([`Cost::is_long`]), at the cost of a question or two: it waits for
+    /// another place then than what doesn't. `false` doesn't say that it's quick.
+    async fn takes_long(&self, _repo: &str, _req: &FetchRequest) -> GitResult<bool> {
+        Ok(false)
+    }
+
     /// After planning, remove only ids supplied by a self-contained stream of
     /// pack entries. A miss or error must leave the plan unchanged.
     async fn stored_entries(
