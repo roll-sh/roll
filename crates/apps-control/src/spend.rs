@@ -300,7 +300,7 @@ impl Apps {
     }
 
     /// Who pays for the projects, when accounts are held to anything: to the allowance or a plan.
-    fn holding(&self) -> Option<Arc<dyn crate::integrations::Payers>> {
+    fn paid_by(&self) -> Option<Arc<dyn crate::integrations::Payers>> {
         self.payers.get().filter(|p| self.cfg.account_usd.is_some() || p.bills()).cloned()
     }
 
@@ -308,7 +308,7 @@ impl Apps {
     /// billed what its plan says: who is over it is written once for every node ([`Accounts`]). Then
     /// whoever bills is told what was used.
     async fn judge_accounts(self: &Arc<Self>) {
-        let Some(payers) = self.holding() else { return };
+        let Some(payers) = self.paid_by() else { return };
         let (limit, today) = (self.cfg.account_usd, code_sql::now_ms().div_euclid(86_400_000));
         let asked = payers.clone();
         let (month, start) = month_of(code_sql::now_ms());
@@ -392,7 +392,7 @@ impl Apps {
     /// What `project`'s account used this month over all its projects, and whether that's all it
     /// may; `None`: nothing limits it.
     async fn allowance(self: &Arc<Self>, project: &str) -> Result<Option<Allowance>> {
-        let Some(payers) = self.holding() else { return Ok(None) };
+        let Some(payers) = self.paid_by() else { return Ok(None) };
         let (month, start) = month_of(code_sql::now_ms());
         let (project, prices) = (project.to_string(), self.cfg.prices);
         self.db(move |s| {
@@ -459,7 +459,7 @@ impl Apps {
         let mut ids: HashSet<String> = ids.into_iter().collect();
         // What an account may use, as the node that judges it last wrote it. One that can't be read
         // leaves what this node knows.
-        if self.holding().is_some() {
+        if self.paid_by().is_some() {
             let over = self.db(move |s| {
                 let a = Accounts::read(s)?;
                 let over: HashMap<&String, bool> = a.projects.iter().filter(|(_, who)| a.month == month && a.over.contains(*who)).map(|(p, who)| (p, a.billed.contains(who))).collect();
