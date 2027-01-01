@@ -591,7 +591,8 @@ up, so it ends without a word, whoever it is. And a customer in the same network
 
   All else of a window goes to disk when memory is short, and so do other groups and the values of a DISTINCT in an aggregate. A window's partition is
   there three times then, sorted, while it is gone through and with its answers: one that takes more than a third of the disk that a statement may have is
-  refused with 1114.
+  refused with 1114. Ranks, `ROW_NUMBER`, `LAG` by a constant up to 1,000, `FIRST_VALUE` and aggregates from the partition's start to the current row don't need the second,
+  but for rows that are equal in the order and so share an aggregate's value.
 - **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
   numbers (8.4.13 took 7,000,000 with its defaults), a list of pairs `(a, b) IN (…)` about 59,000, and a SELECT about
   102,000 operators such as `+` in all. A number takes 158 bytes as it was parsed and 338 in the plan, for which parsing
