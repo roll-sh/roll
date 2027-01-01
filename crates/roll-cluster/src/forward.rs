@@ -96,7 +96,7 @@ impl Carry {
         // (a person's session's too) reaches the owner marked, on every product's forward.
         let mcp = roll_auth::mcp::hop_mark(ext).map(str::to_string).or_else(|| hop.and_then(|f| f.mcp.clone()));
         let pin = ext.get::<Pin>().map(|p| p.0.clone()).or_else(|| hop.and_then(|f| f.pin.clone()));
-        Carry { client: client_from(ext), decided, acting, mark, mcp, pin }
+        Carry { client: client_in(ext), decided, acting, mark, mcp, pin }
     }
 
     fn signed(&self) -> Carried<'_> {
@@ -141,10 +141,11 @@ pub struct ClientAddr(pub String);
 /// The original client's address: from a verified forward, else [`ClientAddr`], else the TCP
 /// peer (`ConnectInfo<SocketAddr>`).
 pub fn client_addr(req: &Request) -> Option<String> {
-    client_from(req.extensions())
+    client_in(req.extensions())
 }
 
-fn client_from(ext: &axum::http::Extensions) -> Option<String> {
+/// The same by a request's extensions.
+pub fn client_in(ext: &axum::http::Extensions) -> Option<String> {
     if let Some(f) = ext.get::<Forwarded>() {
         return f.client.clone();
     }
