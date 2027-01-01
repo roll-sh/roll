@@ -1401,7 +1401,7 @@ impl<'s> Parser<'s> {
             }
             "open" => {
                 self.pos += 1;
-                let cursor = self.ident()?;
+                let cursor = self.variable_name()?;
                 let bound = self.cursors.iter().any(|c| c.0 == cursor);
                 let scroll = if bound {
                     None
@@ -1489,7 +1489,7 @@ impl<'s> Parser<'s> {
                 };
                 self.pos += 1;
                 let _ = self.eat_kw("from") || self.eat_kw("in");
-                let cursor = self.ident()?;
+                let cursor = self.variable_name()?;
                 let into = if is_move {
                     None
                 } else {
@@ -1511,7 +1511,7 @@ impl<'s> Parser<'s> {
             }
             "close" => {
                 self.pos += 1;
-                let cursor = self.ident()?;
+                let cursor = self.variable_name()?;
                 self.expect_punct(';')?;
                 StmtKind::Close(cursor)
             }
@@ -1678,21 +1678,20 @@ impl<'s> Parser<'s> {
         matches!(t(i), Some(Tok::Assign)) || matches!(t(i), Some(Tok::Op(o)) if o == "=")
     }
 
-    fn target(&mut self) -> Result<Target> {
-        // (`$n` names a parameter too.)
-        let first = match self.toks.get(self.pos) {
-            Some(Token {
-                tok: Tok::Param,
-                start,
-                end,
-            }) => {
+    /// A variable's name; `$n` is a parameter's too.
+    fn variable_name(&mut self) -> Result<String> {
+        match self.toks.get(self.pos) {
+            Some(Token { tok: Tok::Param, start, end }) => {
                 let s = self.src[*start..*end].to_string();
                 self.pos += 1;
-                s
+                Ok(s)
             }
-            _ => self.ident()?,
-        };
-        let mut parts = vec![first];
+            _ => self.ident(),
+        }
+    }
+
+    fn target(&mut self) -> Result<Target> {
+        let mut parts = vec![self.variable_name()?];
         while self.is_punct('.')
             && matches!(self.peek_at(1), Some(Tok::Word(_)) | Some(Tok::QIdent(_)))
         {

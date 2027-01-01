@@ -313,7 +313,9 @@ impl Shared {
                 }
             }
             Step::Advance(state) => {
-                if !log.leave(id, self.handle)? {
+                // (A new state comes often enough. A renewal has a lot to write out, and whoever commits meanwhile would wait for it.)
+                let quiet = if state.is_some() { Duration::ZERO } else { tuning().quiet };
+                if !log.leave(id, self.handle, quiet)? {
                     // Later segments than this one say that the tenant is in the log.
                     let after = log.naming(id, self.handle, m.epoch)?;
                     log.resolved(log.started()).await;
@@ -328,10 +330,11 @@ impl Shared {
                     self.advance(m, state).await?;
                     m.keep |= keep;
                 }
-                m.settle(log.objects(), id, if run.is_some() { m.state.covered } else { Lsn::MAX }).await?;
+                // Without a new state it's about what whoever takes the tenant over has to read: all there is gets out of the log.
+                m.settle(log.objects(), id, if run.is_some() && state.is_some() { m.state.covered } else { Lsn::MAX }).await?;
             }
             Step::Close(state) => {
-                log.leave(id, self.handle)?;
+                log.leave(id, self.handle, Duration::ZERO)?;
                 m.extend(log.fresh(id, self.handle)?.0);
                 if let Some(state) = state {
                     self.advance(m, state).await?;

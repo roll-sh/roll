@@ -460,23 +460,8 @@ impl From<Chunk> for Source {
     }
 }
 
-/// Rows in a list (a modelled heap's rows put in heap order, `ScanNode`) a fill at a time:
-/// the batch kernels take them as they take a table's.
-pub struct ListFill(pub std::vec::IntoIter<(Vec<u8>, bytes::Bytes)>);
-
-/// Reordered heap rows actually filled into batches (tests distinguish this source).
+/// Rows of a reordered heap filled into batches (`placed::PlacedFill`; tests distinguish this source).
 pub static LIST_FILL_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-impl FillRows for ListFill {
-    fn fill(&mut self, b: &mut RowBatch, max: usize) -> Result<()> {
-        let before = b.len();
-        for (k, v) in self.0.by_ref().take(max) {
-            b.push(&k, v);
-        }
-        LIST_FILL_ROWS.fetch_add((b.len() - before) as u64, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    }
-}
 
 /// Rows `DisplacedFill` put in their places (tests distinguish this source).
 pub static DISPLACED_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -783,12 +768,28 @@ impl KeySet {
     /// Undo `word` for a bitmap whose aggregate must spill the original
     /// rows. The prefix was stored in native order, the suffix left-aligned.
     pub(super) fn data_keys(&self) -> Vec<Vec<u8>> {
-        self.words.iter().map(|word| {
-            let mut k = Vec::with_capacity(self.len);
-            k.extend_from_slice(&self.prefix.to_ne_bytes());
-            k.extend_from_slice(&word.to_be_bytes()[..self.len - 8]);
-            k
-        }).collect()
+        self.words.iter().map(|word| self.key(word)).collect()
+    }
+
+    fn key(&self, word: &u128) -> Vec<u8> {
+        let mut k = Vec::with_capacity(self.len);
+        k.extend_from_slice(&self.prefix.to_ne_bytes());
+        k.extend_from_slice(&word.to_be_bytes()[..self.len - 8]);
+        k
+    }
+
+    /// The rows at most from its first key to its last: of a table keyed by row id.
+    pub(super) fn span(&self) -> Option<u64> {
+        let row = |w: Option<&u128>| crate::storage::keys::rowid_of(&self.key(w?));
+        Some(row(self.words.first())?.abs_diff(row(self.words.last())?).saturating_add(1))
+    }
+
+    /// The range its keys lie in: the first, and the end past the last. None: it has none.
+    pub(super) fn reach(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let (first, last) = (self.words.first()?, self.words.last()?);
+        let mut end = self.key(last);
+        end.push(0);
+        Some((self.key(first), end))
     }
 
     /// Whether `key` is one of the set's. `at`: the first of its words not below the last

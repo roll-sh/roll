@@ -46,6 +46,11 @@ impl ChecksNow {
     }
 }
 
+/// Whether the CHECKs a plan has are those of now, but for the values of their constant calls.
+pub(crate) fn checks_as_planned(rules: &TableRules, ctx: &ExecCtx) -> bool {
+    ctx.with_catalog(|c| c.plan_epoch == rules.checks_epoch && c.view.is_none())
+}
+
 /// The CHECKs of a row's table for this execution, prepared when it checks its first row.
 pub(crate) fn checks_now(rules: &TableRules, ctx: &ExecCtx) -> Result<std::rc::Rc<ChecksNow>> {
     let t = &rules.table;
@@ -53,7 +58,7 @@ pub(crate) fn checks_now(rules: &TableRules, ctx: &ExecCtx) -> Result<std::rc::R
         return Ok(known.clone());
     }
     let mut own: Vec<Option<Expr>> = rules.checks.iter().map(|_| None).collect();
-    let as_planned = ctx.with_catalog(|c| c.plan_epoch == rules.checks_epoch && c.view.is_none());
+    let as_planned = ctx.checks_planned.borrow().contains(&t.oid) || checks_as_planned(rules, ctx);
     if as_planned && !rules.checks_anew.contains(&Anew::Bind) {
         for (i, (_, e)) in rules.checks.iter().enumerate().filter(|x| rules.checks_anew[x.0] == Anew::Calls) {
             own[i] = Some(match with_calls(e.clone(), &rules.left_calls, ctx) {
@@ -1957,7 +1962,8 @@ impl Binder<'_, '_> {
                     }
                     let filter = match oc.where_clause.as_deref() {
                         Some(w) => {
-                            let e = self.in_clause(Clause::Where, |b| b.bind_expr(w))?;
+                            // (No condition of a FROM clause's: no sub-select of it is made a join.)
+                            let e = self.in_condition(Clause::Where, false, |b| b.bind_expr(w))?;
                             Some(self.coerce_bool_at(e, "WHERE", w)?)
                         }
                         None => None,
@@ -2479,6 +2485,7 @@ impl Binder<'_, '_> {
                                     qual: false,
                                     tlist: false,
                                     joined: Default::default(),
+                                    hashed: None,
                                 }));
                                 let exprs = if one {
                                     vec![sq]
@@ -3435,7 +3442,18 @@ impl Binder<'_, '_> {
         // ON
         self.level().scope = full.clone();
         let on = s.join_condition.as_deref().unwrap();
-        let cond = self.in_clause(Clause::JoinOn, |b| b.bind_expr(on))?;
+        // (transform_MERGE_to_join: by the actions there are, DO NOTHING ones aside.)
+        let acting = |m: MergeWhen| whens.iter().any(|w| merge_when(w) == m && merge_cmd(w) != pb::CmdType::CmdNothing);
+        let kind = match (
+            by_target && acting(MergeWhen::NotMatchedByTarget),
+            by_source && acting(MergeWhen::NotMatchedBySource),
+        ) {
+            (false, false) => JoinKind::Inner,
+            (true, false) => JoinKind::Left,
+            (false, true) => JoinKind::Right,
+            (true, true) => JoinKind::Full,
+        };
+        let cond = self.in_on(kind, off, |b| b.bind_expr(on))?;
         // Postgres doesn't coerce MERGE's join condition: a non-boolean value is read as a
         // boolean when it runs (an integer is true when not zero).
         let cond = match cond.ty() {
@@ -3448,17 +3466,6 @@ impl Binder<'_, '_> {
                 &|_| crate::error::internal("int4 to boolean"),
             )?,
             _ => Expr::IsNull(Box::new(cond), true),
-        };
-        // (transform_MERGE_to_join: by the actions there are, DO NOTHING ones aside.)
-        let acting = |m: MergeWhen| whens.iter().any(|w| merge_when(w) == m && merge_cmd(w) != pb::CmdType::CmdNothing);
-        let kind = match (
-            by_target && acting(MergeWhen::NotMatchedByTarget),
-            by_source && acting(MergeWhen::NotMatchedBySource),
-        ) {
-            (false, false) => JoinKind::Inner,
-            (true, false) => JoinKind::Left,
-            (false, true) => JoinKind::Right,
-            (true, true) => JoinKind::Full,
         };
         let plan = super::optimize::join(
             &self.cat,

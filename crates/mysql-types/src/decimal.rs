@@ -385,7 +385,7 @@ impl Decimal {
         if !v.is_finite() || v.abs() >= 1e65 {
             return None;
         }
-        let text = format!("{v:e}");
+        let text = crate::value::shortest(v);
         Decimal::parse(text.as_bytes()).map(|(d, _)| d)
     }
 

@@ -694,7 +694,7 @@ pub enum WindowKind {
     Ranking(mysql_types::agg::Window, Vec<Expr>, Type),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
     /// By rows; without it, by the value of the one ORDER BY expression.
     pub rows: bool,
@@ -702,7 +702,7 @@ pub struct Frame {
     pub end: Edge,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant, reason = "a frame has two")]
 pub enum Edge {
     Unbounded,

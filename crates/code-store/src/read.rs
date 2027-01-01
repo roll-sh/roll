@@ -60,6 +60,25 @@ pub struct FileContent {
     pub data: Bytes,
 }
 
+/// A file that may be so long at most ([`Store::read_file_within`]).
+#[derive(Clone, Debug)]
+pub enum Within {
+    File(FileContent),
+    /// It's longer: it has so many bytes, and none was read.
+    Longer(u64),
+    None,
+}
+
+impl Within {
+    /// The file, where one that's too long is as good as none.
+    pub fn file(self) -> Option<FileContent> {
+        match self {
+            Within::File(f) => Some(f),
+            Within::Longer(_) | Within::None => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ChangesetInfo {
     pub id: ChangesetId,
@@ -388,10 +407,30 @@ impl Store {
         Ok((!names.is_empty()).then(|| names.join("/")))
     }
 
+    /// How long the record of the folder at `path` is, without reading it. (Those it's in are read.)
+    pub fn folder_bytes(&self, repo: &str, cs: &ChangesetId, path: &str) -> anyhow::Result<Option<usize>> {
+        let root = self.root_tree(repo, cs)?;
+        let path = path.trim_matches('/');
+        let oid = if path.is_empty() { Some(root) } else { self.lookup_str(repo, root, path, &Overlay::default())?.filter(|e| e.is_tree()).map(|e| e.oid) };
+        let Some(oid) = oid else { return Ok(None) };
+        Ok(self.db.query_row("SELECT length(data) FROM trees WHERE repo = ? AND oid = ?", params![repo, &oid.0[..]], |r| r.get::<_, i64>(0)).optional()?.map(|n| n as usize))
+    }
+
     /// The entry at `path` (a file, symlink, submodule or directory).
     pub fn entry(&self, repo: &str, cs: &ChangesetId, path: &str) -> anyhow::Result<Option<TreeEntry>> {
         let root = self.root_tree(repo, cs)?;
         self.lookup_str(repo, root, path.trim_matches('/'), &Overlay::default())
+    }
+
+    /// [`Self::read_file`] of one of `max` bytes at most: its size is asked before any of it is read.
+    pub async fn read_file_within(&self, repo: &str, cs: &ChangesetId, path: &str, max: u64) -> anyhow::Result<Within> {
+        let Some(e) = self.entry(repo, cs, path)? else { return Ok(Within::None) };
+        if e.file_mode().is_some_and(|m| m != Mode::Gitlink)
+            && let Some(size) = self.blob_size(repo, &e.oid)?.filter(|n| *n > max)
+        {
+            return Ok(Within::Longer(size));
+        }
+        Ok(self.read_file(repo, cs, path).await?.map_or(Within::None, Within::File))
     }
 
     pub async fn read_file(&self, repo: &str, cs: &ChangesetId, path: &str) -> anyhow::Result<Option<FileContent>> {
@@ -875,11 +914,9 @@ impl Store {
             match color.get(&id).copied() {
                 None => {
                     color.insert(id, c);
-                    let most = ahead.load(Relaxed);
-                    if most > 0 && !self.has_meta(repo, &id) {
-                        let (read, new) = self.read_line(repo, &id, most)?;
-                        ahead.store(if new * 2 > read { (most * 2).min(256) } else { (most / 2).max(1) }, Relaxed);
-                    }
+                    let mut most = ahead.load(Relaxed);
+                    self.read_ahead(repo, &id, &mut most)?;
+                    ahead.store(most, Relaxed);
                     heap.push((self.meta_or_404(repo, &id)?.generation, id));
                     if c == WANT {
                         *want_only += 1;

@@ -172,7 +172,7 @@ fn upgrade_child() {
         // (The fixture's rows keep their values: updated to themselves, versions over them.)
         s.query(&format!("UPDATE f SET v = v WHERE id <= 8000 AND id % 97 = {}", k % 97)).unwrap();
         s.query("COMMIT").unwrap();
-        writeln!(log, "{k}").unwrap();
+        log.write_all(format!("{k}\n").as_bytes()).unwrap(); // (One write: a kill between the number and its newline would join it to the next round's first.)
         log.sync_all().unwrap();
     }
 }

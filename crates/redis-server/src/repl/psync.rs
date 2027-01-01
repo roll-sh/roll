@@ -801,6 +801,7 @@ impl Follower {
     /// history `replid`, read into `fresh`: stored first, where it's stored at all
     /// ([`crate::persist::Shipper::replace`]). False: it stays as it is, following somebody else or
     /// nobody by now, or being unloaded. `another`: it's of another history than what's here.
+    #[allow(clippy::too_many_arguments)]
     async fn take_over(self: Arc<Self>, replid: String, off: u64, fresh: Arc<Database>, payload: Bytes, limit: Option<u64>, another: bool, turn: Option<Turn>) -> anyhow::Result<bool> {
         let link = self.links.load(Ordering::SeqCst);
         let (into, me) = (fresh.clone(), self.clone());
@@ -1327,6 +1328,75 @@ mod tests {
         next.await.unwrap();
     }
 
+    fn incr() -> BytesMut {
+        let mut b = BytesMut::new();
+        redis_proto::encode_command([b"INCR".as_slice(), b"count"], &mut b);
+        b
+    }
+
+    /// `db` follows somebody from now on, and no link begins.
+    fn followed(db: &Arc<Database>) -> Arc<Follower> {
+        let f = Follower::new(db.clone());
+        f.is_the_one("h", 1);
+        f
+    }
+
+    /// What a link has read and waits to apply is applied while it's the one that's followed, and not later.
+    #[tokio::test]
+    async fn only_the_link_thats_followed_applies() {
+        for nobody in [false, true] {
+            let db = Database::new("a", Default::default(), 1);
+            ensure_backlog(&db);
+            let old = followed(&db);
+            let (mut room, mut held) = (old.room().await.unwrap(), Held::new(0));
+            let n = incr().len();
+            old.apply_redis(&mut incr(), n, &mut held, &mut room).await.unwrap();
+            let there = (db.total_keys(), db.repl_offset());
+            let _new = match nobody {
+                true => {
+                    unset_master(&db);
+                    None
+                }
+                false => Some(followed(&db)),
+            };
+            assert!(old.apply_redis(&mut incr(), n, &mut held, &mut room).await.is_err());
+            assert_eq!((db.total_keys(), db.repl_offset()), there, "nobody: {nobody}");
+            let args = [Bytes::from_static(b"GET"), Bytes::from_static(b"count")];
+            assert_eq!(db.engine(0).call(&mut redis_engine::Client::new(1), &args).unwrap_reply(), Reply::bulk(b"1"), "nobody: {nobody}");
+        }
+    }
+
+    /// The next link goes on from where the last one ended, also when that still had something to apply.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_next_link_goes_on_where_the_last_one_ended() {
+        let db = Database::new("a", Default::default(), 1);
+        ensure_backlog(&db);
+        let next = followed(&db);
+        let conf = MasterConf::of(&db, "127.0.0.1".into(), 1, 0);
+        let (held, holds) = std::sync::mpsc::channel();
+        let last = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let _engine = db.engine(0);
+                held.send(()).unwrap();
+                // (The next one has begun by then.)
+                std::thread::sleep(Duration::from_millis(300));
+                db.publish_bytes(incr().freeze(), 3);
+            }
+        });
+        holds.recv().unwrap();
+        tokio::spawn(next.clone().follow_redis(conf));
+        tokio::task::spawn_blocking(move || last.join().unwrap()).await.unwrap();
+        for _ in 0..100 {
+            if next.applied() == db.repl_offset() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!((next.applied(), next.selected.load(Ordering::SeqCst)), (db.repl_offset(), 3));
+        next.stop();
+    }
+
     /// A transaction is whole with its `EXEC`. One that's too large goes on as it comes, and the next one is
     /// held again.
     #[test]
@@ -1357,5 +1427,21 @@ mod tests {
             assert!(held.whole().is_some());
             assert_eq!((take(&mut held, &["SET", "e", "v"]), take(&mut held, &["EXEC"])), (Some((10, 1, 0)), Some((10, 0, 0))));
         }
+    }
+
+    /// Who ends a link before it began (a script holds the engine) finds the positions as they were: the log's
+    /// goes on, and so does the one that replicas ask by.
+    #[tokio::test]
+    async fn a_link_that_never_began_moves_nothing() {
+        let db = Database::new("a", Default::default(), 1);
+        ensure_backlog(&db);
+        db.copied(1_000);
+        let _next = followed(&db);
+        // (The last one still applied what it had.)
+        db.publish_bytes(incr().freeze(), 0);
+        let was = (db.stream_offset(), db.repl_offset());
+        unset_master(&db);
+        assert_eq!((db.stream_offset(), db.repl_offset()), was);
+        assert_eq!(db.replid2.lock().as_ref().map(|(_, upto)| *upto), Some(was.1 + 1));
     }
 }

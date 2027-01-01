@@ -92,6 +92,10 @@ session and at least one for SQL. The fleet uses DynamoDB for membership. Postgr
 reserves another session per process for leases and placement, so with queues it needs eight
 per supervised node. Health and the ready file use no SQL. Synchronous pool waits yield the
 Tokio worker so the health route can still run.
+A pool that needs a connection while the process has all it may have gets the one that has been idle for longest, whichever product's it
+was (`code_sql::limit_connections`): set up as its own in one round trip, for up to 20 minutes after it was opened. Only between pools with the
+same URL and `ROLL_CODE_DB_CA`: the others close it and log in anew. Who waits
+for one stands in line. After 100 ms the next connection that comes back is the first one's, even if its own pool is asked without a break.
 
 **When it doesn't answer** (`code_sql::Patience`): a call that has waited a second, with no answer to any other either, has one asked
 whether the database is there: on a connection of its own, outside the cap, which has two seconds to log in and answer `SELECT 1`. After
@@ -866,7 +870,7 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `RuntimeLate` | Milliseconds | `service` | the most that rolld's runtime was late while a process stopped, for every product on it: one line at the end of a stop, which also says how often it was more than 50 ms (`late_over_50_ms`) and how long the stop took (`stop_ms`). Hundreds of milliseconds mean that something held all of its workers, or that the machine had too much to do. A low number doesn't rule out that one worker was held |
 | `SystemDatabaseAway` | Milliseconds | `service` | of the last minute, how long the system database answered nobody on this node ("Shared state"), once a minute |
 | `SystemDatabaseRefused` | Count | `service` | calls of the last minute that were refused or let go for it, or because too many waited |
-| `SystemDatabaseOpened` | Count | `service` | connections to it that this process' pools opened in the last minute, and in the first line all since it began. The line also has them by pool (`opened_by`), and how many were opened once another idle one had been closed for them (`opened_in_place`). Not in it: what roll queues' metadata store opens for itself, and the connections for LISTEN and for asking whether the database is there |
+| `SystemDatabaseOpened` | Count | `service` | connections to it that this process' pools opened in the last minute, and in the first line all since it began. The line also has them by pool (`opened_by`), and how many were opened once another idle one had been closed for them (`opened_in_place`), how often a pool got another one's idle connection instead of opening one (`handed_over`), and how often, how long together and how long at most somebody waited for a connection as their pool had none idle (`waits`, `waited_ms`, `longest_wait_ms`). Not in it: what roll queues' metadata store opens for itself, and the connections for LISTEN and for asking whether the database is there |
 | `SystemDatabaseOpening` | Milliseconds | `service` | how long those took to log in, all together, without the wait for a place among `ROLL_SYSTEM_DB_CONNECTIONS` |
 | `StoreWait` | Milliseconds | `service` | how long the oldest write of roll sqlite or roll mysql on this node has been waiting for object storage, once a minute (docs/databases/README.md, "What to watch") |
 | `GarbageStoppedHours` | Count | `service` | for how long some of their garbage hasn't been collected; 0 when all is well (docs/databases/garbage.md) |
@@ -906,6 +910,7 @@ is in the table below. It is a quarter of what the process has: the container's 
 | --- | --- |
 | the gate, and `/v1/mcp`'s messages | 64 MiB |
 | what git hosts deliver to roll code | 256 MiB for one address |
+| roll code's long files and folder lists (`product` = `code-files`), until they're sent | 256 MiB, a file counting twice while it's read; without a sign-in 200 MiB for one address and seven sixteenths of the room for all of them together, of which long ones have half |
 | `/v1/code/mcp`'s messages | 128 MiB; without a valid token as in the next row, counted apart |
 | whoever nobody knows yet, on a public route: a sign-in, a token's request, a webhook | 8 MiB for one address (or IPv6 /48), and a thirty-second of the room for all of them together, at least 16 MiB |
 

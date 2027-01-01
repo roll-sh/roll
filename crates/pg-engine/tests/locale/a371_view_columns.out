@@ -88,6 +88,63 @@ k:int4
 k:int4
 -- UPDATE 0
 
+> CREATE VIEW wc AS SELECT k, i, c COLLATE "default" AS d, i COLLATE "C" AS b, coalesce(c, 'z' COLLATE ci) AS ci FROM t
+-- CREATE VIEW
+
+> BEGIN
+-- BEGIN
+
+> UPDATE wc SET k = k WHERE i = upper(d) RETURNING k
+k:int4
+1
+2
+3
+-- UPDATE 3
+
+> UPDATE wc SET k = k WHERE d = 'A' COLLATE ci RETURNING k
+k:int4
+1
+-- UPDATE 1
+
+> UPDATE wc SET k = k WHERE ci = 'A' RETURNING k
+k:int4
+1
+-- UPDATE 1
+
+> DELETE FROM wc WHERE i < b
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE INDEX t_b ON t ((i COLLATE "C"))
+-- CREATE INDEX
+
+> BEGIN
+-- BEGIN
+
+> SET LOCAL enable_seqscan = off
+-- SET
+
+> SET LOCAL enable_bitmapscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) UPDATE wc SET k = k WHERE b = 'B'
+QUERY PLAN:text
+Update on t
+  ->  Index Scan using t_b on t
+        Index Cond: ((i)::text = 'B'::text)
+-- EXPLAIN
+
+> UPDATE wc SET k = k WHERE b = 'B' RETURNING k
+k:int4
+2
+-- UPDATE 1
+
+> ROLLBACK
+-- ROLLBACK
+
 > CREATE VIEW dv AS SELECT DISTINCT * FROM t
 -- CREATE VIEW
 

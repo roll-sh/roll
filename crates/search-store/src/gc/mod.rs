@@ -235,6 +235,9 @@ impl Store {
         .buffer_unordered(16)
         .collect::<Vec<_>>()
         .await;
+        // What a manifest let go of while this pass read them counts from here, not from its start: the wait
+        // is whole however long a pass takes.
+        let read = now_ms();
         let mut st = GcStats::default();
         let mut keep_segments: HashSet<SegmentId> = HashSet::new();
         let mut keep_live: HashSet<(SegmentId, LiveGen)> = HashSet::new();
@@ -376,14 +379,14 @@ impl Store {
         };
 
         st.candidates = candidates.len();
-        let cutoff = now.saturating_sub(grace.as_millis() as u64);
+        let cutoff = if grace.is_zero() { read } else { now.saturating_sub(grace.as_millis() as u64) };
         let mut next = HashMap::new();
         let mut doomed = Vec::new();
         // A reset's copies its intent never named (it failed before recording it) go once they
         // stayed so for the grace period: a reset writes its intent moments after its copies.
         let mut doomed_copies = Vec::new();
         for key in orphan_copies {
-            let since = pending.remove(&key).unwrap_or(now);
+            let since = pending.remove(&key).unwrap_or(read);
             if since <= cutoff {
                 doomed_copies.push(key);
             } else {
@@ -401,7 +404,7 @@ impl Store {
                 continue;
             }
             st.unreferenced += 1;
-            let since = pending.remove(&key).unwrap_or(now);
+            let since = pending.remove(&key).unwrap_or(read);
             if since <= cutoff {
                 doomed.push((key, size));
             } else {

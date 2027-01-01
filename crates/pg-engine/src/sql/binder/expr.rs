@@ -5,7 +5,7 @@ use super::ast::{self, inner, inner_box, names, sval, with_pos};
 use super::{Binder, Clause, ScopeRel};
 use crate::error::{Error, Result, SqlFnAt, code};
 use crate::exec::agg::agg_registry;
-use crate::sql::expr::{BoolTest, Expr, Joined, Subquery, SubqueryKind, eval_now};
+use crate::sql::expr::{BoolTest, Expr, HashedExists, Joined, Subquery, SubqueryKind, eval_now};
 use crate::sql::func::{
     self, FuncDef, Resolved, resolve_binop, resolve_function, resolve_prefix, select_candidate,
 };
@@ -1745,8 +1745,13 @@ impl Binder<'_, '_> {
                 loc,
             ));
         }
-        let i = number as usize - 1;
+        let mut i = number as usize - 1;
         if let Some(&fl) = self.fn_levels.last() {
+            // (In PL/pgSQL `$n` is a name: the parameter's, or an integer loop's variable called so.)
+            let level = &self.levels[fl];
+            if level.var_conflict.is_some() {
+                i = level.fn_arg_index(&format!("${number}")).unwrap_or(usize::MAX);
+            }
             let ty = match self.levels[fl].fn_args.as_ref().and_then(|a| a.get(i)) {
                 Some((_, t)) => t.clone(),
                 None => {
@@ -4289,6 +4294,10 @@ impl Binder<'_, '_> {
             let e = self.bind_expr(a)?;
             args.push(self.coerce_bool_at(e, what, a)?);
         }
+        // (What a constant beside it drops is still in the clause as pull_up_sublinks looks at it.)
+        if args.iter().any(|a| matches!(a, Expr::Const(..))) && args.iter().any(crate::exec::epq::asks_volatile) {
+            self.level().written.where_volatile = true;
+        }
         // (A constant deciding the AND / OR after an argument that failed to fold:
         // simplify_and_arguments simplified that argument first, so planning the level
         // fails; the constant goes, so nothing makes a dummy relation of the clause first.)
@@ -5564,6 +5573,7 @@ impl Binder<'_, '_> {
                 qual: self.binding_qual(),
                 tlist: self.binding_tlist(),
                 joined: Joined::No,
+                hashed: None,
             }));
             let rs = if one {
                 vec![sq]
@@ -5594,7 +5604,108 @@ impl Binder<'_, '_> {
             qual: self.binding_qual(),
             tlist: self.binding_tlist(),
             joined: Joined::No,
+            hashed: None,
         })))
+    }
+
+    /// convert_EXISTS_to_ANY: the other plan of an EXISTS that stays a sub-plan. Only of one whose runs can be seen, as it calls something
+    /// volatile outside its WHERE clause: then it counts that PostgreSQL runs it once.
+    fn hashed_exists(
+        &mut self,
+        q: &Node,
+        written: super::Written,
+        plan: &Plan,
+        keys: &[Option<super::HashKey>],
+        loc: i32,
+    ) -> Result<Option<Arc<HashedExists>>> {
+        // (`plan_observable` leaves a WITH's queries out.)
+        fn observable(p: &Plan) -> bool {
+            crate::sql::explain::plan_observable(p) || crate::sql::explain::plan_children(p).iter().any(|c| observable(c))
+        }
+        let Some(NodeEnum::SelectStmt(select)) = inner(q) else { return Ok(None) };
+        let Some(cond) = select.where_clause.as_deref() else { return Ok(None) };
+        if self.deparse
+            || self.deps.is_some()
+            || self.refs.is_some()
+            || written.shaped
+            || written.from_reads
+            || !super::fold::exists_query(Some(q))
+            || !super::fold::exists_simplified(plan)
+            || !observable(plan)
+        {
+            return Ok(None);
+        }
+        let conds = match inner(cond) {
+            Some(NodeEnum::BoolExpr(b)) if b.boolop == pb::BoolExprType::AndExpr as i32 => b.args.clone(),
+            _ => vec![cond.clone()],
+        };
+        if conds.len() != keys.len() {
+            return Ok(None);
+        }
+        let (mut targets, mut rest) = (Vec::new(), Vec::new());
+        for (c, key) in conds.into_iter().zip(keys) {
+            let Some(key) = key else {
+                rest.push(c);
+                continue;
+            };
+            let Some(NodeEnum::AExpr(e)) = inner(&c) else { return Ok(None) };
+            let Some(side) = (if key.outer_left { &e.rexpr } else { &e.lexpr }) else { return Ok(None) };
+            let target = pb::ResTarget { val: Some(side.clone()), location: -1, ..Default::default() };
+            targets.push(Node { node: Some(NodeEnum::ResTarget(Box::new(target))) });
+        }
+        let mut select = select.clone();
+        select.target_list = targets;
+        select.where_clause = match rest.len() {
+            0 | 1 => rest.pop().map(Box::new),
+            _ => {
+                let and = pb::BoolExpr { xpr: None, boolop: pb::BoolExprType::AndExpr as i32, args: rest, location: -1 };
+                Some(Box::new(Node { node: Some(NodeEnum::BoolExpr(Box::new(and))) }))
+            }
+        };
+        select.distinct_clause.clear();
+        select.group_clause.clear();
+        select.window_clause.clear();
+        select.sort_clause.clear();
+        select.limit_count = None;
+        let saved = (self.arm_limit.take(), self.defer_level.take(), std::mem::take(&mut self.deferred));
+        let bound = self.bind_subquery(&Node { node: Some(NodeEnum::SelectStmt(select)) });
+        (self.arm_limit, self.defer_level, self.deferred) = saved;
+        // (The rest of the sub-select must not read the query around.)
+        let Ok((plan, cols, params)) = bound else { return Ok(None) };
+        let keys: Vec<_> = keys.iter().flatten().collect();
+        if !params.is_empty() || cols.len() != keys.len() {
+            return Ok(None);
+        }
+        let left = keys.iter().map(|k| k.outer.clone()).collect();
+        let (outer, ops, plan) = self.sublink_comparisons("=", left, &cols, plan, true, false, loc)?;
+        if ops.iter().zip(&keys).any(|(o, k)| o.name != "=" || format!("{:?}", o.coll) != format!("{:?}", k.op.coll)) {
+            return Ok(None);
+        }
+        let left = outer.iter().map(|e| {
+            e.clone().transform(&mut |x| Ok(match x {
+                Expr::Outer(1, i, ty) => Expr::Col(i, ty),
+                x => x,
+            }))
+        }).collect::<Result<_>>()?;
+        let any = Subquery {
+            id: self.fresh_id(),
+            kind: SubqueryKind::Any,
+            plan,
+            params: Vec::new(),
+            left,
+            ops,
+            ty: DataType::Bool,
+            func: None,
+            call: None,
+            test_op: None,
+            names: Default::default(),
+            qual: self.binding_qual(),
+            tlist: self.binding_tlist(),
+            joined: Joined::No,
+            hashed: None,
+        };
+        crate::sql::explain::HASHED_EXISTS.set(true);
+        Ok(Some(Arc::new(HashedExists { any, outer, chosen: Default::default() })))
     }
 
     fn bind_sublink(&mut self, s: &pb::SubLink) -> Result<Expr> {
@@ -5675,6 +5786,7 @@ impl Binder<'_, '_> {
         let r = self.bind_subquery(s.subselect.as_deref().unwrap());
         let rt_up = (rt_lo, self.fresh_id(), self.last_rt_flat, kind == T::ExistsSublink);
         let written = self.last_written;
+        let hash_keys = self.last_hash_keys.take();
         self.level().sublinks.push(rt_up);
         let deferred = std::mem::take(&mut self.deferred);
         (self.defer_level, self.deferred) = saved_defer;
@@ -5721,6 +5833,12 @@ impl Binder<'_, '_> {
             }
             _ => Joined::No,
         };
+        let hashed = match (kind, hash_keys) {
+            (T::ExistsSublink, Some(keys)) if !params.is_empty() && !self.level().st.as_written && matches!(joined, Joined::No | Joined::Apart) => {
+                self.hashed_exists(s.subselect.as_deref().unwrap(), written, &plan, &keys, loc)?
+            }
+            _ => None,
+        };
         if let Some((op, l, oploc)) = row {
             return self.rowcompare_sublink(id, op, l, oploc, plan, cols, params);
         }
@@ -5741,6 +5859,7 @@ impl Binder<'_, '_> {
                 qual: self.binding_qual(),
                 tlist: self.binding_tlist(),
                 joined,
+                hashed,
             }))),
             T::ExprSublink => {
                 if cols.len() != 1 {
@@ -5782,6 +5901,7 @@ impl Binder<'_, '_> {
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
                     joined: Joined::No,
+                    hashed: None,
                 })))
             }
             T::ArraySublink => {
@@ -5832,6 +5952,7 @@ impl Binder<'_, '_> {
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
                     joined: Joined::No,
+                    hashed: None,
                 })))
             }
             T::AnySublink | T::AllSublink => {
@@ -5914,6 +6035,7 @@ impl Binder<'_, '_> {
                             qual: self.binding_qual(),
                             tlist: self.binding_tlist(),
                             joined,
+                            hashed: None,
                         })));
                     }
                 }
@@ -5961,6 +6083,7 @@ impl Binder<'_, '_> {
                     qual: self.binding_qual(),
                     tlist: self.binding_tlist(),
                     joined,
+                    hashed: None,
                 })))
             }
             _ => Err(crate::error::unsupported("this kind of subquery")),
@@ -10287,6 +10410,7 @@ impl Binder<'_, '_> {
             qual: self.binding_qual(),
             tlist: self.binding_tlist(),
             joined: Joined::No,
+            hashed: None,
         }));
         // evaluate_function: an immutable call over constants is its value (a composite one
         // a constant of its type). (One that fails runs, and fails, when executed.)
@@ -12301,7 +12425,7 @@ fn substitute_case_test(e: Expr, v: &Expr) -> Expr {
 }
 
 /// build_function_result_tupdesc: an unnamed OUT parameter's column is `column<N>`.
-pub(super) fn out_col_name(n: &str, i: usize) -> String {
+pub(crate) fn out_col_name(n: &str, i: usize) -> String {
     if n.is_empty() {
         format!("column{}", i + 1)
     } else {

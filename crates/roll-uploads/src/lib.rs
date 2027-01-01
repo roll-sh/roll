@@ -27,13 +27,14 @@ const ARRIVES: Duration = Duration::from_secs(60);
 const SLOWLY: u64 = 32 << 10;
 /// And it never stops for so long.
 const QUIET: Duration = Duration::from_secs(20);
-/// The most of one that is in memory while it's stored: the parts under way to object storage (`pg_storage::Objects::upload`).
-const UNDER_WAY: u64 = 48 << 20;
+/// What one has in memory at first while it's stored: a part under way to object storage (`pg_storage::Objects::upload_within`) and
+/// what it's read with. One that arrives faster than it's stored asks for more ([`another`]).
+const UNDER_WAY: u64 = 12 << 20;
 /// What uploads leave of the disk they're written to, at most: of a small one a twentieth.
 const DISK_LEFT: u64 = 2 << 30;
 const FULL_DISK: Error = Error::Full("this node's disk has no room for it now");
-/// So often it's looked at while one is written.
-const LOOKS_AGAIN: u64 = 64 << 20;
+/// So often it's looked at while one is written: what all that arrive at once write in between is much less than what's left.
+const LOOKS_AGAIN: u64 = 16 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -89,6 +90,11 @@ impl Room {
         let takes = size.upper().unwrap_or(most).min(most).min(UNDER_WAY) as usize;
         self.0.wait(&Who::new(owner.unwrap_or(project), project), takes, Instant::now() + WAITS).await.map_err(|_| Error::Full("too much is being uploaded at once"))
     }
+}
+
+/// `n` more for the upload that has `place`, if nobody of the same owner waits for a place of their own.
+pub fn another(place: &mut Hold, n: usize) -> bool {
+    !place.goes_past(place.size() + n) && place.grow(n).is_ok()
 }
 
 /// The body of an upload. Whoever is refused may still be sending: what's left of it is read off, so that they get their answer.
@@ -231,6 +237,13 @@ mod tests {
         assert!(matches!(room.place(Some("a"), "z", size(), most).await, Err(Error::Full(_))));
         let _other = room.place(None, "b", size(), most).await.unwrap();
         drop(held);
-        room.place(Some("a"), "z", size(), most).await.unwrap();
+        // One that arrives faster than it's stored has more, unless that is what another of the owner's waits for.
+        let mut fast = room.place(Some("a"), "z", size(), most).await.unwrap();
+        assert!(another(&mut fast, 4 << 20));
+        let (waits, asks) = tokio::join!(room.place(Some("a"), "x", size(), most), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            another(&mut fast, 4 << 20)
+        });
+        assert!(waits.is_err() && !asks);
     }
 }

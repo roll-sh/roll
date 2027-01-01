@@ -3,6 +3,7 @@
 
 mod bench;
 mod compaction;
+mod history;
 mod lifecycle;
 mod lsm;
 mod memory;

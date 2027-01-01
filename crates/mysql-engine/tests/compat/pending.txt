@@ -4983,6 +4983,13 @@ types/digits_into_texts fd6148f9 columns
 types/digits_into_texts fe5b4a99 columns
 types/digits_into_texts fe614a8c answer
 types/digits_into_texts ff5b4c2c columns
+types/doubles_between_two_texts 0ae62625 columns
+types/doubles_between_two_texts 191c964a columns
+types/doubles_between_two_texts 21ca39d3 answer
+types/doubles_between_two_texts 2c3b8900 answer
+types/doubles_between_two_texts 73f047a2 columns
+types/doubles_between_two_texts 87f11bac columns
+types/doubles_between_two_texts bb2e3428 columns
 types/extremes_of_texts 361242c1 answer
 types/extremes_of_texts 4a75ce05 answer
 types/extremes_of_texts 5edcb21c answer

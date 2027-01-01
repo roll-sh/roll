@@ -27,6 +27,9 @@ pub struct Tuning {
     /// A request that gets no answer for this long (and a second a MB) is given up, and sent again with
     /// more patience.
     pub answer: Duration,
+    /// A tenant whose last frame is older than this leaves the log when its manifest is written anew. One that commits more often goes on
+    /// there.
+    pub quiet: Duration,
     /// Segment numbers one index object covers. Part of the format: every node needs the same.
     pub block: u64,
     /// Frames up to this size (packed) are kept in the manifest itself.
@@ -79,6 +82,7 @@ impl Tuning {
         patience: Duration::from_millis(100),
         answer: Duration::from_secs(5),
         swaps: 2,
+        quiet: Duration::from_secs(1),
         block: 256,
         inline: 32 << 10,
         object: 4 << 20,

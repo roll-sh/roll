@@ -419,9 +419,9 @@ impl Sources for CodeSources {
             Ok((r, cs))
         })
         .await?;
-        let f = self.0.store.read_file(&r.id, &cs, path).await?;
         // A symlink or a submodule isn't a file here, and a big one isn't config.
-        Ok(f.filter(|f| f.mode.is_file() && f.data.len() <= 64 << 10).map(|f| f.data.to_vec()))
+        let f = self.0.store.read_file_within(&r.id, &cs, path, 64 << 10).await?.file();
+        Ok(f.filter(|f| f.mode.is_file()).map(|f| f.data.to_vec()))
     }
 
     fn any_path_matches(&self, patterns: &[String], paths: &[String]) -> bool {

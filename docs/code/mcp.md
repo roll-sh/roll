@@ -376,6 +376,9 @@ never the org's record; `read_my_profile` is logged, by name, as reading the per
     its answers take 64 MiB together (8 MiB without a valid token). Each request after that is answered with error `-32000`, its
     `data` `{"code": "batch_full", "ran": false}`: it did nothing, so send it again in another batch. Everything before the first
     of those ran.
+  - One tool's answer has at most 64 MiB. Without a valid token it's what is left of the request's
+    8 MiB. A longer one is the tool's error `answer_too_long`, which says how long the file is: send
+    a token, ask for less, or clone the repository.
   - A request has at most 16 MiB (413 past that): push longer files with `git push`, or send them to the
     [API](http-api.md) itself, which takes 64 MiB a request. Without a valid token it's 64 KiB (401 past that).
     While a node is reading as much as it has room for, a request waits for a moment, then it's a 503 with

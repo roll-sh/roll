@@ -428,3 +428,48 @@ async fn a_reset_and_a_restore_are_another_history() {
     a.close().await.unwrap();
     f.close().await.unwrap();
 }
+
+/// However much the leader's node has logged, a look lists its log from where the follower stands. It
+/// still ends a range at the node's next run, and shards of one look that stand elsewhere find theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_look_lists_the_log_from_where_it_stands() {
+    let (objects, asked) = pg_storage::pages::counted();
+    for seq in 1..=50_000u64 {
+        objects.put(&keys::wal_key("na", seq), Default::default()).await.unwrap();
+    }
+    let a = open(&objects, &temp_dir("fl-a"), fast_config("na")).await;
+    let f = open(&objects, &temp_dir("fl-f"), fast_config("nf")).await;
+    let s = shard("leadIDX", 0);
+    take_over(&a, "lead").await;
+    a.write_cluster("lead", &ClusterState::new("{\"v\":1}")).await.unwrap();
+    let (wa, _, _) = recover(&a, "lead", &s).await;
+    for seq in 0..4 {
+        let lsn = wa.append(seq, &payload("lead", seq)).unwrap();
+        a.wal().durable_remote(lsn).await.unwrap();
+    }
+    assert!(a.write_adoption("lead").await.unwrap());
+    let (view, _, m) = trusted(&f, "leadIDX").await.unwrap();
+    let read = async |wal: &[search_store::WalSource], cursor: Option<u64>| {
+        let mut at = TailProgress::new(wal.len());
+        at.cursor[0] = cursor;
+        asked.store(0, std::sync::atomic::Ordering::SeqCst);
+        let batch = f.read_follow_tail(Some(&view), &s, wal, -1, &at, None, 1 << 20).await.unwrap();
+        (batch, asked.load(std::sync::atomic::Ordering::SeqCst))
+    };
+    // All of this run's.
+    let (batch, pages) = read(&m.wal, None).await;
+    assert_eq!((seqs(&batch), pages), (vec![0, 1, 2, 3], 1));
+    // A range the run before opened and never closed, read to its last file: nothing of this run's.
+    let old = vec![search_store::WalSource { from: 1, ..m.wal[0].clone() }];
+    let (batch, pages) = read(&old, Some(50_000)).await;
+    assert!(batch.files.is_empty() && pages <= 1, "{pages} pages: {batch:?}");
+    // The same look again, from further on and from further back.
+    let (all, _) = read(&m.wal, None).await;
+    let first = all.files[0].1;
+    let (rest, pages) = read(&m.wal, Some(first)).await;
+    assert_eq!(seqs(&rest), seqs(&all)[all.files[0].2.len()..]);
+    assert_eq!(pages, 0, "the look's listing goes back further");
+    let back = vec![search_store::WalSource { from: 49_001, to: Some(50_000), skip: vec![[49_501, 50_000]], ..m.wal[0].clone() }];
+    let (batch, pages) = read(&back, Some(49_500)).await;
+    assert_eq!((batch.files.len(), batch.after.cursor[0], pages), (0, Some(50_000), 1));
+}

@@ -54,7 +54,7 @@ impl Drop for Handle {
 }
 
 pub(crate) struct Core {
-    id: String,
+    pub id: String,
     pub store: Arc<Store>,
     /// Its number in the page cache.
     uid: u64,

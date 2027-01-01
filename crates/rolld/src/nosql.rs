@@ -13,6 +13,7 @@ use clap::Args;
 use nosql_control::{Control, NosqlConfig};
 use nosql_alternator::WriteIsolation;
 use nosql_server::{Directory, ListenOptions};
+use nosql_storage::gc::LogKept;
 use pg_storage::StorageConfig;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -151,6 +152,10 @@ pub struct NosqlArgs {
     /// Compactions running at once (Cassandra's `concurrent_compactors`).
     #[arg(long = "nosql-compaction-concurrency", env = "ROLL_NOSQL_COMPACTION_CONCURRENCY", default_value_t = 2)]
     pub nosql_compaction_concurrency: usize,
+    /// Garbage collection lets go of log that only old versions' and snapshots' positions keep
+    /// (nothing reads it). Off, it's counted and logged.
+    #[arg(long = "nosql-gc-old-log", env = "ROLL_NOSQL_GC_OLD_LOG", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
+    pub nosql_gc_old_log: bool,
 }
 
 /// A size: bytes, or a number with a unit (`512MiB`, `512M`, `1GiB`, `1G`, `64KiB`).
@@ -183,6 +188,7 @@ fn storage_config(args: &NosqlArgs, home: &Path, storage: &StorageConfig) -> nos
     }
     c.flush_concurrency = args.nosql_flush_concurrency.max(1);
     c.compaction_concurrency = args.nosql_compaction_concurrency.max(1);
+    c.log_kept = if args.nosql_gc_old_log { LogKept::Current } else { LogKept::All };
     c
 }
 
@@ -214,6 +220,7 @@ impl Nosql {
         cluster: Option<&Arc<roll_cluster::Cluster>>,
         system_database: Option<&str>,
         db_connections: usize,
+        db_ca: Option<&Path>,
         public: Option<&crate::edge::Public>,
     ) -> anyhow::Result<Self> {
         let cluster = shared(cluster);
@@ -244,6 +251,7 @@ impl Nosql {
         let mut cfg = NosqlConfig::local(home.join("nosql"));
         cfg.database = database;
         cfg.database_connections = db_connections;
+        cfg.database_ca = db_ca.map(Path::to_path_buf);
         cfg.storage = storage_config(&args, home, storage);
         cfg.node_name = node.clone();
         cfg.public_host = public_host.to_string();

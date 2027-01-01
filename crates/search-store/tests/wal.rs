@@ -555,6 +555,40 @@ async fn late_uploads_do_not_change_a_frozen_history() {
     assert_eq!(again, seen);
 }
 
+/// However much a node has logged, its next start and the replay of a shard it still wrote then ask
+/// for a few pages of the log's listing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_log_is_not_listed_whole() {
+    let (objects, asked) = pg_storage::pages::counted();
+    for seq in 1..=100_000u64 {
+        objects.put(&format!("search/wal/n1/{seq:016}.zst"), Default::default()).await.unwrap();
+    }
+    let pages = || asked.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let s = shard("idxLONG", 0);
+    pages();
+    let a = open(&objects, &temp_dir("wal-long-a"), fast_config("n1")).await;
+    let n = pages();
+    assert!(n <= 20, "{n} pages for a start");
+    let (wal, m, _) = recover(&a, "c1", &s).await;
+    assert_eq!(m.wal[0].from, 100_001);
+    let mut lsn = 0;
+    for seq in 0..20 {
+        lsn = wal.append(seq, &payload("c1", seq)).unwrap();
+    }
+    a.wal().durable_remote(lsn).await.unwrap();
+    a.wal().abandon().await;
+    // The next process under the same name, and another node.
+    for node in ["n1", "n2"] {
+        let b = open(&objects, &temp_dir("wal-long-b"), fast_config(node)).await;
+        pages();
+        let ops = replay_only(&b, "c1", &s).await;
+        let n = pages();
+        assert!(n <= 5, "{n} pages for a replay on {node}");
+        assert_eq!(ops, (0..20).map(|i| (i, payload("c1", i))).collect::<Vec<_>>());
+        b.close().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batched_appends_are_all_or_nothing() {
     let objects = test_objects("wal-batch");

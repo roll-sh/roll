@@ -581,10 +581,16 @@ up, so it ends without a word, whoever it is. And a customer in the same network
     answered whose trigger has a list of 60,000 numbers, and 23 of 40.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
-- **Two kinds of query need more memory** than in MySQL, as this doesn't go to disk: an aggregate with DISTINCT keeps all different values of a group in memory,
-  and a window function all rows of a partition, which without PARTITION BY are all there are. Where there is no room for them the answer is 1041:
-  with 32 MB, a free account's, from some 100,000 rows in a partition, and from some 300,000 to 600,000 different e-mail addresses.
-  `SELECT COUNT(email) FROM (SELECT DISTINCT email FROM visits) x` counts what `SELECT COUNT(DISTINCT email) FROM visits` does, and goes to disk.
+- **What a query keeps in memory and can't put on disk**, a difference from MySQL. Where there is no room for it the answer is 1041:
+  - the rows of a frame whose start moves, for an aggregate over it: with `ROWS 6 PRECEDING` seven, from the current row to the partition's end all of
+    them. It adds its frame up anew for each row, so a long one takes long; `max_execution_time` and KILL end it.
+  - for each group or frame, the rows of a `GROUP_CONCAT(… ORDER BY …)` that its text may need, up to `group_concat_max_len`, that text, and the elements of a JSON array
+    or object
+  - the groups of a GROUP BY … WITH ROLLUP, and what `MATCH` finds
+
+  All else of a window goes to disk when memory is short, and so do other groups and the values of a DISTINCT in an aggregate. A window's partition is
+  there three times then, sorted, while it is gone through and with its answers: one that takes more than a third of the disk that a statement may have is
+  refused with 1114.
 - **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
   numbers (8.4.13 took 7,000,000 with its defaults), a list of pairs `(a, b) IN (…)` about 59,000, and a SELECT about
   102,000 operators such as `+` in all. A number takes 158 bytes as it was parsed and 338 in the plan, for which parsing
@@ -967,6 +973,8 @@ in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always
   `ROUND(a / b, 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns, `NOT EXISTS (SELECT 1 FROM r WHERE a * d = b * c)`. (NOT EXISTS also takes
   the rows in which `a` or `b` is NULL.)
 - A window function in the subquery of an UPDATE or DELETE with an ORDER BY or a LIMIT is refused there (1235). Here it is done.
+- `RANGE INTERVAL … PRECEDING` over a TIMESTAMP goes by local times. In the hour that comes twice when clocks go back other rows can be in the frame than there, where
+  a row's own can be missing in it.
 - `optimizer_switch` and hints such as `NO_MERGE` in a DELETE with a join change it there, and nothing here.
 - MySQL contradicts itself, and that isn't copied: `1 / 3 = ALL (SELECT a / b FROM r GROUP BY a / b HAVING COUNT(*) > 0)` and the same with `<> ANY` are
   both false there, and so over `SELECT DISTINCT MAX(a / b) OVER ()`. Of `DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT a / b FROM r)` and the
@@ -1013,6 +1021,10 @@ digits, and here the digits that show are compared, as MySQL does it once the ta
 a calculated or sent one, 12 for a FLOAT (`tests/compat/sql/types/small_numbers_as_texts.sql`). `CAST(d AS CHAR(22))` of a DOUBLE column has all 24
 characters it needs, where MySQL cuts the exponent's last digit off and warns. What is stored into a CHAR or VARCHAR, or is in a UNION with such, has as much room as the
 column has characters: 0.12345678901234567 is 0.12345679 in a VARCHAR(10). (In columns of up to five characters some are refused with 1406 that MySQL stores as 0.)
+
+One that lies in the middle of its two shortest texts has the one with the even last digit, as there: 4208670871.23828125 is
+4208670871.2382812 (`types/doubles_between_two_texts.sql`). **A number in a JSON text** is the nearest DOUBLE here. MySQL can take the one beside it where a number has
+17 digits or more: `CAST('[4208670871.23828125]' AS JSON)` is [4208670871.2382817] there.
 
 How many digits it has once a function or a query has handed it on isn't always the same (`f` a DOUBLE column, `g` a FLOAT one):
 

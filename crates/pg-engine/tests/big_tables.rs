@@ -2073,6 +2073,29 @@ fn analyze_after_load_counts_indexes_without_cleanup() {
     }
 }
 
+/// Rows of an INSERT .. SELECT are staged under CHECKs that only the row decides, their constant calls computed; not under one
+/// that calls a function for each row.
+#[test]
+fn checked_rows_are_staged() {
+    use pg_engine::exec::dml::stored_inserts;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, "CREATE FUNCTION zero() RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'begin return 0; end';
+        CREATE FUNCTION same(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'begin return $1; end';
+        CREATE FUNCTION over(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'select $1 > zero()';
+        CREATE TABLE a (i int, CHECK (i > 0), CHECK (i % 1000 < 999 OR i IS NULL));
+        CREATE TABLE b (i int, CHECK (over(i)));
+        CREATE TABLE c (i int, CHECK (same(i) > 0));
+        CREATE TABLE src AS SELECT g AS i FROM generate_series(1, 900) g");
+    for (t, staged) in [("a", 1800), ("b", 1800), ("c", 0)] {
+        let before = stored_inserts();
+        run(&mut s, &format!("INSERT INTO {t} SELECT g FROM generate_series(1, 900) g;\nINSERT INTO {t} SELECT i FROM src"));
+        assert_eq!(stored_inserts() - before, staged, "{t}");
+        assert_eq!(rows(&mut s, &format!("SELECT count(*), sum(i) FROM {t}")), ["[Int8(1800), Int8(810900)]"]);
+    }
+}
+
 /// Generated rows can cross the model limit or fall back between batches. A
 /// reordered target always takes the ordinary insertion path as a reference.
 #[test]

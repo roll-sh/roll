@@ -422,6 +422,16 @@ impl Answers {
         Answers { most, has: 0 }
     }
 
+    /// So much is left for those that come.
+    pub fn left(&self) -> usize {
+        self.most.saturating_sub(self.has)
+    }
+
+    /// So much was read for one that was too long to be given.
+    pub fn spent(&mut self, n: usize) {
+        self.has = self.has.saturating_add(n);
+    }
+
     /// One more. About how much memory it takes.
     pub fn add(&mut self, answer: &Value) -> usize {
         let takes = weighs(answer);

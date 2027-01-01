@@ -380,7 +380,8 @@ of a finished deployment, a second volume instance; 413 an upload over 512 MiB; 
 An upload (`…/deploys` with an archive, `PUT …/files`) is read once its caller is known to be
 allowed it, and stored while it arrives. Whether they still are is asked again when all of it is there
 (401 or 403, and nothing is done; docs/permissions.md, "An upload asks again"). A node takes as many at once as an eighth of its memory
-allows (256 MiB to 2 GiB, at most 48 MiB each) and one owner's projects half as many. One that finds no
+allows (256 MiB to 2 GiB; 12 MiB for each, and up to 36 MiB for one that arrives faster than it's stored, where there's room)
+and one owner's projects half as many. One that finds no
 room after a few seconds, or none on the node's disk, answers 503 with `Retry-After`: send it
 again, a deploy with the same `Idempotency-Key`. An upload has a minute to arrive and a second
 more for each 32 KiB: a slower one, or one that stops for 20 seconds, is a 400.

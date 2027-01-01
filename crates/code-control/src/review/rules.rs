@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 pub const FILE: &str = ".roll/review.yaml";
-const MAX_BYTES: usize = 256 << 10;
+pub(super) const MAX_BYTES: usize = 256 << 10;
 pub const MAX_APPROVALS: u32 = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,11 +164,15 @@ pub struct ReviewFile {
     pub errors: Vec<String>,
 }
 
+/// Longer than [`MAX_BYTES`].
+pub(super) fn too_long() -> ReviewFile {
+    ReviewFile { path: FILE.into(), errors: vec![format!("{FILE} is larger than {} KiB; ignored", MAX_BYTES >> 10)], ..Default::default() }
+}
+
 pub fn parse_file(text: &str) -> ReviewFile {
     let mut f = ReviewFile { path: FILE.into(), ..Default::default() };
     if text.len() > MAX_BYTES {
-        f.errors.push(format!("{FILE} is larger than {} KiB; ignored", MAX_BYTES >> 10));
-        return f;
+        return too_long();
     }
     let value: serde_yaml_ng::Value = match serde_yaml_ng::from_str(text) {
         Ok(v) => v,
