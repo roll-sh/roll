@@ -86,6 +86,43 @@ async fn a_node_that_is_half_full_writes_out_by_itself() {
     }
 }
 
+/// All of them are at a flush that hangs, and get more meanwhile, each too little for a layer. Nobody commits after that: once storage
+/// takes the layers the rest is written out too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_came_during_a_flush_is_written_out_after_it() {
+    let s3 = S3::new(Duration::ZERO);
+    let store = node(&s3, "during", StoreConfig { flush_bytes: 1 << 20, flush_commits: 4, unflushed_bytes: NODE, ..Default::default() }).await;
+    let mut dbs = Vec::new();
+    for n in 0..24 {
+        dbs.push(open(&store, n, &format!("owner {n}")).await);
+    }
+    s3.stuck.lock().push(("/o/", u64::MAX));
+    for db in &dbs {
+        // (Together more than what a manifest takes in: an object of its own.)
+        for pages in [6, 1, 1, 1] {
+            commit(db, pages, SOON).await.unwrap();
+        }
+    }
+    let began = Instant::now();
+    let flushing = || s3.waited.lock().iter().collect::<std::collections::HashSet<_>>().len();
+    while flushing() < dbs.len() {
+        assert!(began.elapsed() < SOON, "{} are at a flush", flushing());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for db in &dbs {
+        commit(db, 22, Duration::ZERO).await.expect("there's room");
+    }
+    // (Whoever looks finds only such as are at it.)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(store.unflushed().0 > dbs.len() * 31 * PAGE, "{:?}", store.unflushed());
+    s3.stuck.lock().clear();
+    let began = Instant::now();
+    while store.unflushed().0 > NODE / 2 {
+        assert!(began.elapsed() < SOON, "{} of {NODE} after {:?}", store.unflushed().0, began.elapsed());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Storage takes no layer. One owner's databases fill what they may have, and hear that it's busy; others still write a little, and an
 /// open is refused nothing. (Not of so much that it writes layers itself.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
