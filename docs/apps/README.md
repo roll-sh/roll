@@ -6934,10 +6934,11 @@ instance goes, and an idle worker costs nothing (only running instances are mete
 read that finds a lag (within ten seconds) starts one. A deploy still starts one, so it's seen
 to boot, and it goes once the worker is caught up. While the lag can't be read (an error, or the
 stream not followable) it keeps one, so nothing it can't see leaves its work undone. A worker
-whose stream or queue can't be read keeps its last reading for a minute (six failed reads), then
-runs one instance until a read works again (at once when the read answers 404: it's gone), so it
-never stays scaled out on a reading it can no longer check; the log says so once. A worker
-that follows its own gauge keeps at least one: stopped, it reports nothing.
+whose stream or queue can't be read, or may not be followed, keeps its last reading for ten
+minutes (60 failed reads), then runs one instance until a read works again, so it never stays
+scaled out on a reading it can no longer check; the log says so once. A node that takes the
+service over starts from the instances it kept. A worker that follows its own gauge does the
+same, and keeps at least one: stopped, it reports nothing.
 `api.rs::a_worker_follows_its_streams_backlog`.
 A deploy starts a scaled-out worker at the instances it wants, not back at its floor; a note
 about scaling is logged when it changes, not every ten seconds; and a web service's `scale` is
@@ -6973,8 +6974,8 @@ Redis is a `redis` resource on the service's own project that the project stands
 (`Workspace::trusts`), as a queue's vhost is: another project's Redis is never read, and
 roll-access wants read on the Redis to set it. A roll.toml can't set it (who names a Redis needs
 read on it, and only the API's gate asks). A key of another type (a sorted set named as a list)
-is an error, never a length of 0. A Redis that can't be read keeps what it wanted for a minute
-(six reads in a row), then one instance runs (or `min_instances`) until a read works again: a
+is an error, never a length of 0. A Redis that can't be read keeps what it wanted for ten minutes
+(60 reads in a row), then one instance runs (or `min_instances`) until a read works again: a
 backlog seen long ago doesn't hold many instances up. rolld sends only `LLEN` and `ZCOUNT`,
 through roll Redis' own `POST /v1/redis/databases/{id}/command` on its API, which on a fleet
 forwards to the database's owner. The same setting picks the Redis from the

@@ -2275,6 +2275,10 @@ impl EnvLive {
         // runtime (a node died, its containers or tasks didn't): kept, so its death costs
         // visitors no cold start; one that can't be kept goes.
         let kept = self.keep_running(&tpl).await;
+        // A worker that follows its work wants as many until this node has read its backlog.
+        if tpl.run.scale.is_some() {
+            self.wanted.fetch_max(kept as u32, Ordering::SeqCst);
+        }
         if kept == 0
             && tpl.run.kind == RunType::Web
             && self.insts.lock().is_empty()
