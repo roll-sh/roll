@@ -214,7 +214,12 @@ impl Code {
         match self.store.read_file_within(repo, h, roll_auth::credentials::ALLOW_FILE, crate::secret_leaks::MAX_FILE).await {
             Ok(code_store::Within::File(f)) if f.mode == code_store::Mode::Regular => s.secrets_allow = roll_auth::credentials::Allow::parse(&String::from_utf8_lossy(&f.data)),
             Ok(code_store::Within::Longer(size)) => tracing::warn!(repo, size, "the repo's allow-list for credentials is too long to read: it keeps nothing"),
-            _ => {}
+            Ok(_) => {}
+            // (Read again at the next question, as roll.toml is.)
+            Err(e) => {
+                tracing::warn!(repo, error = %e, "reading the repo's allow-list for credentials");
+                keep = false;
+            }
         }
         (s, keep)
     }
