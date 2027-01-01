@@ -238,6 +238,18 @@ impl Scripting {
         self.fn_vm.as_ref().map_or(0, Vm::memory)
     }
 
+    /// Collect what scripts and functions left behind, if it may be much. Not while one runs.
+    pub fn collect(&mut self) {
+        for vm in [&mut self.eval_vm, &mut self.fn_vm].into_iter().flatten() {
+            vm.collect_much();
+        }
+    }
+
+    /// What was still in use when that was last done: what scripts and functions keep.
+    pub fn kept(&self) -> usize {
+        [&self.eval_vm, &self.fn_vm].into_iter().flatten().map(|vm| vm.in_use).sum()
+    }
+
     /// Script bodies and their bookkeeping (`used_memory_scripts_eval`).
     pub fn scripts_memory(&self) -> usize {
         self.scripts_mem

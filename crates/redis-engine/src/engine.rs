@@ -1547,12 +1547,25 @@ impl Engine {
         if all > 0 && more > all && !self.replica {
             return false;
         }
-        // (What a script holds for itself, or has left behind, is no reason to refuse a step, or for keys to go for it.)
-        let held = if more > 0 { self.scripts_hold() } else { 0 };
-        let max = all - more.min(all) + held;
+        let max = all - more.min(all);
         // (A replica holds what its primary holds, and removes nothing but what that one does: as with
         // `replica-ignore-maxmemory yes`, here whatever that says.)
         if all == 0 || self.replica || self.used_memory() <= max {
+            return true;
+        }
+        if self.scripting.running.is_none() {
+            self.scripting.collect();
+        }
+        // What Lua holds is no reason for keys to go, nor to refuse a step of a script or a transaction. Before a command it counts
+        // where no key may go, without what the last scripts left behind. Elsewhere only what functions keep beyond any use does, as
+        // nothing else ends that yet.
+        let lua = match self.cfg.maxmemory_policy {
+            _ if more > 0 => 0,
+            Policy::NoEviction => self.scripts_hold(),
+            _ => self.scripting.kept().saturating_sub(KEPT),
+        };
+        let fits = |e: &Self| e.keys_memory() + lua <= max;
+        if fits(self) {
             return true;
         }
         if self.cfg.maxmemory_policy == Policy::NoEviction || self.cfg.import_mode || self.pause_active(now) {
@@ -1560,7 +1573,7 @@ impl Engine {
         }
         let start = Instant::now();
         let mut freed_any = false;
-        while self.used_memory() > max {
+        while !fits(self) {
             let Some((db, key)) = self.pick_victim(now) else { break };
             self.dbs[db as usize].remove(&key);
             self.stats.evicted_keys += 1;
@@ -1579,7 +1592,7 @@ impl Engine {
         let ms = start.elapsed().as_millis() as u64;
         self.stats.total_eviction_exceeded_time_ms += ms;
         self.latency_monitor.add_if_needed(self.cfg.latency_monitor_threshold, "eviction-cycle", ms, now / 1000);
-        self.used_memory() <= max
+        fits(self)
     }
 
     /// Whether the keys take an eighth more than they may. So far a script or a transaction that began within the limit goes on,
@@ -1769,6 +1782,8 @@ impl Engine {
 pub const LRU_CLOCK_MAX: u32 = (1 << 24) - 1;
 const LFU_INIT_VAL: u32 = 5;
 const EVPOOL_SIZE: usize = 16;
+/// What scripts and functions may keep in Lua before keys go for it.
+const KEPT: usize = 128 << 20;
 /// A caller's argument vector on its way into the command's effect ([`Engine::call_lending`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lending {
