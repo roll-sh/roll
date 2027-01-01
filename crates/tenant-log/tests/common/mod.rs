@@ -69,6 +69,8 @@ pub struct Bucket {
     pub hangs: std::sync::atomic::AtomicUsize,
     /// Of so many reads of manifests every second one fails. (A write that met another reads what is there itself first.)
     pub unread: std::sync::atomic::AtomicUsize,
+    /// Deletions of what has this in its key are refused.
+    pub undeletable: Arc<Mutex<Option<String>>>,
     creating: Mutex<std::collections::HashSet<String>>,
     /// What became of writes that arrived after their sender had given up on them ([`Late`]).
     pub late: Arc<Mutex<Vec<&'static str>>>,
@@ -82,7 +84,7 @@ impl std::fmt::Display for Bucket {
 
 impl Bucket {
     pub fn new(seed: u64, faults: Faults) -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), unread: Default::default(), creating: Default::default(), late: Default::default() })
+        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), unread: Default::default(), undeletable: Default::default(), creating: Default::default(), late: Default::default() })
     }
 
     /// Every object there is, and one with just those.
@@ -107,7 +109,7 @@ impl Bucket {
     /// The same objects over a connection of its own, which can [`Bucket::die`].
     pub fn another(&self) -> Arc<Self> {
         let rng = StdRng::seed_from_u64(self.rng.lock().r#gen());
-        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), unread: Default::default(), creating: Default::default(), late: self.late.clone() })
+        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), unread: Default::default(), undeletable: Default::default(), creating: Default::default(), late: self.late.clone() })
     }
 
     /// Writes, lists and deletions of this connection whose key has `what` in it wait until it's `None`.
@@ -332,14 +334,14 @@ impl ObjectStore for Bucket {
     }
 
     fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
-        let hold = self.hold.clone();
+        let (hold, undeletable) = (self.hold.clone(), self.undeletable.clone());
         let held = move |l: Result<Path>| {
-            let hold = hold.clone();
+            let (hold, undeletable) = (hold.clone(), undeletable.clone());
             async move {
-                if let Ok(key) = &l {
-                    hold.pass(key.as_ref()).await;
-                }
-                l
+                let key = l?;
+                hold.pass(key.as_ref()).await;
+                let refused = undeletable.lock().as_ref().is_some_and(|u| key.as_ref().contains(u.as_str()));
+                if refused { Err(lost()) } else { Ok(key) }
             }
         };
         self.inner.delete_stream(locations.then(held).boxed())
