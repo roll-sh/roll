@@ -549,10 +549,23 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn sha256_sync(path: &Path) -> std::io::Result<String> {
+    use roll_crypto::ring::digest;
+    use std::io::Read as _;
     let mut f = std::fs::File::open(path)?;
-    let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h)?;
-    Ok(hex(&h.finalize()))
+    // (Hundreds of megabytes: ring has the processor's own instructions for it on arm64 too, where `sha2` computes it without.)
+    let mut h = digest::Context::new(&digest::SHA256);
+    let mut buf = vec![0; 256 << 10];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => return Ok(hex(h.finish().as_ref())),
+            Ok(n) => {
+                h.update(&buf[..n]);
+                rests();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 pub(crate) async fn sha256_file(path: &Path) -> anyhow::Result<String> {
@@ -721,6 +734,76 @@ impl Ctx {
     fn known(&self, tag: &str) -> Option<Known> {
         self.known.lock().unwrap().get(tag).cloned()
     }
+}
+
+/// [`prepare`] on a thread of its own that gives way to others, and rests ([`rests`]): fetching, checking and unpacking hundreds of megabytes took
+/// half a processor for ten seconds and more on each node before a swap, all nodes at once. What it starts has its priority too (the runtime's
+/// threads for files, `tar`). It ends when nobody waits for it any more.
+fn prepare_aside(ctx: Arc<Ctx>, tag: String) -> tokio::task::JoinHandle<anyhow::Result<Release>> {
+    let (mut tx, rx) = tokio::sync::oneshot::channel();
+    let thread = std::thread::Builder::new().name("fetch".into()).spawn(move || {
+        gives_way();
+        let done = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt.block_on(async {
+                let mut work = std::pin::pin!(prepare(ctx, tag));
+                let work = std::future::poll_fn(|cx| {
+                    let r = work.as_mut().poll(cx);
+                    rests();
+                    r
+                });
+                tokio::select! {
+                    r = work => Some(r),
+                    () = tx.closed() => None,
+                }
+            }),
+            Err(e) => Some(Err(e.into())),
+        };
+        if let Some(r) = done {
+            let _ = tx.send(r);
+        }
+    });
+    tokio::spawn(async move {
+        thread?;
+        rx.await.context("the fetch stopped")?
+    })
+}
+
+/// The priority of what gives way (`nice`): beside one other thread that wants the same processor it has a tenth of it. Not the lowest, which has
+/// one part in seventy: on a full node a fetch wouldn't be over in the time it has.
+#[cfg(target_os = "linux")]
+const GIVES_WAY: i32 = 10;
+
+/// This thread, and what it starts from now on, leaves the processor to others. (Linux has a priority for each thread.)
+fn gives_way() {
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, GIVES_WAY) } != 0 {
+        warn!(error = %std::io::Error::last_os_error(), "supervise: a fetch has the priority of everything else");
+    }
+}
+
+/// If this thread gives way, it rests three times as long as it computed since it last did: a quarter of a processor at most, also where nobody
+/// else wants it. (A container's limit knows no priorities.)
+fn rests() {
+    #[cfg(target_os = "linux")]
+    {
+        thread_local!(static RESTED: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) });
+        if unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) } != GIVES_WAY {
+            return;
+        }
+        let computed = thread_clock().saturating_sub(RESTED.get());
+        if computed >= Duration::from_millis(2) {
+            std::thread::sleep(computed * 3);
+            RESTED.set(thread_clock());
+        }
+    }
+}
+
+/// How long this thread has computed.
+#[cfg(target_os = "linux")]
+fn thread_clock() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
 /// Build `tag` on disk, checked against hashes this process holds: the image's own, one fetched
@@ -1141,7 +1224,8 @@ impl Supervisor {
             f.handle.abort();
         }
         info!(%tag, urgent, "supervise: getting a new build ready");
-        let handle = tokio::spawn(prepare(self.ctx.clone(), tag.clone()));
+        // (A rollback is in a hurry.)
+        let handle = if urgent { tokio::spawn(prepare(self.ctx.clone(), tag.clone())) } else { prepare_aside(self.ctx.clone(), tag.clone()) };
         self.fetching = Some(Fetching { tag, urgent, handle });
     }
 
@@ -1276,6 +1360,37 @@ mod tests {
         let stat = "anon 340000000\nfile 400000100\nshmem 100\ninactive_file 100000000\nactive_file 300000000\n";
         assert_eq!(cached(stat, ""), 400_000_000);
         assert_eq!(cached("active_file 1\ntotal_inactive_file 2\ntotal_active_file 3\n", "total_"), 5);
+    }
+
+    /// A file's hash is the same by whatever computes it, and who gives way keeps that for what it starts, not for anybody else.
+    #[test]
+    fn a_fetch_gives_way_and_nobody_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, bytes) = (dir.path().join("f"), (0..700_001u32).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(sha256_sync(&path).unwrap(), hex(&Sha256::digest(&bytes)));
+        #[cfg(target_os = "linux")]
+        {
+            let mine = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            let before = mine();
+            let of_others = std::thread::spawn(move || {
+                gives_way();
+                (mine(), std::thread::spawn(mine).join().unwrap())
+            });
+            assert_eq!(of_others.join().unwrap(), (GIVES_WAY, GIVES_WAY));
+            assert_eq!(mine(), before);
+            // It rests in between, and has a quarter of a processor. (The last piece has no rest after it, and some kernels count in steps of 10 ms.)
+            std::fs::write(&path, vec![7; 24 << 20]).unwrap();
+            let (computed, passed) = std::thread::spawn(move || {
+                gives_way();
+                let began = Instant::now();
+                sha256_sync(&path).unwrap();
+                (thread_clock(), began.elapsed())
+            })
+            .join()
+            .unwrap();
+            assert!(passed + Duration::from_millis(40) >= computed * 4, "{computed:?} of {passed:?}");
+        }
     }
 
     fn d(serve: &str, next: Option<&str>) -> Desired {
