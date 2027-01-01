@@ -60,6 +60,15 @@ pub struct WalObject {
     pub entries: Vec<Entry>,
 }
 
+/// The header an object begins with.
+pub fn header(data: &[u8]) -> Option<FileHeader> {
+    if data.len() < FILE_HEADER || data[..8] != OBJECT_MAGIC {
+        return None;
+    }
+    let u = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+    Some(FileHeader { seq: u(8), first_lsn: u(16), created_ms: u(24) })
+}
+
 /// Regroup a local WAL file (header plus intact records) into its shipped form.
 pub fn encode(file: &[u8], level: i32) -> anyhow::Result<Vec<u8>> {
     let header = FileHeader::decode(file).ok_or_else(|| anyhow::anyhow!("not a WAL file"))?;
