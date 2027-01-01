@@ -489,6 +489,11 @@ fn field(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|l| l.strip_prefix(key)?.trim_start_matches(':').split_whitespace().next()?.parse().ok())
 }
 
+/// The sum of these of a file's [`field`]s.
+fn fields(text: &str, keys: &[&str]) -> u64 {
+    keys.iter().filter_map(|k| field(text, k)).sum()
+}
+
 /// The file cache in a container's `memory.stat`, all of which the kernel takes back for a process
 /// that needs memory: active or not, it isn't in the way of a second build. (tmpfs isn't in these.)
 fn cached(stat: &str, prefix: &str) -> u64 {
@@ -518,6 +523,35 @@ fn free_memory_mb() -> Option<u64> {
         (Some(h), Some(c)) => Some(h.min(c)),
         (h, c) => h.or(c),
     }
+}
+
+/// Bytes of it, without the files' part that isn't on disk yet: that isn't free before it is.
+pub fn free_memory() -> Option<usize> {
+    let host = fields(&std::fs::read_to_string("/proc/meminfo").ok()?, &["Dirty", "Writeback"]) << 10;
+    let own = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").map_or(0, |s| fields(&s, &["file_dirty", "file_writeback"]));
+    Some((free_memory_mb()? << 20).saturating_sub(host.max(own)) as usize)
+}
+
+/// Bytes this process holds.
+pub fn own_memory() -> Option<usize> {
+    rss_mb(std::process::id()).map(|mb| (mb << 20) as usize)
+}
+
+/// Whether the supervisor has another rolld at work beside this one: the next, or the one before.
+#[cfg(unix)]
+pub fn runs_beside_another() -> bool {
+    let (me, parent) = (std::process::id(), std::os::unix::process::parent_id());
+    let name = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok();
+    let own = name(me);
+    // (A child is its thread's that started it.)
+    let threads = std::fs::read_dir(format!("/proc/{parent}/task")).into_iter().flatten().flatten();
+    let children = threads.filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok());
+    children.flat_map(|c| c.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<u32>>()).any(|pid| pid != me && own.is_some() && name(pid) == own)
+}
+
+#[cfg(not(unix))]
+pub fn runs_beside_another() -> bool {
+    false
 }
 
 /// MiB of memory this process may use at most: the instance's, or the container's hard limit when that

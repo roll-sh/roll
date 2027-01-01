@@ -37,9 +37,6 @@ impl Product {
     /// Not released yet: only naming one starts it.
     pub const UNRELEASED: [Product; 2] = [Product::Sqlite, Product::Mysql];
 
-    /// Those that need a node with 8 GB (`databases.rs`).
-    pub const LARGE: [Product; 2] = [Product::Sqlite, Product::Mysql];
-
     pub fn name(self) -> &'static str {
         match self {
             Product::Postgres => "postgres",
@@ -106,8 +103,6 @@ pub struct Switches {
     pub search_only: bool,
     /// `--eval`: no product, and no switch may name one.
     pub eval: bool,
-    /// The node is too small for [`Product::LARGE`].
-    pub small: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,14 +114,9 @@ impl Products {
         Products::from_iter(Product::ALL)
     }
 
-    /// What runs where nobody said: every released product, but on a `small` node none of [`Product::LARGE`]. (One that is
-    /// named there is refused: somebody wants it.)
-    pub fn released(small: bool) -> Products {
-        Self::unnamed(&Product::UNRELEASED, small)
-    }
-
-    fn unnamed(unreleased: &[Product], small: bool) -> Products {
-        Product::ALL.into_iter().filter(|p| !unreleased.contains(p) && !(small && Product::LARGE.contains(p))).collect()
+    /// What runs where nobody said: every released product.
+    pub fn released() -> Products {
+        Product::ALL.into_iter().filter(|p| !Product::UNRELEASED.contains(p)).collect()
     }
 
     pub fn without(self, other: Products) -> Products {
@@ -149,7 +139,7 @@ impl Products {
             (Some(_), Some(p)) => anyhow::bail!("--{p}-only and ROLL_PRODUCTS (--products) can't both be set: ROLL_PRODUCTS={p} is the same"),
             (Some(list), None) => Products::from_iter(list.iter().copied()),
             (None, Some(p)) => Products::from_iter([*p]),
-            (None, None) => Products::released(s.small),
+            (None, None) => Products::released(),
         };
         for (off, p) in [(s.no_storage, Product::Storage), (s.no_queues, Product::Queues), (s.no_nosql, Product::Nosql), (s.no_search, Product::Search)] {
             if off {
@@ -249,14 +239,6 @@ mod tests {
         assert_eq!(resolve(Switches { eval: true, ..Default::default() }).unwrap(), "", "secrets and access need no product");
         assert!(resolve(Switches { eval: true, products: Some(vec![Product::Tasks]), ..Default::default() }).is_err());
         assert!(resolve(Switches { eval: true, no_storage: true, ..Default::default() }).is_err());
-    }
-
-    /// (As it will be once the two are released.)
-    #[test]
-    fn a_small_node_runs_what_nobody_named_but_the_large_ones() {
-        assert_eq!(Products::unnamed(&[], false), Products::all());
-        assert_eq!(Products::unnamed(&[], true).to_string(), "postgres,redis,streams,tasks,storage,nosql,queues,code,apps,search,packages");
-        assert_eq!(resolve(Switches { small: true, products: Some(vec![Product::Sqlite]), ..Default::default() }).unwrap(), "sqlite", "what is named isn't left out");
     }
 
     #[test]

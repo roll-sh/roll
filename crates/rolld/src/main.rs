@@ -169,10 +169,6 @@ struct Args {
     /// sorts and temporary results too, and all its cursors half of it. One of them may take half.
     #[arg(long, env = "ROLL_MYSQL_SCRATCH_MB", default_value_t = 4_096)]
     mysql_scratch_mb: u64,
-    /// Start roll sqlite and roll mysql on a node with less than 8 GB of memory, which rolld refuses
-    /// otherwise: for trying them out.
-    #[arg(long, env = "ROLL_DATABASES_ON_SMALL_NODES", default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
-    databases_on_small_nodes: bool,
     /// Where there's no billing: the plan whose limits every account has in roll sqlite and roll mysql, `free` for one, but roll's own.
     /// Without it nothing is limited there. With billing each account has its own plan's.
     #[arg(long, env = "ROLL_DATABASES_PLAN", value_parser = databases::a_plan)]
@@ -480,11 +476,6 @@ impl Args {
     }
 
     fn products(&self) -> anyhow::Result<Products> {
-        self.products_on(databases::small(self.databases_on_small_nodes))
-    }
-
-    /// `small`: a node that is too small for some of them.
-    fn products_on(&self, small: bool) -> anyhow::Result<Products> {
         Products::resolve(products::Switches {
             products: self.products.clone(),
             no_storage: self.no_storage,
@@ -496,7 +487,6 @@ impl Args {
             nosql_only: self.nosql.nosql_only,
             search_only: self.search.search_only,
             eval: self.eval.is_some(),
-            small,
         })
     }
 
@@ -617,7 +607,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Regions (docs/secrets/multi-region.md): off unless ROLL_REGION is set.
     let regions = region::Settings::resolve(&args.region)?;
     let on = match &regions {
-        Some(r) if !r.is_home() => region::read_region_products(args.products.is_some() || args.products()? != Products::released(databases::small(args.databases_on_small_nodes)))?,
+        Some(r) if !r.is_home() => region::read_region_products(args.products.is_some() || args.products()? != Products::released())?,
         _ => args.products()?,
     };
     // A read region's system database is its replica: every product's pool on it is read-only,
@@ -641,11 +631,6 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     anyhow::ensure!(!on.on(Product::Packages) || on.on(Product::Code), "ROLL_PRODUCTS names packages without code: roll packages' owners are roll code's; add code, or take packages out");
     let trial = on.both(args.trial());
     info!(products = %on, %trial, "starting");
-    // What a larger node would run without being told.
-    let left_out = args.products_on(false)?.without(args.products()?);
-    if left_out != Products::default() {
-        tracing::warn!(products = %left_out, "left out: they need a node with 8 GB of memory. ROLL_DATABASES_ON_SMALL_NODES=true starts them here, for trying them out");
-    }
     cluster::cap_system_db(&args.code, on)?;
     let home = std::path::absolute(&args.home)?;
     // The deployment key is wrapped by one KMS at a time (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`).
