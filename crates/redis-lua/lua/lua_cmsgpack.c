@@ -577,10 +577,14 @@ void mp_decode_to_lua_hash(lua_State *L, mp_cur *c, size_t len) {
     }
 }
 
+/* roll: whether the thread's stack has room for a level more (glue.c) */
+extern int roll_room(void);
+
 /* Decode a Message Pack raw object pointed by the string cursor 'c' to
  * a Lua type, that is left as the only result on the stack. */
 void mp_decode_to_lua_type(lua_State *L, mp_cur *c) {
     mp_cur_need(c,1);
+    if (!roll_room()) luaL_error(L, "stack overflow (in function mp_decode_to_lua_type)");
 
     /* If we return more than 18 elements, we must resize the stack to
      * fit all our return values.  But, there is no way to

@@ -4,8 +4,8 @@ fn main() {
     let mut b = cc::Build::new();
     for entry in std::fs::read_dir("lua").expect("lua sources") {
         let path = entry.unwrap().path();
+        println!("cargo:rerun-if-changed={}", path.display());
         if path.extension().is_some_and(|e| e == "c") {
-            println!("cargo:rerun-if-changed={}", path.display());
             b.file(path);
         }
     }
