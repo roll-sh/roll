@@ -1258,7 +1258,7 @@ pub trait Resources: Send + Sync {
     /// `Engine::masked_branch`): anything that can't be (the project's settings unread, a mask
     /// failing) is an error and leaves no branch. A resource the project's previews leave out
     /// (`skip`, or a data mode its kind hasn't) is [`Branch::LeftOut`], never an error. `kept` is
-    /// JSON (`id`, `name`), and holds `"masked": {"fields": <n>, "rules": "<digest>"}` only when
+    /// JSON (`id`, `name`, and as its own `kept` what [`Resources::unbranch`] reads of the branch), and holds `"masked": {"fields": <n>, "rules": "<digest>"}` only when
     /// roll previews said what it masked and under which rules; a branch without it (a node with
     /// no roll previews: a full copy; a kind nothing masks) keeps its environment protected for
     /// members (`Store::env_protected`, which also asks [`Resources::mask_digest`]).
@@ -1271,6 +1271,10 @@ pub trait Resources: Send + Sync {
     /// of that name, if there is one.
     async fn unbranch(&self, _kind: LinkKind, _ref: &str, _kept: &str) -> anyhow::Result<()> {
         Ok(())
+    }
+    /// A branch's `kept` as [`Resources::branch`] makes it now, where a stored one was made in another way. An error doesn't quote it.
+    fn branch_record(&self, _kind: LinkKind, _kept: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
     }
     /// The digest of the rules a branch of `kind` resource `ref` in workspace project `project`
     /// would be masked under now (roll previews' `Engine::mask_digest`). A branch counts as masked

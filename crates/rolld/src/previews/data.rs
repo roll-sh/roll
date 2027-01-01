@@ -1596,6 +1596,50 @@ fn browser_key_ids(kept: &Value) -> Vec<String> {
     listed.as_array().into_iter().flatten().filter_map(|k| s(&k["id"])).collect()
 }
 
+/// The id of a search branch's data key, from what was kept of it.
+fn data_key_id(kept: &Value) -> Option<String> {
+    let of_key = |k: String| {
+        use base64::Engine as _;
+        let raw = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(k).ok()?).ok()?;
+        raw.split_once(':').and_then(|(id, _)| id.rsplit_once('@')).map(|(id, _)| id.to_string())
+    };
+    let of_user = |u: String| u.rsplit_once('@').map(|(id, _)| id.to_string());
+    s(&kept["ELASTICSEARCH_API_KEY"]).and_then(of_key).or(s(&kept["OPENSEARCH_USERNAME"]).and_then(of_user))
+}
+
+/// Of [`Branched::kept`], what [`Brancher::retire`] reads: the ids of a search branch's keys, in the same shape. Nothing of the other kinds,
+/// which read none of it.
+pub fn to_retire(search: bool, kept: &str) -> Option<String> {
+    use base64::Engine as _;
+    if !search {
+        return None;
+    }
+    let kept: Value = serde_json::from_str(kept).ok()?;
+    let mut ids = json!({});
+    if let Some(user) = s(&kept["OPENSEARCH_USERNAME"]) {
+        ids["OPENSEARCH_USERNAME"] = json!(user);
+    } else if let Some(id) = data_key_id(&kept) {
+        ids["ELASTICSEARCH_API_KEY"] = json!(base64::engine::general_purpose::STANDARD.encode(format!("{id}@:")));
+    }
+    let browser: Vec<Value> = browser_key_ids(&kept).into_iter().map(|id| json!({ "id": id })).collect();
+    if !browser.is_empty() {
+        ids[BROWSER_KEYS] = json!(Value::Array(browser).to_string());
+    }
+    Some(ids.to_string())
+}
+
+/// roll apps' record of a branch (`id`, `name`, and [`to_retire`] as `kept`), where a stored one was made in another way.
+pub fn renewed(search: bool, record: &str) -> anyhow::Result<Option<String>> {
+    let mut record: Value = serde_json::from_str(record).map_err(|_| anyhow::anyhow!("it isn't JSON"))?;
+    let Some(kept) = record["kept"].as_str() else { return Ok(None) };
+    let needed = to_retire(search, kept);
+    if needed.as_deref() == Some(kept) {
+        return Ok(None);
+    }
+    record["kept"] = needed.into();
+    Ok(Some(record.to_string()))
+}
+
 #[async_trait]
 impl Brancher for Search {
     fn kind(&self) -> Kind {
@@ -1773,13 +1817,7 @@ impl Brancher for Search {
         if v.is_null() {
             return Ok(());
         }
-        let from_key = s(&v["ELASTICSEARCH_API_KEY"]).and_then(|k| {
-            use base64::Engine as _;
-            let raw = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(k).ok()?).ok()?;
-            raw.split_once(':').and_then(|(id, _)| id.rsplit_once('@')).map(|(id, _)| id.to_string())
-        });
-        let from_user = s(&v["OPENSEARCH_USERNAME"]).and_then(|u| u.rsplit_once('@').map(|(id, _)| id.to_string()));
-        match from_key.or(from_user) {
+        match data_key_id(&v) {
             Some(key) => self.0.delete(&format!("/v1/search/clusters/{}/keys/{}", seg(branch), seg(&key))).await,
             None => Ok(()),
         }
@@ -1962,6 +2000,35 @@ impl Brancher for Search {
 #[cfg(test)]
 mod tests {
     use super::bucket_name;
+
+    /// A branch's record has the ids that end a search branch's keys, found in it as before, and nothing that isn't read.
+    #[test]
+    fn a_branchs_record_keeps_only_what_is_read_of_it() {
+        use super::{browser_key_ids, data_key_id, renewed};
+        use base64::Engine as _;
+        use serde_json::{Value, json};
+        let browser = json!([{ "name": "site", "id": "bk_1" }, { "name": "app", "id": "bk_2" }]).to_string();
+        let key = base64::engine::general_purpose::STANDARD.encode("dk_1@logs:more");
+        let with_key = json!({ "ELASTICSEARCH_URL": "https://x", "ELASTICSEARCH_API_KEY": key, "ROLL_SEARCH_BROWSER_KEYS": browser });
+        let with_user = json!({ "ELASTICSEARCH_URL": "https://x", "OPENSEARCH_USERNAME": "dk_2@logs" });
+        for (kept, id, browser) in [(with_key, "dk_1", vec!["bk_1", "bk_2"]), (with_user, "dk_2", vec![])] {
+            let record = json!({ "id": "c_1", "name": "pr-7", "kept": kept.to_string(), "masked": { "fields": 2, "rules": "r" } }).to_string();
+            let now = renewed(true, &record).unwrap().expect("it had more");
+            let read: Value = serde_json::from_str(&now).unwrap();
+            assert_eq!((&read["id"], &read["name"], &read["masked"]["fields"]), (&json!("c_1"), &json!("pr-7"), &json!(2)));
+            let ends: Value = serde_json::from_str(read["kept"].as_str().unwrap()).unwrap();
+            assert!(ends.as_object().unwrap().len() < kept.as_object().unwrap().len() && !ends.to_string().contains(&key), "{ends}");
+            for v in [&kept, &ends] {
+                assert_eq!((data_key_id(v).as_deref(), browser_key_ids(v)), (Some(id), browser.iter().map(|b| b.to_string()).collect()), "{v}");
+            }
+            assert_eq!(renewed(true, &now).unwrap(), None, "once");
+        }
+        let queue = json!({ "id": "pr-7", "name": "pr-7", "kept": "more" }).to_string();
+        let now: Value = serde_json::from_str(&renewed(false, &queue).unwrap().unwrap()).unwrap();
+        assert_eq!(now, json!({ "id": "pr-7", "name": "pr-7", "kept": null }));
+        assert_eq!((renewed(false, &now.to_string()).unwrap(), renewed(false, r#"{"name":"pr-7"}"#).unwrap()), (None, None));
+        assert!(renewed(true, "no record").is_err());
+    }
 
     /// A NoSQL branch left by a crash is taken over only if it holds what's asked for now: never
     /// a whole copy where the project's rules say structure only, nor the other way round.
