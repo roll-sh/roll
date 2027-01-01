@@ -177,10 +177,11 @@ async fn a_list_that_cannot_be_read_is_told_and_stays() {
         whole.push(b.objects().get(key).await.unwrap().unwrap());
         b.objects().put(key, bytes("not that")).await.unwrap();
     }
-    for _ in 0..3 {
+    // Every pass says so, also those that follow soon.
+    for _ in 0..12 {
         let held = log.collect_garbage().await.unwrap().held;
         assert!(held.iter().any(|h| lists.iter().any(|key| h.contains(key))), "{held:?}");
-        later(QUARANTINE);
+        later(QUARANTINE / 4);
     }
     // Put back, as somebody would who has a copy.
     for (key, raw) in lists.iter().zip(whole) {
