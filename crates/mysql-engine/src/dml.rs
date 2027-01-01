@@ -678,9 +678,9 @@ pub async fn fill_defaults(cx: &mut Cx<'_>, rows: &Rows, rules: &Rules, sources:
     Ok(())
 }
 
-/// A copied row's AUTO_INCREMENT value: its own, or the next.
-pub fn next_number(v: &Value, ty: &Type, counter: &Counter) -> Result<Value> {
-    let n = number(v, ty, counter, Numbering { increment: 1, offset: 1, zero_is_value: true, rows_before: 0 }, &mut Default::default(), &mut Changed::default())?;
+/// A copied row's AUTO_INCREMENT value: its own, or the next. `zero_is_value`: 0 is one of its own.
+pub fn next_number(v: &Value, ty: &Type, counter: &Counter, zero_is_value: bool) -> Result<Value> {
+    let n = number(v, ty, counter, Numbering { increment: 1, offset: 1, zero_is_value, rows_before: 0 }, &mut Default::default(), &mut Changed::default())?;
     after(&n, counter);
     Ok(n)
 }
