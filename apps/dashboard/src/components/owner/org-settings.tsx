@@ -514,7 +514,7 @@ function BasePermissions({ org, onChanged }: { org: Org; onChanged: () => void }
   );
 }
 
-/** A new name: the old one keeps leading here (301 at the API, 308 for pages) until someone takes it. */
+/** A new name: the old one keeps leading here (301 at the API, 308 for pages) until someone takes it, 90 days from now at the earliest. */
 function Rename({ org }: { org: Org }) {
   const navigate = useNavigate();
   const site = useSiteHost();
@@ -522,7 +522,7 @@ function Rename({ org }: { org: Org }) {
   const status = useOwnerName(name === org.name ? "" : name);
   const { busy, error, run } = useAction(async () => {});
   return (
-    <Section id="rename" title="Rename" lead={`${site}/${org.name} and its repositories' old addresses redirect to the new name until someone takes the old one.`}>
+    <Section id="rename" title="Rename" lead={`${site}/${org.name} and its repositories' old addresses redirect to the new name. ${org.name} stays yours for 90 days; after that somebody else can take it.`}>
       <form
         className="flex flex-wrap items-start gap-2 rounded-xl border border-line bg-panel p-4"
         onSubmit={(e) => {
@@ -556,7 +556,7 @@ function DeleteOrg({ org }: { org: Org }) {
   const [typed, setTyped] = useState("");
   const { busy, error, run } = useAction(async () => {});
   return (
-    <Section id="danger" title="Delete" lead="Only an empty organisation can go: move or delete its repositories and projects first. Its members and invites go with it, and its name is free again.">
+    <Section id="danger" title="Delete" lead="Only an empty organisation can go: move or delete its repositories and projects first. Its members and invites go with it. Its name stays yours for 90 days; after that somebody else can take it.">
       <form
         className="flex flex-wrap items-end gap-2 rounded-xl border border-danger/30 bg-panel p-4"
         onSubmit={(e) => {

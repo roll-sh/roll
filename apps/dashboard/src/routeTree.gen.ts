@@ -13,9 +13,13 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as BrandRouteImport } from './routes/brand'
 import { Route as DownloadRouteImport } from './routes/download'
 import { Route as ExploreRouteImport } from './routes/explore'
+import { Route as PricingRouteImport } from './routes/pricing'
 import { Route as SigninRouteImport } from './routes/signin'
 import { Route as OwnerIndexRouteImport } from './routes/$owner/index'
 import { Route as OwnerRepoRouteRouteImport } from './routes/$owner/$repo/route'
+import { Route as AlternativesSlugRouteImport } from './routes/alternatives/$slug'
+import { Route as CompareIndexRouteImport } from './routes/compare/index'
+import { Route as ComparePairRouteImport } from './routes/compare/$pair'
 import { Route as DashboardIndexRouteImport } from './routes/dashboard/index'
 import { Route as DashboardAccountRouteImport } from './routes/dashboard/account'
 import { Route as DashboardChatLinkRouteImport } from './routes/dashboard/chat-link'
@@ -50,6 +54,18 @@ import { Route as ProductsStreamsRouteImport } from './routes/products/streams'
 import { Route as ProductsTasksRouteImport } from './routes/products/tasks'
 import { Route as RequestTokenRouteImport } from './routes/request/$token'
 import { Route as ShareIdRouteImport } from './routes/share/$id'
+import { Route as ToolsIndexRouteImport } from './routes/tools/index'
+import { Route as ToolsToolRouteImport } from './routes/tools/$tool'
+import { Route as ToolsAiCrawlersRouteImport } from './routes/tools/ai-crawlers'
+import { Route as ToolsCronRouteImport } from './routes/tools/cron'
+import { Route as ToolsDockerfileRouteImport } from './routes/tools/dockerfile'
+import { Route as ToolsEnvCheckerRouteImport } from './routes/tools/env-checker'
+import { Route as ToolsGithubActionsCostRouteImport } from './routes/tools/github-actions-cost'
+import { Route as ToolsJwtDecoderRouteImport } from './routes/tools/jwt-decoder'
+import { Route as ToolsLlmsTxtRouteImport } from './routes/tools/llms-txt'
+import { Route as ToolsMcpConfigRouteImport } from './routes/tools/mcp-config'
+import { Route as ToolsRedisMemoryRouteImport } from './routes/tools/redis-memory'
+import { Route as ToolsSecretGeneratorRouteImport } from './routes/tools/secret-generator'
 import { Route as V2IndexRouteImport } from './routes/v2/index'
 import { Route as V2SplatRouteImport } from './routes/v2/$'
 import { Route as OwnerRepoIndexRouteImport } from './routes/$owner/$repo/index'
@@ -161,6 +177,11 @@ const ExploreRoute = ExploreRouteImport.update({
   path: '/explore',
   getParentRoute: () => rootRouteImport,
 } as any)
+const PricingRoute = PricingRouteImport.update({
+  id: '/pricing',
+  path: '/pricing',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SigninRoute = SigninRouteImport.update({
   id: '/signin',
   path: '/signin',
@@ -174,6 +195,21 @@ const OwnerIndexRoute = OwnerIndexRouteImport.update({
 const OwnerRepoRouteRoute = OwnerRepoRouteRouteImport.update({
   id: '/$owner/$repo',
   path: '/$owner/$repo',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AlternativesSlugRoute = AlternativesSlugRouteImport.update({
+  id: '/alternatives/$slug',
+  path: '/alternatives/$slug',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const CompareIndexRoute = CompareIndexRouteImport.update({
+  id: '/compare/',
+  path: '/compare/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ComparePairRoute = ComparePairRouteImport.update({
+  id: '/compare/$pair',
+  path: '/compare/$pair',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardIndexRoute = DashboardIndexRouteImport.update({
@@ -344,6 +380,66 @@ const RequestTokenRoute = RequestTokenRouteImport.update({
 const ShareIdRoute = ShareIdRouteImport.update({
   id: '/share/$id',
   path: '/share/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ToolsIndexRoute = ToolsIndexRouteImport.update({
+  id: '/tools/',
+  path: '/tools/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ToolsToolRoute = ToolsToolRouteImport.update({
+  id: '/tools/$tool',
+  path: '/tools/$tool',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ToolsAiCrawlersRoute = ToolsAiCrawlersRouteImport.update({
+  id: '/tools/ai-crawlers',
+  path: '/tools/ai-crawlers',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ToolsCronRoute = ToolsCronRouteImport.update({
+  id: '/tools/cron',
+  path: '/tools/cron',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ToolsDockerfileRoute = ToolsDockerfileRouteImport.update({
+  id: '/tools/dockerfile',
+  path: '/tools/dockerfile',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ToolsEnvCheckerRoute = ToolsEnvCheckerRouteImport.update({
+  id: '/tools/env-checker',
+  path: '/tools/env-checker',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ToolsGithubActionsCostRoute = ToolsGithubActionsCostRouteImport.update({
+  id: '/tools/github-actions-cost',
+  path: '/tools/github-actions-cost',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ToolsJwtDecoderRoute = ToolsJwtDecoderRouteImport.update({
+  id: '/tools/jwt-decoder',
+  path: '/tools/jwt-decoder',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ToolsLlmsTxtRoute = ToolsLlmsTxtRouteImport.update({
+  id: '/tools/llms-txt',
+  path: '/tools/llms-txt',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ToolsMcpConfigRoute = ToolsMcpConfigRouteImport.update({
+  id: '/tools/mcp-config',
+  path: '/tools/mcp-config',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ToolsRedisMemoryRoute = ToolsRedisMemoryRouteImport.update({
+  id: '/tools/redis-memory',
+  path: '/tools/redis-memory',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ToolsSecretGeneratorRoute = ToolsSecretGeneratorRouteImport.update({
+  id: '/tools/secret-generator',
+  path: '/tools/secret-generator',
   getParentRoute: () => rootRouteImport,
 } as any)
 const V2IndexRoute = V2IndexRouteImport.update({
@@ -823,8 +919,11 @@ export interface FileRoutesByFullPath {
   '/brand': typeof BrandRoute
   '/download': typeof DownloadRoute
   '/explore': typeof ExploreRoute
+  '/pricing': typeof PricingRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
+  '/alternatives/$slug': typeof AlternativesSlugRoute
+  '/compare/$pair': typeof ComparePairRoute
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
@@ -857,10 +956,23 @@ export interface FileRoutesByFullPath {
   '/products/tasks': typeof ProductsTasksRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
+  '/tools/$tool': typeof ToolsToolRoute
+  '/tools/ai-crawlers': typeof ToolsAiCrawlersRoute
+  '/tools/cron': typeof ToolsCronRoute
+  '/tools/dockerfile': typeof ToolsDockerfileRoute
+  '/tools/env-checker': typeof ToolsEnvCheckerRoute
+  '/tools/github-actions-cost': typeof ToolsGithubActionsCostRoute
+  '/tools/jwt-decoder': typeof ToolsJwtDecoderRoute
+  '/tools/llms-txt': typeof ToolsLlmsTxtRoute
+  '/tools/mcp-config': typeof ToolsMcpConfigRoute
+  '/tools/redis-memory': typeof ToolsRedisMemoryRoute
+  '/tools/secret-generator': typeof ToolsSecretGeneratorRoute
   '/v2/$': typeof V2SplatRoute
   '/$owner/': typeof OwnerIndexRoute
+  '/compare/': typeof CompareIndexRoute
   '/dashboard/': typeof DashboardIndexRoute
   '/products/': typeof ProductsIndexRoute
+  '/tools/': typeof ToolsIndexRoute
   '/v2/': typeof V2IndexRoute
   '/$owner/$repo/$': typeof OwnerRepoSplatRoute
   '/$owner/$repo/branches': typeof OwnerRepoBranchesRoute
@@ -956,7 +1068,10 @@ export interface FileRoutesByTo {
   '/brand': typeof BrandRoute
   '/download': typeof DownloadRoute
   '/explore': typeof ExploreRoute
+  '/pricing': typeof PricingRoute
   '/signin': typeof SigninRoute
+  '/alternatives/$slug': typeof AlternativesSlugRoute
+  '/compare/$pair': typeof ComparePairRoute
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
@@ -989,10 +1104,23 @@ export interface FileRoutesByTo {
   '/products/tasks': typeof ProductsTasksRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
+  '/tools/$tool': typeof ToolsToolRoute
+  '/tools/ai-crawlers': typeof ToolsAiCrawlersRoute
+  '/tools/cron': typeof ToolsCronRoute
+  '/tools/dockerfile': typeof ToolsDockerfileRoute
+  '/tools/env-checker': typeof ToolsEnvCheckerRoute
+  '/tools/github-actions-cost': typeof ToolsGithubActionsCostRoute
+  '/tools/jwt-decoder': typeof ToolsJwtDecoderRoute
+  '/tools/llms-txt': typeof ToolsLlmsTxtRoute
+  '/tools/mcp-config': typeof ToolsMcpConfigRoute
+  '/tools/redis-memory': typeof ToolsRedisMemoryRoute
+  '/tools/secret-generator': typeof ToolsSecretGeneratorRoute
   '/v2/$': typeof V2SplatRoute
   '/$owner': typeof OwnerIndexRoute
+  '/compare': typeof CompareIndexRoute
   '/dashboard': typeof DashboardIndexRoute
   '/products': typeof ProductsIndexRoute
+  '/tools': typeof ToolsIndexRoute
   '/v2': typeof V2IndexRoute
   '/$owner/$repo/$': typeof OwnerRepoSplatRoute
   '/$owner/$repo/branches': typeof OwnerRepoBranchesRoute
@@ -1089,8 +1217,11 @@ export interface FileRoutesById {
   '/brand': typeof BrandRoute
   '/download': typeof DownloadRoute
   '/explore': typeof ExploreRoute
+  '/pricing': typeof PricingRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
+  '/alternatives/$slug': typeof AlternativesSlugRoute
+  '/compare/$pair': typeof ComparePairRoute
   '/dashboard/account': typeof DashboardAccountRoute
   '/dashboard/chat-link': typeof DashboardChatLinkRoute
   '/dashboard/client-errors': typeof DashboardClientErrorsRoute
@@ -1123,10 +1254,23 @@ export interface FileRoutesById {
   '/products/tasks': typeof ProductsTasksRoute
   '/request/$token': typeof RequestTokenRoute
   '/share/$id': typeof ShareIdRoute
+  '/tools/$tool': typeof ToolsToolRoute
+  '/tools/ai-crawlers': typeof ToolsAiCrawlersRoute
+  '/tools/cron': typeof ToolsCronRoute
+  '/tools/dockerfile': typeof ToolsDockerfileRoute
+  '/tools/env-checker': typeof ToolsEnvCheckerRoute
+  '/tools/github-actions-cost': typeof ToolsGithubActionsCostRoute
+  '/tools/jwt-decoder': typeof ToolsJwtDecoderRoute
+  '/tools/llms-txt': typeof ToolsLlmsTxtRoute
+  '/tools/mcp-config': typeof ToolsMcpConfigRoute
+  '/tools/redis-memory': typeof ToolsRedisMemoryRoute
+  '/tools/secret-generator': typeof ToolsSecretGeneratorRoute
   '/v2/$': typeof V2SplatRoute
   '/$owner/': typeof OwnerIndexRoute
+  '/compare/': typeof CompareIndexRoute
   '/dashboard/': typeof DashboardIndexRoute
   '/products/': typeof ProductsIndexRoute
+  '/tools/': typeof ToolsIndexRoute
   '/v2/': typeof V2IndexRoute
   '/$owner/$repo/$': typeof OwnerRepoSplatRoute
   '/$owner/$repo/branches': typeof OwnerRepoBranchesRoute
@@ -1224,8 +1368,11 @@ export interface FileRouteTypes {
     | '/brand'
     | '/download'
     | '/explore'
+    | '/pricing'
     | '/signin'
     | '/$owner/$repo'
+    | '/alternatives/$slug'
+    | '/compare/$pair'
     | '/dashboard/account'
     | '/dashboard/chat-link'
     | '/dashboard/client-errors'
@@ -1258,10 +1405,23 @@ export interface FileRouteTypes {
     | '/products/tasks'
     | '/request/$token'
     | '/share/$id'
+    | '/tools/$tool'
+    | '/tools/ai-crawlers'
+    | '/tools/cron'
+    | '/tools/dockerfile'
+    | '/tools/env-checker'
+    | '/tools/github-actions-cost'
+    | '/tools/jwt-decoder'
+    | '/tools/llms-txt'
+    | '/tools/mcp-config'
+    | '/tools/redis-memory'
+    | '/tools/secret-generator'
     | '/v2/$'
     | '/$owner/'
+    | '/compare/'
     | '/dashboard/'
     | '/products/'
+    | '/tools/'
     | '/v2/'
     | '/$owner/$repo/$'
     | '/$owner/$repo/branches'
@@ -1357,7 +1517,10 @@ export interface FileRouteTypes {
     | '/brand'
     | '/download'
     | '/explore'
+    | '/pricing'
     | '/signin'
+    | '/alternatives/$slug'
+    | '/compare/$pair'
     | '/dashboard/account'
     | '/dashboard/chat-link'
     | '/dashboard/client-errors'
@@ -1390,10 +1553,23 @@ export interface FileRouteTypes {
     | '/products/tasks'
     | '/request/$token'
     | '/share/$id'
+    | '/tools/$tool'
+    | '/tools/ai-crawlers'
+    | '/tools/cron'
+    | '/tools/dockerfile'
+    | '/tools/env-checker'
+    | '/tools/github-actions-cost'
+    | '/tools/jwt-decoder'
+    | '/tools/llms-txt'
+    | '/tools/mcp-config'
+    | '/tools/redis-memory'
+    | '/tools/secret-generator'
     | '/v2/$'
     | '/$owner'
+    | '/compare'
     | '/dashboard'
     | '/products'
+    | '/tools'
     | '/v2'
     | '/$owner/$repo/$'
     | '/$owner/$repo/branches'
@@ -1489,8 +1665,11 @@ export interface FileRouteTypes {
     | '/brand'
     | '/download'
     | '/explore'
+    | '/pricing'
     | '/signin'
     | '/$owner/$repo'
+    | '/alternatives/$slug'
+    | '/compare/$pair'
     | '/dashboard/account'
     | '/dashboard/chat-link'
     | '/dashboard/client-errors'
@@ -1523,10 +1702,23 @@ export interface FileRouteTypes {
     | '/products/tasks'
     | '/request/$token'
     | '/share/$id'
+    | '/tools/$tool'
+    | '/tools/ai-crawlers'
+    | '/tools/cron'
+    | '/tools/dockerfile'
+    | '/tools/env-checker'
+    | '/tools/github-actions-cost'
+    | '/tools/jwt-decoder'
+    | '/tools/llms-txt'
+    | '/tools/mcp-config'
+    | '/tools/redis-memory'
+    | '/tools/secret-generator'
     | '/v2/$'
     | '/$owner/'
+    | '/compare/'
     | '/dashboard/'
     | '/products/'
+    | '/tools/'
     | '/v2/'
     | '/$owner/$repo/$'
     | '/$owner/$repo/branches'
@@ -1623,8 +1815,11 @@ export interface RootRouteChildren {
   BrandRoute: typeof BrandRoute
   DownloadRoute: typeof DownloadRoute
   ExploreRoute: typeof ExploreRoute
+  PricingRoute: typeof PricingRoute
   SigninRoute: typeof SigninRoute
   OwnerRepoRouteRoute: typeof OwnerRepoRouteRouteWithChildren
+  AlternativesSlugRoute: typeof AlternativesSlugRoute
+  ComparePairRoute: typeof ComparePairRoute
   DashboardAccountRoute: typeof DashboardAccountRoute
   DashboardChatLinkRoute: typeof DashboardChatLinkRoute
   DashboardClientErrorsRoute: typeof DashboardClientErrorsRoute
@@ -1657,10 +1852,23 @@ export interface RootRouteChildren {
   ProductsTasksRoute: typeof ProductsTasksRoute
   RequestTokenRoute: typeof RequestTokenRoute
   ShareIdRoute: typeof ShareIdRoute
+  ToolsToolRoute: typeof ToolsToolRoute
+  ToolsAiCrawlersRoute: typeof ToolsAiCrawlersRoute
+  ToolsCronRoute: typeof ToolsCronRoute
+  ToolsDockerfileRoute: typeof ToolsDockerfileRoute
+  ToolsEnvCheckerRoute: typeof ToolsEnvCheckerRoute
+  ToolsGithubActionsCostRoute: typeof ToolsGithubActionsCostRoute
+  ToolsJwtDecoderRoute: typeof ToolsJwtDecoderRoute
+  ToolsLlmsTxtRoute: typeof ToolsLlmsTxtRoute
+  ToolsMcpConfigRoute: typeof ToolsMcpConfigRoute
+  ToolsRedisMemoryRoute: typeof ToolsRedisMemoryRoute
+  ToolsSecretGeneratorRoute: typeof ToolsSecretGeneratorRoute
   V2SplatRoute: typeof V2SplatRoute
   OwnerIndexRoute: typeof OwnerIndexRoute
+  CompareIndexRoute: typeof CompareIndexRoute
   DashboardIndexRoute: typeof DashboardIndexRoute
   ProductsIndexRoute: typeof ProductsIndexRoute
+  ToolsIndexRoute: typeof ToolsIndexRoute
   V2IndexRoute: typeof V2IndexRoute
   AgentsConnectOwnerRoute: typeof AgentsConnectOwnerRoute
   DashboardAccessApprovalsRoute: typeof DashboardAccessApprovalsRoute
@@ -1751,6 +1959,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ExploreRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/pricing': {
+      id: '/pricing'
+      path: '/pricing'
+      fullPath: '/pricing'
+      preLoaderRoute: typeof PricingRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/signin': {
       id: '/signin'
       path: '/signin'
@@ -1770,6 +1985,27 @@ declare module '@tanstack/react-router' {
       path: '/$owner/$repo'
       fullPath: '/$owner/$repo'
       preLoaderRoute: typeof OwnerRepoRouteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/alternatives/$slug': {
+      id: '/alternatives/$slug'
+      path: '/alternatives/$slug'
+      fullPath: '/alternatives/$slug'
+      preLoaderRoute: typeof AlternativesSlugRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/compare/': {
+      id: '/compare/'
+      path: '/compare'
+      fullPath: '/compare/'
+      preLoaderRoute: typeof CompareIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/compare/$pair': {
+      id: '/compare/$pair'
+      path: '/compare/$pair'
+      fullPath: '/compare/$pair'
+      preLoaderRoute: typeof ComparePairRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/': {
@@ -2008,6 +2244,90 @@ declare module '@tanstack/react-router' {
       path: '/share/$id'
       fullPath: '/share/$id'
       preLoaderRoute: typeof ShareIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tools/': {
+      id: '/tools/'
+      path: '/tools'
+      fullPath: '/tools/'
+      preLoaderRoute: typeof ToolsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tools/$tool': {
+      id: '/tools/$tool'
+      path: '/tools/$tool'
+      fullPath: '/tools/$tool'
+      preLoaderRoute: typeof ToolsToolRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tools/ai-crawlers': {
+      id: '/tools/ai-crawlers'
+      path: '/tools/ai-crawlers'
+      fullPath: '/tools/ai-crawlers'
+      preLoaderRoute: typeof ToolsAiCrawlersRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tools/cron': {
+      id: '/tools/cron'
+      path: '/tools/cron'
+      fullPath: '/tools/cron'
+      preLoaderRoute: typeof ToolsCronRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tools/dockerfile': {
+      id: '/tools/dockerfile'
+      path: '/tools/dockerfile'
+      fullPath: '/tools/dockerfile'
+      preLoaderRoute: typeof ToolsDockerfileRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tools/env-checker': {
+      id: '/tools/env-checker'
+      path: '/tools/env-checker'
+      fullPath: '/tools/env-checker'
+      preLoaderRoute: typeof ToolsEnvCheckerRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tools/github-actions-cost': {
+      id: '/tools/github-actions-cost'
+      path: '/tools/github-actions-cost'
+      fullPath: '/tools/github-actions-cost'
+      preLoaderRoute: typeof ToolsGithubActionsCostRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tools/jwt-decoder': {
+      id: '/tools/jwt-decoder'
+      path: '/tools/jwt-decoder'
+      fullPath: '/tools/jwt-decoder'
+      preLoaderRoute: typeof ToolsJwtDecoderRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tools/llms-txt': {
+      id: '/tools/llms-txt'
+      path: '/tools/llms-txt'
+      fullPath: '/tools/llms-txt'
+      preLoaderRoute: typeof ToolsLlmsTxtRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tools/mcp-config': {
+      id: '/tools/mcp-config'
+      path: '/tools/mcp-config'
+      fullPath: '/tools/mcp-config'
+      preLoaderRoute: typeof ToolsMcpConfigRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tools/redis-memory': {
+      id: '/tools/redis-memory'
+      path: '/tools/redis-memory'
+      fullPath: '/tools/redis-memory'
+      preLoaderRoute: typeof ToolsRedisMemoryRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/tools/secret-generator': {
+      id: '/tools/secret-generator'
+      path: '/tools/secret-generator'
+      fullPath: '/tools/secret-generator'
+      preLoaderRoute: typeof ToolsSecretGeneratorRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/v2/': {
@@ -2752,8 +3072,11 @@ const rootRouteChildren: RootRouteChildren = {
   BrandRoute: BrandRoute,
   DownloadRoute: DownloadRoute,
   ExploreRoute: ExploreRoute,
+  PricingRoute: PricingRoute,
   SigninRoute: SigninRoute,
   OwnerRepoRouteRoute: OwnerRepoRouteRouteWithChildren,
+  AlternativesSlugRoute: AlternativesSlugRoute,
+  ComparePairRoute: ComparePairRoute,
   DashboardAccountRoute: DashboardAccountRoute,
   DashboardChatLinkRoute: DashboardChatLinkRoute,
   DashboardClientErrorsRoute: DashboardClientErrorsRoute,
@@ -2786,10 +3109,23 @@ const rootRouteChildren: RootRouteChildren = {
   ProductsTasksRoute: ProductsTasksRoute,
   RequestTokenRoute: RequestTokenRoute,
   ShareIdRoute: ShareIdRoute,
+  ToolsToolRoute: ToolsToolRoute,
+  ToolsAiCrawlersRoute: ToolsAiCrawlersRoute,
+  ToolsCronRoute: ToolsCronRoute,
+  ToolsDockerfileRoute: ToolsDockerfileRoute,
+  ToolsEnvCheckerRoute: ToolsEnvCheckerRoute,
+  ToolsGithubActionsCostRoute: ToolsGithubActionsCostRoute,
+  ToolsJwtDecoderRoute: ToolsJwtDecoderRoute,
+  ToolsLlmsTxtRoute: ToolsLlmsTxtRoute,
+  ToolsMcpConfigRoute: ToolsMcpConfigRoute,
+  ToolsRedisMemoryRoute: ToolsRedisMemoryRoute,
+  ToolsSecretGeneratorRoute: ToolsSecretGeneratorRoute,
   V2SplatRoute: V2SplatRoute,
   OwnerIndexRoute: OwnerIndexRoute,
+  CompareIndexRoute: CompareIndexRoute,
   DashboardIndexRoute: DashboardIndexRoute,
   ProductsIndexRoute: ProductsIndexRoute,
+  ToolsIndexRoute: ToolsIndexRoute,
   V2IndexRoute: V2IndexRoute,
   AgentsConnectOwnerRoute: AgentsConnectOwnerRoute,
   DashboardAccessApprovalsRoute: DashboardAccessApprovalsRoute,

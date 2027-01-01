@@ -104,7 +104,7 @@ impl roll_billing::Directory for Orgs {
     }
 }
 
-/// What an org's plan says about its affiliated orgs (docs/orgs.md, "Affiliated organisations").
+/// Whether an org may be paid for by another (docs/orgs.md, "Affiliated organisations").
 pub struct AffiliateRules(pub Arc<roll_billing::Billing>);
 
 fn unread(e: roll_billing::Error) -> roll_workspace::Refusal {
@@ -112,10 +112,6 @@ fn unread(e: roll_billing::Error) -> roll_workspace::Refusal {
 }
 
 impl roll_workspace::AffiliateRules for AffiliateRules {
-    fn most(&self, org: &str) -> Result<i64, roll_workspace::Refusal> {
-        self.0.affiliated_orgs(org).map(i64::from).map_err(unread)
-    }
-
     fn may_be_paid_for(&self, org: &str) -> Result<(), roll_workspace::Refusal> {
         match self.0.bars_paying_for(org).map_err(unread)? {
             None => Ok(()),

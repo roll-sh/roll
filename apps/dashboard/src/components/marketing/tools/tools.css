@@ -1,0 +1,377 @@
+/* The free tools (docs/marketing.md, "The free tools"). `--tl` is the page's own colour. */
+.tl,
+.tl-bench {
+  --tl-ink: color-mix(in oklab, var(--tl) 78%, var(--fg));
+  --tl-tint: color-mix(in oklab, var(--tl) 14%, transparent);
+  --tl-edge: color-mix(in oklab, var(--tl) 42%, var(--line-2));
+  /* Paper is light in the dark, as a receipt on a table at night is. */
+  --tl-paper: color-mix(in oklab, var(--fg) 91%, var(--bg));
+  --tl-print: var(--bg);
+  --tl-fade: color-mix(in oklab, var(--tl-print) 62%, var(--tl-paper));
+  --tl-fold: color-mix(in oklab, var(--tl-print) 22%, var(--tl-paper));
+}
+@media (prefers-color-scheme: light) {
+  .tl,
+  .tl-bench {
+    --tl-paper: var(--panel);
+    --tl-print: var(--fg);
+  }
+}
+
+/* Things to press, drag and type in */
+
+.tl-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  height: 2.25rem;
+  padding: 0 0.8rem;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: border-color 150ms, background 150ms, transform 150ms;
+}
+.tl-button:hover {
+  border-color: var(--subtle);
+}
+.tl-button:active {
+  transform: scale(0.98);
+}
+.tl-main {
+  border-color: transparent;
+  background: var(--fg);
+  color: var(--bg);
+}
+
+.tl-pick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+.tl-pick button {
+  padding: 0.4rem 0.75rem;
+  border-radius: 7px;
+  color: var(--muted);
+  font-size: 13.5px;
+  transition: color 150ms, background 150ms;
+}
+.tl-pick button:hover {
+  color: var(--fg);
+}
+.tl-pick button[aria-pressed="true"] {
+  background: var(--tl-tint);
+  color: var(--tl-ink);
+}
+
+.tl-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+.tl-switch input {
+  position: absolute;
+  opacity: 0;
+}
+.tl-switch > input + span {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  flex: none;
+  border-radius: 99px;
+  background: var(--line-2);
+  transition: background 180ms;
+}
+.tl-switch > input + span::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 99px;
+  background: var(--fg);
+  transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1), background 180ms;
+}
+.tl-switch input:checked + span {
+  background: var(--tl);
+}
+.tl-switch input:checked + span::after {
+  background: var(--bg);
+  transform: translateX(14px);
+}
+.tl-switch input:focus-visible + span {
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  outline-offset: 2px;
+}
+
+.tl-slide {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: baseline;
+  gap: 0.35rem 1rem;
+  font-size: 13.5px;
+}
+.tl-slide > label {
+  color: var(--muted);
+}
+.tl-number {
+  color: var(--subtle);
+  font-size: 13px;
+}
+.tl-number input {
+  margin-right: 0.3rem;
+  border-bottom: 1px solid var(--line-2);
+  background: none;
+  color: var(--fg);
+  font: 500 14px var(--font-mono);
+  text-align: right;
+  outline: none;
+}
+.tl-number input:focus {
+  border-color: var(--tl);
+}
+.tl-slide input[type="range"] {
+  grid-column: 1 / -1;
+  width: 100%;
+  height: 22px;
+  appearance: none;
+  background: none;
+  cursor: grab;
+}
+.tl-slide input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 4px;
+  background: linear-gradient(to right, var(--tl) var(--at), var(--line-2) var(--at));
+}
+.tl-slide input[type="range"]::-moz-range-track {
+  height: 4px;
+  border-radius: 4px;
+  background: linear-gradient(to right, var(--tl) var(--at), var(--line-2) var(--at));
+}
+.tl-slide input[type="range"]::-webkit-slider-thumb {
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border: 3px solid var(--bg);
+  border-radius: 99px;
+  background: var(--fg);
+  appearance: none;
+}
+.tl-slide input[type="range"]::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: 3px solid var(--bg);
+  border-radius: 99px;
+  background: var(--fg);
+}
+.tl-slide input[type="range"]:focus-visible {
+  border-radius: 6px;
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+.tl-line {
+  display: block;
+  min-width: 0;
+}
+.tl-line > span {
+  display: block;
+  margin-bottom: 0.3rem;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.tl-line input,
+.tl-select {
+  width: 100%;
+  height: 2.5rem;
+  padding: 0 0.7rem;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--fg);
+  font-size: 14px;
+  outline: none;
+  transition: border-color 150ms;
+}
+.tl-line input.font-mono {
+  font-size: 13px;
+}
+.tl-line input:focus,
+.tl-select:focus {
+  border-color: var(--tl);
+}
+.tl-line input::placeholder,
+.tl-editor textarea::placeholder {
+  color: var(--subtle);
+}
+/* iOS zooms into smaller type and doesn't come back. */
+@media (pointer: coarse) {
+  .tl-line input,
+  .tl-line input.font-mono,
+  .tl-select,
+  .tl-number input,
+  .tl-editor,
+  .tl-editor textarea {
+    font-size: 16px;
+  }
+}
+
+.tl-editor {
+  display: flex;
+  overflow: auto;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--panel);
+  font: 13px/1.65 var(--font-mono);
+}
+.tl-editor:focus-within {
+  border-color: var(--tl-edge);
+}
+.tl-gutter {
+  position: sticky;
+  z-index: 1;
+  left: 0;
+  padding: 1rem 0;
+  background: var(--panel);
+  color: var(--subtle);
+  text-align: right;
+  user-select: none;
+}
+.tl-gutter li {
+  position: relative;
+  min-width: 3rem;
+  padding-right: 0.9rem;
+}
+.tl-gutter li[data-mark]::before {
+  content: "";
+  position: absolute;
+  top: 0.3em;
+  bottom: 0.3em;
+  left: 0;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--mark, var(--tl));
+}
+.tl-sheet {
+  display: grid;
+  flex: 1 0 auto;
+  min-width: 0;
+}
+.tl-sheet > * {
+  grid-area: 1 / 1;
+  margin: 0;
+  padding: 1rem;
+  font: inherit;
+  letter-spacing: inherit;
+  white-space: pre;
+  tab-size: 2;
+}
+.tl-gutter + .tl-sheet > * {
+  padding-left: 0.25rem;
+}
+.tl-sheet > pre > span {
+  display: block;
+  height: 1.65em;
+}
+.tl-sheet textarea {
+  width: 100%;
+  resize: none;
+  overflow: hidden;
+  background: none;
+  color: transparent;
+  caret-color: var(--fg);
+  outline: none;
+}
+.tl-sheet textarea::selection {
+  background: color-mix(in srgb, var(--accent) 34%, transparent);
+  color: transparent;
+}
+.tl-wraps .tl-sheet {
+  flex: 1 1 0;
+}
+.tl-wraps .tl-sheet > * {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.tl-wraps .tl-sheet > pre > span {
+  height: auto;
+  min-height: 1.65em;
+}
+
+/* A file to take away */
+.tl-file {
+  overflow: auto;
+  margin: 0;
+  padding: 1rem;
+  font: 13px/1.65 var(--font-mono);
+  tab-size: 2;
+}
+
+/* The facts under a tool */
+
+.tl-facts {
+  overflow-x: auto;
+  outline: none;
+}
+.tl-facts:focus-visible {
+  border-radius: 6px;
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+}
+.tl-facts table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.tl-facts caption {
+  padding-bottom: 0.75rem;
+  color: var(--subtle);
+  font-size: 13px;
+  text-align: left;
+}
+.tl-facts :is(th, td) {
+  padding: 0.65rem 1.25rem 0.65rem 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+.tl-facts :is(th, td):last-child {
+  padding-right: 0;
+}
+.tl-facts thead th {
+  border-color: var(--line-2);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+.tl-facts tbody th {
+  color: var(--tl-ink);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.tl-facts td {
+  color: var(--muted);
+}
+/* On a phone the names wrap, and a column of words keeps room for a few of them. */
+@media (max-width: 40rem) {
+  .tl-facts tbody th {
+    min-width: 6.5rem;
+    white-space: normal;
+  }
+  .tl-facts td {
+    min-width: 5.5rem;
+  }
+}
+
+.tl-edge {
+  border-top: 2px solid var(--tl-edge);
+}
+.tl-note {
+  padding-left: 0.9rem;
+  border-left: 2px solid var(--tl-edge);
+}

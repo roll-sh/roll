@@ -77,7 +77,6 @@ export function AffiliatedOrgs({ org }: { org: Org }) {
       </div>
     </>
   );
-  const full = at.most !== undefined && at.orgs.length >= at.most;
 
   return (
     <>
@@ -124,7 +123,7 @@ export function AffiliatedOrgs({ org }: { org: Org }) {
                 <Link2 className="size-3.5" strokeWidth={1.5} /> Link one that exists
               </button>
             )}
-            <button type="button" className={owner && asked.length > 0 ? btn : primary} disabled={full} title={full ? `${me}'s plan has room for ${at.most}` : undefined} onClick={() => setMaking(true)}>
+            <button type="button" className={owner && asked.length > 0 ? btn : primary} onClick={() => setMaking(true)}>
               <Plus className="size-3.5" strokeWidth={1.75} /> New organisation
             </button>
           </div>
@@ -200,11 +199,6 @@ export function AffiliatedOrgs({ org }: { org: Org }) {
                 </li>
               ))}
             </ul>
-          )}
-          {at.most !== undefined && at.orgs.length > 0 && (full || at.most < 10) && (
-            <p className="mt-3 text-[12.5px] text-subtle">
-              {at.orgs.length} of the {at.most} that {me}&apos;s plan has room for.
-            </p>
           )}
           <ErrorNote error={error} />
         </section>

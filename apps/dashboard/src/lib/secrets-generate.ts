@@ -9,7 +9,7 @@ export const SYMBOLS = "!#%&*+-=?^_~";
 const CLASS: Record<PasswordClass, string> = { lower: "abcdefghijklmnopqrstuvwxyz", upper: "ABCDEFGHIJKLMNOPQRSTUVWXYZ", digit: "0123456789", symbol: SYMBOLS };
 
 /** `length` characters of `alphabet`, each equally likely (bytes past the alphabet's last whole multiple are drawn again). */
-function draw(alphabet: string, length: number): string {
+export function draw(alphabet: string, length: number): string {
   const limit = 256 - (256 % alphabet.length);
   let out = "";
   while (out.length < length) {

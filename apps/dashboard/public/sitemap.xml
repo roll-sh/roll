@@ -23,6 +23,7 @@
   <url><loc>https://roll.sh/legal/terms</loc></url>
   <url><loc>https://roll.sh/legal/privacy</loc></url>
   <url><loc>https://roll.sh/legal/data-processing</loc></url>
+  <url><loc>https://roll.sh/pricing</loc></url>
   <url><loc>https://roll.sh/docs</loc></url>
   <url><loc>https://roll.sh/docs/start/what-is-roll</loc></url>
   <url><loc>https://roll.sh/docs/start/with-your-agent</loc></url>
@@ -77,5 +78,38 @@
   <url><loc>https://roll.sh/docs/cli/ci</loc></url>
   <url><loc>https://roll.sh/docs/cli/access</loc></url>
   <url><loc>https://roll.sh/docs/cli/projects</loc></url>
+  <url><loc>https://roll.sh/compare</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-heroku</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-vercel</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-railway</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-render</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-fly-io</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-e2b</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-daytona</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-modal</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-upstash</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-algolia</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-elastic-cloud</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-doppler</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-infisical</loc></url>
+  <url><loc>https://roll.sh/compare/roll-vs-litellm</loc></url>
+  <url><loc>https://roll.sh/alternatives/heroku</loc></url>
+  <url><loc>https://roll.sh/alternatives/vercel</loc></url>
+  <url><loc>https://roll.sh/alternatives/railway</loc></url>
+  <url><loc>https://roll.sh/alternatives/upstash</loc></url>
+  <url><loc>https://roll.sh/alternatives/algolia</loc></url>
+  <url><loc>https://roll.sh/alternatives/e2b</loc></url>
+  <url><loc>https://roll.sh/alternatives/doppler</loc></url>
+  <url><loc>https://roll.sh/tools</loc></url>
+  <url><loc>https://roll.sh/tools/mcp-config</loc></url>
+  <url><loc>https://roll.sh/tools/github-actions-cost</loc></url>
+  <url><loc>https://roll.sh/tools/cron</loc></url>
+  <url><loc>https://roll.sh/tools/env-checker</loc></url>
+  <url><loc>https://roll.sh/tools/secret-generator</loc></url>
+  <url><loc>https://roll.sh/tools/jwt-decoder</loc></url>
+  <url><loc>https://roll.sh/tools/ai-crawlers</loc></url>
+  <url><loc>https://roll.sh/tools/llms-txt</loc></url>
+  <url><loc>https://roll.sh/tools/dockerfile</loc></url>
+  <url><loc>https://roll.sh/tools/redis-memory</loc></url>
   <url><loc>https://roll.sh/explore</loc></url>
 </urlset>

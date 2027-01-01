@@ -19,14 +19,17 @@ export const HOURS_A_MONTH = 730;
 /** Hours in a month of 40-hour weeks. */
 export const WORK_HOURS_A_MONTH = Math.round((HOURS_A_MONTH * 40) / 168);
 
-/**
- * roll's machines' list price for an hour of a size: shared $0.0007 a vCPU and $0.0011 a GB of
- * memory, a VM $0.0017 and $0.003, $0.0001 a GB of disk either way (asleep, the disk alone, some of it free on every plan).
- */
+/** roll's machines' list prices for an hour, in dollars (crates/roll-billing/src/machines.rs): `vm` is a machine of its own. */
+export const MACHINE_RATES = {
+  shared: { vcpu: 0.0007, memoryGb: 0.0011, diskGb: 0.0001 },
+  vm: { vcpu: 0.0017, memoryGb: 0.003, diskGb: 0.0001 },
+};
+
+/** What an hour of a size costs at those: asleep, the disk alone, some of it free on every plan. */
 export function demoSandboxPrice(tier: SandboxTier, cpu: number, memory_gb: number, disk_gb: number): SandboxPrice {
   const hour = (usd: number) => ({ price_usd: Math.round(usd * 1e6) / 1e6 });
-  const [vcpu, memory] = tier === "vm" ? [0.0017, 0.003] : [0.0007, 0.0011];
-  return { running: hour(cpu * vcpu + memory_gb * memory + disk_gb * 0.0001), stopped: hour(disk_gb * 0.0001) };
+  const { vcpu, memoryGb, diskGb } = MACHINE_RATES[tier === "vm" ? "vm" : "shared"];
+  return { running: hour(cpu * vcpu + memory_gb * memoryGb + disk_gb * diskGb), stopped: hour(disk_gb * diskGb) };
 }
 
 const sameShape = (a: SandboxOffer, b: SandboxOffer) => a.cpu === b.cpu && a.memory_gb === b.memory_gb;

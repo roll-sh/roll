@@ -1816,6 +1816,39 @@ async fn an_orgs_projects_follow_its_roles_base_transfers_and_renames() {
     assert_eq!(s, StatusCode::FORBIDDEN, "only an owner deletes it");
 }
 
+/// Org names (docs/orgs.md, "Names"): five new ones at once and no more until later, whoever asks
+/// by making an org or renaming one; a name given up is still its org's, and whoever deleted it's.
+#[tokio::test]
+async fn org_names_are_taken_at_a_pace_and_a_name_given_up_is_kept() {
+    let api = Api::new();
+    api.ws.set_org_owners(Arc::new(CodeOwners));
+    let (ann, bob) = (Some("usr_ann"), Some("usr_bob"));
+    let make = async |who, name: &str| api.call_as(who, Method::POST, "/v1/orgs", Some(json!({ "name": name }))).await;
+    assert_eq!(make(ann, "acme").await.0, StatusCode::CREATED);
+    let (s, _) = api.call_as(ann, Method::PATCH, "/v1/orgs/acme", Some(json!({ "name": "acme-inc" }))).await;
+    assert_eq!(s, StatusCode::OK);
+    // Nobody else gets it, and it says for how long; ann takes it back, for a new org too.
+    let (s, e) = make(bob, "acme").await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("taken")), "{e}");
+    assert!(e["error"].as_str().unwrap().ends_with("free again in 90 days"), "{e}");
+    assert!(api.ws.name_kept("Acme", None).unwrap().is_some(), "nor as a handle");
+    assert_eq!(api.ws.name_kept("acme", Some("usr_ann")).unwrap(), None);
+    assert_eq!(make(ann, "acme").await.0, StatusCode::CREATED);
+    // Deleted, it's whoever deleted it's.
+    assert_eq!(api.call_as(ann, Method::DELETE, "/v1/orgs/acme", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(make(bob, "acme").await.0, StatusCode::CONFLICT);
+    assert_eq!(make(ann, "acme").await.0, StatusCode::CREATED);
+    // Two new names so far (taking one back is none): three more, then it waits, a rename too.
+    for name in ["mars", "moon", "venus"] {
+        assert_eq!(make(ann, name).await.0, StatusCode::CREATED, "{name}");
+    }
+    let (s, e) = make(ann, "pluto").await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("too_fast")), "{e}");
+    let (s, e) = api.call_as(ann, Method::PATCH, "/v1/orgs/mars", Some(json!({ "name": "pluto" }))).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("too_fast")), "{e}");
+    assert_eq!(make(bob, "pluto").await.0, StatusCode::CREATED, "each person's own");
+}
+
 /// Resending an org invite (docs/orgs.md, "Invite and accept"): a fresh link for the same person
 /// and role, the old one dead at once; only someone who may give its role resends it.
 #[tokio::test]
@@ -2336,7 +2369,7 @@ async fn an_affiliated_org_has_the_others_people_while_they_are_there() {
     assert!(members.as_array().unwrap().iter().all(|m| m["direct"] == false && m["via"][0]["name"] == "acme"), "{members}");
     let (_, at) = api.call_as(ann, Method::GET, "/v1/orgs/acme/affiliated", None).await;
     let link = &at["orgs"][0];
-    assert_eq!((link["name"].as_str(), link["public"].as_bool(), link["pays"].as_bool(), link["access"].as_str(), at["most"].as_i64()), (Some("rocket"), Some(false), Some(true), Some("everyone"), Some(50)), "{at}");
+    assert_eq!((link["name"].as_str(), link["public"].as_bool(), link["pays"].as_bool(), link["access"].as_str()), (Some("rocket"), Some(false), Some(true), Some("everyone")), "{at}");
 
     // dan is rocket's alone: he isn't in acme, and nothing tells him of it.
     join("rocket", "dan", "member").await;

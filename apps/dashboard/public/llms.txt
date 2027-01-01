@@ -16,11 +16,11 @@ Every page below but the legal ones is there as plain text too: add .md to its a
 
 ### What does roll cost?
 
-You can start for free, with 20 hours of a sandbox and $10 of apps every month. Pro is $20 a month, and you get that $20 back as usage. On Pro, a sandbox with 2 vCPUs and 4 GB of memory costs $4.82 a month if it never sleeps.
+You can start for free, with 20 hours of a sandbox and $10 of apps every month. Pro is $20 a month, and you get that $20 back as usage. On Pro, a sandbox with 2 vCPUs and 4 GB of memory costs $4.82 a month if it never sleeps. While roll is in beta nobody is charged. Every price is at roll.sh/pricing.
 
 ### What happens when nobody uses it?
 
-It goes to sleep, and the next visit wakes it up. An app costs nothing while it sleeps. A sleeping sandbox is free up to 16 GB of disk on the free plan and 40 GB on Pro. Redis and search keep your data, so you only pay for storing it.
+It goes to sleep, and the next visit wakes it up. An app costs nothing while it sleeps. A sleeping sandbox is free up to 16 GB of disk on the free plan and 40 GB on Pro. Redis and search keep your data, and there’s no charge for either yet.
 
 ### Which coding agents work with roll?
 
@@ -59,6 +59,10 @@ Paste this into your coding agent: “Read https://roll.sh/SKILL.md and set me u
 - [Queues](https://roll.sh/products/queues): Keeps your jobs in line and gives each one to a single worker. If a worker stops halfway, another one gets it. Code for RabbitMQ only needs a new address. Works with: RabbitMQ 4: AMQP, MQTT, STOMP. Used instead of: RabbitMQ, Amazon MQ, CloudAMQP, SQS.
 - [Tasks](https://roll.sh/products/tasks): Say when a job should run and roll calls your address then. It tries again when that fails, and a workflow goes on where it stopped. Works with: HTTP messages, schedules, workflows. Used instead of: a job queue, cron boxes, a workflow engine.
 
+## Pricing
+
+- [Pricing: plans, sandboxes, apps and CI · roll](https://roll.sh/pricing): Start for free. Pro is $20 a month, and you get it back as usage. What sandboxes, apps, CI and the rest cost, and how the spend cap works.
+
 ## Docs
 
 What each page is about: https://roll.sh/docs/llms.txt
@@ -73,6 +77,45 @@ What each page is about: https://roll.sh/docs/llms.txt
 - MCP and permissions: [Connect an agent](https://roll.sh/docs/access/connect), [Rights and approvals](https://roll.sh/docs/access/approvals), [Tokens](https://roll.sh/docs/access/tokens)
 - Reference: [HTTP API](https://roll.sh/docs/reference/http-api), [Limits](https://roll.sh/docs/reference/limits), [Problems](https://roll.sh/docs/reference/problems)
 - Command line: [roll: install, sign in and help](https://roll.sh/docs/cli/basics), [roll up, roll logs and roll apps](https://roll.sh/docs/cli/apps), [roll sandbox and roll agent](https://roll.sh/docs/cli/sandboxes), [roll redis](https://roll.sh/docs/cli/redis), [roll search](https://roll.sh/docs/cli/search), [roll run and roll secrets](https://roll.sh/docs/cli/secrets), [roll secrets: rotation, syncs, backups](https://roll.sh/docs/cli/secrets-rotation), [roll preview](https://roll.sh/docs/cli/previews), [roll clone, push, land and roll code](https://roll.sh/docs/cli/code), [roll ci](https://roll.sh/docs/cli/ci), [roll token, roll mcp and roll access](https://roll.sh/docs/cli/access), [roll projects, org and invites](https://roll.sh/docs/cli/projects)
+
+## roll compared with others
+
+- [roll compared with what you use today · roll](https://roll.sh/compare): roll beside Heroku, Vercel, Railway, E2B, Upstash, Algolia, Doppler and others: prices, limits, and when the other one is the better choice.
+- [roll vs Heroku: price, sleep and how to move · roll](https://roll.sh/compare/roll-vs-heroku): Heroku charges $7 a month for an app that never sleeps and has Postgres. On roll an app nobody visits costs nothing. Both side by side, and how to move.
+- [roll vs Vercel: websites, APIs and workers · roll](https://roll.sh/compare/roll-vs-vercel): Vercel runs your site close to its visitors, all over the world. roll runs any app or container in one place and lets it sleep. What each is good at, with prices.
+- [roll vs Railway: sleep, price and databases · roll](https://roll.sh/compare/roll-vs-railway): Railway has databases, disks and four regions. roll puts every idle app to sleep by itself and has sandboxes for agents. Prices and limits side by side.
+- [roll vs Render: free apps, sleep and price · roll](https://roll.sh/compare/roll-vs-render): Both have free apps that sleep. Render adds Postgres, disks and five regions, and $7 a month keeps an app awake. Where each one is the better choice.
+- [roll vs Fly.io: sleep, regions and price · roll](https://roll.sh/compare/roll-vs-fly-io): Fly.io starts a stopped app in about two seconds and runs in six regions. roll needs no settings to sleep and no card to start. Both side by side.
+- [roll vs E2B: sandboxes for coding agents · roll](https://roll.sh/compare/roll-vs-e2b): A 2 vCPU, 4 GB sandbox that never sleeps costs about $121 a month on E2B and $4.82 on roll. E2B has SDKs and runs in your own cloud. Compared in full.
+- [roll vs Daytona: sandbox price and limits · roll](https://roll.sh/compare/roll-vs-daytona): Daytona has GPUs, Windows and five SDKs. The same small Linux sandbox costs about $121 a month there and $4.82 on roll. Prices and limits side by side.
+- [roll vs Modal: sandboxes, GPUs and price · roll](https://roll.sh/compare/roll-vs-modal): Modal is for Python and GPUs, and bills the processor time you use. roll gives a coding agent a whole Linux computer that sleeps. Which one is for what.
+- [roll vs Upstash: serverless Redis compared · roll](https://roll.sh/compare/roll-vs-upstash): Upstash counts every Redis command and copies your data to regions all over the world. roll’s Redis sleeps, and you can go back to any second of the week.
+- [roll vs Algolia: search for a shop or an app · roll](https://roll.sh/compare/roll-vs-algolia): Algolia has analytics, A/B tests and recommendations, and counts searches and records. roll’s search speaks Elasticsearch’s API. Which one to take, and how to move.
+- [roll vs Elastic Cloud: small search clusters · roll](https://roll.sh/compare/roll-vs-elastic-cloud): Elastic makes Elasticsearch and runs it from $99 a month, with Kibana. roll’s search answers the same API and sleeps when nobody searches. Compared.
+- [roll vs Doppler: where to keep your secrets · roll](https://roll.sh/compare/roll-vs-doppler): Doppler is free for three people, then $8 to $21 for each person. roll has no price per person and its code is open. What each does, and the import command.
+- [roll vs Infisical: two open secret stores · roll](https://roll.sh/compare/roll-vs-infisical): Infisical charges for every person and machine that signs in, from $20 a month. roll doesn’t. Rotation, syncs, licences and the import command, side by side.
+- [roll vs LiteLLM: a gateway for AI models · roll](https://roll.sh/compare/roll-vs-litellm): LiteLLM reaches over 100 model providers with your API keys. roll’s gateway is for coding agents and the Claude and ChatGPT plans you have. Compared.
+- [Heroku alternatives for small apps · roll](https://roll.sh/alternatives/heroku): Render, Railway, Fly.io, DigitalOcean and roll in place of Heroku: what each costs for a small app, which ones sleep for free and which have Postgres.
+- [Vercel alternatives for sites and APIs · roll](https://roll.sh/alternatives/vercel): Netlify, Cloudflare Workers, Render, Railway and roll in place of Vercel: who each one suits, what it costs to start and where it runs.
+- [Railway alternatives, with prices · roll](https://roll.sh/alternatives/railway): Render, Fly.io, Heroku, DigitalOcean and roll in place of Railway: which have databases and disks, which sleep, and what a small app costs a month.
+- [Upstash alternatives for serverless Redis · roll](https://roll.sh/alternatives/upstash): Redis Cloud, a Redis of your own on Railway or Render, and roll in place of Upstash: prices, regions and who each one suits.
+- [Algolia alternatives for site search · roll](https://roll.sh/alternatives/algolia): Typesense, Meilisearch, Elastic Cloud and roll in place of Algolia: open source or not, what they count, and what the smallest one costs.
+- [E2B alternatives for agent sandboxes · roll](https://roll.sh/alternatives/e2b): Daytona, Modal, Vercel Sandbox and roll in place of E2B: what the same sandbox costs a month, which have SDKs or GPUs, and how long one may run.
+- [Doppler alternatives for app secrets · roll](https://roll.sh/alternatives/doppler): Infisical, AWS Secrets Manager and roll in place of Doppler: what they charge for, which are open source and who each one suits.
+
+## Free tools
+
+- [Free tools for developers, in your browser · roll](https://roll.sh/tools): MCP configs, GitHub Actions bills, cron, .env files, secrets, JWTs, robots.txt for AI crawlers, llms.txt, Dockerfiles and Redis memory. Free, no account.
+- [MCP config generator for every client · roll](https://roll.sh/tools/mcp-config): Write the MCP config for Claude Code, Claude Desktop, Cursor, VS Code, Codex, Windsurf or Zed, with the file it goes in. Paste one client’s config to get another’s.
+- [GitHub Actions cost calculator · roll](https://roll.sh/tools/github-actions-cost): Paste a workflow and see the month’s bill: every job rounded up to a minute, the matrix counted, and your plan’s included usage taken off.
+- [Cron expression explainer and generator · roll](https://roll.sh/tools/cron): Read a cron expression in plain words, with its next ten runs in any time zone and what happens when the clocks change. Or write one from a sentence.
+- [.env file checker and .env.example maker · roll](https://roll.sh/tools/env-checker): Finds duplicates, broken quotes, missing values and live keys in a .env file, and writes a safe .env.example. It runs in your browser and sends nothing.
+- [Secret key, password and UUID generator · roll](https://roll.sh/tools/secret-generator): Make passwords, hex and base64 keys, and UUIDs v4 and v7 in your browser, each with how strong it is and the command that makes one in a terminal.
+- [JWT decoder and signature checker · roll](https://roll.sh/tools/jwt-decoder): Decode a JSON Web Token, see what each claim means and when it expires, and check its signature with a secret or a public key. The token stays in your browser.
+- [robots.txt for AI crawlers: check and write · roll](https://roll.sh/tools/ai-crawlers): See which AI crawlers your robots.txt lets in, and write one that allows search and answers, training, or neither. Each crawler as its owner describes it.
+- [llms.txt generator and checker · roll](https://roll.sh/tools/llms-txt): Write an llms.txt for your site from a few fields, or paste the one you have and check it line by line against llmstxt.org, version 2.1.
+- [Dockerfile generator: Node, Python, Go and more · roll](https://roll.sh/tools/dockerfile): A small Dockerfile that doesn’t run as root, for Node, Next.js, Python, Go, Rust, Ruby, PHP or a static site, with its .dockerignore and every line explained.
+- [Redis memory calculator · roll](https://roll.sh/tools/redis-memory): How much memory your Redis keys take, overhead included, for strings, hashes, lists, sets and sorted sets. Checked against Redis 7.2 and Valkey 9.2.
 
 ## More
 

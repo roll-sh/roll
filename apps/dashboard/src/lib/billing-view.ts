@@ -250,7 +250,6 @@ export function planRows(plans: Plan[]): PlanRow[] {
     { label: "Free CI minutes", values: plans.map((p) => (contract(p) ? "Per contract" : `${count(p.ci.free_minutes)} / month`)) },
     { label: "CI at once", values: plans.map((p) => (contract(p) ? "Per contract" : p.ci.vcpus == null ? "Unlimited" : `${count(p.ci.vcpus)} vCPU`)) },
     { label: "Spend cap by default", values: plans.map((p) => (contract(p) ? "None unless set" : capWords(p))) },
-    { label: "Affiliated organisations", values: plans.map((p) => (contract(p) ? "Per contract" : `Up to ${count(p.affiliated_orgs)}`)) },
     { label: "Machines awake", values: q((x) => count(x.awake)) },
     { label: "Machines", values: q((x) => count(x.machines)) },
     { label: "Creates", values: q((x) => (x.creates_per_minute == null ? "Unlimited" : `${x.creates_per_minute} / min · ${count(x.creates_per_day)} / day`)) },

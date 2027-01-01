@@ -115,18 +115,10 @@ pub struct Plan {
     /// Free CI minutes and how much CI runs at once (docs/billing.md, "CI prices").
     #[serde(default)]
     pub ci: CiLimits,
-    /// How many orgs may be affiliated with one on it (docs/orgs.md, "Affiliated organisations").
-    #[serde(default = "affiliated_orgs")]
-    pub affiliated_orgs: u32,
     /// roll's own use (`internal`): never charged, no cap, no plan limits. Billing gives it to
     /// roll's own accounts by itself ([`crate::Billing::internal`]); nobody buys or picks it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub internal: bool,
-}
-
-/// What every plan but `free` has: as many as an org ever has.
-fn affiliated_orgs() -> u32 {
-    50
 }
 
 #[derive(Clone, Debug)]
@@ -190,7 +182,6 @@ impl Default for Plans {
             checkout,
             quotas,
             ci: CiLimits { free_minutes, vcpus },
-            affiliated_orgs: if cap == CapDefault::Included { 2 } else { affiliated_orgs() },
             internal: false,
         };
         let disk = |gb: u32, q: Quotas| Quotas {
@@ -290,7 +281,6 @@ pub fn internal_plan() -> Plan {
             ..Quotas::default()
         },
         ci: CiLimits::default(),
-        affiliated_orgs: affiliated_orgs(),
         internal: true,
     }
 }

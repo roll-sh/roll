@@ -135,14 +135,15 @@ impl Listed {
         let mut marks: Vec<String> = changes.iter().filter(|c| c.origin.is_some()).flat_map(|c| crate::hosts::reviews::NOTED.map(|k| format!("{k}:{}", c.id))).collect();
         marks.extend(changes.iter().filter(|c| c.preview.is_none()).map(|c| crate::github::teardown_key(&c.id)));
         let assignees: BTreeSet<&str> = changes.iter().filter_map(|c| c.assignee_id.as_deref()).collect();
+        let main = code.head(r)?;
         Ok(Listed {
-            main: code.head(r)?,
+            main,
             rules: code.repo_review_rules(&r.id)?,
             queue: code.db.entries_of(&r.id, &ids)?.into_iter().map(|(id, (e, position))| (id, Code::queue_info_at(&e, position))).collect(),
             reviews: code.db.reviews_of(&ids)?,
             unresolved: code.db.unresolved_of(&ids)?,
             pending: code.db.pending_reviews_of(&ids)?,
-            bots: code.bots_in(r, &open, &revisions)?,
+            bots: code.bots_in(r, &open, &revisions, main)?,
             marks: crate::github::marks(code, &marks)?,
             people: crate::bots::ways::work_people(code.db.sql(), &assignees.into_iter().collect::<Vec<_>>(), Some(&r.owner_id))?,
             revisions,
