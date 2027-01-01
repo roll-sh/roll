@@ -496,8 +496,8 @@ impl Scope<'_> {
         Ok(match &v {
             Value::Null => v,
             _ if e.ty == *ty => mysql_types::cast::as_begun(v, ty, self.env)?,
-            // (Of one that never had a value, taken for an integer: a double is cut.)
-            Value::Real(_) if ty.is_integer() => mysql_types::cast::as_begun(v, ty, self.env)?,
+            // (Of one that never had a value, taken for an integer: a double is cut, and a text is the number that it begins with.)
+            Value::Real(_) | Value::Bytes(_) if ty.is_integer() => mysql_types::cast::as_begun(v, ty, self.env)?,
             // (An exact number with the digits that it has.)
             _ if ty.is_widest() => Value::Decimal(mysql_types::cast::to_decimal(&v, &e.ty, self.env)?),
             _ => {

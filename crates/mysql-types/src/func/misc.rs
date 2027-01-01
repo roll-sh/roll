@@ -217,7 +217,9 @@ fn extreme(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<Value
     let mut best = give(c, a, 0, env)?;
     for i in 1..a.len() {
         let v = give(c, a, i, env)?;
-        if by.compare(&v, &best, env)? == Some(want) {
+        // (Of equal ones, as 5 and 5.00 or 'a' and 'A', GREATEST has the last and LEAST the first.)
+        let is = by.compare(&v, &best, env)?;
+        if is == Some(want) || want == Ordering::Greater && is == Some(Ordering::Equal) {
             best = v;
         }
     }

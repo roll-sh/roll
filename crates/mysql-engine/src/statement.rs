@@ -394,7 +394,12 @@ impl Session {
         let (mut assigns, mut anew, mut opens) = (false, false, false);
         let engine = self.engine.clone();
         let (mut waits, mut since) = (engine.turns.line.middle(), None);
+        let writes = !self.loading && (matches!(what, What::Insert(_) | What::Update(_) | What::Delete(_)) || env.writing && matches!(what, What::Query(_)));
+        let mut behind = crate::bind::numbering::Behind::default();
         loop {
+            if writes {
+                self.look_behind(&mut behind, &functions, &relations).await?;
+            }
             for ranges in looks.wanted() {
                 let rows = self.engine.catalog.look(&ranges).await?;
                 looks.found(ranges, rows);
@@ -423,6 +428,7 @@ impl Session {
                     said: self.said || self.programs.locals().is_some(),
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
+                    behind: writes.then_some(&behind),
                     prepared_vars: self.prepared_vars.as_deref().filter(|_| self.executes != PREPARE),
                     executes: self.executes,
                     // (A function may give one a value, and so may a trigger: of any table that a change names. A
@@ -1650,9 +1656,9 @@ pub(crate) enum Meant {
 impl<'a> What<'a> {
     fn bind(self, b: &mut Binder<'a>) -> Bound<Meant> {
         Ok(match self {
-            What::Query(q) => {
-                let q = b.query(q)?;
-                Meant::Query(Query { out_of_order: b.out_of_order.take(), ..q })
+            What::Query(what) => {
+                let q = b.query(what)?;
+                Meant::Query(Query { unsure: b.unsure(crate::bind::numbering::Writes::Create(what), &[], false), ..q })
             }
             What::Values(q, list) => {
                 b.given = Some(list);

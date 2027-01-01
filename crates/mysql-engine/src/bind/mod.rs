@@ -12,6 +12,7 @@ pub mod depends;
 mod expr;
 mod grown;
 mod json;
+pub mod numbering;
 mod partitions;
 mod params;
 pub mod parts;
@@ -76,6 +77,8 @@ pub struct Settings<'a> {
     /// What is old in it was said before: when a statement was prepared, or the program was made that it's in.
     pub said: bool,
     pub user_vars: &'a UserVars,
+    /// What programs do with them that the statement calls or sets off. `None` if it doesn't write, or takes its rows one by one from a file.
+    pub behind: Option<&'a numbering::Behind>,
     /// What they were when this was prepared.
     pub prepared_vars: Option<&'a BTreeMap<String, Option<Type>>>,
     /// What runs a prepared statement, by its name in messages.
@@ -285,8 +288,10 @@ pub struct Binder<'a> {
     opened: bool,
     /// The variables it names, and what each was. `None`: it never had a value.
     pub vars: BTreeMap<String, Option<Type>>,
-    /// The first of them that one of its queries reads out of order: [`Query::reads_out_of_order`].
-    pub out_of_order: Option<String>,
+    /// A query in FROM of it reads the rows around it, and is made for each.
+    lateral: bool,
+    /// A table is changed through this view.
+    through_view: Option<String>,
     /// Those that it has given a value so far.
     given_vars: BTreeMap<String, mysql_types::Collation>,
     pub naming: Naming,
@@ -454,7 +459,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, given: None, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, makes_columns: false, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, as_sent: false, looks_up: None, hands_out: false, valued: false, goes_into: GoesInto::default(), through: false, changes: None, asked: 0, row_by_row: false, stands: Stands::Within, unwritten: false, which: false, exists: Stands::Within, described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, opens: false, opened: false, vars: BTreeMap::new(), out_of_order: None, given_vars: BTreeMap::new(), naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, given: None, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, makes_columns: false, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, as_sent: false, looks_up: None, hands_out: false, valued: false, goes_into: GoesInto::default(), through: false, changes: None, asked: 0, row_by_row: false, stands: Stands::Within, unwritten: false, which: false, exists: Stands::Within, described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, opens: false, opened: false, vars: BTreeMap::new(), lateral: false, through_view: None, given_vars: BTreeMap::new(), naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     /// The statement names a variable that never had a value: like a parameter it has its type from what stands beside it.

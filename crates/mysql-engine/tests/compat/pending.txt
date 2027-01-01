@@ -3276,13 +3276,10 @@ query/sent_quotients 33bf8f28 answer
 query/sent_quotients 35bf924e answer
 query/sent_quotients 3bbdb6e9 columns
 query/sent_quotients 3fef9688 columns
-query/sent_quotients 41d75b30 answer
 query/sent_quotients 421d9baf answer
-query/sent_quotients 42d75cc3 answer
 query/sent_quotients 42ef9b41 columns
 query/sent_quotients 44ef9e67 columns
 query/sent_quotients 4521ad42 answer
-query/sent_quotients 4595110a answer
 query/sent_quotients 45ef9ffa columns
 query/sent_quotients 46efa18d columns
 query/sent_quotients 4e05ba88 answer
@@ -3329,7 +3326,6 @@ query/sent_quotients e06804f2 answer
 query/sent_quotients e1680685 answer
 query/sent_quotients e2431623 answer
 query/sent_quotients e465cca7 answer
-query/sent_quotients f8c58caf answer
 query/stops_early 30e5970e answer
 query/stops_early 33b7197d columns
 query/stops_early 42d859d0 columns

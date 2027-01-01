@@ -491,8 +491,9 @@ pub enum Awake {
     TemporaryTable,
     UserLock,
     LockTables,
-    /// A prepared statement takes a user variable as what it was at PREPARE, and that isn't what it is now.
-    PreparedVariable,
+    /// What sleeps doesn't say of which type a user variable is: of one that was set to NULL, or that a prepared statement takes as what
+    /// it was at PREPARE.
+    VariableType,
 }
 
 /// A session with its database unloaded: everything the connection must find again. Small (what a
@@ -541,6 +542,9 @@ pub(crate) enum StoredVariable {
         bytes: Vec<u8>,
         collation: u16,
     },
+    /// NULL in a variable that had a value like this one: it has its type still. (Version 2, which this release reads and doesn't write yet:
+    /// [`Awake::VariableType`].)
+    NullOf(Box<StoredVariable>),
 }
 
 /// Bytes in JSON, at most twice as long there: text as it is behind a `t`, anything else as base64
@@ -604,6 +608,7 @@ impl Asleep {
                 k.len() + 64 + match v {
                     StoredVariable::Text { bytes, .. } => bytes.len(),
                     StoredVariable::Decimal(s) => s.len(),
+                    StoredVariable::NullOf(_) => size_of::<StoredVariable>(),
                     _ => 0,
                 }
             }).sum::<usize>()

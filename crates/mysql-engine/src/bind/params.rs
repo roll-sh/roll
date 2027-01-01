@@ -492,12 +492,17 @@ impl Binder<'_> {
             }
             ("greatest" | "least" | "nullif", _) => self.open_operands(&all, wanted, text, By::Together),
             ("if", [c, a, b]) => {
+                // (Before a variable that has no type yet is given a value further to the right.)
+                let first = if self.opened { Some(self.keeping(false, |s| { s.stands = Stands::Part; s.truth(c) })?) } else { None };
                 let mut two = self.looking_later(|s| { s.sits = s.judged(Sits::Among); s.open_operands(&[a, b], wanted, text, By::Choice) })?;
                 if let Some(beside_text) = self.looks_up.take() {
                     looked_up(two.iter_mut(), beside_text, self.types.env.collation);
                 }
                 self.hands_out = false;
-                two.insert(0, self.keeping(false, |s| { s.stands = Stands::Part; s.truth(c) })?);
+                two.insert(0, match first {
+                    Some(c) => c,
+                    None => self.keeping(false, |s| { s.stands = Stands::Part; s.truth(c) })?,
+                });
                 Ok(two)
             }
             ("mod" | "abs" | "ceil" | "ceiling" | "floor", _) => self.open_operands(&all, wanted, double(), By::First),

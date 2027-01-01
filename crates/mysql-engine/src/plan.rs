@@ -18,7 +18,6 @@ use crate::walk::deeper;
 use mysql_types::compare::Comparator;
 use mysql_types::func::Call;
 use mysql_types::{Coercibility, Type, Value};
-use std::collections::BTreeSet;
 use std::ops::{Bound, Range};
 use std::sync::Arc;
 
@@ -299,8 +298,8 @@ pub struct Query {
     pub mixed: bool,
     /// Which of its columns decide others.
     pub rules: Option<Arc<crate::bind::depends::Rules>>,
-    /// [`Query::reads_out_of_order`], of a whole statement's query: that of any query in it.
-    pub out_of_order: Option<String>,
+    /// Of a statement's own query: a variable whose values it shows, but that nobody may store (`bind::numbering`).
+    pub unsure: Option<String>,
 }
 
 /// More is refused: common tables that each name the one before nest without a high tree.
@@ -495,120 +494,10 @@ impl Query {
     }
 }
 
-/// The user variables that these give a value, or that they read.
-fn variables<'e>(all: impl IntoIterator<Item = &'e Expr>, given: bool) -> BTreeSet<&'e str> {
-    fn of<'e>(e: &'e Expr, given: bool, out: &mut BTreeSet<&'e str>) {
-        match &e.kind {
-            ExprKind::AssignUserVar(name, _) if given => _ = out.insert(name),
-            ExprKind::UserVar(name) if !given => _ = out.insert(name),
-            _ => {}
-        }
-        e.children().into_iter().for_each(|c| deeper(|| of(c, given, out)));
-    }
-    let mut out = BTreeSet::new();
-    all.into_iter().for_each(|e| of(e, given, &mut out));
-    out
-}
-
-impl Query {
-    /// A user variable that this block gives a value in one place and reads in another, where MySQL's own answer hangs on how it goes
-    /// about it: for groups, for windows, for the order, or for the rows of a join. (Not of the queries in it, and as it was
-    /// before [`Query::evaluated_last`].) What such a query answers may be shown, but isn't stored.
-    pub fn reads_out_of_order(&self) -> Option<String> {
-        let mut at = &self.root;
-        let (mut listed, mut apart, mut conditions): (&[Expr], Vec<&Expr>, Vec<&Expr>) = (&[], vec![], vec![]);
-        loop {
-            at = match &at.op {
-                Op::Sort { input, .. } | Op::Limit { input, .. } | Op::Distinct { input, .. } => input,
-                Op::Project { input, exprs } => {
-                    let (answer, sorted) = exprs.split_at(self.columns.len().min(exprs.len()));
-                    listed = answer;
-                    apart.extend(sorted);
-                    input
-                }
-                Op::Filter { input, on, .. } => {
-                    conditions.extend(on);
-                    if matches!(input.op, Op::Aggregate { .. }) {
-                        apart.extend(on);
-                    }
-                    input
-                }
-                // Whatever reads one beside groups.
-                Op::Aggregate { keys, aggregates, .. } => {
-                    let all = || listed.iter().chain(apart.iter().copied()).chain(keys).chain(aggregates.iter().flat_map(|a| a.args.iter().chain(a.order.iter().map(|o| &o.expr))));
-                    return variables(all(), true).intersection(&variables(all(), false)).next().map(|n| n.to_string());
-                }
-                Op::Window { input, windows } => {
-                    let first = windows.iter().flat_map(|w| &w.functions).map(|f| f.slot).min().unwrap_or(usize::MAX);
-                    apart.extend(windows.iter().flat_map(Window::exprs));
-                    apart.extend(listed.iter().filter(|e| e.slots().iter().any(|s| *s >= first)));
-                    input
-                }
-                Op::NestedLoop { kind: Join::Left, first, on, left, .. } => {
-                    apart.extend(first.iter().chain(on));
-                    left
-                }
-                Op::HashJoin { kind: Join::Left, on, left, .. } => {
-                    apart.extend(on);
-                    left
-                }
-                // The rows come as the plan has them. (Beside one row, as `(SELECT @n := 0) v` is, they are the other table's.)
-                Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => {
-                    if !left.gives_one() && !right.gives_one() {
-                        let all = || listed.iter().chain(apart.iter().chain(&conditions).copied());
-                        return variables(all(), true).intersection(&variables(all(), false)).next().map(|n| n.to_string());
-                    }
-                    if left.gives_one() { right } else { left }
-                }
-                Op::Scan(s) => {
-                    conditions.extend(&s.filter);
-                    break;
-                }
-                _ => break,
-            };
-        }
-        // (A subquery of a condition may be made a join there, and then it reads what another row gave.)
-        let mut asks = |e: &Expr| matches!(&e.kind, ExprKind::Scalar(n) | ExprKind::Exists(n) | ExprKind::Quantified { query: n, .. } if self.subqueries[*n].varying);
-        if conditions.iter().any(|e| e.any(&mut asks)) && let Some(name) = variables(conditions.iter().copied(), true).first() {
-            return Some(name.to_string());
-        }
-        let given = variables(apart.iter().copied(), true);
-        let others = listed.iter().filter(|e| !apart.iter().any(|a| std::ptr::eq(*a, *e)));
-        given.intersection(&variables(others, false)).next().map(|n| n.to_string())
-    }
-
-    /// A variable that finding the rows gives a value, and one of these reads.
-    pub fn gives_to(&self, all: &[&Expr]) -> Option<String> {
-        fn of(n: &Node, read: &BTreeSet<&str>) -> Option<String> {
-            let found = |on: &mut dyn Iterator<Item = &Expr>| variables(on, true).intersection(read).next().map(|n| n.to_string());
-            match &n.op {
-                Op::Scan(s) => found(&mut s.filter.iter()),
-                Op::Filter { input, on, .. } => found(&mut on.iter()).or_else(|| of(input, read)),
-                Op::Sort { input, by, .. } => found(&mut by.iter().map(|o| &o.expr)).or_else(|| of(input, read)),
-                Op::Limit { input, .. } => of(input, read),
-                Op::NestedLoop { left, right, first, on, .. } => found(&mut first.iter().chain(on)).or_else(|| of(left, read)).or_else(|| of(right, read)),
-                Op::HashJoin { left, right, on, .. } => found(&mut on.iter()).or_else(|| of(left, read)).or_else(|| of(right, read)),
-                _ => None,
-            }
-        }
-        let read = variables(all.iter().copied(), false);
-        if read.is_empty() {
-            return None;
-        }
-        let mut at = &self.root;
-        while let Op::Filter { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } = &at.op {
-            at = input;
-        }
-        let joined = matches!(&at.op, Op::NestedLoop { left, right, kind: Join::Inner, .. } | Op::HashJoin { left, right, kind: Join::Inner, .. } if !left.gives_one() && !right.gives_one());
-        let itself = || variables(all.iter().copied(), true).intersection(&read).next().map(|n| n.to_string());
-        of(&self.root, &read).or_else(|| if joined { itself() } else { None })
-    }
-}
-
-/// What a statement says that stores what such a query answers: [`Query::reads_out_of_order`]. Whoever binds it knows of all its queries.
-pub fn is_storable(out_of_order: Option<&str>) -> Result<(), mysql_types::Error> {
-    out_of_order.map_or(Ok(()), |name| Err(mysql_types::Error::unsupported(format!(
-        "@{name} given a value and read in one query with a join, GROUP BY, a window, ORDER BY @{name} := ... or a subquery in its condition, where the result is stored: write a window function, or number the rows in a derived table with an ORDER BY of its own and join that"
+/// What a statement says that would store what such a variable has: [`Query::unsure`].
+pub fn is_storable(unsure: Option<&str>) -> Result<(), mysql_types::Error> {
+    unsure.map_or(Ok(()), |name| Err(mysql_types::Error::unsupported(format!(
+        "@{name} given a value and read in a statement that writes, but for numbering the rows of one table, in an ORDER BY, in the select list or in SET: write a window function, or number the rows in a derived table with an ORDER BY of its own and join that"
     ))))
 }
 
@@ -662,27 +551,28 @@ impl Node {
         Some((Node { op, rows: self.rows, cost: self.cost }, late))
     }
 
-    /// What a condition gives a variable is for the row that it lets through. So where one does, in a statement that gives any a value, the
-    /// rows go on one by one. A scan looks at many at once: such a condition, one that reads the variable, and what is asked after them stand
-    /// behind it. (One that locks its rows takes them singly.)
-    pub fn row_by_row(&mut self) {
-        let below = |n: &mut Arc<Node>| crate::walk::deeper(|| Arc::make_mut(n).row_by_row());
+    /// What a condition gives a variable is for the row that it lets through, and what the select list gives one is for the next row's
+    /// condition. So where a condition gives or reads one of the variables that the statement gives a value (`given`), the rows go on one by
+    /// one. A scan looks at many at once: such a condition and what is asked after it stand behind it. (One that locks its rows takes them
+    /// singly.)
+    pub fn row_by_row(&mut self, given: &impl Fn(&str) -> bool) {
+        let waits = |c: &Expr| c.any(&mut |e| matches!(&e.kind, ExprKind::AssignUserVar(..)) || matches!(&e.kind, ExprKind::UserVar(name) if given(name)));
+        let below = |n: &mut Arc<Node>| crate::walk::deeper(|| Arc::make_mut(n).row_by_row(given));
         match &mut self.op {
-            Op::Scan(s) if assign(&s.filter) => {
+            Op::Scan(s) => {
+                let Some(at) = s.filter.iter().position(waits) else { return };
                 let s = Arc::make_mut(s);
                 if s.lock.is_some() {
                     s.single = true;
                     return;
                 }
-                let given: BTreeSet<String> = variables(&s.filter, true).into_iter().map(String::from).collect();
-                let waits = |c: &Expr| assign(std::slice::from_ref(c)) || variables([c], false).iter().any(|n| given.contains(*n));
-                let on = s.filter.split_off(s.filter.iter().position(waits).expect("one assigns"));
+                let on = s.filter.split_off(at);
                 let (rows, cost) = (self.rows, self.cost);
                 let scan = Node { op: Op::Scan(Arc::new(s.clone())), rows, cost };
                 self.op = Op::Filter { input: Arc::new(scan), on, single: true };
             }
             Op::Filter { input, on, single } => {
-                *single = assign(on);
+                *single = on.iter().any(waits);
                 below(input);
             }
             Op::Project { input, .. } | Op::Aggregate { input, .. } | Op::Window { input, .. } | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => below(input),
@@ -711,19 +601,6 @@ impl Node {
             Op::NestedLoop { left, right, first, on, .. } => assign(first) || assign(on) || left.assigns() || right.assigns(),
             Op::HashJoin { left, right, on, .. } => assign(on) || left.assigns() || right.assigns(),
             _ => false,
-        }
-    }
-
-    /// One row at most, and a query in FROM that says so itself too.
-    fn gives_one(&self) -> bool {
-        match &self.op {
-            // (Found by a key that is the same for all rows beside it.)
-            Op::Scan(s) => matches!(&s.access, Access::Points(keys) if keys.len() == 1 && keys[0].iter().all(|k| k.slots().is_empty())),
-            Op::Derived { query, .. } => query.root.gives_one(),
-            Op::Filter { input, .. } | Op::Project { input, .. } | Op::Sort { input, .. } | Op::Distinct { input, .. } | Op::Window { input, .. } => input.gives_one(),
-            Op::Aggregate { keys, rollup, .. } => keys.is_empty() && !rollup,
-            Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => left.gives_one() && right.gives_one(),
-            _ => self.is_one_row(),
         }
     }
 
@@ -950,7 +827,7 @@ pub enum Edge {
 
 impl Query {
     pub fn new(root: Node, width: usize, columns: Vec<Output>, subqueries: Arc<[Subquery]>) -> Query {
-        let mut q = Query { plain: None, indexed: false, root, width, columns, subqueries, depth: 0, counts: None, free: false, apart: true, by_key: false, gathers: false, otherwise: false, takes: true, mixed: false, rules: None, out_of_order: None };
+        let mut q = Query { plain: None, indexed: false, root, width, columns, subqueries, depth: 0, counts: None, free: false, apart: true, by_key: false, gathers: false, otherwise: false, takes: true, mixed: false, rules: None, unsure: None };
         q.measure();
         q
     }
@@ -975,17 +852,6 @@ impl Node {
 }
 
 impl Window {
-    pub fn exprs(&self) -> Vec<&Expr> {
-        let mut out: Vec<&Expr> = self.partition.iter().chain(self.order.iter().map(|o| &o.expr)).collect();
-        for f in &self.functions {
-            out.extend(match &f.kind {
-                WindowKind::Aggregate(a) => a.args.iter().chain(a.order.iter().map(|o| &o.expr)).collect::<Vec<_>>(),
-                WindowKind::Ranking(_, args, _) => args.iter().collect(),
-            });
-        }
-        out
-    }
-
     /// All it evaluates for a row.
     pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
         let mut out: Vec<&mut Expr> = self.partition.iter_mut().chain(self.order.iter_mut().map(|o| &mut o.expr)).collect();

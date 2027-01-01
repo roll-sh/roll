@@ -546,6 +546,8 @@ impl Binder<'_> {
             return Ok((of, made, otherwise.map(|o| self.expr(o)).transpose()?));
         }
         let text = Type::varchar(0, self.types.env.collation);
+        // (Before a variable that has no type yet is given a value in one of the answers.)
+        let first = if self.opened { Some(self.asked(operand, whens, text.clone())?) } else { None };
         let answers: Vec<&ast::Expr> = whens.iter().map(|(_, b)| b).chain(otherwise).collect();
         self.sits = self.judged(Sits::Among);
         let mut answers = self.open_operands(&answers, wanted, text.clone(), By::Choice)?;
@@ -554,16 +556,22 @@ impl Binder<'_> {
         }
         self.hands_out = false;
         let last = if otherwise.is_some() { answers.pop() } else { None };
-        let (of, asked) = match operand {
-            None => (None, whens.iter().map(|(a, _)| self.keeping(false, |s| s.truth(a))).collect::<Bound<Vec<_>>>()?),
-            Some(o) => {
-                self.sits = self.judged(Sits::Among);
-                let list: Vec<_> = std::iter::once(o).chain(whens.iter().map(|(a, _)| a)).collect();
-                let mut all = self.keeping(false, |s| s.operands(&list, text, By::First))?;
-                (Some(all.remove(0)), all)
-            }
+        let (of, asked) = match first {
+            Some(all) => all,
+            None => self.asked(operand, whens, text)?,
         };
         Ok((of, asked.into_iter().zip(answers).collect(), last))
+    }
+
+    /// What a CASE asks.
+    fn asked(&mut self, operand: Option<&ast::Expr>, whens: &[(ast::Expr, ast::Expr)], text: Type) -> Bound<(Option<Expr>, Vec<Expr>)> {
+        let Some(o) = operand else {
+            return Ok((None, whens.iter().map(|(a, _)| self.keeping(false, |s| s.truth(a))).collect::<Bound<Vec<_>>>()?));
+        };
+        self.sits = self.judged(Sits::Among);
+        let list: Vec<_> = std::iter::once(o).chain(whens.iter().map(|(a, _)| a)).collect();
+        let mut all = self.keeping(false, |s| s.operands(&list, text, By::First))?;
+        Ok((Some(all.remove(0)), all))
     }
 
     /// NOT, and what the server makes of it: the comparison turned round has the same NULLs.

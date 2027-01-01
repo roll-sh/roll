@@ -51,6 +51,8 @@ pub struct Session {
     pub(crate) described: BTreeMap<u32, Type>,
     /// And the user variables it names.
     pub(crate) described_vars: BTreeMap<String, Option<Type>>,
+    /// LOAD DATA writes what is in a file.
+    pub(crate) loading: bool,
     /// Those of the prepared statement that runs.
     pub(crate) prepared_vars: Option<Arc<BTreeMap<String, Option<Type>>>>,
     /// What is old in the running text was warned of when it was prepared.
@@ -189,7 +191,7 @@ impl Session {
         let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, killer.room(&engine));
         let kept = || Kept::new(killer.room(&engine));
         Session {
-            texts: kept(), rest: kept(), grown: Grown::new(killer.room(&engine), killer.clone(), engine.held.clone()), user_vars: UserVars::new(killer.room(&engine)), executes: "EXECUTE", described: BTreeMap::new(), described_vars: BTreeMap::new(), prepared_vars: None, said: false, rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            texts: kept(), rest: kept(), grown: Grown::new(killer.room(&engine), killer.clone(), engine.held.clone()), user_vars: UserVars::new(killer.room(&engine)), executes: "EXECUTE", described: BTreeMap::new(), described_vars: BTreeMap::new(), loading: false, prepared_vars: None, said: false, rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), storing: false, anew: Anew::default(), new_password: None,
         }
     }
@@ -214,7 +216,7 @@ impl Session {
             tally: self.tally.clone(),
             counts: self.counts.clone(),
             vars: self.vars.clone(),
-            user_vars: UserVars::default(), executes: "EXECUTE", described: BTreeMap::new(), described_vars: BTreeMap::new(), prepared_vars: None, said: false,
+            user_vars: UserVars::default(), executes: "EXECUTE", described: BTreeMap::new(), described_vars: BTreeMap::new(), loading: false, prepared_vars: None, said: false,
             rows_before: 0,
             among: None,
             // Begun: none of its statements ends the transaction.
@@ -715,7 +717,8 @@ impl Session {
             _ if !self.locked.is_empty() => Some(Awake::LockTables),
             _ if !self.temporary.is_empty() => Some(Awake::TemporaryTable),
             _ if !self.user_locks.is_empty() => Some(Awake::UserLock),
-            _ if self.prepared.values().any(|s| s.vars.iter().any(|(name, was)| !self.is_still(name, was.as_ref()))) => Some(Awake::PreparedVariable),
+            _ if self.prepared.values().any(|s| s.vars.iter().any(|(name, was)| !self.is_still(name, was.as_ref()))) => Some(Awake::VariableType),
+            _ if self.user_vars.values().any(|(v, ty)| v.is_null() && ty.kind != Kind::Null) => Some(Awake::VariableType),
             _ => None,
         }
     }
@@ -1115,6 +1118,7 @@ impl StoredVariable {
     fn wake(self) -> (Value, Type) {
         match self {
             StoredVariable::Null => (Value::Null, Type::new(Kind::Null)),
+            StoredVariable::NullOf(like) => (Value::Null, like.wake().1),
             StoredVariable::Int(n) => (Value::Int(n), Type::int(Kind::BigInt, false)),
             StoredVariable::Unsigned(n) => (Value::UInt(n), Type::int(Kind::BigInt, true)),
             StoredVariable::Double(r) => (Value::Real(r), Type::double()),

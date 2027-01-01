@@ -115,7 +115,7 @@ impl Binder<'_> {
             if !query.1.is_empty() {
                 return Err(Error::unsupported("a common table expression that reads an outer query").into());
             }
-            let query = Query { free: (self.varying, self.varying_ctes) == before, ..renamed(query.0, &t.columns)? };
+            let query = Query { free: self.assigns || (self.varying, self.varying_ctes) == before, ..renamed(query.0, &t.columns)? };
             // Read twice it is made once, and has no reader's condition in it.
             let twice = query.apart && query.columns.iter().any(|c| c.ty.kind == Kind::Decimal) && of.is_some_and(|q| walk::named(q, &t.name.name) > 1);
             let query = Query { takes: query.takes && !twice, ..query };
@@ -277,13 +277,12 @@ impl Binder<'_> {
         out.map(|(mut root, columns, plain)| {
             // (Most statements give no variable a value, and stay as they are.)
             if self.assigns {
-                root.row_by_row();
+                root.row_by_row(&|name| self.given_vars.contains_key(name));
             }
             let q = Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, otherwise: b.otherwise, rules: b.rules, ..Query::new(root, b.width, columns, b.subqueries.into()) };
             if !self.assigns {
                 return (q, b.reads);
             }
-            self.out_of_order = self.out_of_order.take().or_else(|| q.reads_out_of_order());
             (q.evaluated_last(), b.reads)
         })
     }
@@ -929,8 +928,14 @@ impl Binder<'_> {
         let its_name = alias.clone();
         let slots = self.add(None, alias, columns)?;
         let me = self.blocks.len() - 1;
-        let lateral = reads.contains(&me);
+        let (lateral, outer) = (reads.contains(&me), !reads.is_empty());
         self.block().reads.extend(reads.into_iter().filter(|r| *r != me));
+        // (One with `:=` is made once in a statement, as MySQL makes it, also where a subquery is asked for each row.)
+        let mut q = q;
+        if self.assigns {
+            q.free = !outer;
+            self.lateral |= outer;
+        }
         let shown = q.apart || lateral || self.keeps_tables() || self.is_unmerged(&its_name);
         Ok(self.item(items, Item::Derived { slots, query: Arc::new(q), lateral, shown }))
     }

@@ -389,20 +389,40 @@ in `tests/compat/pending.txt`.
   what a condition gives it is for the row that it lets through. It's read as what it was when the statement began: 2.50 in a variable
   that was an integer is 3. `SET @n = NULL` leaves the type it had, and one that never had a value is taken for what a `?` would be
   there (`query/variables_row_by_row`). MySQL calls this deprecated and its order undefined: write window functions in new statements.
-  - **Refused with 1235 where the answer is stored** (`INSERT … SELECT`, `REPLACE`, `CREATE TABLE … SELECT`), as MySQL's own answer hangs
-    on how it goes about it: a variable that is given a value and read in one query with `GROUP BY` or an aggregate, or over an inner
-    join of tables; or given one in a window function, in `ORDER BY` or in the `ON` of an outer join, and read beside it; or
-    given one in a condition with a subquery that reads a variable. Number the rows first, in a derived table with an `ORDER BY` of its own, and join
-    that: `… FROM t JOIN (SELECT id, @n := @n + 1 n FROM u, (SELECT @n := 0) i ORDER BY x) v USING (id)`, in `UPDATE … JOIN` too. Put groups in a
-    query of their own and count around it: `SELECT g, s, @n := @n + 1 FROM (SELECT g, SUM(x) s FROM t GROUP BY g) v ORDER BY s`. Or write a window
-    function. (`FROM t, (SELECT @n := 0) v` is one row beside a table, and is taken.) So is an `UPDATE` whose `SET` reads what its condition gives, or
-    what it gives itself over a join. A plain `SELECT` of these shows an answer, which may be another one than MySQL's.
-  - **Not the same**: what a variable has after a statement that failed, or after `DISTINCT`. The rows of a `SELECT` without `ORDER BY` come
-    in the order of the plan, and are counted in it. The number of a variable that was a DECIMAL has its own digits in a text column, 30 at
-    most, where MySQL writes 30 after a sort or a group. A text that is added to a variable that was an integer, in a derived table, is
-    whole here and cut to the integer's width there. A date that is given to a variable which was a DECIMAL or an integer, and calculated with, is an error (1292) in a
-    strict change, and the number that it begins with there. A prepared statement takes the types that its variables had at `PREPARE`
-    until it is prepared again; MySQL takes them anew once its table was altered or truncated.
+  - **Where the answer is stored, only what numbers or adds up the rows of one table is taken.** `INSERT … SELECT`, `REPLACE … SELECT`,
+    `CREATE TABLE … SELECT`, `UPDATE` and `DELETE` that give a variable a value and read it may do that in
+    - the select list of a query over one table, or over one query in `FROM`, without groups, aggregates, windows, `DISTINCT` or
+      `HAVING`, and with an `ORDER BY`: `INSERT INTO w SELECT id, @n := @n + 1 FROM t, (SELECT @n := 0) i ORDER BY x`. The query may itself be a
+      derived table or a common table of the statement.
+    - the `SET` of an `UPDATE` of one table with an `ORDER BY`, or without a `WHERE`
+    - the rows of `VALUES`.
+
+    The `ORDER BY` may be missing where the table has no index but its primary key and no partitions. Of rows that are equal in it, which one gets which number
+    is open, in MySQL as here, and with `ROW_NUMBER()` too: `ORDER BY score, id` settles it. **Everything else is refused with 1235**, as what MySQL stores
+    then hangs on its plan: the variable in a `WHERE`, `ON`, `HAVING`, `GROUP BY`, `ORDER BY` or `LIMIT`, over a join, beside groups, in a subquery, or beside a subquery in the `WHERE` or `ORDER BY`,
+    and where a `:=` stands behind a value that may be NULL, as in `n * (@a := x)` or `a AND (@b := y)`: MySQL doesn't always get there. (In `IF`, `CASE`, `IFNULL`,
+    `CONCAT`, `GREATEST`, a comparison, and first in a calculation, `LPAD` or `ROUND` it's taken.) What a function that is
+    called or a trigger of the table gives a variable counts as the statement's. To write it instead, number the rows first, in a derived
+    table with an `ORDER BY` of its own, and join that: `… FROM t JOIN (SELECT id, @n := @n + 1 n FROM u, (SELECT @n := 0) i ORDER BY x) v USING (id)`,
+    in `UPDATE … JOIN` too. Put groups in a query of their own and count around it: `SELECT g, s, @n := @n + 1 FROM (SELECT g, SUM(x) s FROM t
+    GROUP BY g) v ORDER BY s`. Or write a window function. A variable that is only read (`WHERE id = @id`) or only given a value is taken
+    anywhere, `SELECT … INTO @v` and `SET` are as ever, and a `:=` in an `UPDATE` or `DELETE` through a view is MySQL's error 1288.
+  - **A plain `SELECT` shows an answer for all of these**, which may be another one than MySQL's: where a join, a group, a condition or a
+    `HAVING` with an alias reads or gives the variable, where there is no `ORDER BY` (the rows come in the order of the plan, and are counted in
+    it). What a variable has after a statement that failed, or after `DISTINCT`, isn't the same
+    either.
+  - **Stored otherwise than in MySQL, on purpose:** functions, procedures and triggers that count in a variable. There, a program keeps the type that a
+    variable had when the connection first ran it, so a sum that began as an integer stays one and loses its decimals, until the next
+    connection. Here it has the type it has when the program is called, and the sum is the true one.
+    And a trigger that counts goes through the rows in the order in which they're written: without an `ORDER BY` that is the plan's, as for an
+    `AUTO_INCREMENT` column.
+  - The number of a variable that was a DECIMAL has its own digits in a text column, 30 at most, where MySQL writes 30 after a sort or a
+    group. A text that is added to a variable that was an integer, in a derived table, is whole here and cut to the integer's width there. A
+    date that is given to a variable which was a DECIMAL or an integer, and calculated with, is an error (1292) in a strict change, and the number that it
+    begins with there. A prepared statement takes the types that its variables had at `PREPARE` until it is prepared again; MySQL takes them anew
+    once its table was altered or truncated. `LOAD DATA … (a, b) SET b = …` for a column that is in the list too is 1110 here.
+  - A session with a variable whose `NULL` came from a column or an expression, or with a prepared statement whose variable has another type since,
+    keeps its database loaded while it's idle, until `wait_timeout` (8 hours unless it's set, a day at most).
 - At `READ COMMITTED` a locking read, an `UPDATE` or a `DELETE` lets go of rows that don't fit its condition, also of
   those it found through an index: a job queue's workers lock only the jobs they take. What the transaction had locked
   or changed before stays locked, and what a subquery of the condition locked. **Two deliberate differences**, both
@@ -894,8 +914,7 @@ in both.
   `COALESCE(? / ?, 0)`, `IF(…, ? / ?, 0)` and GREATEST. `tests/compat/sql/query/sent_quotients.sql` has it as a difference that is meant.)
 - **A number that is sent to a text column**, `SET v = ?, d = ? / ?`, makes MySQL prepare the statement anew by what was sent, and `d` is then
   calculated exactly, 0.333333333. Here it is the double that it is without `v`.
-- **Zeros at the end of a number that goes into a text column**: of two equal numbers `GREATEST(1.5, c)` hands on another one in MySQL, `1.500000000`
-  and not `1.5`; `IF(g > 1, ? / ?, w)` beside a text `w` stores a sent quotient's thirty places there and those it has here; and `n + ?` through a
+- **Zeros at the end of a number that goes into a text column**: `IF(g > 1, ? / ?, w)` beside a text `w` stores a sent quotient's thirty places there and those it has here; and `n + ?` through a
   UNION stores thirty places here and those of `n` there. The number is the same.
 - **IF or CASE beside a DECIMAL column, with a text sent**, `IF(price IS NULL, ?, price)` with 'n/a': as in MySQL a text that is no number is shown as it is where the IF itself is
   a column of the answer, and is a DECIMAL wherever something is made of it (0 for 'n/a'), also to sort by. With DISTINCT, GROUP BY or a UNION, in a derived
