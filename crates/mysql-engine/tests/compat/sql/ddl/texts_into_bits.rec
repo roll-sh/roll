@@ -1,0 +1,667 @@
+>>> 9432660b s1 CREATE DATABASE g1
+  ok 1
+>>> c24a8b05 s1 USE g1
+  ok 0
+>>> ed64da45 s1 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), c CHAR(5), x TEXT, b VARBINARY(10), bi BINARY(2),
+  ok 0
+>>> 317c14a9 s1 INSERT INTO t VALUES (1, '1', '1', '1', '1', '1', '1', '2024-02-03', '2024-02-03 01:02:03', '2024-02
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8b0fa0bb s1 CREATE TABLE w (id INT, b BIT(16), y YEAR)
+  ok 0
+>>> 95d453c9 s1 ALTER TABLE t MODIFY v BIT(16), MODIFY c BIT(16), MODIFY x BIT(16), MODIFY b BIT(16), MODIFY bi BIT(
+  error 1292 22007 Truncated incorrect INTEGER value: '1\\x00'
+>>> dd41aa08 s1 SELECT id, v + 0, c + 0, x + 0, b + 0, bi + 0 FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g1.t
+# v + 0 double(23,31) charset 63 binary
+# c + 0 double(23,31) charset 63 binary
+# x + 0 double(23,31) charset 63 binary
+# b + 0 double(23,31) charset 63 binary
+# bi + 0 double(23,31) charset 63 binary
+  = id | v + 0 | c + 0 | x + 0 | b + 0 | bi + 0
+  1 | 1 | 1 | 1 | 1 | 1
+  2 | 12 | 12 | 12 | 12 | 12
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '1\\x00'
+>>> 72207635 s1 USE test
+  ok 0
+>>> 900c598a s1 DROP DATABASE g1
+  ok 2
+>>> f3194bb6 s1 CREATE DATABASE g2
+  ok 1
+>>> 05967124 s1 USE g2
+  ok 0
+>>> ec64d8b2 s1 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), c CHAR(5), x TEXT, b VARBINARY(10), bi BINARY(2),
+  ok 0
+>>> 307c1316 s1 INSERT INTO t VALUES (1, '1', '1', '1', '1', '1', '1', '2024-02-03', '2024-02-03 01:02:03', '2024-02
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8a0f9f28 s1 CREATE TABLE w (id INT, b BIT(16), y YEAR)
+  ok 0
+>>> 829100ed s1 ALTER TABLE t MODIFY j BIT(16)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2c895d10 s1 SELECT id, j + 0 FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g2.t
+# j + 0 longlong(17) charset 63 unsigned binary
+  = id | j + 0
+  1 | 1
+  2 | 12
+  rows 2
+>>> 712074a2 s1 USE test
+  ok 0
+>>> 11c4a53f s1 DROP DATABASE g2
+  ok 2
+>>> 71610001 s1 CREATE DATABASE g3
+  ok 1
+>>> e51bf10f s1 USE g3
+  ok 0
+>>> eb64d71f s1 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), c CHAR(5), x TEXT, b VARBINARY(10), bi BINARY(2),
+  ok 0
+>>> 2f7c1183 s1 INSERT INTO t VALUES (1, '1', '1', '1', '1', '1', '1', '2024-02-03', '2024-02-03 01:02:03', '2024-02
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8d0fa3e1 s1 CREATE TABLE w (id INT, b BIT(16), y YEAR)
+  ok 0
+>>> 37a01303 s1 ALTER TABLE t MODIFY d BIT(40), MODIFY ti BIT(40), MODIFY n BIT(16), MODIFY e BIT(16), MODIFY f BIT(
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8458689a s1 SELECT id, d + 0, ti + 0, n + 0, e + 0, f + 0 FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g3.t
+# d + 0 longlong(41) charset 63 unsigned binary
+# ti + 0 longlong(41) charset 63 unsigned binary
+# n + 0 longlong(17) charset 63 unsigned binary
+# e + 0 longlong(17) charset 63 unsigned binary
+# f + 0 longlong(17) charset 63 unsigned binary
+  = id | d + 0 | ti + 0 | n + 0 | e + 0 | f + 0
+  1 | 20240203 | 101112 | 2 | 2 | 2
+  2 | 19991231 | 20 | 2 | 1 | 3
+  rows 2
+>>> 7020730f s1 USE test
+  ok 0
+>>> b2ddbf94 s1 DROP DATABASE g3
+  ok 2
+>>> d047e5ac s1 CREATE DATABASE g4
+  ok 1
+>>> 2867d72e s1 USE g4
+  ok 0
+>>> ea64d58c s1 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), c CHAR(5), x TEXT, b VARBINARY(10), bi BINARY(2),
+  ok 0
+>>> 2e7c0ff0 s1 INSERT INTO t VALUES (1, '1', '1', '1', '1', '1', '1', '2024-02-03', '2024-02-03 01:02:03', '2024-02
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8c0fa24e s1 CREATE TABLE w (id INT, b BIT(16), y YEAR)
+  ok 0
+>>> adfffdf5 s1 ALTER TABLE t MODIFY v BIT(3)
+  error 1406 22001 Data too long for column 'v' at row 2
+>>> 5f5bfb86 s1 ALTER TABLE t MODIFY d BIT(40)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5500fa6a s1 SELECT id, d + 0 FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g4.t
+# d + 0 longlong(41) charset 63 unsigned binary
+  = id | d + 0
+  1 | 20240203
+  2 | 19991231
+  rows 2
+>>> 6f20717c s1 USE test
+  ok 0
+>>> 3358d6c9 s1 DROP DATABASE g4
+  ok 2
+>>> 4fccce77 s1 CREATE DATABASE g5
+  ok 1
+>>> 06b02299 s1 USE g5
+  ok 0
+>>> e964d3f9 s1 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), c CHAR(5), x TEXT, b VARBINARY(10), bi BINARY(2),
+  ok 0
+>>> 357c1af5 s1 INSERT INTO t VALUES (1, '1', '1', '1', '1', '1', '1', '2024-02-03', '2024-02-03 01:02:03', '2024-02
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8f0fa707 s1 CREATE TABLE w (id INT, b BIT(16), y YEAR)
+  ok 0
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> acfffc62 s1 ALTER TABLE t MODIFY v BIT(3)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 1
+  warning 1264 Out of range value for column 'v' at row 2
+>>> 58b15776 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1264 | Out of range value for column 'v' at row 2
+  rows 1
+>>> 8255b0b4 s1 SELECT id, v + 0 FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g5.t
+# v + 0 longlong(4) charset 63 unsigned binary
+  = id | v + 0
+  1 | 1
+  2 | 7
+  rows 2
+>>> c11bc68c s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 6e206fe9 s1 USE test
+  ok 0
+>>> 55108b5e s1 DROP DATABASE g5
+  ok 2
+>>> 2e1519e2 s1 CREATE DATABASE g6
+  ok 1
+>>> 49fc08b8 s1 USE g6
+  ok 0
+>>> e864d266 s1 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), c CHAR(5), x TEXT, b VARBINARY(10), bi BINARY(2),
+  ok 0
+>>> 347c1962 s1 INSERT INTO t VALUES (1, '1', '1', '1', '1', '1', '1', '2024-02-03', '2024-02-03 01:02:03', '2024-02
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8e0fa574 s1 CREATE TABLE w (id INT, b BIT(16), y YEAR)
+  ok 0
+>>> 8bb3099b s1 UPDATE t SET v = 'abc', x = '-1' WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9f70d0e9 s1 ALTER TABLE t MODIFY v BIT(16)
+  error 1292 22007 Truncated incorrect INTEGER value: 'abc'
+>>> b2e3f4ab s1 ALTER TABLE t MODIFY x BIT(16)
+  error 1406 22001 Data too long for column 'x' at row 1
+>>> 64acffde s1 SET sql_mode = ''
+  ok 0
+>>> a2222f46 s1 ALTER TABLE t MODIFY v BIT(16), MODIFY x BIT(16)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 2
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1264 Out of range value for column 'x' at row 1
+>>> 59b15909 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1292 | Truncated incorrect INTEGER value: 'abc'
+  Warning | 1264 | Out of range value for column 'x' at row 1
+  rows 2
+>>> 34805f47 s1 SELECT id, v + 0, x + 0 FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g6.t
+# v + 0 longlong(17) charset 63 unsigned binary
+# x + 0 longlong(17) charset 63 unsigned binary
+  = id | v + 0 | x + 0
+  1 | 0 | 65535
+  2 | 12 | 12
+  rows 2
+>>> c21bc81f s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 6d206e56 s1 USE test
+  ok 0
+>>> d6297353 s1 DROP DATABASE g6
+  ok 2
+>>> acfc31ed s1 CREATE DATABASE g7
+  ok 1
+>>> a8e2ee63 s1 USE g7
+  ok 0
+>>> e764d0d3 s1 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), c CHAR(5), x TEXT, b VARBINARY(10), bi BINARY(2),
+  ok 0
+>>> 337c17cf s1 INSERT INTO t VALUES (1, '1', '1', '1', '1', '1', '1', '2024-02-03', '2024-02-03 01:02:03', '2024-02
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 910faa2d s1 CREATE TABLE w (id INT, b BIT(16), y YEAR)
+  ok 0
+>>> 9a56e5cf s1 ALTER TABLE t MODIFY d YEAR
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 9d8a820f s1 ALTER TABLE t MODIFY dt YEAR
+  error 1264 22003 Out of range value for column 'dt' at row 1
+>>> ad49756c s1 ALTER TABLE t MODIFY ts YEAR
+  error 1264 22003 Out of range value for column 'ts' at row 1
+>>> bdf41dca s1 ALTER TABLE t MODIFY ti YEAR
+  error 1264 22003 Out of range value for column 'ti' at row 1
+>>> a427ff07 s1 SELECT id, d, dt, ts, ti FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g7.t
+# d date(10) charset 63 binary from g7.t
+# dt datetime(19) charset 63 binary from g7.t
+# ts timestamp(19) charset 63 binary from g7.t
+# ti time(10) charset 63 binary from g7.t
+  = id | d | dt | ts | ti
+  1 | 2024-02-03 | 2024-02-03 01:02:03 | 2024-02-03 01:02:03 | 10:11:12
+  2 | 1999-12-31 | 1999-12-31 01:02:03 | 1999-12-31 01:02:03 | 00:00:20
+  rows 2
+>>> 6c206cc3 s1 USE test
+  ok 0
+>>> 76a4bce8 s1 DROP DATABASE g7
+  ok 2
+>>> 0c80e858 s1 CREATE DATABASE g8
+  ok 1
+>>> 6ccd6ec2 s1 USE g8
+  ok 0
+>>> e664cf40 s1 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), c CHAR(5), x TEXT, b VARBINARY(10), bi BINARY(2),
+  ok 0
+>>> 327c163c s1 INSERT INTO t VALUES (1, '1', '1', '1', '1', '1', '1', '2024-02-03', '2024-02-03 01:02:03', '2024-02
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 900fa89a s1 CREATE TABLE w (id INT, b BIT(16), y YEAR)
+  ok 0
+>>> 63acfe4b s1 SET sql_mode = ''
+  ok 0
+>>> 01409c7e s1 ALTER TABLE t MODIFY d YEAR, MODIFY dt YEAR, MODIFY ts YEAR, MODIFY ti YEAR
+  ok 2 Records: 2  Duplicates: 0  Warnings: 7
+  warning 1264 Out of range value for column 'd' at row 1
+  warning 1264 Out of range value for column 'dt' at row 1
+  warning 1264 Out of range value for column 'ts' at row 1
+  warning 1264 Out of range value for column 'ti' at row 1
+  warning 1264 Out of range value for column 'd' at row 2
+  warning 1264 Out of range value for column 'dt' at row 2
+  warning 1264 Out of range value for column 'ts' at row 2
+>>> 56b15450 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1264 | Out of range value for column 'd' at row 1
+  Warning | 1264 | Out of range value for column 'dt' at row 1
+  Warning | 1264 | Out of range value for column 'ts' at row 1
+  Warning | 1264 | Out of range value for column 'ti' at row 1
+  Warning | 1264 | Out of range value for column 'd' at row 2
+  Warning | 1264 | Out of range value for column 'dt' at row 2
+  Warning | 1264 | Out of range value for column 'ts' at row 2
+  rows 7
+>>> a327fd74 s1 SELECT id, d, dt, ts, ti FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g8.t
+# d year(4) charset 63 unsigned zerofill from g8.t
+# dt year(4) charset 63 unsigned zerofill from g8.t
+# ts year(4) charset 63 unsigned zerofill from g8.t
+# ti year(4) charset 63 unsigned zerofill from g8.t
+  = id | d | dt | ts | ti
+  1 | 0000 | 0000 | 0000 | 0000
+  2 | 0000 | 0000 | 0000 | 2020
+  rows 2
+>>> c31bc9b2 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 6b206b30 s1 USE test
+  ok 0
+>>> 17bdd73d s1 DROP DATABASE g8
+  ok 2
+>>> 6b67ce03 s1 CREATE DATABASE g9
+  ok 1
+>>> 6bb3bd4d s1 USE g9
+  ok 0
+>>> f564e6dd s1 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), c CHAR(5), x TEXT, b VARBINARY(10), bi BINARY(2),
+  ok 0
+>>> 397c2141 s1 INSERT INTO t VALUES (1, '1', '1', '1', '1', '1', '1', '2024-02-03', '2024-02-03 01:02:03', '2024-02
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 830f9423 s1 CREATE TABLE w (id INT, b BIT(16), y YEAR)
+  ok 0
+>>> 597b0015 s1 ALTER TABLE t MODIFY j INT
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c233159f s1 SELECT id, j FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g9.t
+# j long(11) charset 63 from g9.t
+  = id | j
+  1 | 1
+  2 | 12
+  rows 2
+>>> 1a4996f4 s1 UPDATE t SET e = '5'
+  ok 1 Rows matched: 2  Changed: 1  Warnings: 0
+>>> 7a2082cd s1 USE test
+  ok 0
+>>> 19755972 s1 DROP DATABASE g9
+  ok 2
+>>> d4e9ca21 s1 CREATE DATABASE g10
+  ok 1
+>>> 5eebffaf s1 USE g10
+  ok 0
+>>> f464e54a s1 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), c CHAR(5), x TEXT, b VARBINARY(10), bi BINARY(2),
+  ok 0
+>>> 387c1fae s1 INSERT INTO t VALUES (1, '1', '1', '1', '1', '1', '1', '2024-02-03', '2024-02-03 01:02:03', '2024-02
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 820f9290 s1 CREATE TABLE w (id INT, b BIT(16), y YEAR)
+  ok 0
+>>> 0d026b66 s1 UPDATE t SET j = 'true' WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 587afe82 s1 ALTER TABLE t MODIFY j INT
+  error 1366 HY000 Incorrect integer value: 'true' for column 'j' at row 1
+>>> c133140c s1 SELECT id, j FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g10.t
+# j json(4294967295) charset 63 blob binary from g10.t
+  = id | j
+  1 | true
+  2 | 12
+  rows 2
+>>> 7920813a s1 USE test
+  ok 0
+>>> cc041b0e s1 DROP DATABASE g10
+  ok 2
+>>> d56417d6 s1 CREATE DATABASE g11
+  ok 1
+>>> 80a3b444 s1 USE g11
+  ok 0
+>>> 9f61dd18 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
+  ok 0
+>>> da8d89b6 s1 INSERT INTO t VALUES (1, '18446744073709551615', '18446744073709551615'), (2, '1', '1')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> bba2a50c s1 ALTER TABLE t MODIFY v BIT(64), MODIFY j BIT(64)
+  error 1292 22007 Truncated incorrect INTEGER value: '18446744073709551615'
+>>> 52ac323e s1 SELECT v + 0, j + 0 FROM t
+# v + 0 double(23,31) charset 63 binary
+# j + 0 double(23,31) charset 63 binary
+  = v + 0 | j + 0
+  1 | 1
+  1.8446744073709552e19 | 1.8446744073709552e19
+  rows 2
+>>> a81781d6 s1 USE test
+  ok 0
+>>> 2b88d179 s1 DROP DATABASE g11
+  ok 1
+>>> 767d322b s1 CREATE DATABASE g12
+  ok 1
+>>> 3d57ce25 s1 USE g12
+  ok 0
+>>> a061deab s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
+  ok 0
+>>> 3d08ad59 s1 INSERT INTO t VALUES (1, '1.6', '1.6')
+  ok 1
+>>> 139be8c6 s1 ALTER TABLE t MODIFY v BIT(8)
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e43c7bea s1 ALTER TABLE t MODIFY j BIT(8)
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 53ac33d1 s1 SELECT v + 0, j + 0 FROM t
+# v + 0 longlong(9) charset 63 unsigned binary
+# j + 0 longlong(9) charset 63 unsigned binary
+  = v + 0 | j + 0
+  1 | 2
+  rows 1
+>>> a9178369 s1 USE test
+  ok 0
+>>> 6ed4b798 s1 DROP DATABASE g12
+  ok 1
+>>> f8357de0 s1 CREATE DATABASE g13
+  ok 1
+>>> 5dd24e3a s1 USE g13
+  ok 0
+>>> a161e03e s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
+  ok 0
+>>> a08ece37 s1 INSERT INTO t VALUES (1, '', 'true')
+  ok 1
+>>> 149bea59 s1 ALTER TABLE t MODIFY v BIT(8)
+  error 1292 22007 Truncated incorrect INTEGER value: ''
+>>> e53c7d7d s1 ALTER TABLE t MODIFY j BIT(8)
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 50ac2f18 s1 SELECT v + 0, j + 0 FROM t
+# v + 0 double(23,31) charset 63 binary
+# j + 0 longlong(9) charset 63 unsigned binary
+  = v + 0 | j + 0
+  0 | 1
+  rows 1
+>>> a6177eb0 s1 USE test
+  ok 0
+>>> cdbb9d43 s1 DROP DATABASE g13
+  ok 1
+>>> 9084328d s1 CREATE DATABASE g14
+  ok 1
+>>> a3ef6803 s1 USE g14
+  ok 0
+>>> a261e1d1 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
+  ok 0
+>>> cc2cd4c5 s1 INSERT INTO t VALUES (1, ' 7', '"7"')
+  ok 1
+>>> 119be5a0 s1 ALTER TABLE t MODIFY v BIT(8)
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e23c78c4 s1 ALTER TABLE t MODIFY j BIT(8)
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 51ac30ab s1 SELECT v + 0, j + 0 FROM t
+# v + 0 longlong(9) charset 63 unsigned binary
+# j + 0 longlong(9) charset 63 unsigned binary
+  = v + 0 | j + 0
+  7 | 7
+  rows 1
+>>> a7178043 s1 USE test
+  ok 0
+>>> 879e837a s1 DROP DATABASE g14
+  ok 1
+>>> 919de402 s1 CREATE DATABASE g15
+  ok 1
+>>> 45088258 s1 USE g15
+  ok 0
+>>> a361e364 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
+  ok 0
+>>> c6b98b01 s1 INSERT INTO t VALUES (1, '7 ', '"a"')
+  ok 1
+>>> 129be733 s1 ALTER TABLE t MODIFY v BIT(8)
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e33c7a57 s1 ALTER TABLE t MODIFY j BIT(8)
+  error 3156 22018 Invalid JSON value for CAST to INTEGER from column j at row 1
+>>> 56ac388a s1 SELECT v + 0, j + 0 FROM t
+# v + 0 longlong(9) charset 63 unsigned binary
+# j + 0 double(23,31) charset 63 binary
+  = v + 0 | j + 0
+  7 | 0
+  rows 1
+  warning 3156 Invalid JSON value for CAST to DOUBLE from column j at row 1
+>>> ac178822 s1 USE test
+  ok 0
+>>> 67240365 s1 DROP DATABASE g15
+  ok 1
+>>> b2186417 s1 CREATE DATABASE g16
+  ok 1
+>>> 01bc9c39 s1 USE g16
+  ok 0
+>>> a461e4f7 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
+  ok 0
+>>> 32c78080 s1 INSERT INTO t VALUES (1, '1e2', '[1]')
+  ok 1
+>>> 179bef12 s1 ALTER TABLE t MODIFY v BIT(8)
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e03c759e s1 ALTER TABLE t MODIFY j BIT(8)
+  error 3156 22018 Invalid JSON value for CAST to INTEGER from column j at row 1
+>>> 57ac3a1d s1 SELECT v + 0, j + 0 FROM t
+# v + 0 longlong(9) charset 63 unsigned binary
+# j + 0 double(23,31) charset 63 binary
+  = v + 0 | j + 0
+  1 | 0
+  rows 1
+  warning 3156 Invalid JSON value for CAST to DOUBLE from column j at row 1
+>>> ad1789b5 s1 USE test
+  ok 0
+>>> aa6fe984 s1 DROP DATABASE g16
+  ok 1
+>>> b3cfe64c s1 CREATE DATABASE g17
+  ok 1
+>>> a237e5ce s1 USE g17
+  ok 0
+>>> a561e68a s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
+  ok 0
+>>> 701084f6 s1 INSERT INTO t VALUES (1, '300', '300'), (2, '-1', '-1')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 189bf0a5 s1 ALTER TABLE t MODIFY v BIT(8)
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> e13c7731 s1 ALTER TABLE t MODIFY j BIT(8)
+  error 1406 22001 Data too long for column 'j' at row 1
+>>> 62acfcb8 s1 SET sql_mode = ''
+  ok 0
+>>> ede9491c s1 ALTER TABLE t MODIFY v BIT(8), MODIFY j BIT(8)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 4
+  warning 1264 Out of range value for column 'v' at row 1
+  warning 1264 Out of range value for column 'j' at row 1
+  warning 1264 Out of range value for column 'v' at row 2
+  warning 1264 Out of range value for column 'j' at row 2
+>>> 57b155e3 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1264 | Out of range value for column 'v' at row 1
+  Warning | 1264 | Out of range value for column 'j' at row 1
+  Warning | 1264 | Out of range value for column 'v' at row 2
+  Warning | 1264 | Out of range value for column 'j' at row 2
+  rows 4
+>>> 54ac3564 s1 SELECT v + 0, j + 0 FROM t
+# v + 0 longlong(9) charset 63 unsigned binary
+# j + 0 longlong(9) charset 63 unsigned binary
+  = v + 0 | j + 0
+  255 | 255
+  255 | 255
+  rows 2
+>>> c41bcb45 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> aa1784fc s1 USE test
+  ok 0
+>>> 88b834ef s1 DROP DATABASE g17
+  ok 1
+>>> 2b8097d9 s1 CREATE DATABASE g18
+  ok 1
+>>> 88546877 s1 USE g18
+  ok 0
+>>> a661e81d s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
+  ok 0
+>>> 69ad07bd s1 SET sql_mode = ''
+  ok 0
+>>> bb989874 s1 INSERT INTO t VALUES (1, '1.6', '1.6'), (2, '', 'true'), (3, ' 7', '"7"'), (4, '7x', '"a"'), (5, '1e
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> bca2a69f s1 ALTER TABLE t MODIFY v BIT(64), MODIFY j BIT(64)
+  ok 6 Records: 6  Duplicates: 0  Warnings: 6
+  warning 1292 Truncated incorrect INTEGER value: ''
+  warning 1292 Truncated incorrect INTEGER value: '7x'
+  warning 3156 Invalid JSON value for CAST to INTEGER from column j at row 4
+  warning 3156 Invalid JSON value for CAST to INTEGER from column j at row 5
+  warning 1292 Truncated incorrect INTEGER value: '99999999999999999999'
+  warning 3155 Out of range JSON value for CAST to INTEGER from column j at row 6
+>>> 5cb15dc2 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1292 | Truncated incorrect INTEGER value: ''
+  Warning | 1292 | Truncated incorrect INTEGER value: '7x'
+  Warning | 3156 | Invalid JSON value for CAST to INTEGER from column j at row 4
+  Warning | 3156 | Invalid JSON value for CAST to INTEGER from column j at row 5
+  Warning | 1292 | Truncated incorrect INTEGER value: '99999999999999999999'
+  Warning | 3155 | Out of range JSON value for CAST to INTEGER from column j at row 6
+  rows 6
+>>> 55ac36f7 s1 SELECT v + 0, j + 0 FROM t
+# v + 0 longlong(65) charset 63 unsigned binary
+# j + 0 longlong(65) charset 63 unsigned binary
+  = v + 0 | j + 0
+  0 | 1
+  1 | 0
+  1 | 2
+  7 | 0
+  7 | 7
+  9223372036854775807 | 9223372036854775807
+  rows 6
+>>> bd1bc040 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> ab17868f s1 USE test
+  ok 0
+>>> 556d1af6 s1 DROP DATABASE g18
+  ok 1
+>>> 4d384c6e s1 CREATE DATABASE g19
+  ok 1
+>>> 08cf7fac s1 USE g19
+  ok 0
+>>> 9761d080 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
+  ok 0
+>>> 68ad062a s1 SET sql_mode = ''
+  ok 0
+>>> bc989a07 s1 INSERT INTO t VALUES (1, '1.6', '1.6'), (2, '', 'true'), (3, ' 7', '"7"'), (4, '7x', '"a"'), (5, '1e
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> a925b73e s1 ALTER TABLE t MODIFY j BIGINT, MODIFY v BIGINT
+  ok 6 Records: 6  Duplicates: 0  Warnings: 8
+  warning 1366 Incorrect integer value: '' for column 'v' at row 2
+  warning 1366 Incorrect integer value: 'true' for column 'j' at row 2
+  warning 1366 Incorrect integer value: '"7"' for column 'j' at row 3
+  warning 1265 Data truncated for column 'v' at row 4
+  warning 1366 Incorrect integer value: '"a"' for column 'j' at row 4
+  warning 1366 Incorrect integer value: '[1]' for column 'j' at row 5
+  warning 1264 Out of range value for column 'v' at row 6
+  warning 1264 Out of range value for column 'j' at row 6
+>>> 5db15f55 s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1366 | Incorrect integer value: '' for column 'v' at row 2
+  Warning | 1366 | Incorrect integer value: 'true' for column 'j' at row 2
+  Warning | 1366 | Incorrect integer value: '"7"' for column 'j' at row 3
+  Warning | 1265 | Data truncated for column 'v' at row 4
+  Warning | 1366 | Incorrect integer value: '"a"' for column 'j' at row 4
+  Warning | 1366 | Incorrect integer value: '[1]' for column 'j' at row 5
+  Warning | 1264 | Out of range value for column 'v' at row 6
+  Warning | 1264 | Out of range value for column 'j' at row 6
+  rows 8
+>>> 4aac25a6 s1 SELECT v + 0, j + 0 FROM t
+# v + 0 longlong(21) charset 63 binary
+# j + 0 longlong(21) charset 63 binary
+  = v + 0 | j + 0
+  0 | 0
+  100 | 0
+  2 | 2
+  7 | 0
+  7 | 0
+  9223372036854775807 | 9223372036854775807
+  rows 6
+>>> be1bc1d3 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> b0178e6e s1 USE test
+  ok 0
+>>> d3b4cf41 s1 DROP DATABASE g19
+  ok 1
+>>> e83f08b2 s1 CREATE DATABASE g20
+  ok 1
+>>> 122f735c s1 USE g20
+  ok 0
+>>> 9861d213 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
+  ok 0
+>>> eef4a4a0 s1 INSERT INTO t VALUES (1, '1', '1'), (2, '', '"2"')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4442ced3 s1 ALTER TABLE t MODIFY j BIGINT
+  error 1366 HY000 Incorrect integer value: '"2"' for column 'j' at row 2
+>>> 32c0b611 s1 ALTER TABLE t MODIFY j DOUBLE
+  error 1265 01000 Data truncated for column 'j' at row 2
+>>> 8b4f4c75 s1 ALTER TABLE t MODIFY j DECIMAL(5,2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 35e413ca s1 DELETE FROM t WHERE id = 2
+  ok 1
+>>> 5552bb65 s1 INSERT INTO t VALUES (3, '', 'true')
+  error 1366 HY000 Incorrect decimal value: 'true' for column 'j' at row 1
+>>> 4342cd40 s1 ALTER TABLE t MODIFY j BIGINT
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 31c0b47e s1 ALTER TABLE t MODIFY j DOUBLE
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8a4f4ae2 s1 ALTER TABLE t MODIFY j DECIMAL(5,2)
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 93de5f0d s1 ALTER TABLE t MODIFY j YEAR
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 58d18fd0 s1 ALTER TABLE t MODIFY j DATE
+  error 1292 22007 Incorrect date value: '2001' for column 'j' at row 1
+>>> cbcd8a2d s1 ALTER TABLE t MODIFY j ENUM('true', '1')
+  error 1265 01000 Data truncated for column 'j' at row 1
+>>> a744bffe s1 SELECT * FROM t
+# id long(11) charset 63 from g20.t
+# v var_string(120) charset 255 from g20.t
+# j year(4) charset 63 unsigned zerofill from g20.t
+  = id | v | j
+  1 | 1 | 2001
+  rows 1
+>>> b1179001 s1 USE test
+  ok 0
+>>> 38ae12fd s1 DROP DATABASE g20
+  ok 1
+>>> e687867d s1 CREATE DATABASE g21
+  ok 1
+>>> 1115c1e7 s1 USE g21
+  ok 0
+>>> 15116e01 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
+  ok 0
+>>> be71d69d s1 INSERT INTO t VALUES (1, '1', 'true'), (2, '1', 'false'), (3, '1', '1')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 255edb6c s1 CREATE TABLE n (i INT, d DOUBLE, m DECIMAL(5,2), b BIT(8))
+  ok 0
+>>> 2890283b s1 INSERT INTO n (i) SELECT j FROM t
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6996e9ca s1 INSERT INTO n (d) SELECT j FROM t
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a46ad707 s1 INSERT INTO n (m) SELECT j FROM t
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f78febd4 s1 INSERT INTO n (b) SELECT j FROM t
+  error 1406 22001 Data too long for column 'b' at row 1
+>>> 747a7937 s1 SELECT i, d, m, b + 0 FROM n
+# i long(11) charset 63 from g21.n
+# d double(22,31) charset 63 from g21.n
+# m newdecimal(7,2) charset 63 from g21.n
+# b + 0 longlong(9) charset 63 unsigned binary
+  = i | d | m | b + 0
+  0 | \N | \N | \N
+  1 | \N | \N | \N
+  1 | \N | \N | \N
+  \N | 0 | \N | \N
+  \N | 1 | \N | \N
+  \N | 1 | \N | \N
+  \N | \N | 0.00 | \N
+  \N | \N | 1.00 | \N
+  \N | \N | 1.00 | \N
+  rows 9
+>>> c2156c2d s1 USE test
+  ok 0
+>>> 3a659532 s1 DROP DATABASE g21
+  ok 2

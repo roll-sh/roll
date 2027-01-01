@@ -34,6 +34,8 @@ pub struct Counts {
     pub opened: AtomicUsize,
     /// No database can be opened.
     pub broken: AtomicBool,
+    /// They are being restored: opening one takes until that is over.
+    pub restoring: AtomicBool,
     pub closed: AtomicUsize,
     /// Rows statements have made.
     pub rows: AtomicUsize,
@@ -100,6 +102,9 @@ impl Engine for Fake {
     type Database = FakeDb;
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<FakeDb> {
         anyhow::ensure!(id != "my-broken" && !self.0.broken.load(Ordering::SeqCst), "storage is on fire");
+        while self.0.restoring.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         self.0.opened.fetch_add(1, Ordering::SeqCst);
         Ok(FakeDb { counts: self.0.clone(), connections })
     }
@@ -114,6 +119,10 @@ impl Engine for Fake {
 
     fn fits(&self, _: &[u8]) -> Result<(), String> {
         Ok(())
+    }
+
+    async fn is_restoring(&self, _: &str) -> bool {
+        self.0.restoring.load(Ordering::SeqCst)
     }
 }
 

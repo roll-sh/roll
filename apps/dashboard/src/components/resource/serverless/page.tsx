@@ -8,7 +8,7 @@ import type { Action, KindPage, PageProps } from "../page";
 import { Heard, Lost } from "../states";
 import { Connect } from "./connect";
 import { Deleted } from "./deleted";
-import { databaseAhead, markOf, PageHere, useDatabase } from "./data";
+import { databaseAhead, markOf, PageHere, restoringOf, useDatabase } from "./data";
 import { Overview } from "./overview";
 import { Past } from "./past-place";
 import type { Product } from "./product";
@@ -33,6 +33,7 @@ export function pageOf<Db extends ServerlessDb>(of: Product<Db>): KindPage {
         {() => (deleted ? <Deleted kind={product.kind} db={deleted} again={heard.again} /> : page ? place : <Outline />)}
       </Heard>
     );
+    const says = page?.doing[page.db.id]?.says ?? (page && !deleted ? restoringOf(page.db) : "");
     const n = page ? page.all.length - 1 : 0;
     return (
       <PageHere value={deleted ? null : page}>
@@ -41,8 +42,8 @@ export function pageOf<Db extends ServerlessDb>(of: Product<Db>): KindPage {
           sub={page ? product.name + (n ? ` · ${n === 1 ? "1 branch" : `${n} branches`}` : "") : undefined}
           where={page && !deleted ? product.address(page.db) : undefined}
           // There's no on or off to show: it's there when somebody asks.
-          state={page || deleted ? (page?.doing[page.db.id]?.says ?? "") : undefined}
-          tone={page?.doing[page.db.id]?.says ? "busy" : undefined}
+          state={page || deleted ? says : undefined}
+          tone={says ? "busy" : undefined}
           environment={page ? markOf(page.db) : undefined}
           actions={deleted ? [] : actions}
           main={page && !deleted && <Connect />}

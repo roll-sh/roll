@@ -61,19 +61,61 @@ async fn many_that_hold_a_little_make_room_for_each_other() {
     assert_eq!(store.unflushed().0, 0, "all is given back");
 }
 
-/// Before anybody has to wait: from half of what the node may hold on, those that hold most are written out after a commit.
+/// Before anybody has to wait: from half of what the node may hold on, those that hold most are written out after a commit. Also when the
+/// last ones come right after each other, and none after them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_that_is_half_full_writes_out_by_itself() {
     let s3 = S3::new(Duration::ZERO);
     let store = node(&s3, "half", StoreConfig { flush_bytes: 1 << 20, unflushed_bytes: NODE, ..Default::default() }).await;
-    let mut dbs = Vec::new();
     // (So little each that nobody waits for it.)
-    let pages = NODE / 40 / PAGE;
+    let count = (NODE / 40 / PAGE) as u32;
+    let pages: Vec<(u32, Bytes)> = (1..=count).map(|p| (p, noise())).collect();
+    let mut dbs = Vec::new();
     for n in 0..26 {
-        let db = open(&store, n, &format!("owner {n}")).await;
-        commit(&db, pages as u32, Duration::ZERO).await.expect("there's room");
-        dbs.push(db);
+        dbs.push(open(&store, n, &format!("owner {n}")).await);
     }
+    for db in &dbs {
+        let w = db.write(None, Duration::ZERO).await.expect("there's room");
+        let v = w.commit(pages.clone().into_iter().collect(), count).await.expect("there's room").version;
+        db.durable(v).await.unwrap();
+    }
+    let began = Instant::now();
+    while store.unflushed().0 > NODE / 2 {
+        assert!(began.elapsed() < SOON, "{} of {NODE} after {:?}", store.unflushed().0, began.elapsed());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// All of them are at a flush that hangs, and get more meanwhile, each too little for a layer. Nobody commits after that: once storage
+/// takes the layers the rest is written out too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_came_during_a_flush_is_written_out_after_it() {
+    let s3 = S3::new(Duration::ZERO);
+    let store = node(&s3, "during", StoreConfig { flush_bytes: 1 << 20, flush_commits: 4, unflushed_bytes: NODE, ..Default::default() }).await;
+    let mut dbs = Vec::new();
+    for n in 0..24 {
+        dbs.push(open(&store, n, &format!("owner {n}")).await);
+    }
+    s3.stuck.lock().push(("/o/", u64::MAX));
+    for db in &dbs {
+        // (Together more than what a manifest takes in: an object of its own.)
+        for pages in [6, 1, 1, 1] {
+            commit(db, pages, SOON).await.unwrap();
+        }
+    }
+    let began = Instant::now();
+    let flushing = || s3.waited.lock().iter().collect::<std::collections::HashSet<_>>().len();
+    while flushing() < dbs.len() {
+        assert!(began.elapsed() < SOON, "{} are at a flush", flushing());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for db in &dbs {
+        commit(db, 22, Duration::ZERO).await.expect("there's room");
+    }
+    // (Whoever looks finds only such as are at it.)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(store.unflushed().0 > dbs.len() * 31 * PAGE, "{:?}", store.unflushed());
+    s3.stuck.lock().clear();
     let began = Instant::now();
     while store.unflushed().0 > NODE / 2 {
         assert!(began.elapsed() < SOON, "{} of {NODE} after {:?}", store.unflushed().0, began.elapsed());
@@ -143,10 +185,12 @@ async fn names(s3: &Arc<S3>, bucket: &str, id: &str) -> Vec<String> {
 /// others need room, and it holds most. It's let through first: the large one's layer is known only then, and is named all the time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nobody_writes_out_what_is_still_being_opened() {
-    const LARGE: u32 = 40;
+    const LARGE: u32 = 80;
     let s3 = S3::new(Duration::ZERO);
     let cfg = StoreConfig { flush_bytes: 16 << 10, spill_bytes: LARGE as usize * PAGE, unflushed_bytes: 1 << 20, ..Default::default() };
     let id = "sqlite/0";
+    // (The first node gets no further than the log with the small ones, which it would write out behind the large one.)
+    s3.stuck.lock().push(("/sqlite/0/o/", 300 << 10));
     {
         let store = node(&s3, "opening", StoreConfig { flush_bytes: 1 << 30, unflushed_bytes: 1 << 40, ..cfg.clone() }).await;
         let db = open(&store, 0, "opened").await;
@@ -155,13 +199,20 @@ async fn nobody_writes_out_what_is_still_being_opened() {
         }
         commit(&db, LARGE, SOON).await.unwrap();
         commit(&db, 1, SOON).await.unwrap();
+        // (Or that write would begin while the node goes, and be taken for the next one's.)
+        let began = Instant::now();
+        while s3.waited.lock().is_empty() {
+            assert!(began.elapsed() < SOON);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
     let layer = names(&s3, "opening", id).await;
     assert_eq!(layer.len(), 1, "the large one's: {layer:?}");
 
     let store = node(&s3, "opening", cfg.clone()).await;
     // It has so much to lay in memory that it writes a layer on the way. That one hangs, and nothing else.
-    s3.stuck.lock().push(("/sqlite/0/o/", u64::MAX));
+    *s3.stuck.lock() = vec![("/sqlite/0/o/", u64::MAX)];
+    s3.waited.lock().clear();
     let opening = tokio::spawn({
         let store = store.clone();
         async move { store.open(id).await }

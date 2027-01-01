@@ -220,11 +220,12 @@ impl Engine {
         if let Some(db) = self.ready(id, tenant) {
             return Ok(db);
         }
-        let Some(me) = self.me.upgrade() else { return Err(Error::Busy("this node is stopping; try again".into())) };
-        let id = id.to_string();
-        match tokio::time::timeout(OPENING, tokio::spawn(async move { me.opened(&id).await })).await {
+        let Some(me) = self.me.upgrade() else { return Err(Error::Moving) };
+        let of = id.to_string();
+        match tokio::time::timeout(OPENING, tokio::spawn(async move { me.opened(&of).await })).await {
             Ok(Ok(opened)) => opened,
             Ok(Err(e)) => Err(Error::Internal(e.into())),
+            Err(_) if self.tokens.catalog().is_restoring(id).await => Err(Error::Busy("the database is being restored; try again in a few seconds".into())),
             Err(_) => Err(Error::Busy("opening the database takes longer than usual; try again".into())),
         }
     }
@@ -243,7 +244,7 @@ impl Engine {
                     self.tidy(id, slot);
                     return Err(match other {
                         Ok(Route::Forward(_)) => Error::Elsewhere,
-                        _ => Error::Busy("the database is moving to another node; try again".into()),
+                        _ => Error::Moving,
                     });
                 }
             },
@@ -282,6 +283,9 @@ impl Engine {
             };
             // (Both wait: one for storage, the other for the catalog. One that can't be opened waits for nobody.)
             let (store, now) = tokio::try_join!(store, async { Ok(room.await) })?;
+            if d.restoring_ms.is_some() && let Err(e) = self.tokens.catalog().restored(id, &d.tenant) {
+                tracing::warn!(id, error = %e, "that a restored database is ready couldn't be written; it's looked at again");
+            }
             store.keeps(d.keeps());
             store.counts_for(who(id, &payer));
             let was = size_of(&store).unwrap_or_default();
@@ -436,7 +440,7 @@ fn unopened(id: &str, e: sqlite_store::Error) -> Error {
     match e {
         E::Storage(why) => tenant_control::unopened(id, &why),
         E::Corrupt(_) => tenant_control::unopened(id, &e.into()),
-        E::Unknown => stored(E::Fenced),
+        E::Unknown | E::Fenced | E::Closed => Error::Moving,
         e => stored(e),
     }
 }
@@ -446,7 +450,9 @@ fn stored(e: sqlite_store::Error) -> Error {
     match e {
         E::OutOfHistory(why) => Error::OutOfHistory(why),
         E::Unknown => Error::Uncertain(e.to_string()),
-        E::Fenced | E::Closed | E::Busy => Error::Busy("the database is moving to another node; try again".into()),
+        E::Fenced | E::Closed => Error::Busy("the database is moving to another node; try again".into()),
+        // (More is to be written than it can: it would only be more if it was asked again at once.)
+        E::Busy => Error::Busy("the database has more to store than it can just now; try again".into()),
         E::Storage(why) if tenant_log::is_newer(&why) => tenant_control::newer(&why),
         e => Error::Internal(e.into()),
     }
@@ -507,7 +513,13 @@ impl tenant_control::Engine for Engine {
     }
 
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {
-        Box::pin(async move { self.db(&d.id).await.map(drop) })
+        Box::pin(async move {
+            let Some(me) = self.me.upgrade() else { return Err(Error::Elsewhere) };
+            let id = d.id.clone();
+            // (However long it takes: no client waits for this. On a task of its own: it's never left half open.)
+            let opened = tokio::spawn(async move { me.opened(&id).await.map(drop) }).await;
+            opened.map_err(|e| Error::Internal(e.into()))?
+        })
     }
 
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()> {
@@ -588,6 +600,7 @@ fn refused(e: Error) -> Refused {
     match e {
         Error::Busy(why) => Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", why),
         Error::Elsewhere => Refused::elsewhere(),
+        e @ Error::Moving => Refused::new(StatusCode::SERVICE_UNAVAILABLE, "busy", e.to_string()),
         // It was deleted just now: a client isn't told that from a token that opens nothing.
         Error::NotFound(_) | Error::Conflict { .. } => Refused::unauthorized(),
         Error::Uncertain(why) => Refused::new(StatusCode::INTERNAL_SERVER_ERROR, "uncertain", why),
@@ -611,7 +624,7 @@ mod tests {
     fn an_opening_that_failed_did_nothing() {
         use sqlite_store::Error as E;
         for e in [E::Storage(Arc::new(anyhow::anyhow!("away"))), E::Corrupt("a gap in the commits".into()), E::Unknown, E::Fenced] {
-            assert!(matches!(unopened("sq-1", e.clone()), Error::Busy(_)), "{e:?}");
+            assert!(matches!(unopened("sq-1", e.clone()), Error::Busy(_) | Error::Moving), "{e:?}");
         }
     }
 

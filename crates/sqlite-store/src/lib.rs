@@ -223,6 +223,11 @@ impl Store {
         Ok(self.log.delete(id).await?)
     }
 
+    /// What its pages in memory take ([`StoreConfig::memory_bytes`] is the most).
+    pub fn cached(&self) -> usize {
+        self.pages.bytes()
+    }
+
     /// What commits take that aren't in layers yet, and the most they may.
     pub fn unflushed(&self) -> (usize, usize) {
         (self.unflushed.held(), self.unflushed.share().node)

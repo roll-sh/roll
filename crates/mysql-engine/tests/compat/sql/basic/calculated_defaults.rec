@@ -493,3 +493,169 @@
   ok 0
 >>> cdbb9d43 s1 DROP DATABASE g13
   ok 3
+>>> 9084328d s1 CREATE DATABASE g14
+  ok 1
+>>> a3ef6803 s1 USE g14
+  ok 0
+>>> 9b7ff6c6 s1 CREATE TABLE t (id INT PRIMARY KEY, b INT, g INT AS (b * 2) STORED, c INT DEFAULT (g + 1))
+  ok 0
+>>> e6f6ee61 s1 CREATE TABLE v (id INT PRIMARY KEY, b INT, g INT AS (b * 2) VIRTUAL, c INT NOT NULL DEFAULT (g + 1),
+  ok 0
+>>> 0a2040cb s1 CREATE TABLE s (id INT, b INT)
+  ok 0
+>>> 576c774e s1 INSERT INTO s VALUES (7, 70), (8, 80)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> bbe2d02e s1 INSERT INTO t (id, b) VALUES (1, 5)
+  ok 1
+>>> 01e4287b s1 INSERT INTO t (id, b) VALUES (2, 6), (3, NULL)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 59b5be92 s1 INSERT INTO t (id, b) SELECT * FROM s
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e4712ae9 s1 REPLACE INTO t (id, b) VALUES (1, 9)
+  ok 2
+>>> bacbcb37 s1 INSERT INTO t (id, b) VALUES (2, 60) ON DUPLICATE KEY UPDATE b = 61, c = DEFAULT
+  ok 2
+>>> 60e5a102 s1 UPDATE t SET b = 10, c = DEFAULT WHERE id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g14.t
+# b long(11) charset 63 from g14.t
+# g long(11) charset 63 from g14.t
+# c long(11) charset 63 from g14.t
+  = id | b | g | c
+  1 | 9 | 18 | 19
+  2 | 61 | 122 | 13
+  3 | \N | \N | \N
+  7 | 10 | 20 | 141
+  8 | 80 | 160 | 161
+  rows 5
+>>> a7178043 s1 USE test
+  ok 0
+>>> 879e837a s1 DROP DATABASE g14
+  ok 3
+>>> 919de402 s1 CREATE DATABASE g15
+  ok 1
+>>> 45088258 s1 USE g15
+  ok 0
+>>> 9c7ff859 s1 CREATE TABLE t (id INT PRIMARY KEY, b INT, g INT AS (b * 2) STORED, c INT DEFAULT (g + 1))
+  ok 0
+>>> e5f6ecce s1 CREATE TABLE v (id INT PRIMARY KEY, b INT, g INT AS (b * 2) VIRTUAL, c INT NOT NULL DEFAULT (g + 1),
+  ok 0
+>>> 09203f38 s1 CREATE TABLE s (id INT, b INT)
+  ok 0
+>>> 586c78e1 s1 INSERT INTO s VALUES (7, 70), (8, 80)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 76991bc7 s1 INSERT INTO v (id, b) VALUES (1, 5), (2, 6)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 93c96510 s1 INSERT INTO v (id, b) VALUES (3, NULL)
+  error 1048 23000 Column 'c' cannot be null
+>>> 40996ba8 s1 INSERT IGNORE INTO v (id, b) VALUES (3, NULL)
+  ok 1
+  warning 1048 Column 'c' cannot be null
+>>> 5ab15a9c s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'c' cannot be null
+  rows 1
+>>> 20152e1c s1 INSERT INTO v (id, b) SELECT * FROM s
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 21b8f13a s1 SELECT * FROM v ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g15.v
+# b long(11) charset 63 from g15.v
+# g long(11) charset 63 from g15.v
+# c long(11) charset 63 not_null from g15.v
+# h long(11) charset 63 from g15.v
+# k var_string(20) charset 255 from g15.v
+  = id | b | g | c | h | k
+  1 | 5 | 10 | 11 | 11 | 11x
+  2 | 6 | 12 | 13 | 13 | 13x
+  3 | \N | \N | 0 | \N | \N
+  7 | 70 | 140 | 141 | 141 | 141x
+  8 | 80 | 160 | 161 | 161 | 161x
+  rows 5
+>>> ac178822 s1 USE test
+  ok 0
+>>> 67240365 s1 DROP DATABASE g15
+  ok 3
+>>> b2186417 s1 CREATE DATABASE g16
+  ok 1
+>>> 01bc9c39 s1 USE g16
+  ok 0
+>>> 997ff3a0 s1 CREATE TABLE t (id INT PRIMARY KEY, b INT, g INT AS (b * 2) STORED, c INT DEFAULT (g + 1))
+  ok 0
+>>> e4f6eb3b s1 CREATE TABLE v (id INT PRIMARY KEY, b INT, g INT AS (b * 2) VIRTUAL, c INT NOT NULL DEFAULT (g + 1),
+  ok 0
+>>> 0c2043f1 s1 CREATE TABLE s (id INT, b INT)
+  ok 0
+>>> 556c7428 s1 INSERT INTO s VALUES (7, 70), (8, 80)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 15f0b861 s1 ALTER TABLE s ADD e INT AS (b + 1) VIRTUAL, ADD f INT DEFAULT (e + 1)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 63f8d9df s1 SELECT * FROM s
+# id long(11) charset 63 from g16.s
+# b long(11) charset 63 from g16.s
+# e long(11) charset 63 from g16.s
+# f long(11) charset 63 from g16.s
+  = id | b | e | f
+  7 | 70 | 71 | 72
+  8 | 80 | 81 | 82
+  rows 2
+>>> c0c92fc9 s1 ALTER TABLE s ADD h INT DEFAULT (e + 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 62f8d84c s1 SELECT * FROM s
+# id long(11) charset 63 from g16.s
+# b long(11) charset 63 from g16.s
+# e long(11) charset 63 from g16.s
+# f long(11) charset 63 from g16.s
+# h long(11) charset 63 from g16.s
+  = id | b | e | f | h
+  7 | 70 | 71 | 72 | 73
+  8 | 80 | 81 | 82 | 83
+  rows 2
+>>> ad1789b5 s1 USE test
+  ok 0
+>>> aa6fe984 s1 DROP DATABASE g16
+  ok 3
+>>> b3cfe64c s1 CREATE DATABASE g17
+  ok 1
+>>> a237e5ce s1 USE g17
+  ok 0
+>>> 9a7ff533 s1 CREATE TABLE t (id INT PRIMARY KEY, b INT, g INT AS (b * 2) STORED, c INT DEFAULT (g + 1))
+  ok 0
+>>> e3f6e9a8 s1 CREATE TABLE v (id INT PRIMARY KEY, b INT, g INT AS (b * 2) VIRTUAL, c INT NOT NULL DEFAULT (g + 1),
+  ok 0
+>>> 0b20425e s1 CREATE TABLE s (id INT, b INT)
+  ok 0
+>>> 566c75bb s1 INSERT INTO s VALUES (7, 70), (8, 80)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 076e2324 s1 CREATE TABLE q (a INT, n INT NOT NULL DEFAULT (NULLIF(1, 1)), m INT NOT NULL)
+  ok 0
+>>> 21e7d152 s1 INSERT IGNORE INTO q (a, m) VALUES (1, 1) ON DUPLICATE KEY UPDATE a = 2
+  ok 1
+  warning 1048 Column 'n' cannot be null
+>>> faeadc58 s1 INSERT IGNORE INTO q (a, n, m) VALUES (2, 1, NULL) ON DUPLICATE KEY UPDATE a = 2
+  ok 1
+  warning 1048 Column 'm' cannot be null
+>>> 5bb15c2f s1 SHOW WARNINGS
+# Level var_string(28,31) charset 255 not_null
+# Code long(5) charset 63 not_null unsigned binary
+# Message var_string(2048,31) charset 255 not_null
+  = Level | Code | Message
+  Warning | 1048 | Column 'm' cannot be null
+  rows 1
+>>> ca6a5230 s1 INSERT INTO q (a, n, m) VALUES (2, 1, NULL) ON DUPLICATE KEY UPDATE a = 2
+  error 1048 23000 Column 'm' cannot be null
+>>> c26571d5 s1 SELECT * FROM q
+# a long(11) charset 63 from g17.q
+# n long(11) charset 63 not_null from g17.q
+# m long(11) charset 63 not_null no_default_value from g17.q
+  = a | n | m
+  1 | 0 | 1
+  2 | 1 | 0
+  rows 2
+>>> aa1784fc s1 USE test
+  ok 0
+>>> 88b834ef s1 DROP DATABASE g17
+  ok 4

@@ -54,6 +54,11 @@ pub trait Engine: Send + Sync + 'static {
     /// Whether a session that another node put to sleep ([`Session::sleep`]) can go on here with all it had; why not, if it
     /// can't. That node may run a newer release.
     fn fits(&self, state: &[u8]) -> Result<(), String>;
+
+    /// Whether `id` takes long to open because it's being restored: its client is told so, and doesn't wait for its own patience to end.
+    fn is_restoring(&self, _id: &str) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
 }
 
 /// A loaded database.
