@@ -1,0 +1,153 @@
+>>> 9432660b s1 CREATE DATABASE g1
+  ok 1
+>>> c24a8b05 s1 USE g1
+  ok 0
+>>> 5ece4b63 s1 CREATE TABLE t (id INT PRIMARY KEY, i INT, e DECIMAL(8,2), d DATETIME, y YEAR, s VARCHAR(20), x TEXT
+  ok 0
+  warning 1681 The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.
+>>> a11a8f77 s1 INSERT INTO t VALUES (1, 123456, 1234.56, '2024-01-02 03:04:05', 2024, 'abcdefgh', 'abcdefgh', '[1,2
+  ok 1
+>>> c25a05cc s1 CREATE TABLE u (a INT, b INT, t TEXT AS (a / b) STORED, v VARCHAR(40) AS (IFNULL(a / b, 1)), w DECIM
+  ok 0
+>>> 2e61a251 s1 INSERT INTO u (a, b) VALUES (1, 3), (2, 3), (1, 7), (1, NULL)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 3
+  note 1265 Data truncated for column 'x' at row 1
+  note 1265 Data truncated for column 'x' at row 2
+  note 1265 Data truncated for column 'x' at row 3
+>>> 86ca3fe9 s1 SELECT * FROM u
+# a long(11) charset 63 from g1.u
+# b long(11) charset 63 from g1.u
+# t blob(262140) charset 255 blob from g1.u
+# v var_string(160) charset 255 multiple_key part_key from g1.u
+# w newdecimal(22,10) charset 63 multiple_key part_key from g1.u
+# x newdecimal(8,2) charset 63 from g1.u
+# y double(22,31) charset 63 from g1.u
+# z var_string(160) charset 255 from g1.u
+# c var_string(160) charset 255 from g1.u
+# i long(11) charset 63 from g1.u
+  = a | b | t | v | w | x | y | z | c | i
+  1 | 3 | 0.333333333 | 0.333333333 | 0.3333333330 | 0.33 | 0.333333333 | 0.3333 | 0.999999999 | 1
+  1 | 7 | 0.142857142 | 0.142857142 | 0.1428571420 | 0.14 | 0.142857142 | 0.1429 | 0.999999994 | 1
+  1 | \N | \N | 1 | \N | \N | \N | \N | \N | \N
+  2 | 3 | 0.666666666 | 0.666666666 | 0.6666666660 | 0.67 | 0.666666666 | 0.6667 | 1.999999998 | 2
+  rows 4
+>>> 7f6f4764 s1 SELECT a, b FROM u WHERE IFNULL(a / b, 1) = '0.3333'
+# a long(11) charset 63 from g1.u
+# b long(11) charset 63 from g1.u
+  = a | b
+  rows 0
+>>> 8a5bb961 s1 SELECT a, b FROM u WHERE IFNULL(a / b, 1) = '0.333333333'
+# a long(11) charset 63 from g1.u
+# b long(11) charset 63 from g1.u
+  = a | b
+  1 | 3
+  rows 1
+>>> 8ff5eac7 s1 SELECT a, b FROM u WHERE a / b = 0.3333333330
+# a long(11) charset 63 from g1.u
+# b long(11) charset 63 from g1.u
+  = a | b
+  1 | 3
+  rows 1
+>>> 46b6caaf s1 SELECT a, b FROM u WHERE v LIKE '0.333333333'
+# a long(11) charset 63 from g1.u
+# b long(11) charset 63 from g1.u
+  = a | b
+  1 | 3
+  rows 1
+>>> e63476f4 s1 UPDATE u SET a = 5 WHERE a = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 4
+  note 1265 Data truncated for column 'x' at row 1
+  note 1265 Data truncated for column 'x' at row 2
+  note 1265 Data truncated for column 'x' at row 2
+  note 1265 Data truncated for column 'x' at row 3
+>>> 85ca3e56 s1 SELECT * FROM u
+# a long(11) charset 63 from g1.u
+# b long(11) charset 63 from g1.u
+# t blob(262140) charset 255 blob from g1.u
+# v var_string(160) charset 255 multiple_key part_key from g1.u
+# w newdecimal(22,10) charset 63 multiple_key part_key from g1.u
+# x newdecimal(8,2) charset 63 from g1.u
+# y double(22,31) charset 63 from g1.u
+# z var_string(160) charset 255 from g1.u
+# c var_string(160) charset 255 from g1.u
+# i long(11) charset 63 from g1.u
+  = a | b | t | v | w | x | y | z | c | i
+  1 | 3 | 0.333333333 | 0.333333333 | 0.3333333330 | 0.33 | 0.333333333 | 0.3333 | 0.999999999 | 1
+  1 | 7 | 0.142857142 | 0.142857142 | 0.1428571420 | 0.14 | 0.142857142 | 0.1429 | 0.999999994 | 1
+  1 | \N | \N | 1 | \N | \N | \N | \N | \N | \N
+  5 | 3 | 1.666666666 | 1.666666666 | 1.6666666660 | 1.67 | 1.666666666 | 1.6667 | 4.999999998 | 5
+  rows 4
+>>> 72207635 s1 USE test
+  ok 0
+>>> 900c598a s1 DROP DATABASE g1
+  ok 2
+>>> f3194bb6 s1 CREATE DATABASE g2
+  ok 1
+>>> 05967124 s1 USE g2
+  ok 0
+>>> 5dce49d0 s1 CREATE TABLE t (id INT PRIMARY KEY, i INT, e DECIMAL(8,2), d DATETIME, y YEAR, s VARCHAR(20), x TEXT
+  ok 0
+  warning 1681 The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.
+>>> a01a8de4 s1 INSERT INTO t VALUES (1, 123456, 1234.56, '2024-01-02 03:04:05', 2024, 'abcdefgh', 'abcdefgh', '[1,2
+  ok 1
+>>> c647d82b s1 CREATE TABLE q (id INT, a VARCHAR(40) DEFAULT (1 / 3), b DECIMAL(20,10) DEFAULT (1 / 3), c TEXT DEFA
+  ok 0
+>>> 375da48e s1 INSERT INTO q (id) VALUES (1)
+  ok 1
+>>> 24368b36 s1 INSERT INTO q VALUES (2, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT)
+  ok 1
+>>> c26571d5 s1 SELECT * FROM q
+# id long(11) charset 63 from g2.q
+# a var_string(160) charset 255 from g2.q
+# b newdecimal(22,10) charset 63 from g2.q
+# c blob(262140) charset 255 blob from g2.q
+# d var_string(160) charset 255 from g2.q
+# e double(22,31) charset 63 from g2.q
+  = id | a | b | c | d | e
+  1 | 0.333333333 | 0.3333333330 | 0.33 | 0.666666666 | 0.666666666
+  2 | 0.333333333 | 0.3333333330 | 0.33 | 0.666666666 | 0.666666666
+  rows 2
+>>> f58e9c62 s1 CREATE TABLE q2 (a INT)
+  ok 0
+>>> 80f7e6e9 s1 INSERT INTO q2 VALUES (1), (2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8630bd3d s1 ALTER TABLE q2 ADD b VARCHAR(40) DEFAULT (1 / 3), ADD c VARCHAR(40) AS (a / 3) STORED, ADD d VARCHAR
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 794e0a35 s1 SELECT * FROM q2
+# a long(11) charset 63 from g2.q2
+# b var_string(160) charset 255 from g2.q2
+# c var_string(160) charset 255 from g2.q2
+# d var_string(160) charset 255 from g2.q2
+  = a | b | c | d
+  1 | 0.333333333 | 0.333333333 | 0.333333333
+  2 | 0.333333333 | 0.666666666 | 0.666666666
+  rows 2
+>>> 712074a2 s1 USE test
+  ok 0
+>>> 11c4a53f s1 DROP DATABASE g2
+  ok 3
+>>> 71610001 s1 CREATE DATABASE g3
+  ok 1
+>>> e51bf10f s1 USE g3
+  ok 0
+>>> 60ce4e89 s1 CREATE TABLE t (id INT PRIMARY KEY, i INT, e DECIMAL(8,2), d DATETIME, y YEAR, s VARCHAR(20), x TEXT
+  ok 0
+  warning 1681 The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.
+>>> a31a929d s1 INSERT INTO t VALUES (1, 123456, 1234.56, '2024-01-02 03:04:05', 2024, 'abcdefgh', 'abcdefgh', '[1,2
+  ok 1
+>>> c4278a68 s1 CREATE TABLE p (a INT, b INT, CHECK (a / b <> 0.3333), CHECK (CONCAT(a / b) <> '0.2500'))
+  ok 0
+>>> e499e524 s1 INSERT INTO p VALUES (1, 3)
+  ok 1
+>>> 91322963 s1 INSERT INTO p VALUES (1, 4)
+  error 3819 HY000 Check constraint 'p_chk_2' is violated.
+>>> 06ac95c2 s1 CREATE TABLE k (a INT, b INT, KEY f ((a / b)))
+  ok 0
+>>> aa47279f s1 INSERT INTO k VALUES (1, 3), (2, 3)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 2
+  note 3751 Data truncated for functional index 'f' at row 1
+  note 3751 Data truncated for functional index 'f' at row 2
+>>> 7020730f s1 USE test
+  ok 0
+>>> b2ddbf94 s1 DROP DATABASE g3
+  ok 3

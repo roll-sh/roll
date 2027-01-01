@@ -453,7 +453,10 @@ impl<'a> Maker<'a> {
         let mut row = Vec::with_capacity(to.types.len());
         for ((column, ty), source) in to.table.columns.iter().zip(to.types.iter()).zip(&c.sources) {
             row.push(match source {
-                None if column.generated.is_none() => ddl::first_value(column, ty, cx.env)?,
+                None if column.generated.is_none() => {
+                    let v = ddl::first_value(column, ty, cx.env)?;
+                    if column.default.is_none() && matches!(ty.kind, Kind::Date | Kind::DateTime) { cast::store(&v, ty, ty, &column.name, cx.env)? } else { v }
+                }
                 None => Value::Null,
                 Some(s) => {
                     let v = &before[*s];
@@ -471,8 +474,14 @@ impl<'a> Maker<'a> {
                     }
                 }
             });
-            if row.last().is_some_and(Value::is_null) && !column.nullable && column.generated.is_none() && !column.auto_increment {
-                return Err(alter::invalid_null());
+            // (What a `DEFAULT (expression)` gives comes below: `fill_defaults`.)
+            let comes = source.is_none() && matches!(column.default, Some(DefaultValue::Expr(_))) || column.generated.is_some() || column.auto_increment;
+            if row.last().is_some_and(Value::is_null) && !column.nullable && !comes {
+                if cx.env.mode.strict {
+                    return Err(alter::invalid_null());
+                }
+                cx.env.warn(1265, format!("Data truncated for column '{}' at row {}", column.name, cx.env.row));
+                *row.last_mut().expect("it was there") = dml::for_null(ty);
             }
         }
         if let Some((at, counter, zeros)) = &c.auto {

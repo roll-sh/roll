@@ -374,6 +374,7 @@ impl Session {
             Some(_) => engine.catalog.new_table_id(&self.killer).await?,
             None => change.new_table_id(&self.killer).await?,
         };
+        self.start_counter(&table, c).await?;
         let rows = match &plan {
             Some(plan) => {
                 change.tx.grows(true);
@@ -386,7 +387,6 @@ impl Session {
         };
         change.put_table(table.clone(), None).await?;
         change.commit().await?;
-        self.start_counter(&table, c).await?;
         Ok(rows)
     }
 
@@ -431,7 +431,9 @@ impl Session {
                         None if c.generated.is_some() || c.auto_increment => Value::Null,
                         None => ddl::first_value(c, ty, cx.env)?,
                     };
-                    if v.is_null() && !c.nullable && c.generated.is_none() && !c.auto_increment {
+                    // (What a `DEFAULT (expression)` gives comes below.)
+                    let comes = source.is_none() && matches!(c.default, Some(crate::catalog::DefaultValue::Expr(_))) || c.generated.is_some() || c.auto_increment;
+                    if v.is_null() && !c.nullable && !comes {
                         return Err(Error::new(1048, format!("Column '{}' cannot be null", c.name)));
                     }
                     row.push(v);
