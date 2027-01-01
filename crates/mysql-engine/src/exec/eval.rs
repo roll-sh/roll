@@ -524,7 +524,7 @@ impl Scope<'_> {
         };
         if let (Value::Json(_), Value::Bytes(b), Some(name)) = (&v, &made, made_by) && b.len() > self.env.max_allowed_packet {
             let max = self.env.max_allowed_packet;
-            self.env.warn(1301, format!("Result of {name}() was larger than max_allowed_packet ({max}) - truncated"));
+            self.env.strict(1301, format!("Result of {name}() was larger than max_allowed_packet ({max}) - truncated"))?;
             return Ok(Value::Null);
         }
         Ok(made)

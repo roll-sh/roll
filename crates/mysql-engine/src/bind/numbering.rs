@@ -35,7 +35,16 @@ pub enum Writes<'a> {
     Create(&'a ast::Query),
 }
 
-/// The user variables that the body of a program names, and those of whatever it calls.
+/// What the body of a program names.
+#[derive(Default)]
+pub struct Named {
+    pub variables: Mentioned,
+    /// Functions: a schema, if one is said, and a name.
+    pub functions: BTreeSet<(Option<String>, String)>,
+    pub procedures: BTreeSet<(Option<String>, String)>,
+}
+
+/// User variables that a program gives a value, and those that it reads.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mentioned {
     given: BTreeSet<String>,
@@ -56,16 +65,27 @@ impl Mentioned {
         self.given.is_empty() && self.read.is_empty()
     }
 
-    pub fn add(&mut self, other: Mentioned) {
-        self.given.extend(other.given);
-        self.read.extend(other.read);
+    pub fn add(&mut self, other: &Mentioned) {
+        self.given.extend(other.given.iter().cloned());
+        self.read.extend(other.read.iter().cloned());
     }
 
-    /// Of a body's text, and what it may call: a schema, if one is said, and a name. (One that is compared with `=` counts as given too, and
-    /// with INTO or FETCH in the body all do.)
-    pub fn of(body: &str) -> (Mentioned, Vec<(Option<String>, String)>) {
+}
+
+impl Named {
+    /// What it takes in memory, about.
+    pub fn bytes(&self) -> usize {
+        let calls = self.functions.iter().chain(&self.procedures).map(|(schema, name)| schema.as_ref().map_or(0, String::len) + name.len() + 64);
+        self.variables.given.iter().chain(&self.variables.read).map(|n| n.len() + 32).chain(calls).sum()
+    }
+
+    /// Of a body's text. (A variable that is compared with `=` counts as given too, and with INTO in the body all do.)
+    pub fn of(body: &str) -> Named {
         let (b, mut at) = (body.as_bytes(), 0);
-        let (mut all, mut calls, mut into) = (Mentioned::default(), vec![], false);
+        let (mut named, mut into) = (Named::default(), false);
+        let all = &mut named.variables;
+        // The word right before, if nothing but spaces is between.
+        let mut last = String::new();
         let in_name = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'.') || c >= 0x80;
         // What is quoted ends with the same mark, and a doubled one doesn't end it.
         let quoted = |from: usize| {
@@ -83,11 +103,16 @@ impl Mentioned {
         };
         let text = |from: usize, to: usize| String::from_utf8_lossy(b.get(from..to).unwrap_or_default()).into_owned();
         while at < b.len() {
+            if b[at].is_ascii_whitespace() {
+                at += 1;
+                continue;
+            }
+            let before = std::mem::take(&mut last);
             match b[at] {
                 b'\'' | b'"' => at = quoted(at) + 1,
-                b'-' if b[at..].starts_with(b"-- ") => at += b[at..].iter().position(|c| *c == b'\n').unwrap_or(b.len() - at),
-                b'#' => at += b[at..].iter().position(|c| *c == b'\n').unwrap_or(b.len() - at),
-                b'/' if b[at..].starts_with(b"/*") && b.get(at + 2) != Some(&b'!') => at += b[at..].windows(2).position(|w| w == b"*/").map_or(b.len() - at, |n| n + 2),
+                b'-' if b[at..].starts_with(b"-- ") => (last, at) = (before, at + b[at..].iter().position(|c| *c == b'\n').unwrap_or(b.len() - at)),
+                b'#' => (last, at) = (before, at + b[at..].iter().position(|c| *c == b'\n').unwrap_or(b.len() - at)),
+                b'/' if b[at..].starts_with(b"/*") && b.get(at + 2) != Some(&b'!') => (last, at) = (before, at + b[at..].windows(2).position(|w| w == b"*/").map_or(b.len() - at, |n| n + 2)),
                 b'@' if b.get(at + 1) == Some(&b'@') => {
                     at += 2;
                     while at < b.len() && in_name(b[at]) {
@@ -110,24 +135,36 @@ impl Mentioned {
                     all.read.insert(name);
                     at = end;
                 }
-                b'`' => {
-                    let (name, end) = (text(at + 1, quoted(at)), quoted(at) + 1);
-                    if b.get(spaces(end)) == Some(&b'(') {
-                        calls.push((None, name));
+                c if c == b'`' || in_name(c) => {
+                    // A name, of one part or with a schema in front, each in quotes or not.
+                    let (mut parts, mut end) = (vec![], at);
+                    loop {
+                        let from = end;
+                        if b.get(from) == Some(&b'`') {
+                            end = quoted(from) + 1;
+                            parts.push(text(from + 1, end - 1));
+                        } else {
+                            end = (from..b.len()).find(|i| !in_name(b[*i]) || b[*i] == b'.').unwrap_or(b.len());
+                            parts.push(text(from, end));
+                        }
+                        if b.get(end) != Some(&b'.') {
+                            break;
+                        }
+                        end += 1;
                     }
-                    at = end;
-                }
-                c if in_name(c) => {
-                    let end = (at..b.len()).find(|i| !in_name(b[*i])).unwrap_or(b.len());
-                    let word = text(at, end);
-                    into |= word.eq_ignore_ascii_case("into");
-                    let called = b.get(spaces(end)) == Some(&b'(') || b[..at].trim_ascii_end().to_ascii_lowercase().ends_with(b"call");
-                    if called && !typing::Typing::is_builtin(&word) {
-                        calls.push(match word.split_once('.') {
-                            Some((schema, name)) => (Some(schema.to_string()), name.to_string()),
-                            None => (None, word),
-                        });
+                    let end = end.min(b.len());
+                    let word = if c != b'`' && parts.len() == 1 { parts[0].to_ascii_lowercase() } else { String::new() };
+                    into |= word == "into";
+                    let called = b.get(spaces(end)) == Some(&b'(') && (word.is_empty() || !mysql_parser::is_grammars_call(&word) && !typing::Typing::is_builtin(&word));
+                    let name = parts.pop().unwrap_or_default();
+                    match &*before {
+                        "call" => _ = named.procedures.insert((parts.pop(), name)),
+                        // (A table, with its columns behind it.)
+                        "into" => {}
+                        _ if called => _ = named.functions.insert((parts.pop(), name)),
+                        _ => {}
                     }
+                    last = word;
                     at = end;
                 }
                 _ => at += 1,
@@ -136,7 +173,7 @@ impl Mentioned {
         if into {
             all.given.extend(all.read.iter().cloned());
         }
-        (all, calls)
+        named
     }
 }
 
@@ -240,7 +277,7 @@ fn unsure<'a>(
         places.insert(place);
     }
     let mut set_off = Mentioned::default();
-    triggers.for_each(|m| set_off.add(m.clone()));
+    triggers.for_each(|m| set_off.add(m));
     all.into_iter().find(|(name, ([read, given], places))| {
         let (gives, reads) = (set_off.given.contains(name), set_off.read.contains(name));
         let apart = lateral || places.len() > 1 || !matches!(places.first(), Some(Place::Shape(_))) || (gives || reads) && places.first() != Some(&written);

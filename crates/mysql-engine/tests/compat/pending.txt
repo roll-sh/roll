@@ -4283,6 +4283,8 @@ types/beside_timestamps e966a8b3 answer
 types/beside_timestamps ef9463f6 answer
 types/beside_timestamps f2c9d0f7 answer
 types/beside_timestamps f85dde7b answer
+types/cast_as_binary 41a7a828 columns
+types/cast_as_binary 8d9ad234 columns
 types/chosen_dates 001b6514 answer
 types/chosen_dates 005b44e4 columns
 types/chosen_dates 008cb492 answer
@@ -6015,6 +6017,7 @@ types/texts_among_dates f5fc0bbe answer
 types/texts_among_dates f6147f94 answer
 types/texts_among_dates fdc8052a answer
 types/texts_among_dates fffadafb answer
+types/too_long_for_a_packet 8c313871 columns
 types/unfit_among_rows 01051e26 answer
 types/unfit_among_rows 0391852a answer
 types/unfit_among_rows 06070a72 answer

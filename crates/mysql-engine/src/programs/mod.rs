@@ -29,7 +29,7 @@ use crate::access::rights::Rights;
 use crate::api::Killer;
 use crate::catalog::programs::Kind;
 use crate::catalog::shelf::Compiled;
-use crate::bind::numbering::{Behind, Mentioned};
+use crate::bind::numbering::{Behind, Mentioned, Named};
 use crate::catalog::{Made, Relation, Routine, Table, same_name};
 use crate::error::from_parser;
 use crate::exec::Cx;
@@ -589,7 +589,7 @@ impl Session {
     pub(crate) async fn look_behind(&self, behind: &mut Behind, functions: &Functions, relations: &crate::bind::Relations) -> Result<()> {
         for (key, routine) in functions {
             if let (Some(r), false) = (routine, behind.functions.contains_key(key)) {
-                let all = self.mentioned(&r.schema, [&r.body]).await?;
+                let all = self.mentioned(&r.schema, [r.program.named(&r.body)]).await?;
                 if !all.is_empty() {
                     behind.functions.insert(key.clone(), all);
                 }
@@ -597,7 +597,7 @@ impl Session {
         }
         for (called, relation) in relations {
             if let Some(Relation::Table(t)) = relation.as_deref() && !t.triggers.is_empty() && !behind.triggers.contains_key(&t.id) {
-                let all = self.mentioned(&called.name.schema, t.triggers.iter().map(|t| &t.body)).await?;
+                let all = self.mentioned(&called.name.schema, t.triggers.iter().map(|t| t.program.named(&t.body))).await?;
                 if !all.is_empty() {
                     behind.triggers.insert(t.id, all);
                 }
@@ -606,18 +606,17 @@ impl Session {
         Ok(())
     }
 
-    async fn mentioned(&self, schema: &str, bodies: impl IntoIterator<Item = &String>) -> Result<Mentioned> {
+    async fn mentioned(&self, schema: &str, bodies: impl IntoIterator<Item = Arc<Named>>) -> Result<Mentioned> {
         let (mut all, mut met) = (Mentioned::default(), std::collections::HashSet::new());
-        let mut next: Vec<(String, String)> = bodies.into_iter().map(|b| (schema.to_string(), b.clone())).collect();
-        while let Some((schema, body)) = next.pop() {
+        let mut next: Vec<(String, Arc<Named>)> = bodies.into_iter().map(|b| (schema.to_string(), b)).collect();
+        while let Some((schema, named)) = next.pop() {
             self.killer.check()?;
-            let (named, calls) = Mentioned::of(&body);
-            all.add(named);
-            for (its, name) in calls {
-                for kind in [Kind::Function, Kind::Procedure] {
-                    let key = kind.name(its.as_deref().unwrap_or(&schema), &name);
+            all.add(&named.variables);
+            for (kind, calls) in [(Kind::Function, &named.functions), (Kind::Procedure, &named.procedures)] {
+                for (its, name) in calls {
+                    let key = kind.name(its.as_deref().unwrap_or(&schema), name);
                     if met.insert(key.clone()) && let Some(r) = self.engine.catalog.routine(&key).await? {
-                        next.push((r.schema.clone(), r.body.clone()));
+                        next.push((r.schema.clone(), r.program.named(&r.body)));
                     }
                 }
             }

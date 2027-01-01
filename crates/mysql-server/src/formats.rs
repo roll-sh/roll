@@ -22,8 +22,8 @@ fn state(engines: &str) -> Vec<u8> {
 #[test]
 fn a_connection_that_moves() {
     let engines = kept(concat!(env!("CARGO_MANIFEST_DIR"), "/../mysql-engine"), "asleep");
-    let sessions = |v: u32| String::from_utf8(engines.read(v)).unwrap();
-    let state = state(sessions(engines.all().len() as u32).lines().nth(1).unwrap());
+    // (The version that is written: the second one is only read so far.)
+    let state = state(String::from_utf8(engines.read(1)).unwrap().lines().nth(1).unwrap());
     of("session").same(1, &state);
     let new = Resume {
         id: 7, db: "my-1".into(), who: Some(Who::new("org", "my-1").with_percent(25)), user: "app".into(), peer: "[::1]:5000".parse().unwrap(),

@@ -344,9 +344,9 @@ impl Binder<'_> {
 
             A::Cast { array: true, .. } => return Err(Error::unsupported("CAST-ing data to array of values").into()),
             A::Cast { at_zone: Some(_), .. } => return Err(Error::unsupported("AT TIME ZONE").into()),
-            A::Cast { expr, ty, .. } => {
-                let mut a = self.cast_operand(expr, ty)?;
-                let mut ty = self.types.cast_type(ty)?;
+            A::Cast { expr, ty: written, .. } => {
+                let mut a = self.cast_operand(expr, written)?;
+                let mut ty = self.types.cast_type(written)?;
                 // (A new table's column is as wide as what is cast, if no length is said.)
                 if self.makes_columns && ty.length == u32::MAX && !a.ty.is_blob() && a.ty.kind != Kind::Json {
                     let bytes = if ty.is_binary() && (a.ty.is_string() || matches!(a.ty.kind, Kind::Enum | Kind::Set)) { a.ty.charset().max_len() } else { 1 };
@@ -357,6 +357,10 @@ impl Binder<'_> {
                 // (Also to the type it has: a quotient has no more digits than that says then.)
                 if a.ty == ty {
                     self.cut(&mut a);
+                }
+                // (`BINARY(n)` fills up with zero bytes, as a column of that type does, and is a VARBINARY then.)
+                if let ast::CastType::Binary(Some(_)) = written {
+                    a = self.types.cast(a, Type { kind: Kind::Char, ..ty.clone() })?;
                 }
                 self.types.cast(a, ty)?
             }

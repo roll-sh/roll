@@ -835,7 +835,7 @@ pub fn cast_as(v: &Value, from: &Type, to: &Type, what: &str, env: &mut Env) -> 
             // CAST(x AS BINARY(n)) fills up with zero bytes; CHAR(n) doesn't fill up.
             if to.is_binary() && to.kind == Kind::Char && out.len() < to.length as usize {
                 if to.length as usize > env.max_allowed_packet {
-                    env.warn(1301, format!("Result of cast_as_binary() was larger than max_allowed_packet ({}) - truncated", env.max_allowed_packet));
+                    env.strict(1301, format!("Result of cast_as_binary() was larger than max_allowed_packet ({}) - truncated", env.max_allowed_packet))?;
                     return Ok(Value::Null);
                 }
                 let held = env.work.take(to.length as usize)?;
