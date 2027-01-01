@@ -455,6 +455,27 @@ async fn a_stop_closes_a_silent_connection_without_a_reset() {
     assert!(kept.get_ref().0.take_error().unwrap().is_none(), "no reset");
 }
 
+/// At the end of a stop each connection is read before it's closed: what had arrived is answered.
+#[tokio::test]
+async fn a_stop_answers_what_arrived_before_it_closed() {
+    let (addr, c, drain) = serving(axum::Router::new().route("/", get(|| async { "answer" }))).await;
+    let mut kept = Vec::new();
+    for _ in 0..40 {
+        kept.push(kept_open(addr, &c).await);
+    }
+    for io in &mut kept {
+        io.write_all(ASK).await.unwrap();
+    }
+    // (One thread runs the client and the node: this keeps the node from reading.)
+    std::thread::sleep(Duration::from_millis(20));
+    drain.close();
+    let mut unanswered = 0;
+    for io in &mut kept {
+        unanswered += usize::from(!rest(io).await.ends_with("answer"));
+    }
+    assert_eq!(unanswered, 0, "of {}", kept.len());
+}
+
 /// The clients of a protocol with several requests on one connection, on a node that leaves: whatever was read is answered, and then the
 /// connection ends in order, though the client goes on sending until it hears of it. Also when whoever serves it ends it by itself then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
