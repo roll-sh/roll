@@ -390,7 +390,7 @@ fn by_host(host: &roll_edge::Host) -> Option<&'static str> {
         Host::Mq(_) => Some("queues"),
         Host::Search(_) => Some("search"),
         Host::Preview(_) => Some("preview"),
-        Host::App(_) => Some("apps"),
+        Host::App(_) | Host::Custom => Some("apps"),
         Host::Oci => Some("packages"),
         // A model gateway's public address: the host names the owner, so only this is logged.
         Host::Gateway(_) => Some("gateway"),

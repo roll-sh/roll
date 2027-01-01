@@ -14,6 +14,8 @@ pub struct Hostnames {
     pub site_domain: String,
     /// `us-east-1`
     pub region: String,
+    /// Customers' own domains come through Cloudflare ([`Self::with_custom`]).
+    custom: bool,
 }
 
 /// What a hostname names.
@@ -62,6 +64,8 @@ pub enum Host {
     /// `<slug>.up.roll.site`: a roll apps service's environment (docs/apps/README.md). DNS only:
     /// Cloudflare's certificate for the zone covers one label, and the edge has the wildcard's.
     App(String),
+    /// A customer's own domain, where those come through Cloudflare ([`Hostnames::with_custom`]).
+    Custom,
     Unknown,
 }
 
@@ -72,7 +76,7 @@ impl Host {
     /// Whether Cloudflare proxies this hostname (so `CF-Connecting-IP` from a Cloudflare address
     /// is the client).
     pub fn proxied(&self) -> bool {
-        matches!(self, Host::Dashboard | Host::Api | Host::Preview(_) | Host::Site(_))
+        matches!(self, Host::Dashboard | Host::Api | Host::Preview(_) | Host::Site(_) | Host::Custom)
     }
 
     /// The tenant a tenant hostname names.
@@ -106,7 +110,15 @@ pub fn normalize(host: &str) -> String {
 impl Hostnames {
     pub fn new(domain: &str, site_domain: &str, region: &str) -> Self {
         let clean = |s: &str| s.trim().trim_matches('.').to_ascii_lowercase();
-        Self { domain: clean(domain), site_domain: clean(site_domain), region: clean(region) }
+        Self { domain: clean(domain), site_domain: clean(site_domain), region: clean(region), custom: false }
+    }
+
+    /// Customers' own domains are Cloudflare for SaaS custom hostnames ([`crate::saas`]): a name
+    /// outside roll's zones is a [`Host::Custom`], served only through Cloudflare, whose
+    /// `CF-Connecting-IP` is then the visitor.
+    pub fn with_custom(mut self) -> Self {
+        self.custom = true;
+        self
     }
 
     /// `<sub>.<region>.<domain>`: `product_domain("pg")` is `pg.us-east-1.roll.sh`.
@@ -182,6 +194,9 @@ impl Hostnames {
                 Some(l) => Host::Site(l),
                 None => Host::Unknown,
             };
+        }
+        if self.custom && host != self.site_domain && host.contains('.') && host.parse::<std::net::IpAddr>().is_err() {
+            return Host::Custom;
         }
         Host::Unknown
     }
@@ -282,8 +297,15 @@ mod tests {
             ("evilroll.sh", Host::Unknown),
             ("example.com", Host::Unknown),
         ];
+        // Customers' own domains through Cloudflare: names outside roll's zones, and only those.
+        let custom = h.clone().with_custom();
         for (host, want) in cases {
             assert_eq!(h.classify(host), want, "{host}");
+            let want = if ["evilroll.sh", "example.com"].contains(&host) { Host::Custom } else { want };
+            assert_eq!(custom.classify(host), want, "{host}");
+        }
+        for host in ["roll.site", "203.0.113.7:443", "localhost", ""] {
+            assert_eq!(custom.classify(host), Host::Unknown, "{host}");
         }
         // An app's address is DNS only: no client certificate of Cloudflare's is asked of a visitor.
         assert!(!h.classify("web-acme.up.roll.site").proxied() && h.classify("chg-abc.roll.site").proxied());

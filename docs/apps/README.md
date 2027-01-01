@@ -1725,8 +1725,24 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     minute loop, until it's issued) reads its state; removing the domain deletes it. Customers'
     CNAME target is the zone's fallback origin `up.roll.site`. Cloudflare issues and renews at its
     edge and connects to the origin with the custom hostname as the server name; the edge answers
-    names it has no certificate for with the fallback origin's (`CertStore::set_unknown_name`).
-    Answers are read at most 1 MiB, and only `[a-z0-9.-]` hostnames outside roll's zones are sent.
+    names it has no certificate for with the fallback origin's (`CertStore::set_unknown_name`),
+    which Full (strict) accepts. Answers are read at most 1 MiB, and only `[a-z0-9.-]` hostnames
+    outside roll's zones are sent. Tried against Cloudflare on 2027-01-01 with a throwaway origin:
+    - A subdomain answers over HTTPS 75 to 85 seconds after its CNAME is there. Until then it
+      doesn't, so moving a live site has about that much of a gap.
+    - An apex whose DNS flattens the CNAME (ALIAS, ANAME) gets a certificate and then a 403 from
+      Cloudflare, until the TXT record `_cf-custom-hostname.<host>` is there too: `tls` is
+      `issued` only once the hostname is `active` as well, and until then `tls_error` names that
+      record (`model::proof_missing`), which the dashboard and `roll domains add` show with the
+      others. Where the apex's DNS is Cloudflare's own, its CNAME is enough.
+    - Cloudflare looks less and less often, up to 4 hours apart, so `ensure` asks it to look again
+      while a hostname waits (`saas::again_after`: every minute at first, then up to every 15).
+    - Cloudflare shows its origin-pull certificate for these too, so the edge serves them only
+      through Cloudflare (`Host::Custom`) and believes its `CF-Connecting-IP`.
+    - The zone's own settings apply to them: `deploy/cloud/cloudflare/zones.json` turns off the
+      edge cache, the rewriting of pages and Cloudflare's own refusals of visitors for every name
+      outside roll.site. Cloudflare's limits stay: 100 MB a request body, and an answer that says
+      nothing for 100 seconds is cut.
   - `acme` (a node alone, no Cloudflare): the edge orders a certificate per **active** custom
     domain over ACME HTTP-01 (`roll_edge::domains::DomainCerts`, on the `acme` singleton like the
     edge's own sets). It learns the domains through `roll_edge::domains::CustomDomains`, which
@@ -9078,17 +9094,11 @@ so the next step (a Dockerfile, the root directory) is plain.
   deployments_secret`). Still missing on the fleet: private networking (Cloud Map), volumes
   (EFS; a service with a volume is refused) and shells (ECS Exec).
 - The edge routes `*.up.<site domain>` and unknown hosts (custom domains) to roll apps.
-- Custom domains' certificates are built and tested against Pebble (HTTP-01) and a fake
-  Cloudflare API (Cloudflare for SaaS), not against Let's Encrypt or Cloudflare. For
-  `ROLL_APPS_TLS=cloudflare` the site zone still needs Cloudflare for SaaS enabled, `up.roll.site`
-  proxied and set as the fallback origin (`PUT /zones/{zone}/custom_hostnames/fallback_origin`),
-  the token's SSL and Certificates edit on the zone, and an SSL mode for custom hostnames that
-  accepts the fallback origin's certificate for the custom hostname's server name (Full, or Full
-  (strict) with an Origin Rule overriding SNI to `up.roll.site`). Custom hostnames aren't held to
-  authenticated origin pulls, and their `CF-Connecting-IP` isn't believed yet: the edge classes
-  them as unknown hosts. Domains' state comes from the minute loop (while `pending`) and Verify;
-  Cloudflare's webhooks for custom hostnames aren't used, and a custom hostname whose validation
-  timed out isn't re-validated (removing and adding the domain again starts over).
+- Custom domains' certificates over HTTP-01 are tested against Pebble, not Let's Encrypt. On the
+  fleet they're Cloudflare's ("Networking"), once the stack's `AppsCustomDomains` is `true`; what
+  that needs first is in `deploy/cloud/README.md`, "Customers' own domains". Domains' state comes
+  from the minute loop (while `pending`) and Verify; Cloudflare's webhooks for custom hostnames
+  aren't used, so one whose DNS left roll after it was issued still says `issued` until Verify.
 - An instance's writable layer and volume have no disk quota (Docker's `--storage-opt size`
   needs overlay2 on XFS with project quotas, which a node may not have), and from a container
   `host.docker.internal` reaches every listener on the host that binds more than loopback

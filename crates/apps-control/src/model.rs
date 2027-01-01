@@ -4741,6 +4741,20 @@ pub fn domain_diagnosis(host: &str, target: &str, challenge: &str, token: &str, 
     }
 }
 
+/// Whether a name is the top of a domain (`example.com`, `example.co.uk`), which can't have a CNAME.
+pub fn is_apex(host: &str) -> bool {
+    let labels = host.split('.').count();
+    let second_level = ["co", "com", "org", "net", "ac", "gov", "edu"];
+    labels == 2 || (labels == 3 && second_level.contains(&host.split('.').nth(1).unwrap_or("")))
+}
+
+/// `tls_error` of an apex whose certificate's provider wants a record of its own (Cloudflare for
+/// SaaS, `roll_edge::saas::Pending`). The dashboard and `roll domains` read the record out of it
+/// (`recordsOf` in domain-records.ts, `provider_record` in roll-cli's apps.rs): keep its start.
+pub fn proof_missing(name: &str, value: &str, host: &str) -> String {
+    format!("no TXT {name} with {value} seen yet: {host} can't have a CNAME, so its certificate needs this record too (not where its DNS is on Cloudflare)")
+}
+
 /// What to change for a failure roll knows (Heroku's error codes, Render's pointers): one line
 /// naming the setting and its command. None for anything else: the error and its detail say it.
 pub fn fix_for(error: &str, detail: Option<&str>) -> Option<String> {
