@@ -152,6 +152,12 @@ impl Book {
         *d = at.max(*d);
     }
 
+    /// When somebody let go of it, if it waits for its turn.
+    fn dropped_at(&self, key: &str) -> Option<i64> {
+        let (id, ..) = parse_key(key)?;
+        self.dropped.get(id)?.get(&key[TENANTS.len() + id.len() + 1..]).copied()
+    }
+
     /// When a pass has something to do that it hasn't now.
     fn next(&self, now: i64, quarantine: i64) -> Option<i64> {
         let look = self.look.values().map(|l| l.0);
@@ -765,8 +771,16 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             let own = listed.iter().map(|(k, _)| k).filter(|k| parse_key(k).is_some_and(|k| k.1 == "o" || k.1 == "h"));
             let (stay, go): (Vec<&String>, Vec<&String>) = own.partition(|k| needs.contains(*k));
             if !go.is_empty() {
-                book.look(&id, now, false);
-                doomed.keys.extend(go.into_iter().cloned());
+                // Each has its own turn, as above: a branch may have let go of it a moment ago, and it may name others. What nobody
+                // noted gets one now.
+                let (since, mut last) = (found(now, quarantine), now);
+                for k in go.into_iter().filter(|k| !doomed.keys.contains(*k)) {
+                    if book.dropped_at(k).is_none() {
+                        book.drop(k.clone(), since);
+                    }
+                    last = last.max(book.dropped_at(k).unwrap_or(since) + quarantine);
+                }
+                book.look(&id, last, false);
             } else if stay.is_empty() && children.is_empty() {
                 // Notes of branches that are gone as well.
                 let mut rest: Vec<String> = listed.into_iter().map(|(k, _)| k).filter(|k| *k != manifest_key(&id)).collect();

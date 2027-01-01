@@ -896,3 +896,41 @@ async fn garbage_that_is_listed_waits_as_long_as_any_and_no_longer() {
         assert!(!b.objects().exists(&left).await.unwrap(), "{slowly}");
     }
 }
+
+/// A deleted tenant's turn comes while a branch has let go of something of its only just: whoever reads the branch as it was has as long
+/// as ever.
+#[tokio::test]
+async fn what_a_branch_let_go_of_waits_though_its_parent_was_deleted_long_ago() {
+    let b = Bucket::new(46, Faults::default());
+    let log = node("n", &b, hours(10)).await;
+    log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    say(&t, "one").await;
+    let shared = layer(&log, &t, 1).await;
+    t.close().await.unwrap();
+    log.branch("kv/a", "kv/b", At::Now, Duration::ZERO).await.unwrap();
+    log.delete("kv/a").await.unwrap();
+    later(hours(9));
+    let t = log.open("kv/b").await.unwrap().tenant;
+    say(&t, "two").await;
+    layer(&log, &t, 2).await;
+    log.flush().await.unwrap();
+    let there = async || log.objects().exists(&shared).await.unwrap();
+    for _ in 0..4 {
+        later(hours(2));
+        log.collect_garbage().await.unwrap();
+        assert!(there().await, "the branch let go of it less than ten hours ago");
+    }
+    for _ in 0..3 {
+        later(hours(2));
+        log.collect_garbage().await.unwrap();
+    }
+    assert!(!there().await);
+    t.close().await.unwrap();
+    log.delete("kv/b").await.unwrap();
+    for _ in 0..4 {
+        later(hours(10));
+        log.collect_garbage().await.unwrap();
+    }
+    assert_eq!(log.objects().list("dblog/t/").await.unwrap(), []);
+}
