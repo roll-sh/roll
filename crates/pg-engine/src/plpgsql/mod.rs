@@ -1963,7 +1963,13 @@ fn run_routine(
             .position(|(n, _)| n.as_deref() == Some(name.as_str()))
         {
             Some(i) => i,
-            None => it.push_var(name.as_str(), ty.clone(), empty_value(ty)),
+            None => {
+                let v = empty_value(ty);
+                if let Value::Record(r) = &v {
+                    it.unset.insert(it.vars.len(), r.clone());
+                }
+                it.push_var(name.as_str(), ty.clone(), v)
+            }
         };
         if it.vars[slot].domain.is_none() {
             it.vars[slot].domain = match domain(f.out_domains.get(i).copied().flatten())? {
@@ -4051,6 +4057,11 @@ impl<'c, 'a> Interp<'c, 'a> {
             let n = targets.len();
             self.multi_assign_check(n.saturating_sub(cols.len()), cols.len() > n)?;
         }
+        self.assign_each(targets, &row, cols)
+    }
+
+    /// Assign `row`'s values to `targets`, one to each (exec_move_row into a row of variables).
+    fn assign_each(&mut self, targets: &[Target], row: &[Value], cols: &[OutCol]) -> Result<()> {
         for (i, t) in targets.iter().enumerate() {
             let p = self.place(t)?;
             let v = row.get(i).cloned().unwrap_or(Value::Null);
@@ -5583,13 +5594,8 @@ impl<'c, 'a> Interp<'c, 'a> {
                 .iter()
                 .map(|(n, t)| OutCol::new(n.clone(), t.clone()))
                 .collect();
-            for ((t, v), c) in targets.iter().zip(row).zip(&cols) {
-                self.assign_row(
-                    std::slice::from_ref(t),
-                    Some(vec![v]),
-                    &Shape::of(std::slice::from_ref(c)),
-                )?;
-            }
+            // (Each to its own, a composite one whole.)
+            self.assign_each(&targets, &row, &cols)?;
         }
         Ok(())
     }
