@@ -224,7 +224,9 @@ dblog/t/<tenant>/b/<child>              a branch was made from it
 - **Garbage collection** reads notes: who stops needing an object says so in the log first. A pass
   looks at tenants that changed or are open, never at those that sleep.
   What it can't be sure of it leaves alone: [garbage.md](garbage.md) is for whoever hears of that.
-- **Branch and restore** copy a manifest at a position: no data is copied. History is kept for the
+- **Branch and restore** copy a manifest at a position: no data is copied. What the log has between that manifest and the moment is put in
+  order by the first open, which the control plane does itself in the background (`tenant-control/src/restoring.rs`): the catalog has a
+  mark for it, written with the swap or the branch, that any open takes away and every node looks for every ten seconds. History is kept for the
   tenant's retention.
 
 ### What a node gives away
@@ -509,6 +511,8 @@ rolld writes these metrics once a minute (namespace `RollCloud`, dimension `serv
   own plan left them some. It's 0 when it was one account alone. Sorts that go to disk earlier because the node has little left aren't in it: they're slower, and nobody waits. The fleet grows by it ("More than three nodes hold").
 - **`GarbageStoppedHours`**: for how long something hasn't been collected ([garbage.md](garbage.md)). A pass that
   failed because of storage counts from its first failure, so only a day of it is worth waking anybody for.
+- **`Restoring`** and **`RestoringMinutes`**: how many restored databases aren't ready yet, and how long the one has waited that has waited longest. A minute is ordinary.
+  After an hour something is wrong with it: its id is in the log, in "getting a restored database ready failed" or "restored databases still aren't ready".
 - **What roll mysql told its clients** in the last minute, on this node (where roll mysql is on, as all that follow):
   `MysqlNoPlace` (1040, too many connections), `MysqlNoMemory` (1041) and `MysqlFailed` (1105 and 1030: the database or its users
   couldn't be read just now, storage failed under a statement, or what should never happen did). What a client raises itself, with
@@ -871,7 +875,11 @@ roll's own accounts have no limit, with billing and without: an admin's, the org
   database closes; while it is open, what it has grown by since then counts.
 - **All of it together** (history, and the trash) may be ten times as much stored, three times on the free plan. Past that
   **new databases and branches are refused** until some of it is over, and nothing else: no write, no restore. What is in
-  the trash stays for all of its days, and history for as long as it was set to.
+  the trash stays for all of its days, and history for as long as it was set to. The refusal says what helps at once: less history
+  (`history_days`), a database deleted for good, or a larger plan.
+  - **A free account gets there with one import that nearly fills it** if its rows come in random order of their key (UUIDs, say): what
+    each part of it replaced is history for a while. 500 MB stored came to 1.6 GB like that, and with rows in order to about 1 GB. Such
+    an account makes no new branch until its history has aged, or is set shorter.
 - **At twice that, nothing is written** (`HARD`; decided 2026-12-27: 6 times the storage on the free plan, 20 times on the
   paid ones). That a database doesn't grow is no bound for its history: what is updated in place makes it too. SQLite answers
   `SQLITE_READONLY`, MySQL 1290, both with what helps. Reads, dumps, restores, deleting databases and all settings go on,

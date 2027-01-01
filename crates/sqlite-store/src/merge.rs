@@ -81,8 +81,10 @@ fn gather(core: &Arc<Core>, all: bool) {
         let c = core.clone();
         core.spawn(async move {
             let mut done = if all { flush(&c, true).await } else { Ok(true) };
+            let mut wrote = all && matches!(done, Ok(true));
             while matches!(done, Ok(true)) && flush_due(&c) {
                 done = flush(&c, false).await;
+                wrote |= matches!(done, Ok(true));
             }
             if matches!(&done, Err(e) if !matches!(e, Error::Closed)) {
                 // Writers that wait would begin the next one at once, again and again.
@@ -91,8 +93,14 @@ fn gather(core: &Arc<Core>, all: bool) {
             }
             c.flushing.store(false, SeqCst);
             match done {
-                // Something became due between the last look and the flag.
-                Ok(_) => tend(&c),
+                Ok(_) => {
+                    // Whoever looked for what the node has much of passed this one over, and it may have got more meanwhile.
+                    if wrote {
+                        c.filled();
+                    }
+                    // Something became due between the last look and the flag.
+                    tend(&c);
+                }
                 // The next commit tries again: the log has it all.
                 Err(e) => tracing::warn!("gathering a database's commits: {e}"),
             }
