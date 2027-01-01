@@ -7645,7 +7645,6 @@ dependencies = [
  "blake2 0.10.6",
  "bytes",
  "chrono",
- "chrono-tz",
  "clap",
  "crc32fast",
  "crossbeam-skiplist",

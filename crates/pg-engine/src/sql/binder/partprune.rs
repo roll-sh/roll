@@ -6,6 +6,7 @@
 //! lookup reaches uncovered key space), which is what EXPLAIN shows.
 
 use crate::catalog::partition::{Datum, PartBound, PartStrategy, RangeDatum, key_cmp, row_hash};
+use crate::sql::func::ops::dated_cmp;
 use crate::sql::expr::{BoolTest, Expr};
 use crate::sql::plan::PartLevel;
 use crate::types::{DataType, Value};
@@ -167,7 +168,7 @@ fn rbound_datum_cmp(bound: &[RangeDatum], values: &[Value]) -> Ordering {
             RangeDatum::MinValue => return Ordering::Less,
             RangeDatum::MaxValue => return Ordering::Greater,
             RangeDatum::Value(d) => {
-                o = key_cmp(i, &d.0, v);
+                o = dated_cmp(&d.0, v).unwrap_or_else(|| key_cmp(i, &d.0, v));
                 if o != Ordering::Equal {
                     break;
                 }
@@ -204,7 +205,8 @@ fn list_bsearch(bi: &BoundInfo, v: &Value) -> (isize, bool) {
     let mut eq = false;
     while lo < hi {
         let mid = (lo + hi + 1) / 2;
-        let c = key_cmp(0, &bi.list[mid as usize], v);
+        let bound = &bi.list[mid as usize];
+        let c = dated_cmp(bound, v).unwrap_or_else(|| key_cmp(0, bound, v));
         if c != Ordering::Greater {
             lo = mid;
             eq = c == Ordering::Equal;
@@ -371,8 +373,7 @@ fn comparable(v: &Value, key_ty: &DataType) -> bool {
         V::Numeric(_) => matches!(key_ty, DataType::Numeric(_)),
         V::Text(_) => key_ty.is_string() || family(key_ty).is_none() && !matches!(key_ty, DataType::Bool | DataType::Numeric(_)),
         V::Bool(_) => *key_ty == DataType::Bool,
-        V::Date(_) => *key_ty == DataType::Date,
-        V::Timestamp(_) => matches!(key_ty, DataType::Timestamp(_)),
+        V::Date(_) | V::Timestamp(_) => matches!(key_ty, DataType::Date | DataType::Timestamp(_)),
         V::Timestamptz(_) => matches!(key_ty, DataType::Timestamptz(_)),
         _ => true,
     }
@@ -726,6 +727,10 @@ impl Gen<'_> {
                     return Match::Unsupported;
                 };
                 if !comparable(v, &key_ty) {
+                    return Match::Unmatched;
+                }
+                // (No hash family has dates beside timestamps.)
+                if self.l.strategy == PartStrategy::Hash && matches!((v, &key_ty), (Value::Date(_), DataType::Timestamp(_)) | (Value::Timestamp(_), DataType::Date)) {
                     return Match::Unmatched;
                 }
                 Match::Clause(PartClause {

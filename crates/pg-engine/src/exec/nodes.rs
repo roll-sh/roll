@@ -1454,6 +1454,13 @@ fn call_rows(plan: &Plan, ctx: &ExecCtx) -> Result<Vec<Row>> {
         CallRow::OrNone => rows.retain(|r| !r.is_empty()),
         CallRow::Columns => rows.iter_mut().filter(|r| r.is_empty()).for_each(|r| r.resize(*ncols, Value::Null)),
     }
+    // (In FROM a composite result that is NULL is a row of NULLs: ExecMakeTableFunctionResult. Of the function's columns as above; here
+    // of a lone output parameter's.)
+    if *scan && let [(_, crate::types::DataType::Row(t))] = &func.out_cols[..] {
+        for v in rows.iter_mut().flatten().filter(|v| v.is_null()) {
+            *v = Value::Record(Arc::new(vec![Value::Null; t.len()]));
+        }
+    }
     Ok(rows)
 }
 
