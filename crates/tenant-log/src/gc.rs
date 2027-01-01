@@ -723,8 +723,15 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             if manifest::lists(&key)
                 && let Some(raw) = objects.get(&key).await?
             {
-                let named = keys_in(&key, &raw).unwrap_or_default();
-                if !manifests.follow(&owner, named, &mut all, true).await? {
+                // (What it names may be another's, whom nothing else leads there any more.)
+                let known = match keys_in(&key, &raw) {
+                    Ok(named) => manifests.follow(&owner, named, &mut all, true).await?,
+                    Err(e) => {
+                        manifests.held.tenant(&owner, format!("its garbage {key} is unreadable: {e}"));
+                        false
+                    }
+                };
+                if !known {
                     book.drop(key, now);
                     continue;
                 }
@@ -877,9 +884,18 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     let held = manifests.held;
     let (held, newer) = held.say();
 
+    // What the last pass didn't get to goes before there is a book that doesn't name it any more: a list may be gone that led there. If
+    // storage doesn't let it go, this book names it as well.
+    let (again, new): (BTreeSet<String>, BTreeSet<String>) = doomed.keys.into_iter().partition(|k| repeated.contains(k));
+    doomed.keys = new;
+    let news = doomed.keys.len() as u64;
+    if let Err(e) = objects.delete_all(again.clone().into_iter()).await {
+        tracing::warn!(error = format!("{e:#}"), "garbage of the last collection couldn't be deleted; trying again in the next");
+        doomed.keys.extend(again);
+    }
     // First what is known, then what follows from it.
-    book.doomed = doomed.keys.difference(&repeated).cloned().collect();
-    let gone = book.doomed.len() as u64 + doomed.logs.values().map(|(s, i)| s.len() + i.len()).sum::<u64>() + removed.len() as u64;
+    book.doomed = doomed.keys.clone();
+    let gone = news + doomed.logs.values().map(|(s, i)| s.len() + i.len()).sum::<u64>() + removed.len() as u64;
     let next_ms = book.next(now, quarantine);
     if book != before && objects.put_if(BOOK, segment::pack_json(&book)?, version.as_ref()).await?.is_none() {
         return Err(Error::Storage(anyhow::anyhow!("garbage is being collected elsewhere")));
