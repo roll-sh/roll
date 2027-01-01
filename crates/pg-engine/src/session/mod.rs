@@ -3482,7 +3482,8 @@ impl Session {
                     Ok((!f.out_cols.is_empty()).then(|| {
                         f.out_cols
                             .iter()
-                            .map(|(n, t)| OutCol::new(n.clone(), t.clone()))
+                            .enumerate()
+                            .map(|(i, (n, t))| OutCol::new(crate::sql::binder::out_col_name(n, i), t.clone()))
                             .collect()
                     }))
                 }

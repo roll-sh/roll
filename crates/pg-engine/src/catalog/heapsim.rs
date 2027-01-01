@@ -1085,6 +1085,9 @@ pub(crate) enum Inserted<'a> {
     Other(Vec<&'a [u8]>),
 }
 
+/// `Heap::keep_displaced`'s answer, or how many the displaced rows are more than.
+type KeptDisplaced = std::result::Result<Option<std::sync::Arc<Displaced>>, usize>;
+
 #[derive(Debug, Default)]
 pub struct Heap {
     pages: Vec<Page>,
@@ -1140,7 +1143,7 @@ pub struct Heap {
     /// for the scans after: each sequential scan of a table whose rows a COPY put out of key
     /// order listed every key in heap order and found the longest rising run again (TPC-H
     /// part's 200,000 keys, a scan of q02, q14, q16, q17, q19 and q20 each).
-    displaced: parking_lot::Mutex<Option<([u64; 6], Option<std::sync::Arc<Displaced>>)>>,
+    displaced: parking_lot::Mutex<Option<([u64; 6], KeptDisplaced)>>,
 }
 
 impl Heap {
@@ -1675,15 +1678,23 @@ impl Heap {
     }
 
     /// The displaced rows kept by `keep_displaced` for the heap as it is now (None: none
-    /// kept; None inside: the model can't name them).
-    pub fn displaced_kept(&self) -> Option<Option<std::sync::Arc<Displaced>>> {
+    /// kept; None inside: the model can't name them, or they are more than `most`).
+    pub fn displaced_kept(&self, most: usize) -> Option<Option<std::sync::Arc<Displaced>>> {
         let sig = self.displaced_sig();
-        self.displaced.lock().as_ref().filter(|(s, _)| *s == sig).map(|(_, d)| d.clone())
+        match self.displaced.lock().as_ref().filter(|(s, _)| *s == sig)? {
+            (_, Ok(d)) => Some(d.clone().filter(|d| d.len() <= most)),
+            (_, Err(over)) => (most <= *over).then_some(None),
+        }
     }
 
     /// `displaced_kept`'s answer from now on, while the heap stays as it is.
     pub fn keep_displaced(&self, d: Option<std::sync::Arc<Displaced>>) {
-        *self.displaced.lock() = Some((self.displaced_sig(), d));
+        *self.displaced.lock() = Some((self.displaced_sig(), Ok(d)));
+    }
+
+    /// The same of more than `over` displaced rows, not listed.
+    pub fn keep_displaced_over(&self, over: usize) {
+        *self.displaced.lock() = Some((self.displaced_sig(), Err(over)));
     }
 
     /// Every row's key in heap (TID) order, when each row has one version: nothing updated,
@@ -3502,21 +3513,24 @@ mod tests {
         for k in [b"a", b"b", b"c"] {
             h.insert(k, 100, 0, 0, &mut mode);
         }
-        assert!(h.displaced_kept().is_none());
+        assert!(h.displaced_kept(usize::MAX).is_none());
         let rows = std::sync::Arc::new(vec![(b"b".to_vec(), 1u64, Some(b"c".to_vec()))]);
         h.keep_displaced(Some(rows.clone()));
-        assert_eq!(h.displaced_kept(), Some(Some(rows.clone())));
+        assert_eq!(h.displaced_kept(usize::MAX), Some(Some(rows.clone())));
+        assert_eq!(h.displaced_kept(0), Some(None), "more than none");
+        h.keep_displaced_over(5);
+        assert_eq!((h.displaced_kept(5), h.displaced_kept(6)), (Some(None), None));
         h.insert(b"d", 100, 0, 0, &mut mode);
-        assert!(h.displaced_kept().is_none(), "after an insert");
+        assert!(h.displaced_kept(usize::MAX).is_none(), "after an insert");
         h.keep_displaced(None);
-        assert_eq!(h.displaced_kept(), Some(None));
+        assert_eq!(h.displaced_kept(usize::MAX), Some(None));
         let xid = xids.assign();
         h.delete(b"b", xid, &Vis::new(&xids));
-        assert!(h.displaced_kept().is_none(), "after a delete");
+        assert!(h.displaced_kept(usize::MAX).is_none(), "after a delete");
         h.keep_displaced(None);
         xids.finish(xid, true);
         h.vacuum(&Vis::new(&xids), 1, false, Skip::None, false);
-        assert!(h.displaced_kept().is_none(), "after VACUUM");
+        assert!(h.displaced_kept(usize::MAX).is_none(), "after VACUUM");
     }
 
     /// Rows updated HOT again and again on one page, pruned between: each row's chain root

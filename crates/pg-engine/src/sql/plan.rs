@@ -1554,14 +1554,48 @@ pub struct InsertPlan {
 #[derive(Debug)]
 pub enum CopyRow {
     Values(Vec<crate::types::Value>),
-    /// A plain COPY's row into a table it may copy stored rows into (`CopyInParsed::stored`):
-    /// its values encoded as a stored row holds them after its header (the column count,
+    /// A plain COPY's rows into a table it may copy stored rows into (`CopyInParsed::stored`),
+    /// of lines that follow each other: each one's values encoded as a stored row holds them after its header (the column count,
     /// then each value: `storage::row::encode_value`), for `dml::StoredInsert`. Never a NULL.
-    Stored(Vec<u8>),
+    Stored(StoredLines),
     Exprs(Vec<Expr>),
     /// A line ON_ERROR ignore skipped: its defaults are evaluated as its place in the data
     /// comes (NextCopyFrom computes them before CopyFrom drops the row), nothing goes in.
     Skipped(Vec<Expr>, String),
+}
+
+impl CopyRow {
+    /// How many rows it is.
+    pub fn count(&self) -> usize {
+        match self {
+            CopyRow::Stored(s) => s.rows.len(),
+            _ => 1,
+        }
+    }
+}
+
+/// See `CopyRow::Stored`.
+#[derive(Debug)]
+pub struct StoredLines {
+    /// The rows' values, end to end.
+    pub data: Vec<u8>,
+    /// Each row's end in `data`, and its line in the chunk (`CopyRaw`).
+    pub rows: Vec<(usize, usize, usize)>,
+    pub chunk: Arc<str>,
+}
+
+impl StoredLines {
+    pub fn row(&self, i: usize) -> &[u8] {
+        &self.data[if i == 0 { 0 } else { self.rows[i - 1].0 }..self.rows[i].0]
+    }
+
+    pub fn raw_len(&self, i: usize) -> usize {
+        self.rows[i].2 - self.rows[i].1
+    }
+
+    pub fn raw(&self, i: usize) -> CopyRaw {
+        CopyRaw { chunk: self.chunk.clone(), start: self.rows[i].1, end: self.rows[i].2 }
+    }
 }
 
 /// COPY FROM's input: the table, and its rows as they are read (`CopyFromErrorCallback`).

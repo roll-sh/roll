@@ -1745,8 +1745,13 @@ impl Binder<'_, '_> {
                 loc,
             ));
         }
-        let i = number as usize - 1;
+        let mut i = number as usize - 1;
         if let Some(&fl) = self.fn_levels.last() {
+            // (In PL/pgSQL `$n` is a name: the parameter's, or an integer loop's variable called so.)
+            let level = &self.levels[fl];
+            if level.var_conflict.is_some() {
+                i = level.fn_arg_index(&format!("${number}")).unwrap_or(usize::MAX);
+            }
             let ty = match self.levels[fl].fn_args.as_ref().and_then(|a| a.get(i)) {
                 Some((_, t)) => t.clone(),
                 None => {
@@ -12420,7 +12425,7 @@ fn substitute_case_test(e: Expr, v: &Expr) -> Expr {
 }
 
 /// build_function_result_tupdesc: an unnamed OUT parameter's column is `column<N>`.
-pub(super) fn out_col_name(n: &str, i: usize) -> String {
+pub(crate) fn out_col_name(n: &str, i: usize) -> String {
     if n.is_empty() {
         format!("column{}", i + 1)
     } else {

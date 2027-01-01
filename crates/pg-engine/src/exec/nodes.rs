@@ -578,7 +578,12 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                         Ok(Some((plan, own))) => (plan, Some(Arc::new(own))),
                         Ok(None) => match folds.as_ref().map_or_else(|| crate::sql::binder::planning_error(input, &[], ctx), |f| f.of_generic(input, ctx)) {
                             Some(e) => return failed(e),
-                            None => (input.clone(), perms.clone()),
+                            None => {
+                                if custom.is_some() && !*scan && !*volatile {
+                                    ctx.keeps_generic(input);
+                                }
+                                (input.clone(), perms.clone())
+                            }
                         },
                         Err(e) => return failed(e),
                     };

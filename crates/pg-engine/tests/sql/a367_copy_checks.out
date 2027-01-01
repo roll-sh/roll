@@ -1,0 +1,60 @@
+> create table y(i int, t text, check (i < 5), check (length(t) < 4 or t <> 'long'))
+-- CREATE TABLE
+
+> copy y from stdin
+>> 1\ta
+>> 2\tlong
+ERROR 22P02: invalid input syntax for type integer: "1	a"
+CONTEXT: COPY y, line 1, column i: "1	a"
+
+> copy y from stdin
+>> 1\ta
+>> \N\tb
+>> 3\t\N
+>> 4\tccc
+ERROR 22P02: invalid input syntax for type integer: "1	a"
+CONTEXT: COPY y, line 1, column i: "1	a"
+
+> copy y from stdin
+>> 1\ta
+>> 7\tb
+>> 2\tc
+ERROR 22P02: invalid input syntax for type integer: "1	a"
+CONTEXT: COPY y, line 1, column i: "1	a"
+
+> copy y from stdin with (format csv)
+>> 4,"x y"
+>> ,
+>> 6,z
+ERROR 23514: new row for relation "y" violates check constraint "y_i_check"
+DETAIL: Failing row contains (6, z).
+CONTEXT: COPY y, line 3: "6,z"
+OBJECTS: schema=public table=y constraint=y_i_check
+
+> create table z(i int, check (10 / i < 6))
+-- CREATE TABLE
+
+> copy z from stdin
+>> 5
+>> 0
+ERROR 22012: division by zero
+CONTEXT: COPY z, line 2: "0"
+
+> copy z from stdin
+>> 5
+>> \N
+>> 1
+ERROR 23514: new row for relation "z" violates check constraint "z_i_check"
+DETAIL: Failing row contains (1).
+CONTEXT: COPY z, line 3: "1"
+OBJECTS: schema=public table=z constraint=z_i_check
+
+> select *, ctid from y
+i:int4 | t:text | ctid:27
+-- SELECT 0
+
+> select count(*) from z
+count:int8
+0
+-- SELECT 1
+
