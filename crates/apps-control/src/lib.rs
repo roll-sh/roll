@@ -662,6 +662,11 @@ pub struct Apps {
     pub deps: Deps,
     pub logs: Arc<LogHub>,
     lives: Mutex<HashMap<String, Arc<EnvLive>>>,
+    /// Environments whose service went to another node, until nothing here counts for them any more: what this node was still answering
+    /// then ends here. What they count is written as the others' is ([`Apps::flush_meters`]).
+    left: Mutex<Vec<Arc<EnvLive>>>,
+    /// Held while counters are written: a stop's last flush waits for one under way, which has taken its share already.
+    flushing: tokio::sync::Mutex<()>,
     queues: Mutex<HashMap<String, Arc<Notify>>>,
     cancels: Mutex<HashMap<String, CancellationToken>>,
     /// Jobs running on this node: id → its environment (`env_key`). Bounded per environment and
@@ -1321,6 +1326,8 @@ impl Apps {
             deps,
             logs,
             lives: Mutex::new(HashMap::new()),
+            left: Mutex::new(Vec::new()),
+            flushing: tokio::sync::Mutex::new(()),
             queues: Mutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
             running_jobs: Mutex::new(HashMap::new()),
@@ -8411,7 +8418,7 @@ impl Apps {
         if let Some(l) = self.lives.lock().get(&env_key(service, env))
             && let Some(cur) = l.meter.lock().current()
         {
-            minute_rows.retain(|r| r.minute != cur.minute);
+            // (Beside what's stored of this minute: another node's part, if the service came from there within it.)
             minute_rows.push(cur);
         }
         if step > 1 {
@@ -8506,36 +8513,54 @@ impl Apps {
         Ok(json!({ "days": days, "total_usd": total }))
     }
 
-    /// Write every environment's finished minutes (and, when `all`, the current ones).
+    /// Write every environment's finished minutes (and, when `all`, the current ones), and all that those have counted whose service
+    /// left this node.
     pub async fn flush_meters(self: &Arc<Self>, all: bool) {
+        let one = self.flushing.lock().await;
         let now = code_sql::now_ms();
         for l in self.lives() {
-            let minutes = l.meter.lock().take(now, all);
-            let routes = l.route_meter.lock().take(now, all);
-            let traffic = l.flows.lock().take(now, all);
-            if minutes.is_empty() && routes.is_empty() && traffic.is_empty() {
-                continue;
-            }
-            // The same minutes to search drains that take metrics, for a service of a project that has one.
-            if !minutes.is_empty() && self.drain_minutes_for.lock().contains(&l.service) {
-                let rows: Vec<store::MinuteRow> = minutes.iter().map(|m| m.row()).collect();
-                let instances = rows.iter().flat_map(|r| l.instance_minute(r.minute).into_iter().map(|(name, deployment, cores, memory)| drains::InstanceMinute { minute: r.minute, name, deployment, cores, memory })).collect();
-                self.drain_minutes(drains::MinuteBatch { service: l.service.clone(), environment: l.env.clone(), rows, instances });
-            }
-            let (svc, env) = (l.service.clone(), l.env.clone());
-            let _ = self
-                .db(move |s| {
-                    s.put_minutes(&svc, &env, &minutes.iter().map(|m| m.row()).collect::<Vec<_>>())?;
-                    s.put_route_minutes(&svc, &env, &routes)?;
-                    s.put_traffic_minutes(&svc, &env, &traffic)?;
-                    for m in &minutes {
-                        s.add_usage(&svc, &env, m.minute / 60, &m.usage())?;
-                    }
-                    Ok(())
-                })
-                .await;
+            self.write_meters(&l, now, all, true).await;
         }
+        let left = std::mem::take(&mut *self.left.lock());
+        for l in left {
+            // Asked before its counters are taken: whoever lets go of it in between has counted first.
+            let nobody_counts = Arc::strong_count(&l) == 1;
+            // (Not to drains: they keep a minute's first document, and the new owner's comes.)
+            self.write_meters(&l, now, true, false).await;
+            if !nobody_counts {
+                self.left.lock().push(l);
+            }
+        }
+        drop(one);
         self.logs.flush().await;
+    }
+
+    /// What `l` counted, taken out of it and then written: once, or not at all if that fails.
+    async fn write_meters(self: &Arc<Self>, l: &EnvLive, now: i64, all: bool, drains: bool) {
+        let minutes = l.meter.lock().take(now, all);
+        let routes = l.route_meter.lock().take(now, all);
+        let traffic = l.flows.lock().take(now, all);
+        if minutes.is_empty() && routes.is_empty() && traffic.is_empty() {
+            return;
+        }
+        // The same minutes to search drains that take metrics, for a service of a project that has one.
+        if drains && !minutes.is_empty() && self.drain_minutes_for.lock().contains(&l.service) {
+            let rows: Vec<store::MinuteRow> = minutes.iter().map(|m| m.row()).collect();
+            let instances = rows.iter().flat_map(|r| l.instance_minute(r.minute).into_iter().map(|(name, deployment, cores, memory)| drains::InstanceMinute { minute: r.minute, name, deployment, cores, memory })).collect();
+            self.drain_minutes(drains::MinuteBatch { service: l.service.clone(), environment: l.env.clone(), rows, instances });
+        }
+        let (svc, env) = (l.service.clone(), l.env.clone());
+        let _ = self
+            .db(move |s| {
+                s.add_minutes(&svc, &env, &minutes.iter().map(|m| m.row()).collect::<Vec<_>>())?;
+                s.put_route_minutes(&svc, &env, &routes)?;
+                s.put_traffic_minutes(&svc, &env, &traffic)?;
+                for m in &minutes {
+                    s.add_usage(&svc, &env, m.minute / 60, &m.usage())?;
+                }
+                Ok(())
+            })
+            .await;
     }
 
     pub fn overview(&self) -> Value {

@@ -3404,7 +3404,11 @@ impl Apps {
         let lives: Vec<_> = self.lives().into_iter().filter(|l| l.service == service).collect();
         let shared = self.deps.runtime.shares_instances();
         for l in lives {
-            self.lives.lock().remove(&crate::env_key(&l.service, &l.env));
+            {
+                // What it counted, and what's still answered here, is written by the next flushes: the move doesn't wait for it.
+                let mut lives = self.lives.lock();
+                self.left.lock().extend(lives.remove(&crate::env_key(&l.service, &l.env)));
+            }
             if shared {
                 l.let_go().await;
             } else {
