@@ -397,7 +397,7 @@ impl SegmentGate for FetchGate {
         }
         let wait = || self.rt.block_on(self.fetch.wait_ready(ranges));
         let r = match tokio::runtime::Handle::try_current() {
-            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(wait),
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => steps::aside(wait),
             // Inside a current-thread runtime blocking would stall the download itself.
             Ok(_) => return Err(std::io::Error::other("a segment still downloading can't be read on a current-thread runtime")),
             Err(_) => wait(),

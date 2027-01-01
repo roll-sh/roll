@@ -286,11 +286,7 @@ struct PoolState {
 /// Do what may take seconds, as a statement can: the Tokio worker is handed on meanwhile, so that unrelated work (in particular
 /// /healthz and the supervisor's readiness signals) is still polled.
 pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
-    if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
-        tokio::task::block_in_place(f)
-    } else {
-        f()
-    }
+    steps::aside(f)
 }
 
 /// A session that nobody is behind any more ends: after `silent` when its transaction hears nothing (a node that is gone without a

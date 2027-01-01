@@ -33,7 +33,7 @@ use std::time::Instant;
 pub(crate) fn write(access: &Arc<Access>, e: AuditEvent) {
     if let Some(e) = access.store.queue_audit(e) {
         match tokio::runtime::Handle::try_current() {
-            Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(|| access.store.audit(&e)),
+            Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => steps::aside(|| access.store.audit(&e)),
             Ok(rt) => {
                 let access = access.clone();
                 drop(rt.spawn_blocking(move || access.store.audit(&e)));

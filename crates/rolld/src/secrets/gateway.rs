@@ -712,7 +712,7 @@ mod tests {
                 workloads: Some(tokens.clone()),
                 gateways: Some(hub.clone()),
             };
-            let secrets = Arc::new(tokio::task::block_in_place(|| Secrets::new(self.db.clone(), self.ws.clone(), opts)).unwrap());
+            let secrets = Arc::new(steps::aside(|| Secrets::new(self.db.clone(), self.ws.clone(), opts)).unwrap());
             hub.set_secrets(secrets.clone());
             let router = roll_workspace::router(self.ws.clone())
                 .merge(roll_secrets::router(secrets.clone()))

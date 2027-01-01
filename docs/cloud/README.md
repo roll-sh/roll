@@ -848,6 +848,7 @@ response body ends:
 | `duration_ms` | until the response body ended |
 | `ttfb_ms` | until the response head was sent |
 | `bytes` | response body bytes |
+| `held_ms` | only where it's more than 100: for so long the request, or its body, had a thread of rolld's without a break, and nothing else ran there. Waiting isn't in it, nor what it did aside (`steps::aside`, calls to the system database too) or by tasks of its own. Of what the edge only passes on (`dashboard`, `queues`) it's the answer's body alone |
 | `forwarded` | `true` when another node forwarded the request here (it logged it too) |
 | `indexing` | `true` on a search's 503 that says its repo's index is still being built |
 
@@ -863,6 +864,7 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `Latency` | Milliseconds | `product`; `service` = `rolld` | `ttfb_ms` of each request (p50/p99 are CloudWatch statistics) |
 | `Requests` | Count | `product`; `service` | 1 per request |
 | `Http5xx` | Count | `product`; `service` | 1 per 5xx answer, except those with `indexing` |
+| `Held` | Milliseconds | `route`; `service` | `held_ms` of each request that has one, also of those another node forwarded |
 | `Handoffs` | Count | `service` | leases this node handed to another (per minute, and after a drain) |
 | `HandoffFailures` | Count | `service` | handoffs that timed out with requests in flight, whose release didn't reach the backend, or that a drain left behind |
 | `LeaseTakeovers` | Count | `service` | leases taken from a holder that never released them (it died or was cut off) |
@@ -884,7 +886,7 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `PreviewScreenshots`, `PreviewScreenshotFailures` | Count | `service` | previews' screenshot runs kept, and those that failed (`roll_previews::Engine::stats`) |
 | `DashboardErrors`, `DashboardStaleErrors` | Count | none | broken dashboard pages browsers reported (a metric filter on the dashboard server's `dashboard_client_error` lines), and those that were a replaced build's chunk failing after the tab's reload (`stale`) |
 
-Forwarded requests carry no metrics: the node that received them counted them. The lease
+Forwarded requests carry no metrics but `Held`: the node that received them counted them. The lease
 counters come from `roll_cluster::Cluster::stats` (roll-cluster has no AWS code).
 
 Alarms (`deploy/cloud/README.md`, "Alarms"): `errors` on `Http5xx`; `latency` on the slowest
