@@ -7,7 +7,7 @@ use crate::work::{Held, Work};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// A collation (and with it a character set). Cheap to copy and compare.
 #[derive(Clone, Copy)]
@@ -69,6 +69,9 @@ static UNICODE: [Info; 27] = [
     info(160, "utf32_unicode_ci", Charset::Utf32, Order::Uca(Version::V400, 1), false),
     info(182, "utf32_unicode_520_ci", Charset::Utf32, Order::Uca(Version::V520, 1), false),
 ];
+
+/// Ids are less.
+const IDS: usize = 512;
 
 /// Every collation, by id.
 static ALL: LazyLock<Vec<Collation>> = LazyLock::new(|| {
@@ -385,9 +388,23 @@ impl Collation {
 
     /// Two characters are the same to it (LIKE, LOCATE, REPLACE's like).
     pub fn same_char(self, a: char, b: char) -> bool {
-        if a == b {
-            return true;
+        if a.is_ascii() && b.is_ascii() {
+            let first = self.ascii();
+            return first[a as usize] == first[b as usize];
         }
+        a == b || self.same_weight(a, b)
+    }
+
+    /// Of each ASCII character the first one that is the same to it: what [`Collation::same_weight`] says of them, asked once.
+    fn ascii(self) -> &'static [u8; 128] {
+        static FIRST: [OnceLock<Box<[u8; 128]>>; IDS] = [const { OnceLock::new() }; IDS];
+        FIRST[self.0.id as usize].get_or_init(|| {
+            Box::new(std::array::from_fn(|c| (0..c as u8).find(|&first| self.same_weight(first as char, c as u8 as char)).unwrap_or(c as u8)))
+        })
+    }
+
+    /// Two different characters.
+    fn same_weight(self, a: char, b: char) -> bool {
         match self.0.order {
             Order::Bytes | Order::CodePoints => false,
             Order::Weights(t) => {
@@ -1044,6 +1061,22 @@ mod tests {
             Item::Many => slowly(l, item, &text[n..]),
             i => l.fits(i, c) && slowly(l, item + 1, &text[n..]),
         }
+    }
+
+    #[test]
+    fn ascii_characters_are_the_same_as_their_weights_say() {
+        for &c in Collation::all() {
+            // (Two by two, all of them: letters in both cases, digits, signs, and those that weigh nothing.)
+            for a in (0..128u8).step_by(if c.id() % 8 == 0 { 1 } else { 7 }) {
+                for b in 0..128u8 {
+                    let (x, y) = (a as char, b as char);
+                    assert_eq!(c.same_char(x, y), x == y || c.same_weight(x, y), "{c:?} {x:?} {y:?}");
+                }
+            }
+        }
+        let is = |name: &str, a, b| Collation::by_name(name).unwrap().same_char(a, b);
+        assert!(is("utf8mb4_0900_ai_ci", 'k', 'K') && !is("utf8mb4_0900_as_cs", 'k', 'K') && !is("utf8mb4_bin", 'k', 'K'));
+        assert!(is("utf8mb4_0900_ai_ci", 'e', 'é') && !is("utf8mb4_0900_as_ci", 'e', 'é') && !is("utf8mb4_tr_0900_ai_ci", 'i', 'I'));
     }
 
     #[test]

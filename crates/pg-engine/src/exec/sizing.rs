@@ -130,6 +130,8 @@ pub struct Models {
     pages: parking_lot::RwLock<estpages::Record>,
     /// Bytes of the models `kept::build_in_background` laid out for this database.
     laid_out_ahead: std::sync::atomic::AtomicUsize,
+    /// Held while a kept table is measured (`kept::pages_of`): one at a time, as each is laid out for a moment.
+    measuring: parking_lot::Mutex<()>,
     /// The tables kept and not laid out yet, or being laid out (`RelFiles::kept`, `building`): what `Database::models` asks.
     saved: std::sync::Arc<Saved>,
 }
@@ -195,6 +197,7 @@ impl Default for Models {
             vm_maybe: Default::default(),
             pages: Default::default(),
             laid_out_ahead: Default::default(),
+            measuring: Default::default(),
             saved,
         }
     }
@@ -341,6 +344,8 @@ pub struct RelFiles {
     /// Kept tables' sizes as their records' headers have them (`kept::sizes`; None: the
     /// record has none), read before their models are laid out.
     kept_sizes: HashMap<u32, Option<kept::Sizes>>,
+    /// Kept tables' relations by table: each one's main, fsm and vm pages, as somebody asked for them (`kept::pages_of`).
+    kept_pages: HashMap<u32, HashMap<u32, [u32; 3]>>,
 }
 
 /// A BRIN index's summarized page ranges: those its build covered (the heap's pages then,
@@ -8053,9 +8058,14 @@ pub fn end_probe(t: &Table, index: u32, lo: Option<&[u8]>, hi: Option<&[u8]>, re
 /// version was written at (what its ctid shows), else (a row stored before its heap was
 /// laid out afresh) where the model has it. None when the table's heap isn't modelled.
 pub fn row_tids(t: &Table, rows: &[(Vec<u8>, bytes::Bytes)], ctx: &ExecCtx) -> Option<Vec<Option<Tid>>> {
+    row_tids_of(t, rows.iter().map(|(k, b)| (&k[..], &b[..])), ctx)
+}
+
+/// `row_tids` of rows held otherwise.
+pub(super) fn row_tids_of<'a>(t: &Table, rows: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, ctx: &ExecCtx) -> Option<Vec<Option<Tid>>> {
     heap_blocks(t, ctx).ok().flatten()?;
     let mut out: Vec<Option<Tid>> = rows
-        .iter()
+        .clone()
         .map(|(_, b)| super::scan::stored_tid(b))
         .collect();
     let rf = ctx.sess.db.models(t.oid).read();
@@ -8076,18 +8086,18 @@ pub fn row_tids(t: &Table, rows: &[(Vec<u8>, bytes::Bytes)], ctx: &ExecCtx) -> O
 /// rows in an earlier page's free space; `Heap::inserted_in_heap_order`): those outside the
 /// longest run whose keys rise in heap order, each with its place in heap order and the key
 /// of the run row after it there (None: after them all). None: the model can't name them
-/// (rows updated or deleted, or not modelled).
-pub fn displaced_inserts(t: &Table, ctx: &ExecCtx) -> Option<Arc<heapsim::Displaced>> {
-    use super::heaporder::{displaced, is_set};
+/// (rows updated or deleted, or not modelled), or they are more than `most`.
+pub fn displaced_inserts(t: &Table, most: usize, ctx: &ExecCtx) -> Option<Arc<heapsim::Displaced>> {
+    use super::heaporder::{displaced_within, is_set};
     heap_blocks(t, ctx).ok().flatten()?;
     let rf = ctx.sess.db.models(t.oid).read();
     let h = rf.heaps.get(&t.oid)?;
     // (The answer for the heap as it is, from the scan before: `Heap::displaced_kept`.)
-    if let Some(kept) = h.displaced_kept() {
+    if let Some(kept) = h.displaced_kept(most) {
         return kept;
     }
-    fn collect<K: Ord + Copy>(keys: &[K], key: impl Fn(K) -> Vec<u8>) -> Arc<heapsim::Displaced> {
-        let (bits, _) = displaced(keys);
+    fn collect<K: Ord + Copy>(keys: &[K], most: usize, key: impl Fn(K) -> Vec<u8>) -> Option<Arc<heapsim::Displaced>> {
+        let (bits, _) = displaced_within(keys, most)?;
         let mut out = Vec::new();
         // (Walked backward: the run row after each.)
         let mut next = None;
@@ -8099,14 +8109,23 @@ pub fn displaced_inserts(t: &Table, ctx: &ExecCtx) -> Option<Arc<heapsim::Displa
             }
         }
         out.reverse();
-        Arc::new(out)
+        Some(Arc::new(out))
     }
     let out = h.inserted_for_scan().map(|keys| match keys {
-        heapsim::Inserted::Ascending(rows, map) => collect(&rows, |r| map.copy_key(r).expect("checked row")),
-        heapsim::Inserted::Other(keys) => collect(&keys, <[u8]>::to_vec),
+        heapsim::Inserted::Ascending(rows, map) => collect(&rows, most, |r| map.copy_key(r).expect("checked row")),
+        heapsim::Inserted::Other(keys) => collect(&keys, most, <[u8]>::to_vec),
     });
-    h.keep_displaced(out.clone());
-    out
+    match out {
+        Some(None) => {
+            h.keep_displaced_over(most);
+            None
+        }
+        out => {
+            let out = out.flatten();
+            h.keep_displaced(out.clone());
+            out
+        }
+    }
 }
 
 /// The rows' locations as a bitmap heap scan reads them: their HOT chains' roots (what
@@ -9062,6 +9081,19 @@ fn fork_blocks_bound(oid: u32, fork: Fork, ctx: &ExecCtx) -> Result<Option<u64>>
         };
         return Ok(Some((fork == Fork::Main && matches!(r.5, 'r' | 'i' | 't')) as u64));
     };
+    // (The sizes of a table nobody has used since a clean restart: those it was kept with. A look at every relation's size, as
+    // monitoring takes, doesn't lay every table out.)
+    if let Rel::Heap(t) | Rel::Index(t, _) | Rel::Toast(t, _) = &rel
+        && !matches!(&rel, Rel::Index(_, ix) if cat.indexes.get(ix).is_some_and(|i| i.method != "btree"))
+        && let Some(p) = kept::pages_of(t.oid, oid, ctx)?
+    {
+        match fork {
+            Fork::Main => return Ok(Some(p[0] as u64)),
+            Fork::Fsm => return Ok(Some(p[1] as u64)),
+            Fork::Vm => return Ok(Some(p[2] as u64)),
+            Fork::Init => {}
+        }
+    }
     Ok(Some(match rel {
         Rel::None => 0,
         Rel::OnePage(unlogged) => match fork {
@@ -9191,12 +9223,13 @@ fn fork_blocks_bound(oid: u32, fork: Fork, ctx: &ExecCtx) -> Result<Option<u64>>
                 _ => rf.btrees.get(&ix).map_or(1, |b| b.nblocks()) as u64,
             }
         }
+        // (No model says anything of an init fork.)
+        Rel::Toast(t, is_index) if fork == Fork::Init => (is_index && t.unlogged) as u64,
         Rel::Toast(t, is_index) => {
             let rf = ctx.sess.db.models(t.oid).read();
             if is_index {
                 match fork {
                     Fork::Main => rf.btrees.get(&(t.toast + 1)).map_or(1, |b| b.nblocks()) as u64,
-                    Fork::Init => t.unlogged as u64,
                     _ => 0,
                 }
             } else {

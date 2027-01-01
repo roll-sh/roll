@@ -26,6 +26,12 @@ pub(super) type Held = (u64, Vec<u8>, Bytes);
 /// increase (`displaced`), and which of those come before a run row stored ahead of them
 /// (`early`): two bit sets.
 pub(super) fn displaced<T: Ord + Copy>(tids: &[T]) -> (Vec<u64>, Vec<u64>) {
+    displaced_within(tids, usize::MAX).expect("no limit")
+}
+
+/// `displaced` of `most` rows at most (None: they are more, seen as soon as that is sure: each
+/// row past the longest run so far is one).
+pub(super) fn displaced_within<T: Ord + Copy>(tids: &[T], most: usize) -> Option<(Vec<u64>, Vec<u64>)> {
     const NONE: u32 = u32::MAX;
     // (Patience sorting: `tails[k]` is the row ending the run of length k + 1 with the
     // smallest last TID; `prev` links each row to the one before it in its run.)
@@ -42,6 +48,9 @@ pub(super) fn displaced<T: Ord + Copy>(tids: &[T]) -> (Vec<u64>, Vec<u64>) {
             tails.push(i as u32);
         } else {
             tails[j] = i as u32;
+            if i + 1 - tails.len() > most {
+                return None;
+            }
         }
     }
     let words = tids.len().div_ceil(64);
@@ -60,7 +69,7 @@ pub(super) fn displaced<T: Ord + Copy>(tids: &[T]) -> (Vec<u64>, Vec<u64>) {
             early[i / 64] |= 1 << (i % 64);
         }
     }
-    (bits, early)
+    Some((bits, early))
 }
 
 pub(super) fn is_set(bits: &[u64], i: usize) -> bool {

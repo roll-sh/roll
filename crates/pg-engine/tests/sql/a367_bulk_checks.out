@@ -1,0 +1,274 @@
+> create table src as select g as i, case when g % 7 <> 0 then 'r' || g end as t from generate_series(1, 1000) g
+-- SELECT 1000
+
+> create table a(i int not null, t text, constraint lt check (i < 700), constraint c2 check (t <> 'r650' or t is null))
+-- CREATE TABLE
+
+> insert into a select g, 'x' from generate_series(1, 600) g
+-- INSERT 0 600
+
+> insert into a select g, 'r' || g from generate_series(1, 1000) g
+ERROR 23514: new row for relation "a" violates check constraint "c2"
+DETAIL: Failing row contains (650, r650).
+OBJECTS: schema=public table=a constraint=c2
+
+> insert into a select * from src
+ERROR 23514: new row for relation "a" violates check constraint "c2"
+DETAIL: Failing row contains (650, r650).
+OBJECTS: schema=public table=a constraint=c2
+
+> insert into a select i, t from src where i < 650
+-- INSERT 0 649
+
+> select count(*), min(ctid), max(ctid), sum(i) from a
+count:int8 | min:27 | max:27 | sum:int8
+1249 | (0,1) | (12,138) | 391225
+-- SELECT 1
+
+> insert into a select nullif(g, 300), null from generate_series(1, 600) g
+ERROR 23502: null value in column "i" of relation "a" violates not-null constraint
+DETAIL: Failing row contains (null, null).
+OBJECTS: schema=public table=a column=i
+
+> insert into a select g, repeat('long', g * 20) from generate_series(1, 300) g
+-- INSERT 0 300
+
+> select count(*), max(ctid), max(length(t)) from a
+count:int8 | max:27 | max:int4
+1549 | (24,4) | 24000
+-- SELECT 1
+
+> create table b(i int, check (100 / i > 0))
+-- CREATE TABLE
+
+> insert into b select 50 - g from generate_series(1, 90) g
+ERROR 22012: division by zero
+
+> insert into b select 100 / (g - 5) from generate_series(1, 90) g
+ERROR 23514: new row for relation "b" violates check constraint "b_i_check"
+DETAIL: Failing row contains (-25).
+OBJECTS: schema=public table=b constraint=b_i_check
+
+> insert into b select case when g = 40 then 1 / (g - 40) else g + 65 end from generate_series(1, 90) g
+ERROR 23514: new row for relation "b" violates check constraint "b_i_check"
+DETAIL: Failing row contains (101).
+OBJECTS: schema=public table=b constraint=b_i_check
+
+> insert into b select nullif(g, 7) from generate_series(1, 90) g
+-- INSERT 0 90
+
+> select count(*), count(i), max(ctid) from b
+count:int8 | count:int8 | max:27
+90 | 89 | (0,174)
+-- SELECT 1
+
+> create function told(int) returns int language plpgsql immutable as 'begin raise notice ''told %'', $1; return $1; end'
+-- CREATE FUNCTION
+
+> create function over(int) returns boolean language sql immutable as 'select $1 > told(0)'
+-- CREATE FUNCTION
+
+> create table c(i int not null, check (over(i)), check (i < told(900) + 1))
+-- CREATE TABLE
+
+> insert into c select g from generate_series(1, 600) g where g < 0
+-- INSERT 0 0
+
+> insert into c select null::int from generate_series(1, 600) g
+ERROR 23502: null value in column "i" of relation "c" violates not-null constraint
+DETAIL: Failing row contains (null).
+OBJECTS: schema=public table=c column=i
+
+> insert into c select g from generate_series(1, 600) g
+NOTICE 00000: told 0
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+NOTICE 00000: told 900
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+-- INSERT 0 600
+
+> insert into c select 500 - g from generate_series(1, 600) g
+NOTICE 00000: told 0
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+NOTICE 00000: told 900
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+ERROR 23514: new row for relation "c" violates check constraint "c_i_check"
+DETAIL: Failing row contains (0).
+OBJECTS: schema=public table=c constraint=c_i_check
+
+> insert into c select i from src
+NOTICE 00000: told 0
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+NOTICE 00000: told 900
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+ERROR 23514: new row for relation "c" violates check constraint "c_i_check1"
+DETAIL: Failing row contains (901).
+OBJECTS: schema=public table=c constraint=c_i_check1
+
+> insert into c select i from src where i < 901
+NOTICE 00000: told 0
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+NOTICE 00000: told 900
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+-- INSERT 0 900
+
+> select count(*), sum(i), max(ctid) from c
+count:int8 | sum:int8 | max:27
+1500 | 585750 | (12,187)
+-- SELECT 1
+
+> prepare p as insert into c select g from generate_series(1, $1) g
+-- PREPARE
+
+> execute p(300)
+NOTICE 00000: told 0
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+NOTICE 00000: told 900
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+-- INSERT 0 300
+
+> create or replace function told(int) returns int language plpgsql immutable as 'begin raise notice ''now %'', $1; return $1 / 3; end'
+-- CREATE FUNCTION
+
+> execute p(300)
+NOTICE 00000: now 0
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+NOTICE 00000: now 900
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+-- INSERT 0 300
+
+> execute p(400)
+NOTICE 00000: now 0
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+CONTEXT: SQL function "over" during inlining
+NOTICE 00000: now 900
+CONTEXT: PL/pgSQL function told(integer) line 1 at RAISE
+ERROR 23514: new row for relation "c" violates check constraint "c_i_check1"
+DETAIL: Failing row contains (301).
+OBJECTS: schema=public table=c constraint=c_i_check1
+
+> create function boom(int) returns int language plpgsql immutable as 'begin raise ''boom''; end'
+-- CREATE FUNCTION
+
+> create table d(i int, check (i > 0 or i > boom(1)))
+-- CREATE TABLE
+
+> insert into d select g from generate_series(1, 600) g
+ERROR P0001: boom
+CONTEXT: PL/pgSQL function boom(integer) line 1 at RAISE
+
+> create function seen(int) returns boolean language plpgsql as 'begin return (select count(*) from e) < 5; end'
+-- CREATE FUNCTION
+
+> create table e(i int, check (seen(i)))
+-- CREATE TABLE
+
+> insert into e select g from generate_series(1, 4) g
+-- INSERT 0 4
+
+> insert into e select g from generate_series(1, 4) g
+ERROR 23514: new row for relation "e" violates check constraint "e_i_check"
+DETAIL: Failing row contains (2).
+OBJECTS: schema=public table=e constraint=e_i_check
+
+> create table f(i int, j int, check (f is not null), check ((f).i < 5))
+-- CREATE TABLE
+
+> insert into f select g, g from generate_series(1, 4) g
+-- INSERT 0 4
+
+> insert into f select g, g from generate_series(1, 9) g
+ERROR 23514: new row for relation "f" violates check constraint "f_i_check"
+DETAIL: Failing row contains (5, 5).
+OBJECTS: schema=public table=f constraint=f_i_check
+
+> select count(*) from e union all select count(*) from f
+count:int8
+4
+4
+-- SELECT 2
+
+> create table h(i int, t timestamptz default '2001-01-01', n numeric(6,2), v varchar(5), dt date, check (n < 500), check (v in ('a', 'b', 'c5')), check (dt >= '2000-01-01'))
+-- CREATE TABLE
+
+> insert into h select g, now(), g / 2.0, 'b', date '2000-01-01' + g from generate_series(1, 990) g
+-- INSERT 0 990
+
+> insert into h select g, '2002-02-02', g / 2.0, 'b', date '2000-01-01' + g from generate_series(1, 1100) g
+ERROR 23514: new row for relation "h" violates check constraint "h_n_check"
+DETAIL: Failing row contains (1000, 2002-02-02 00:00:00+00, 500.00, b, 2002-09-27).
+OBJECTS: schema=public table=h constraint=h_n_check
+
+> insert into h(i, n, v) select g, g, 'c' || g from generate_series(5, 9) g
+ERROR 23514: new row for relation "h" violates check constraint "h_v_check"
+DETAIL: Failing row contains (6, 2001-01-01 00:00:00+00, 6.00, c6, null).
+OBJECTS: schema=public table=h constraint=h_v_check
+
+> select count(*), sum(n), count(distinct t), max(dt) from h
+count:int8 | sum:numeric | count:int8 | max:date
+990 | 245272.50 | 1 | 2002-09-17
+-- SELECT 1
+
+> create table h2(k int) inherits (h)
+-- CREATE TABLE
+
+> insert into h2 select g, '2003-03-03', 1, 'a', '2001-01-01', g from generate_series(1, 300) g
+-- INSERT 0 300
+
+> insert into h2 select g, '2003-03-03', 1, 'z', '2001-01-01', g from generate_series(1, 300) g
+ERROR 23514: new row for relation "h2" violates check constraint "h_v_check"
+DETAIL: Failing row contains (1, 2003-03-03 00:00:00+00, 1.00, z, 2001-01-01, 1).
+OBJECTS: schema=public table=h2 constraint=h_v_check
+
+> create table u(i int primary key, check (i <> 250))
+-- CREATE TABLE
+
+> insert into u select g from generate_series(1, 249) g
+-- INSERT 0 249
+
+> insert into u select g from generate_series(240, 300) g
+ERROR 23505: duplicate key value violates unique constraint "u_pkey"
+DETAIL: Key (i)=(240) already exists.
+OBJECTS: schema=public table=u constraint=u_pkey
+
+> insert into u select g from generate_series(251, 600) g
+-- INSERT 0 350
+
+> select count(*), max(ctid) from u
+count:int8 | max:27
+599 | (2,148)
+-- SELECT 1
+
+> create table w(i int primary key)
+-- CREATE TABLE
+
+> create function puts(int) returns int language plpgsql as $$ begin if current_setting('t.in', true) is distinct from 'y' then perform set_config('t.in', 'y', false); insert into w values ($1); perform set_config('t.in', '', false); end if; return 0; end $$
+-- CREATE FUNCTION
+
+> create function hides(int) returns int language plpgsql immutable as 'begin return puts($1); end'
+-- CREATE FUNCTION
+
+> alter table w add check (i > hides(7)) not valid
+-- ALTER TABLE
+
+> insert into w select g from generate_series(20, 500) g
+-- INSERT 0 481
+
+> select count(*), min(i) from w
+count:int8 | min:int4
+482 | 7
+-- SELECT 1
+
+> truncate w
+-- TRUNCATE TABLE
+
+> insert into w select g from generate_series(1, 500) g
+ERROR 23505: duplicate key value violates unique constraint "w_pkey"
+DETAIL: Key (i)=(7) already exists.
+OBJECTS: schema=public table=w constraint=w_pkey
+

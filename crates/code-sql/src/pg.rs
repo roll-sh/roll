@@ -9,7 +9,7 @@ use crate::{Error, Isolation, PgOptions, Result, ValueRef, translate};
 use bytes::{BufMut, BytesMut};
 use parking_lot::{Condvar, Mutex};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -23,8 +23,9 @@ use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 
-/// Prepared statements kept per connection.
-const STATEMENTS: usize = 512;
+/// Prepared statements kept per connection. Each takes some 20 KB at the server, and a connection that goes from pool to pool gets to
+/// know all products': 23 MB with 512 of them, 15 with 64, for one more round trip with every third or fourth statement.
+const STATEMENTS: usize = 64;
 /// Times a write is re-run after serialization failures and deadlocks.
 const MAX_CONFLICT_RETRIES: u32 = 40;
 /// Times a read or a write is re-run after its connection dropped (before any commit), backing
@@ -200,7 +201,23 @@ pub(crate) struct Pool {
     inner: Arc<PoolInner>,
 }
 
+/// How a pool's sessions log in, and what they're for. Those of another pool can become this one's if all of it is the same.
+#[derive(PartialEq)]
+struct Login {
+    /// (With the password: never shown.)
+    url: String,
+    ca: Option<std::path::PathBuf>,
+    /// The cluster's own (its leases): it isn't counted among those who wait, however many they are.
+    membership: bool,
+    /// Every session is `default_transaction_read_only` (a read region's replica: lib.rs,
+    /// [`crate::Db::connect_read_only`]).
+    read_only: bool,
+    /// [`PgOptions::hands_on_for`].
+    hands_on_for: Duration,
+}
+
 struct PoolInner {
+    login: Arc<Login>,
     config: tokio_postgres::Config,
     tls: Option<MakeRustlsConnect>,
     schema: Arc<str>,
@@ -213,11 +230,6 @@ struct PoolInner {
     /// ([`limit_connections`]).
     cap: Option<Arc<Cap>>,
     server: Arc<Server>,
-    /// The cluster's own (its leases): it isn't counted among those who wait, however many they are.
-    membership: bool,
-    /// Every session is `default_transaction_read_only` (a read region's replica: lib.rs,
-    /// [`crate::Db::connect_read_only`]).
-    read_only: bool,
 }
 
 /// The connections a pool has opened.
@@ -226,8 +238,34 @@ pub struct Opened {
     pub connections: u64,
     /// So many of them once an idle one had been closed for it, as the process had all it may have ([`limit_connections`]).
     pub in_place: u64,
+    /// Not opened: so often it got another pool's idle one instead.
+    pub handed: u64,
     /// How long they took to log in, all together. (Not the wait for a place.)
     pub took: Duration,
+    /// So often somebody had to wait for a connection, as the pool had none idle: for a place, a login or one that comes back.
+    pub waits: u64,
+    /// How long, all together.
+    pub waited: Duration,
+}
+
+impl Opened {
+    /// What came since `was`.
+    pub fn since(self, was: Opened) -> Opened {
+        Opened { connections: self.connections - was.connections, in_place: self.in_place - was.in_place, handed: self.handed - was.handed, took: self.took - was.took, waits: self.waits - was.waits, waited: self.waited - was.waited }
+    }
+}
+
+impl std::ops::AddAssign for Opened {
+    fn add_assign(&mut self, more: Opened) {
+        *self = Opened { connections: self.connections + more.connections, in_place: self.in_place + more.in_place, handed: self.handed + more.handed, took: self.took + more.took, waits: self.waits + more.waits, waited: self.waited + more.waited };
+    }
+}
+
+/// The longest that somebody waited for a connection of each pool since this was asked last.
+static LONGEST: Mutex<BTreeMap<Arc<str>, Duration>> = Mutex::new(BTreeMap::new());
+
+pub fn longest_waits() -> BTreeMap<Arc<str>, Duration> {
+    std::mem::take(&mut *LONGEST.lock())
 }
 
 static OPENED: Mutex<BTreeMap<Arc<str>, Opened>> = Mutex::new(BTreeMap::new());
@@ -350,6 +388,10 @@ fn waited_out(schema: &str, waited: Duration) -> Error {
 const LOCK_WAIT: Duration = Duration::from_millis(500);
 const SCHEMA_WAIT: Duration = Duration::from_secs(60);
 
+fn application(schema: &str) -> String {
+    format!("roll-code {schema}")
+}
+
 impl Pool {
     pub(crate) fn connect(url: &str, schema: &str, opts: PgOptions, membership: bool, read_only: bool) -> Result<Pool> {
         let (mut config, tls) = pg_config(url, opts.ca.as_deref())?;
@@ -364,7 +406,7 @@ impl Pool {
             return Err(Error::Other(format!("bad schema name {schema:?}: use 1-63 letters, digits and _")));
         }
         // Which schema a connection serves shows in pg_stat_activity.
-        config.application_name(format!("roll-code {schema}"));
+        config.application_name(application(schema));
         let mut cap = cap_for(&config);
         if membership && let Some(shared) = &cap {
             cap = Some(shared.membership()?);
@@ -373,6 +415,7 @@ impl Pool {
         let server = server_of(&config, &tls, redact(url), opts.patience);
         let pool = Pool {
             inner: Arc::new(PoolInner {
+                login: Arc::new(Login { url: url.into(), ca: opts.ca.clone(), membership, read_only, hands_on_for: opts.hands_on_for }),
                 config,
                 tls,
                 schema: schema.into(),
@@ -383,8 +426,6 @@ impl Pool {
                 listeners,
                 cap,
                 server,
-                membership,
-                read_only,
             }),
         };
         if let Some(cap) = &pool.inner.cap {
@@ -416,6 +457,23 @@ impl Pool {
     }
 
     fn get(&self) -> Result<Lease<'_>> {
+        let (began, mut waits) = (Instant::now(), false);
+        let got = self.get_one(&mut waits);
+        if waits {
+            let waited = began.elapsed();
+            self.inner.counts(|o| {
+                o.waits += 1;
+                o.waited += waited;
+            });
+            let mut longest = LONGEST.lock();
+            let its = longest.entry(self.inner.schema.clone()).or_default();
+            *its = waited.max(*its);
+        }
+        got
+    }
+
+    /// `waits`: none was idle.
+    fn get_one(&self, waits: &mut bool) -> Result<Lease<'_>> {
         let inner = &*self.inner;
         let most = waits_for(inner.opts.acquire_timeout);
         let turn = turn(most)?;
@@ -424,16 +482,17 @@ impl Pool {
         let mut st = inner.state.lock();
         loop {
             while let Some(c) = st.idle.pop() {
-                if !c.client.is_closed() && c.generation >= st.generation {
+                if !c.client.is_closed() && c.generation >= st.generation && inner.owns(&c) {
                     return Ok(Lease::new(inner, c, turn));
                 }
                 st.open -= 1;
             }
+            *waits = true;
             if st.open < inner.opts.max_connections.max(1) {
                 st.open += 1;
                 let generation = st.generation;
                 drop(st);
-                return match inner.open_conn(true, generation) {
+                return match inner.open_conn(true, generation).and_then(|c| if inner.owns(&c) { Ok(c) } else { Err(Error::Other("a database connection was another product's".into())) }) {
                     Ok(c) => Ok(Lease::new(inner, c, turn)),
                     Err(e) => {
                         inner.state.lock().open -= 1;
@@ -569,6 +628,8 @@ impl Pool {
             }
             // The transaction's id comes back with BEGIN (one round trip), so if the connection
             // drops during COMMIT we can ask whether it committed.
+            // (Set before it's sent: the BEGIN may have worked and what follows not. Then the connection isn't anybody's any more.)
+            c.in_tx.set(true);
             let xid = match c.wait(c.client.simple_query(&format!("{begin}; SELECT pg_current_xact_id()::text"))) {
                 Ok(msgs) => msgs.iter().find_map(|m| match m {
                     tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
@@ -585,7 +646,6 @@ impl Pool {
                     return Err(e.into());
                 }
             };
-            c.in_tx.set(true);
             let out = f(c);
             for k in c.claims.borrow_mut().drain(..) {
                 if !claimed.contains(&k) {
@@ -827,11 +887,12 @@ async fn listen_loop(config: tokio_postgres::Config, tls: Option<MakeRustlsConne
         let _slot = match cap.clone() {
             Some(cap) => match tokio::task::spawn_blocking({
                 let server = server.clone();
-                move || cap.slot(Duration::from_secs(30), Some(&server))
+                move || cap.slot(Duration::from_secs(30), Some(&server), None, None)
             })
             .await
             {
-                Ok(Ok((slot, _))) => Some(slot),
+                Ok(Ok(Place::New(slot, _))) => Some(slot),
+                Ok(Ok(Place::Idle(_))) => unreachable!("it takes a new one only"),
                 Ok(Err(e)) => {
                     tracing::warn!(db = %url, error = %e, "no connection free to LISTEN on; retrying");
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -949,7 +1010,7 @@ fn backoff(attempt: u32) {
 impl PoolInner {
     /// One more call that may wait.
     fn enter(&self) -> Result<crate::away::Call<'_>> {
-        if self.membership { Ok(crate::away::apart()) } else { self.server.enter() }
+        if self.login.membership { Ok(crate::away::apart()) } else { self.server.enter() }
     }
 
     /// Each time the server turns out to be away, whoever is in line for a connection hears of it.
@@ -967,19 +1028,25 @@ impl PoolInner {
     }
 
     fn here(&self) -> Result<()> {
-        if self.membership { Ok(()) } else { self.server.here() }
+        if self.login.membership { Ok(()) } else { self.server.here() }
     }
 
-    fn open_conn(&self, pooled: bool, generation: u64) -> Result<PgConn> {
-        let (slot, in_place) = match &self.cap {
-            Some(cap) => cap.slot(waits_for(self.opts.acquire_timeout), (!self.membership).then_some(&self.server)).map_err(|e| match e {
-                Error::PoolTimeout(waited) => waited_out(&self.schema, waited),
-                e => e,
-            }).map(|(slot, in_place)| (Some(slot), in_place))?,
-            None => (None, false),
-        };
-        let began = Instant::now();
-        let (config, tls) = (self.config.clone(), self.tls.clone());
+    /// Whether `c` is set to this pool's schema. It always is: but if it weren't, nothing else would say so, and one product would read
+    /// and write another's tables.
+    fn owns(&self, c: &PgConn) -> bool {
+        let its = Arc::ptr_eq(&c.of.schema, &self.schema);
+        if !its {
+            tracing::error!(schema = %c.of.schema, pool = %self.schema, "a database connection is in the wrong pool: it's closed");
+        }
+        its
+    }
+
+    fn counts(&self, more: impl FnOnce(&mut Opened)) {
+        more(OPENED.lock().entry(self.schema.clone()).or_default());
+    }
+
+    /// What a session of this pool is set to.
+    fn setup(&self) -> String {
         let timeout = self.opts.statement_timeout.as_millis();
         let setup = format!(
             "SET search_path TO {}; SET statement_timeout = {timeout}; SET idle_in_transaction_session_timeout = {}; SET lock_timeout = {timeout}",
@@ -987,11 +1054,54 @@ impl PoolInner {
             self.opts.silent_within.as_millis()
         );
         // The first session to a server sends this one by itself, as it may be refused; the others with the rest, or not at all.
+        if self.server.looks.get() == Some(&true) { format!("{setup}; SET {} = {}", CHECKS.0, LOOKS.as_millis()) } else { setup }
+    }
+
+    /// Another pool's idle session becomes this one's, once Postgres has answered that it is. With the wrong schema it wouldn't fail,
+    /// but read and write another product's tables: so `None` for anything but the right answer, and the session is closed.
+    fn adopt(&self, c: PgConn, generation: u64) -> Option<PgConn> {
+        // One round trip, in one transaction: all of it holds, or nothing does. And it has to be that one: in another that somebody left
+        // open the answer would be right too, until a ROLLBACK brings the old schema back. (Its beginning isn't this statement's then.)
+        let setup = format!("RESET ALL; {}; SET application_name TO '{}'; SELECT pg_catalog.current_schema(), pg_catalog.now() = pg_catalog.statement_timestamp()", self.setup(), application(&self.schema));
+        let said = self.server.wait(Some(OPENING), c.client.simple_query(&setup));
+        let is_ours = said.as_ref().is_ok_and(|all| {
+            let rows: Vec<_> = all.iter().filter_map(|m| if let tokio_postgres::SimpleQueryMessage::Row(r) = m { Some((r.get(0), r.get(1))) } else { None }).collect();
+            rows == [(Some(&*self.schema), Some("t"))]
+        });
+        if !is_ours {
+            let error = said.err().map(|e| Error::from(e).to_string());
+            tracing::info!(schema = %self.schema, error, "another product's idle database connection couldn't be taken over: it's closed");
+            return None;
+        }
+        Some(c.now_of(self, generation))
+    }
+
+    fn open_conn(&self, pooled: bool, generation: u64) -> Result<PgConn> {
+        let most = waits_for(self.opts.acquire_timeout);
+        let deadline = Instant::now() + most;
+        // (The first one of a pool shows that one can log in.)
+        let (mut login, mut closed) = (pooled.then_some(&self.login), None);
+        let (slot, in_place) = loop {
+            let Some(cap) = &self.cap else { break (None, false) };
+            let place = cap.slot(deadline.saturating_duration_since(Instant::now()), (!self.login.membership).then_some(&self.server), login, closed);
+            match place.map_err(|e| if let Error::PoolTimeout(_) = e { waited_out(&self.schema, most) } else { e })? {
+                Place::New(slot, in_place) => break (Some(slot), in_place),
+                Place::Idle(c) => {
+                    if let Some(c) = self.adopt(*c, generation) {
+                        self.counts(|o| o.handed += 1);
+                        return Ok(c);
+                    }
+                    // It's closed. No other is tried: this one logs in, in its place.
+                    (login, closed) = (None, Some(Instant::now()));
+                }
+            }
+        };
+        let began = Instant::now();
+        let (config, tls) = (self.config.clone(), self.tls.clone());
         let looks = self.server.looks.get().copied();
-        let setup = if looks == Some(true) { format!("{setup}; SET {} = {}", CHECKS.0, LOOKS.as_millis()) } else { setup };
-        let setup = if pooled { setup } else { format!("SET statement_timeout = {timeout}") };
+        let setup = if pooled { self.setup() } else { format!("SET statement_timeout = {}", self.opts.statement_timeout.as_millis()) };
         // Postgres refuses a write too, whatever a caller sends through `read`.
-        let setup = if self.read_only { format!("{setup}; SET default_transaction_read_only = on") } else { setup };
+        let setup = if self.login.read_only { format!("{setup}; SET default_transaction_read_only = on") } else { setup };
         let (url, server, was_cut) = (self.url.clone(), self.server.clone(), Arc::new(AtomicBool::new(false)));
         let cut = was_cut.clone();
         let mut opening = Ends(rt().spawn(async move {
@@ -1017,38 +1127,104 @@ impl PoolInner {
             Ok::<_, tokio_postgres::Error>(client)
         }));
         let client = self.server.wait(Some(OPENING), async { (&mut opening.0).await.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())) })?;
-        {
-            let mut all = OPENED.lock();
-            let o = all.entry(self.schema.clone()).or_default();
-            *o = Opened { connections: o.connections + 1, in_place: o.in_place + u64::from(in_place), took: o.took + began.elapsed() };
-        }
-        Ok(PgConn::new(client, generation, &self.schema, self.server.clone(), self.opts.statement_timeout + self.opts.patience.beyond, was_cut))
+        self.counts(|o| {
+            o.connections += 1;
+            o.in_place += u64::from(in_place);
+            o.took += began.elapsed();
+        });
+        Ok(PgConn::new(client, generation, self, was_cut))
     }
 
-    /// Close this pool's longest-idle connection, for another pool under the same cap. `false`
-    /// if it has none (or is busy: never wait on another pool's lock).
-    fn close_idle(&self) -> bool {
-        let Some(mut st) = self.state.try_lock() else { return false };
+    /// This pool's longest-idle connection, for another pool under the same cap: it isn't this one's any more. `None` if it has none
+    /// (or is busy: never wait on another pool's lock).
+    fn give_idle(&self) -> Option<PgConn> {
+        let mut st = self.state.try_lock()?;
         if st.idle.is_empty() {
-            return false;
+            return None;
         }
         let c = st.idle.remove(0);
         st.open -= 1;
+        // (Another one of that time turned out dead.)
+        c.broken.set(c.broken.get() || c.generation < st.generation);
         drop(st);
         self.freed.notify_one();
-        drop(c);
-        true
+        Some(c)
     }
 }
 
 /// A process's cap on the connections it opens to one Postgres server, shared by every pool and
 /// LISTEN connection to it, whichever product opened them: rolld's `ROLL_SYSTEM_DB_CONNECTIONS`.
-/// A connection that would go over it closes another pool's longest-idle connection first, or
-/// waits for one (up to the pool's `acquire_timeout`).
+/// A pool that would go over it gets the connection that has been idle for longest, whichever pool
+/// has it ([`PoolInner::adopt`]; one that can't be its own is closed for a new one), or waits for one
+/// (up to its `acquire_timeout`).
 struct Capacity {
     membership: Option<Arc<Cap>>,
     limit: usize,
     open: usize,
+    /// Who waits for a place. Only the first takes one: otherwise it would be chance who does, and one could wait for as long as others
+    /// come.
+    line: VecDeque<Waits>,
+    /// How many ever stood in it.
+    tickets: u64,
+    /// Connections that came back while somebody had waited for longer than [`PATIENT`]: the first in line's, and in no pool.
+    given: Vec<PgConn>,
+    /// How many connections came back while somebody waited.
+    back: u64,
+}
+
+/// For so long a pool that is asked without a break keeps its connections, whoever waits for one.
+const PATIENT: Duration = Duration::from_millis(100);
+
+struct Waits {
+    ticket: u64,
+    /// Before all that aren't.
+    ahead: bool,
+    /// From then on what comes back is theirs, whichever pool's it was.
+    due: Instant,
+}
+
+/// Where in a [`Cap`]'s line somebody begins to wait.
+#[derive(Clone, Copy, PartialEq)]
+enum Stands {
+    Last,
+    /// They were first already, and the connection that was closed for them leaves its place.
+    Again,
+    /// They have a connection that others wait for, and give it back once they got this one too: before all others, and at once.
+    HasOne,
+}
+
+impl Capacity {
+    fn new(limit: usize) -> Capacity {
+        Capacity { membership: None, limit: limit.max(1), open: 0, line: VecDeque::new(), tickets: 0, given: Vec::new(), back: 0 }
+    }
+
+    fn is_first(&self, me: &InLine) -> bool {
+        self.line.front().is_some_and(|w| w.ticket == me.ticket)
+    }
+
+    /// Whether somebody has waited for so long that the next one that comes back is theirs.
+    fn is_due(&self) -> bool {
+        let now = Instant::now();
+        self.line.iter().filter(|w| w.due <= now).count() > self.given.len()
+    }
+}
+
+/// A place in a [`Cap`]'s line, until it's dropped.
+struct InLine<'a> {
+    cap: &'a Cap,
+    ticket: u64,
+}
+
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        let mut state = self.cap.state.lock();
+        state.line.retain(|w| w.ticket != self.ticket);
+        // Nobody is there to take them any more. (They close once the lock is free: that gives their places back.)
+        let nobodys = if state.line.is_empty() { std::mem::take(&mut state.given) } else { Vec::new() };
+        drop(state);
+        self.cap.freed.notify_all();
+        drop(nobodys);
+    }
 }
 
 struct Cap {
@@ -1062,6 +1238,14 @@ const CLOSES_WITHIN: Duration = Duration::from_millis(100);
 
 /// One connection's place under a [`Cap`]; given back when the connection closes.
 struct Slot(Arc<Cap>);
+
+/// What [`Cap::slot`] found.
+enum Place {
+    /// For a new connection, and whether an idle one was closed for it.
+    New(Slot, bool),
+    /// Another pool's connection, with its place: nobody's until it's set up for whoever asked.
+    Idle(Box<PgConn>),
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
@@ -1150,7 +1334,7 @@ impl ConnectionLimit {
 
 impl Cap {
     fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::new(Capacity { membership: None, limit: limit.max(1), open: 0 }), freed: Condvar::new(), pools: Mutex::new(Vec::new()) })
+        Arc::new(Self { state: Mutex::new(Capacity::new(limit)), freed: Condvar::new(), pools: Mutex::new(Vec::new()) })
     }
 
     // Only the Postgres membership backend takes this slot. Register before
@@ -1174,7 +1358,7 @@ impl Cap {
         self.freed.notify_all();
         while state.open > state.limit {
             drop(state);
-            self.close_idle();
+            drop(self.longest_idle());
             state = self.state.lock();
             if state.open > state.limit {
                 self.freed.wait_for(&mut state, Duration::from_millis(20));
@@ -1182,7 +1366,8 @@ impl Cap {
         }
     }
 
-    fn close_idle(&self) -> bool {
+    /// Taken from its pool. Whoever drops it closes it.
+    fn longest_idle(&self) -> Option<PgConn> {
         let pools: Vec<Arc<PoolInner>> = {
             let mut pools = self.pools.lock();
             pools.retain(|p| p.strong_count() > 0);
@@ -1190,42 +1375,64 @@ impl Cap {
         };
         // The one that has been idle for longest, whichever pool has it: a pool that's asked all the time keeps its own.
         let oldest = pools.iter().filter_map(|p| Some((p.state.try_lock()?.idle.first()?.idle_since.get(), p))).min_by_key(|(since, _)| *since);
-        oldest.is_some_and(|(_, p)| p.close_idle())
+        oldest.and_then(|(_, p)| p.give_idle())
     }
 
-    /// A place, and whether an idle connection was closed for it. `server`: it isn't waited for while that is away.
-    fn slot(self: &Arc<Self>, timeout: Duration, server: Option<&Arc<Server>>) -> Result<(Slot, bool)> {
+    fn stand(&self, how: Stands) -> InLine<'_> {
+        let mut state = self.state.lock();
+        state.tickets += 1;
+        let (ticket, ahead) = (state.tickets, how != Stands::Last);
+        let at = if ahead { state.line.iter().take_while(|w| w.ahead).count() } else { state.line.len() };
+        let due = Instant::now() + if how == Stands::HasOne { Duration::ZERO } else { PATIENT };
+        state.line.insert(at, Waits { ticket, ahead, due });
+        InLine { cap: self, ticket }
+    }
+
+    /// `server`: it isn't waited for while that is away. `login`: whoever asks can also use a connection that logged in so. `closed`: when
+    /// one was closed for them already.
+    fn slot(self: &Arc<Self>, timeout: Duration, server: Option<&Arc<Server>>, login: Option<&Arc<Login>>, mut closed: Option<Instant>) -> Result<Place> {
         let deadline = Instant::now() + timeout;
         let mut wonders: Option<Wonders> = server.map(|s| s.wonders());
-        let mut closed: Option<Instant> = None;
+        let me = self.stand(match closed {
+            Some(_) => Stands::Again,
+            None if HAS.with_borrow(|has| !has.is_empty()) => Stands::HasOne,
+            None => Stands::Last,
+        });
         loop {
             if let (Some(s), Some(w)) = (server, &mut wonders) {
                 s.here()?;
                 s.wonder(w);
             }
-            {
+            // It takes a moment until the socket of one that was closed for them is gone: no second one is closed for the same caller
+            // meanwhile, and what comes back is left to the next.
+            let closes = closed.is_some_and(|at| at.elapsed() <= CLOSES_WITHIN);
+            let (first, too_many, given, back) = {
                 let mut state = self.state.lock();
-                if state.open < state.limit {
+                let first = state.is_first(&me);
+                let given = if first && !closes { state.given.pop() } else { None };
+                if first && given.is_none() && state.open < state.limit {
                     state.open += 1;
-                    return Ok((Slot(self.clone()), closed.is_some()));
+                    return Ok(Place::New(Slot(self.clone()), closed.is_some()));
+                }
+                (first, state.open > state.limit, given, state.back)
+            };
+            // Full: take another pool's idle connection, or close it. No lock held: closing one gives its
+            // slot back, and a pool dropped here closes all of its own.
+            if first && !closes {
+                match given.or_else(|| self.longest_idle()) {
+                    Some(c) if !too_many && login.is_some_and(|l| c.may_go_to(l)) => return Ok(Place::Idle(Box::new(c))),
+                    other => closed = other.is_some().then(Instant::now),
                 }
             }
-            // Full: close another pool's idle connection. No lock held: closing one gives its
-            // slot back, and a pool dropped here closes all of its own. It takes a moment until the
-            // socket has closed: no second one is closed for the same caller meanwhile.
-            if closed.is_none_or(|at| at.elapsed() > CLOSES_WITHIN) {
-                closed = self.close_idle().then(Instant::now);
-            }
             let mut state = self.state.lock();
-            if state.open < state.limit {
+            if state.is_first(&me) && (!first || state.open < state.limit || !closes && (state.back != back || !state.given.is_empty())) {
                 continue;
             }
             let now = Instant::now();
             if now >= deadline {
                 return Err(Error::PoolTimeout(timeout));
             }
-            // Woken when a slot frees or a connection goes idle; and look again now and then,
-            // in case one went idle while nothing was waiting.
+            // Woken when a slot frees, a connection comes back or somebody leaves the line; and look again now and then.
             let retry = if closed.is_some() { Duration::from_millis(5) } else { LOOK_UP };
             self.freed.wait_until(&mut state, deadline.min(now + retry));
         }
@@ -1330,32 +1537,91 @@ impl Drop for Lease<'_> {
         if c.broken.get() || c.client.is_closed() {
             st.open -= 1;
             st.generation = st.generation.max(c.generation + 1);
-        } else if c.in_tx.get() || self.pool.cap.as_ref().is_some_and(|cap| {
+        } else if c.in_tx.get() || !self.pool.owns(&c) || self.pool.cap.as_ref().is_some_and(|cap| {
             let state = cap.state.lock();
             state.open > state.limit
         }) {
             st.open -= 1;
         } else {
             c.idle_since.set(Instant::now());
-            st.idle.push(c);
+            c.broken.set(c.generation < st.generation);
+            // (Never the other way round: a pool's lock is taken before the cap's.)
+            let due = self.pool.cap.as_ref().map(|cap| cap.state.lock()).filter(|state| state.is_due());
+            match due {
+                Some(mut state) => {
+                    st.open -= 1;
+                    state.given.push(c);
+                }
+                None => st.idle.push(c),
+            }
         }
         drop(st);
         self.pool.freed.notify_one();
-        // Another pool under the same cap may be waiting to close an idle connection.
+        // Another pool under the same cap may be waiting for it.
         if let Some(cap) = &self.pool.cap {
+            cap.state.lock().back += 1;
             cap.freed.notify_all();
         }
     }
 }
 
+/// What follows from the schema a session is set to. It's one value, so that nothing of another schema stays behind.
+struct Of {
+    schema: Arc<str>,
+    /// What [`PgConn::claim`] hashes keys with: the schema's, so two schemas' claims (or a claim
+    /// and a schema's migration lock) never meet.
+    salt: u64,
+    worker_salt: u64,
+}
+
+impl Of {
+    fn new(schema: Arc<str>) -> Of {
+        Of { salt: fnv1a(fnv1a(fnv1a(FNV_OFFSET, b"roll-code-claim:"), schema.as_bytes()), b"\0"), worker_salt: schema_lock_key(&schema) as u64, schema }
+    }
+}
+
+/// The statements a connection has prepared, at most [`STATEMENTS`] in all. The same text is another one in each schema: it's about
+/// other tables.
+#[derive(Default)]
+struct Prepared(Vec<(Arc<str>, HashMap<String, Statement>)>);
+
+impl Prepared {
+    fn get(&self, schema: &str, sql: &str) -> Option<&Statement> {
+        self.0.iter().find(|(s, _)| **s == *schema)?.1.get(sql)
+    }
+
+    /// `schema`'s, which are the last ones to be forgotten from now on.
+    fn of(&mut self, schema: &Arc<str>) -> &mut HashMap<String, Statement> {
+        let at = self.0.iter().position(|(s, _)| s == schema);
+        let its = at.map_or_else(|| (schema.clone(), HashMap::new()), |i| self.0.remove(i));
+        self.0.push(its);
+        &mut self.0.last_mut().expect("just put there").1
+    }
+
+    fn put(&mut self, schema: &Arc<str>, sql: &str, st: Statement) {
+        self.of(schema);
+        while self.0.len() > 1 && self.0.iter().map(|(_, m)| m.len()).sum::<usize>() >= STATEMENTS {
+            self.0.remove(0);
+        }
+        let its = self.of(schema);
+        if its.len() >= STATEMENTS {
+            its.clear();
+        }
+        its.insert(sql.to_string(), st);
+    }
+}
+
 pub(crate) struct PgConn {
     client: Client,
+    login: Arc<Login>,
     server: Arc<Server>,
     /// Longest one statement is waited for.
     most: Duration,
-    /// The pool's generation when this was opened.
+    /// The pool's generation when this was opened, or came to it.
     generation: u64,
-    statements: RefCell<HashMap<String, Statement>>,
+    opened: Instant,
+    of: Of,
+    statements: RefCell<Prepared>,
     /// The connection is unusable (closed, or its state unknown).
     broken: Cell<bool>,
     /// Postgres ended it because the write that had it was silent for too long ([`PgOptions::silent_within`]).
@@ -1366,40 +1632,55 @@ pub(crate) struct PgConn {
     idle_since: Cell<Instant>,
     /// The first statement that failed in the current transaction.
     failed: RefCell<Option<Error>>,
-    /// What [`PgConn::claim`] hashes keys with: the schema's, so two schemas' claims (or a claim
-    /// and a schema's migration lock) never meet.
-    salt: u64,
     /// The current write is read committed (claims lock at once).
     read_committed: Cell<bool>,
     /// Keys the current serializable attempt claimed.
     claims: RefCell<Vec<i64>>,
-    worker_salt: u64,
     pub(crate) wakes: crate::Wakes,
     /// Session advisory locks this write holds (taken before its BEGIN).
     held: RefCell<Vec<i64>>,
 }
 
 impl PgConn {
-    fn new(client: Client, generation: u64, schema: &str, server: Arc<Server>, most: Duration, cut: Arc<AtomicBool>) -> PgConn {
+    fn new(client: Client, generation: u64, pool: &PoolInner, cut: Arc<AtomicBool>) -> PgConn {
         PgConn {
             client,
-            server,
-            most,
+            login: pool.login.clone(),
+            server: pool.server.clone(),
+            most: pool.opts.statement_timeout + pool.opts.patience.beyond,
             generation,
-            statements: RefCell::new(HashMap::new()),
+            opened: Instant::now(),
+            of: Of::new(pool.schema.clone()),
+            statements: Default::default(),
             broken: Cell::new(false),
             cut,
             conflict: Cell::new(false),
             in_tx: Cell::new(false),
             idle_since: Cell::new(Instant::now()),
             failed: RefCell::new(None),
-            salt: fnv1a(fnv1a(fnv1a(FNV_OFFSET, b"roll-code-claim:"), schema.as_bytes()), b"\0"),
             read_committed: Cell::new(false),
             claims: RefCell::new(Vec::new()),
-            worker_salt: schema_lock_key(schema) as u64,
             wakes: RefCell::new(Vec::new()),
             held: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Whether a pool with this login can have it: nothing of whoever had it last is still going on.
+    fn may_go_to(&self, login: &Arc<Login>) -> bool {
+        *self.login == *login.as_ref()
+            && !login.membership
+            && !login.read_only
+            && self.opened.elapsed() < login.hands_on_for
+            && !self.broken.get()
+            && !self.in_tx.get()
+            && self.held.borrow().is_empty()
+            && !self.client.is_closed()
+    }
+
+    /// The same session, as a new one of `pool`'s but for its age and what it has prepared.
+    fn now_of(self, pool: &PoolInner, generation: u64) -> PgConn {
+        self.statements.borrow_mut().of(&pool.schema);
+        PgConn { opened: self.opened, statements: self.statements, ..PgConn::new(self.client, generation, pool, self.cut) }
     }
 
     /// Wait on this thread for what the client asked.
@@ -1415,7 +1696,7 @@ impl PgConn {
     /// `Conn::claim`: a read-committed write takes the key's lock now; a serializable one notes
     /// it, and if it loses a conflict its next attempt holds the lock from before its BEGIN.
     pub(crate) fn claim(&self, key: &str) -> Result<()> {
-        let k = fnv1a(self.salt, key.as_bytes()) as i64;
+        let k = fnv1a(self.of.salt, key.as_bytes()) as i64;
         if self.held.borrow().contains(&k) {
             return Ok(());
         }
@@ -1432,7 +1713,7 @@ impl PgConn {
         if wakes.is_empty() {
             return self.wait(self.client.batch_execute("COMMIT"));
         }
-        let mut batch: String = wakes.iter().map(|c| format!("NOTIFY {};", worker_channel(self.worker_salt, c))).collect();
+        let mut batch: String = wakes.iter().map(|c| format!("NOTIFY {};", worker_channel(self.of.worker_salt, c))).collect();
         batch.push_str("COMMIT");
         self.wait(self.client.batch_execute(&batch))
     }
@@ -1455,7 +1736,7 @@ impl PgConn {
             // A cached plan went stale after a schema change (another node migrating), or a
             // statement vanished: forget them all and re-run the transaction.
             Some("0A000" | "26000") => {
-                self.statements.borrow_mut().clear();
+                self.statements.take();
                 self.conflict.set(true);
             }
             _ => {}
@@ -1476,16 +1757,12 @@ impl PgConn {
     }
 
     fn statement(&self, sql: &str) -> Result<Statement> {
-        if let Some(s) = self.statements.borrow().get(sql) {
+        if let Some(s) = self.statements.borrow().get(&self.of.schema, sql) {
             return Ok(s.clone());
         }
         let translated = translate::pg_sql(sql)?;
         let st = self.wait(self.client.prepare(&translated)).map_err(|e| self.note(e))?;
-        let mut cache = self.statements.borrow_mut();
-        if cache.len() >= STATEMENTS {
-            cache.clear();
-        }
-        cache.insert(sql.to_string(), st.clone());
+        self.statements.borrow_mut().put(&self.of.schema, sql, st.clone());
         Ok(st)
     }
 
@@ -1499,7 +1776,7 @@ impl PgConn {
                 Err(e) => {
                     let stale = matches!(e.code(), Some("0A000" | "26000"));
                     if stale && !retried && !self.in_tx.get() {
-                        self.statements.borrow_mut().clear();
+                        self.statements.take();
                         retried = true;
                         continue;
                     }

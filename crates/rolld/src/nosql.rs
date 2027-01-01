@@ -214,6 +214,7 @@ impl Nosql {
         cluster: Option<&Arc<roll_cluster::Cluster>>,
         system_database: Option<&str>,
         db_connections: usize,
+        db_ca: Option<&Path>,
         public: Option<&crate::edge::Public>,
     ) -> anyhow::Result<Self> {
         let cluster = shared(cluster);
@@ -244,6 +245,7 @@ impl Nosql {
         let mut cfg = NosqlConfig::local(home.join("nosql"));
         cfg.database = database;
         cfg.database_connections = db_connections;
+        cfg.database_ca = db_ca.map(Path::to_path_buf);
         cfg.storage = storage_config(&args, home, storage);
         cfg.node_name = node.clone();
         cfg.public_host = public_host.to_string();

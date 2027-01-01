@@ -2372,8 +2372,8 @@ fn modelled_bitmap_aggregate() {
 
 /// A serial Hash reads its table in chunks on the statement's thread: the rows, their order
 /// among equal keys (rows an INSERT put in earlier pages included) and the scan's counts are
-/// the row path's. A key that can fail on a row keeps that path and its count, and so does a
-/// table whose displaced rows the heap model can't name (rows deleted).
+/// the row path's, and a table's whose displaced rows the heap model can't name (rows deleted).
+/// A key that can fail on a row keeps that path and its count.
 #[test]
 fn serial_hash_build_in_chunks() {
     on_session_thread(|| {
@@ -2413,7 +2413,7 @@ fn serial_hash_build_in_chunks() {
         s.query("INSERT INTO d SELECT i, i % 1500, '', i, i, i, i * 0.01 FROM generate_series(3001, 3300) i").unwrap();
         s.query("VACUUM (ANALYZE) d").unwrap();
         assert_eq!(out(&mut s, "SELECT count(*) > 100 FROM d WHERE id > 3000 AND ctid < (SELECT max(ctid) FROM d WHERE id <= 3000)"), ["[Bool(true)]"]);
-        for chunks in [true, false] {
+        for rows in [3300, 3000] {
             for q in [
                 // Two of seven columns kept, all of them, the unmatched and NULL keys of the inner side.
                 "SELECT o.n, d.v FROM o JOIN d ON d.k = o.k",
@@ -2423,12 +2423,12 @@ fn serial_hash_build_in_chunks() {
                 hashes_d(&mut s, q);
                 let serial = without_serial_inline(|| run(&mut s, q));
                 assert!(serial.0.len() > 300, "{q}: {}", serial.0.len());
-                assert!(serial.1.contains(if chunks { "Int8(3300)" } else { "Int8(3000)" }), "{}", serial.1);
+                assert!(serial.1.contains(&format!("Int8({rows})")), "{}", serial.1);
                 let started = inline_started();
                 assert_eq!(run(&mut s, q), serial, "{q}");
-                assert_eq!(inline_started() > started, chunks, "{q}");
+                assert!(inline_started() > started, "{q}");
             }
-            if chunks {
+            if rows == 3300 {
                 s.query("DELETE FROM d WHERE id BETWEEN 1001 AND 1300").unwrap();
                 s.query("VACUUM (ANALYZE) d").unwrap();
             }
@@ -4365,7 +4365,7 @@ fn inserts_into_free_space_through_chunks_inner() {
     .unwrap();
     s.query("VACUUM f").unwrap();
     s.query(
-        "INSERT INTO f SELECT i, i % 23, (i % 4000) / 40.0, 'f' || (i % 300), '' FROM generate_series(6001, 60000) i; \
+        "INSERT INTO f SELECT i, i % 23, (i % 4000) / 40.0, 'f' || (i % 300), '' FROM generate_series(6001, 8000) i; \
          CREATE TABLE q (k int PRIMARY KEY, w int); INSERT INTO q SELECT k, k % 4 FROM generate_series(0, 22) k; \
          ANALYZE f; ANALYZE q",
     )

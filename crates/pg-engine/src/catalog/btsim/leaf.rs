@@ -501,6 +501,8 @@ impl Leaf {
             self.live = to as u32;
             if to == 0 {
                 *self = Leaf::default();
+            } else if self.buf.len() * 2 < self.buf.capacity() {
+                self.buf.shrink_to_fit();
             }
             return (removed, left, used);
         }
@@ -573,6 +575,9 @@ impl Leaf {
             buf.extend_from_slice(key);
             left += 1;
             used += it.key.size();
+        }
+        if buf.len() * 2 < buf.capacity() {
+            buf.shrink_to_fit();
         }
         *self = match left {
             0 => Leaf::default(),

@@ -60,6 +60,8 @@ pub struct NosqlConfig {
     pub database: Option<String>,
     /// Connections the catalog's pool opens at most, when it's in Postgres.
     pub database_connections: usize,
+    /// Certificates to trust for it besides the system's (rolld: `ROLL_CODE_DB_CA`).
+    pub database_ca: Option<PathBuf>,
     /// This node's name in object storage (commit log segments are per node).
     pub node_name: String,
     /// Host written into endpoints (without a domain).
@@ -128,6 +130,7 @@ impl NosqlConfig {
             home,
             database: None,
             database_connections: 16,
+            database_ca: None,
             node_name: "local".into(),
             public_host: "127.0.0.1".into(),
             cql_port: 59042,
@@ -365,7 +368,7 @@ impl Control {
     pub async fn new(cfg: NosqlConfig, objects: Objects) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.home)?;
         let store = Arc::new(match &cfg.database {
-            Some(url) => Store::on(code_sql::Db::connect(url, crate::store::PG_SCHEMA, code_sql::PgOptions { max_connections: cfg.database_connections.max(1), ..Default::default() })?)?,
+            Some(url) => Store::on(code_sql::Db::connect(url, crate::store::PG_SCHEMA, code_sql::PgOptions { max_connections: cfg.database_connections.max(1), ca: cfg.database_ca.clone(), ..Default::default() })?)?,
             None => Store::open(&code_sql::Target::Sqlite(cfg.home.join("nosql.db")))?,
         });
         if cfg.database.is_none() {
