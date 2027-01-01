@@ -37,6 +37,10 @@ const TURNS_KEPT: usize = 1024;
 /// How often a copy starts over because the owner of its source wrote the manifest meanwhile.
 const COPY_TRIES: usize = 8;
 
+/// How long after its source was read a branch may still be written. What only the source listed, its
+/// next manifest may not, and garbage collection lets go of what no manifest lists after an hour.
+const BRANCH_WITHIN: Duration = Duration::from_secs(20 * 60);
+
 #[derive(Clone)]
 pub struct StoreConfig {
     /// This node's id: commit log segments go under `nosql/log/<node>/`.
@@ -373,7 +377,8 @@ impl Store {
         if manifest::read_manifest(objects, child).await?.is_some() {
             bail!("database {child} already exists");
         }
-        let m = self.branched(parent, child, at_ms, keep, login).await?;
+        let (m, read_ms) = self.branched(parent, child, at_ms, keep, login).await?;
+        self.still_there(parent, read_ms)?;
         // Create-only: two branches racing for one id can't both be created.
         let Err(e) = manifest::swap_manifest(objects, child, &m, true, None).await else { return Ok(()) };
         if manifest::is_fenced(&e) {
@@ -400,7 +405,7 @@ impl Store {
         self.unload_locked(id).await?;
         let objects = self.objects();
         let there = manifest::read_manifest_versioned(objects, id).await?;
-        let mut m = self.branched(parent, id, at_ms, keep, login).await?;
+        let (mut m, read_ms) = self.branched(parent, id, at_ms, keep, login).await?;
         // None: a server that deleted the old state first stopped before it made the new one.
         if let Some((current, _)) = &there {
             goes_on(&mut m, current);
@@ -410,6 +415,7 @@ impl Store {
         if let Some((last, _)) = manifest::list_versions(objects, id).await?.last() {
             m.version = m.version.max(last + 1);
         }
+        self.still_there(parent, read_ms)?;
         manifest::swap_manifest(objects, id, &m, false, there.as_ref().map(|(_, read)| read)).await?;
         // It's done by now, so nothing fails it any more. Without its own copy, going back to right
         // after it is refused. Only if the old copies are left as well does that find one of them.
@@ -422,10 +428,19 @@ impl Store {
         Ok(())
     }
 
-    /// The first manifest of `child` as a branch of `parent`.
-    async fn branched(&self, parent: &str, child: &str, at_ms: Option<i64>, keep: Option<&BTreeSet<TableId>>, login: Option<Login>) -> Result<Manifest> {
+    /// Fails if `parent`, read at `read_ms`, may have let go of something since ([`BRANCH_WITHIN`]).
+    fn still_there(&self, parent: &str, read_ms: i64) -> Result<()> {
+        if self.now_ms() - read_ms > BRANCH_WITHIN.as_millis() as i64 {
+            return Err(pg_storage::Passing(format!("branching {parent} took too long; try again")).into());
+        }
+        Ok(())
+    }
+
+    /// The first manifest of `child` as a branch of `parent`, and when that was read.
+    async fn branched(&self, parent: &str, child: &str, at_ms: Option<i64>, keep: Option<&BTreeSet<TableId>>, login: Option<Login>) -> Result<(Manifest, i64)> {
         let objects = self.objects();
         self.sync_to_storage(parent).await?;
+        let read_ms = self.now_ms();
         let Some(source) = Source::read(objects, parent).await? else { bail!("database {parent} does not exist") };
         let mut m = based_on(objects, parent, &source, at_ms, child).await?;
         if let Some(keep) = keep {
@@ -439,7 +454,7 @@ impl Store {
             m.structure = Some(m.written_ms);
         }
         m.login = opens_with(login, m.login);
-        Ok(m)
+        Ok((m, read_ms))
     }
 
     /// Restore `id` to its state at `at_ms`. With `into`, as a new database (a branch);

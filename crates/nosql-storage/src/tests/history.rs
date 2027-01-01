@@ -663,3 +663,38 @@ async fn no_state_lacks_a_row_without_saying_so() {
     }
     assert!(same > 300 && refused > 100 && later > 10, "{same} moments have their rows, {refused} are refused, {later} logs were damaged");
 }
+
+/// A branch that read its parent before both passes isn't written after them: it could list what went.
+#[tokio::test]
+async fn a_branch_that_took_longer_than_the_passes_is_refused() {
+    for again in [false, true] {
+        let (parent, id) = (format!("hist-slow-{again}"), "hist-slow-branch");
+        let objects = pg_storage::pages::counted().0;
+        let clock = TestClock::new(1_000_000);
+        let s = store(&objects, "n1", &clock).await;
+        let db = s.open(&parent, DbConfig::default()).await.unwrap();
+        attach(&db).await;
+        if again {
+            s.branch(&parent, id, None).await.unwrap();
+        }
+        put(&db, T1, 0, 1, "x", 1).await;
+        let there = manifest::read_manifest(&objects, id).await.unwrap();
+        let branch = {
+            let (s, parent) = (s.clone(), parent.clone());
+            move || {
+                let (s, parent) = (s.clone(), parent.clone());
+                async move { if again { s.rebranch(&parent, id, None, None, None).await } else { s.branch(&parent, id, None).await } }
+            }
+        };
+        let held = crate::failpoint::hold(&format!("source:{parent}"));
+        let slow = tokio::spawn(branch());
+        super::persist::came(&held, 1).await;
+        passes(&objects, &clock, LogKept::Current).await;
+        held.let_all();
+        let e = slow.await.unwrap().unwrap_err();
+        assert!(e.is::<pg_storage::Passing>() && e.to_string().contains("try again"), "{e:#}");
+        assert_eq!(manifest::read_manifest(&objects, id).await.unwrap(), there, "as it was");
+        branch().await.unwrap();
+        assert_eq!(found(&s, id, None).await.unwrap()[0], [(1, "x".to_string())]);
+    }
+}
