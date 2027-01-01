@@ -1390,6 +1390,8 @@ export interface GatewayImported {
 /** `POST …/gateway/move`: the machine the gateway runs on from now on. */
 export interface GatewayMove {
   to: MachineId;
+  /** Hand a person's gateway to this organization they run, `to` being a machine of its. */
+  org?: string;
 }
 
 /** The move's answer: the plan on its new machine, what stayed behind, and whether the old machine forgot it already. */
@@ -3085,7 +3087,7 @@ export const gatewaySigninPasteD = obj<GatewaySigninPaste>({ sealed: sealedSecre
 export const gatewayAccountSetD = obj<GatewayAccountSet>({ paused: bool });
 export { gatewayAccountD, gatewaySigninD, gatewaySigninStatusD };
 const moveLeftD = obj<MoveLeft>({ what: str, why: str });
-export const gatewayMoveD = obj<GatewayMove>({ to: str });
+export const gatewayMoveD = obj<GatewayMove>({ to: str, org: optional(str) });
 export const gatewayMovedD = obj<GatewayMoved>({ plan: gatewayPlanD, left: optional(array(moveLeftD)), wiped: bool });
 export const gatewayJoinD = obj<GatewayJoin>({ machine: str, url: optional(str), providers: optional(array(str)) });
 const machineConfigD = obj<MachineConfig>({

@@ -1576,3 +1576,135 @@ async fn an_orgs_sandbox_runs_on_the_gateway_of_who_runs_it() {
     assert_eq!(w.req("PUT", "/v1/code/agents/acme/gateway", Some(plan(&own, "http://gw.tailnet:8790")), &w.owner).await.0, StatusCode::OK);
     assert_eq!(as_ana("PUT", share, Some(json!({}))).await.0, StatusCode::CONFLICT);
 }
+
+/// docs/code/gateway.md, "To an organization": a person moves their gateway to an org they run, onto
+/// one of its machines. Nobody else may, nor onto a machine of their own or beside a gateway the org
+/// has. It goes sealed from machine to machine; then the org has the plan, the same address and the
+/// keys made for it, its sandbox that was on the share joins as its own, the person's machine and
+/// the old host forget it, and the person has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_gateway_moves_to_an_org_they_run() {
+    let w = Arc::new(world().await);
+    let (ana, _, reach) = people(&w);
+    let acme = w.a.code.owner_or_404("acme").unwrap().id;
+    let anas = async |name: &str| {
+        let (s, v) = w.a.req("POST", "/v1/code/agents/ana/machines", Some(json!({ "name": name })), Some(ADMIN)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        (v["machine"]["id"].as_str().unwrap().to_string(), v["token"].as_str().unwrap().to_string())
+    };
+    let ((old, old_token), (laptop, laptop_token)) = (anas("studio").await, anas("laptop").await);
+    let (new, new_token) = w.machine("box").await;
+    let (sandbox, sandbox_token) = w.machine("build-1").await;
+    let db = w.a.code.db.sql();
+    db.execute("UPDATE agent_machines SET sandbox = ? WHERE id = ?", code_sql::params![json!({ "size": "small", "status": "running" }).to_string(), sandbox]).unwrap();
+    let mut h = connect(&w.url, &old_token, hello_hosting(1)).await;
+    let mut n = connect(&w.url, &new_token, hello(2)).await;
+    let mut l = connect(&w.url, &laptop_token, hello(3)).await;
+    let as_ana = {
+        let (w, ana) = (w.clone(), ana.clone());
+        move |method: &'static str, path: &'static str, body: Option<Value>| {
+            let (w, ana) = (w.clone(), ana.clone());
+            async move { as_person(&w.a, "ana", &ana, method, path, body).await }
+        }
+    };
+    let (base, path) = ("/v1/code/agents/ana/gateway", "/v1/code/agents/ana/gateway/move");
+    assert_eq!(as_ana("PUT", base, Some(plan(&old, "http://gw.tailnet:8790"))).await.0, StatusCode::OK);
+    let issued = |id: &str, tag: &str| Reply::GatewayClient(IssuedClient { client: GatewayClient { id: id.into(), ..Default::default() }, sealed: sealed_box(tag), key_hash: Some(format!("{:0>64}", id.trim_start_matches("gwc_"))) });
+
+    // The laptop's on it, and so is acme's sandbox, through a share; and a tool has a key of ana's.
+    let joining = tokio::spawn(as_ana("POST", "/v1/code/agents/ana/gateway/members", Some(json!({ "machine": laptop }))));
+    let (id, _) = next_command(&mut h).await;
+    h.send(&DaemonFrame::Reply { id, result: issued("gwc_00000000000000a1", "LAPTOP") }).await;
+    let (id, _) = next_command(&mut l).await;
+    l.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    assert_eq!(joining.await.unwrap().0, StatusCode::OK);
+    let (s, v) = as_ana("PUT", "/v1/code/agents/ana/gateway/public", Some(json!({ "on": true }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let slug = v["public"]["slug"].as_str().unwrap().to_string();
+    let key = roll_auth::credentials::new_secret("rgk_");
+    let hash = { use roll_crypto::sha2::Digest; hex::encode(roll_crypto::sha2::Sha256::digest(key.as_bytes())) };
+    db.execute("INSERT INTO agent_gateway_keys (key_hash, owner_id, client_id, name, public, created_at, created_by) VALUES (?, ?, 'gwc_tool', 'Cursor', 1, 1, ?)", code_sql::params![hash, ana, ana]).unwrap();
+    let to = json!({ "to": new, "org": "acme" });
+    assert_eq!(as_ana("POST", path, Some(to.clone())).await.0, StatusCode::FORBIDDEN, "ana doesn't run acme");
+    reach.set_role("ana", &ana, &acme, true);
+    let mut b = connect(&w.url, &sandbox_token, hello(4)).await;
+    assert_eq!(as_ana("PUT", "/v1/code/agents/ana/gateway/shares/acme", Some(json!({}))).await.0, StatusCode::OK);
+    let (id, _) = next_command(&mut h).await;
+    h.send(&DaemonFrame::Reply { id, result: issued("gwc_00000000000000b1", "SHARED") }).await;
+    let (id, _) = next_command(&mut b).await;
+    b.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while as_ana("GET", "/v1/code/agents/ana/gateway/shares", None).await.1["shares"][0]["machines"][0]["joined"] != true {
+        assert!(tokio::time::Instant::now() < deadline, "the sandbox never joined");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(as_ana("POST", path, Some(json!({ "to": laptop, "org": "acme" }))).await.0, StatusCode::NOT_FOUND, "not acme's machine");
+    assert_eq!(w.req("POST", "/v1/code/agents/acme/gateway/move", Some(to.clone()), &w.owner).await.0, StatusCode::BAD_REQUEST, "only a person's");
+
+    // acme's machine refuses it: nothing changed, on either side.
+    let moving = tokio::spawn(as_ana("POST", path, Some(to.clone())));
+    let (id, c) = next_command(&mut h).await;
+    assert!(matches!(&c, Command::GatewayExport { seal_key: k, .. } if *k == seal_key(2)), "{c:?}");
+    h.send(&DaemonFrame::Reply { id, result: Reply::GatewayExported { sealed: sealed_box("TRY") } }).await;
+    let (id, _) = next_command(&mut n).await;
+    let no = agent_proto::ReplyError { code: agent_proto::ErrorCode::Invalid, message: "no".into() };
+    n.send(&DaemonFrame::Reply { id, result: Reply::Error(no) }).await;
+    let (id, c) = next_command(&mut n).await;
+    assert_eq!(c, Command::GatewayRemove {});
+    n.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    assert_eq!(moving.await.unwrap().0, StatusCode::BAD_REQUEST);
+    assert_eq!(as_ana("GET", base, None).await.1["host"].as_str(), Some(old.as_str()));
+    assert_eq!(w.req("GET", "/v1/code/agents/acme/gateway", None, &w.owner).await.1, Value::Null);
+
+    let moving = tokio::spawn(as_ana("POST", path, Some(to.clone())));
+    let (id, _) = next_command(&mut h).await;
+    h.send(&DaemonFrame::Reply { id, result: Reply::GatewayExported { sealed: sealed_box("MOVE") } }).await;
+    let (id, c) = next_command(&mut n).await;
+    assert!(matches!(&c, Command::GatewayImport { sealed, .. } if *sealed == sealed_box("MOVE")), "{c:?}");
+    n.send(&DaemonFrame::Reply { id, result: Reply::GatewayImported(agent_proto::GatewayImported { accounts: 1, keys: 1, left: vec![] }) }).await;
+    let (id, c) = next_command(&mut l).await;
+    assert!(matches!(&c, Command::EndpointRemove { endpoint } if endpoint == "roll-gateway"), "ana's laptop is off it: {c:?}");
+    l.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    let (id, c) = next_command(&mut b).await;
+    assert!(matches!(&c, Command::ForwardListen { target: TunnelTarget::Gateway, .. }), "acme's sandbox joins acme's: {c:?}");
+    b.send(&DaemonFrame::Reply { id, result: Reply::Forward(ForwardInfo { forward: "roll-gateway".into(), target: TunnelTarget::Gateway, port: 41875, endpoint: Some("roll-gateway".into()) }) }).await;
+    let (id, c) = next_command(&mut n).await;
+    assert!(matches!(&c, Command::GatewayClientIssue { machine: Some(m), seal_key: k, .. } if m.0 == sandbox && *k == seal_key(4)), "{c:?}");
+    n.send(&DaemonFrame::Reply { id, result: issued("gwc_00000000000000c1", "OWN") }).await;
+    let (id, c) = next_command(&mut b).await;
+    assert!(matches!(&c, Command::EndpointSet { endpoint, .. } if endpoint.base_url == "http://127.0.0.1:41875"), "{c:?}");
+    b.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    let (id, c) = next_command(&mut h).await;
+    assert_eq!(c, Command::GatewayRemove {});
+    h.send(&DaemonFrame::Reply { id, result: Reply::Ok }).await;
+    let (s, v) = moving.await.unwrap();
+    assert_eq!((s, v["plan"]["host"].as_str(), v["wiped"].as_bool()), (StatusCode::OK, Some(new.as_str()), Some(true)), "{v}");
+
+    assert_eq!(as_ana("GET", base, None).await.1, Value::Null, "ana has none now");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (_, p) = w.req("GET", "/v1/code/agents/acme/gateway", None, &w.owner).await;
+        assert_eq!((p["public"]["slug"].as_str(), p["public"]["on"].as_bool()), (Some(slug.as_str()), Some(true)), "{p}");
+        if p["members"][0]["client"] == "gwc_00000000000000c1" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{p}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The tool's key, at the same address, on acme's machine.
+    let host_name = format!("{slug}.gateway.localhost");
+    let port = w.url.rsplit(':').next().unwrap().to_string();
+    let http = reqwest::Client::builder().resolve(&host_name, format!("127.0.0.1:{port}").parse().unwrap()).build().unwrap();
+    let call = tokio::spawn(http.post(format!("http://{host_name}:{port}/v1/messages")).bearer_auth(&key).body("{}").send());
+    let stream = match n.recv_any().await {
+        Err(TunnelFrame::Open { stream, .. }) => stream,
+        other => panic!("expected the stream's open, got {other:?}"),
+    };
+    n.send_tunnel(&TunnelFrame::Opened { stream }).await;
+    read_request(&mut n, stream).await;
+    n.send_tunnel(&TunnelFrame::Data { stream, bytes: b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".to_vec() }).await;
+    assert_eq!(call.await.unwrap().unwrap().status(), 200);
+
+    assert_eq!(files_holding(w.a.dir.path(), &format!("MOVE{}", "C".repeat(48))), Vec::<std::path::PathBuf>::new());
+}

@@ -147,14 +147,21 @@ pub(crate) async fn on_host(code: &Code, host: &MachineRow, id: String, command:
 }
 
 /// [`on_host`]'s other end, on the node holding the link (`key`: `agents:<owner>`). Only what a
-/// gateway is asked about its keys, and only of that owner's machine. Boxed: [`on_host`] reaches
+/// gateway is asked about its keys or as it's handed over, and only of that owner's machine. Boxed: [`on_host`] reaches
 /// it through the cluster's dispatch, which would make its type name itself.
 pub(crate) fn asked(code: Arc<Code>, key: String, body: Vec<u8>) -> BoxFuture<'static, Result<Reply>> {
     Box::pin(async move {
         let ask: Ask = serde_json::from_slice(&body).map_err(|e| Error::Invalid(format!("invalid gateway command: {e}")))?;
         let allowed = matches!(
             ask.command,
-            Command::GatewayClientIssue { .. } | Command::GatewayClientRevoke { .. } | Command::GatewayClientLimits { .. } | Command::GatewayUsage { .. }
+            Command::GatewayClientIssue { .. }
+                | Command::GatewayClientRevoke { .. }
+                | Command::GatewayClientLimits { .. }
+                | Command::GatewayUsage { .. }
+                // A person's gateway handed to the org whose machine it is (`gateway_handover.rs`).
+                | Command::GatewayImport { .. }
+                | Command::GatewayConfigure { .. }
+                | Command::GatewayRemove {}
         );
         let owner = key.strip_prefix(crate::cluster::AGENTS_KEY).unwrap_or_default();
         let host = store::machine(code.db.sql(), &ask.machine)?.filter(|m| allowed && !m.revoked && m.owner_id == owner);
@@ -164,7 +171,7 @@ pub(crate) fn asked(code: Arc<Code>, key: String, body: Vec<u8>) -> BoxFuture<'s
 }
 
 /// The org's machines catch up with its share, on the node holding their links.
-async fn kick(code: &Arc<Code>, org: &str) {
+pub(super) async fn kick(code: &Arc<Code>, org: &str) {
     if code.cluster().is_none() {
         return settle(code.clone(), org.to_string()).await;
     }
@@ -255,8 +262,16 @@ pub(crate) fn settle(code: Arc<Code>, org: String) -> BoxFuture<'static, ()> {
     Box::pin(async move {
         match store::machines(code.db.sql(), &org) {
             Ok(machines) => {
+                // A gateway handed to it: the machines that stayed on it join as its own members.
+                let own = gateway::plan(code.db.sql(), &org).ok().flatten();
+                if let Some(p) = &own {
+                    code.follow_gateway(&org, &p.host.0).await;
+                }
                 for m in machines.iter().filter(|m| !m.revoked && code.agents.online(&m.id)) {
                     catch_up(&code, &m.id).await;
+                    if own.is_some() {
+                        gateway::member_hello(&code, m);
+                    }
                 }
             }
             Err(e) => tracing::warn!(org, error = %e, "reading an org's machines for its model access"),
@@ -422,19 +437,46 @@ async fn forget(code: &Arc<Code>, m: &MachineRow) -> Result<()> {
 /// Ends the org's share from `from` in one write: no key of it works from here. Whether there was
 /// one.
 fn end_on_record(code: &Code, org: &str, from: &str, by: &str) -> code_sql::Result<bool> {
-    code.db.sql().write(|c| {
-        if c.execute("DELETE FROM agent_gateway_shares WHERE org_id = ? AND from_id = ?", params![org, from])? == 0 {
-            return Ok(false);
-        }
+    code.db.sql().write(|c| end_on(c, org, from, by))
+}
+
+fn end_on(c: &Conn<'_>, org: &str, from: &str, by: &str) -> code_sql::Result<bool> {
+    if c.execute("DELETE FROM agent_gateway_shares WHERE org_id = ? AND from_id = ?", params![org, from])? == 0 {
+        return Ok(false);
+    }
+    c.execute(
+        "UPDATE agent_gateway_keys SET revoked_at = coalesce(revoked_at, ?), revoke_pending = 1 WHERE owner_id = ? AND org_id = ? AND revoked_at IS NULL",
+        params![code_sql::now_ms(), from, org],
+    )?;
+    c.execute("DELETE FROM bot_gateway_clients WHERE owner_id = ? AND gateway_id = ?", params![org, from])?;
+    c.execute("UPDATE agent_gateway_share_machines SET ended = 1 WHERE org_id = ? AND from_id = ?", params![org, from])?;
+    crate::bots::audit(c, org, None, by, "gateway.unshared", &json!({ "from": from }))?;
+    Ok(true)
+}
+
+/// `from`'s gateway goes to `org`: every share of it ends, and every machine on it forgets its
+/// endpoint. But `org`'s, which are answered: they stay on it, as its own members. And the owners
+/// whose machines [`kick`] tells.
+pub(super) fn handed_over_on(c: &Conn<'_>, from: &str, org: &str, members: &[String], by: &str) -> code_sql::Result<(Vec<String>, Vec<String>)> {
+    let orgs: Vec<String> = c.query("SELECT org_id FROM agent_gateway_shares WHERE from_id = ?", [from], |r| r.get(0))?;
+    let stay: Vec<String> = c.query(
+        "SELECT s.machine_id FROM agent_gateway_share_machines s JOIN agent_machines m ON m.id = s.machine_id WHERE s.org_id = ? AND s.from_id = ? AND s.ended = 0 AND m.revoked_at IS NULL",
+        params![org, from],
+        |r| r.get(0),
+    )?;
+    for o in &orgs {
+        end_on(c, o, from, by)?;
+    }
+    for machine in &stay {
+        c.execute("DELETE FROM agent_gateway_share_machines WHERE machine_id = ?", [machine])?;
+    }
+    for machine in members {
         c.execute(
-            "UPDATE agent_gateway_keys SET revoked_at = coalesce(revoked_at, ?), revoke_pending = 1 WHERE owner_id = ? AND org_id = ? AND revoked_at IS NULL",
-            params![code_sql::now_ms(), from, org],
+            "INSERT INTO agent_gateway_share_machines (machine_id, org_id, from_id, client_id, seal_key, joining_until, ended) VALUES (?, ?, ?, '', '', 0, 1) ON CONFLICT (machine_id) DO UPDATE SET ended = 1",
+            params![machine, from, from],
         )?;
-        c.execute("DELETE FROM bot_gateway_clients WHERE owner_id = ? AND gateway_id = ?", params![org, from])?;
-        c.execute("UPDATE agent_gateway_share_machines SET ended = 1 WHERE org_id = ? AND from_id = ?", params![org, from])?;
-        crate::bots::audit(c, org, None, by, "gateway.unshared", &json!({ "from": from }))?;
-        Ok(true)
-    })
+    }
+    Ok((stay, orgs))
 }
 
 /// Ends the org's share from `from`, if there is one: recorded now, and the host and the org's
