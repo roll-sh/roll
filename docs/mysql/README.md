@@ -1149,7 +1149,8 @@ Of the older forms, FLOAT(8,2) and ZEROFILL, a function keeps less than there: I
 DOUBLE(12,3) that goes through a function into a VARCHAR is stored as 19.99, where MySQL stores 19.989999771118164.
 
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
-whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a
+whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that, and its year in a YEAR
+(but not in ALTER, where both refuse it with 1264). CAST of a
 FLOAT past BIGINT's ends to a whole number is -9223372036854775808 there, whatever its sign; here it is the end on its side. And a day before the
 year 1 that DATE_SUB makes of a text is '0000-00-00' there, and here NULL and refused in a change.
 
@@ -1188,7 +1189,8 @@ rows only: the rows that a table has are numbered 1, 2, 3 when the column is add
 
 **`DEFAULT (expression)`** is worked out from the row wherever a column gets its default (`basic/calculated_defaults`). MySQL forgets it in two places: `UPDATE t JOIN o … SET t.c = DEFAULT`
 stores 0 or NULL there, and an INSERT through a view that leaves the column out stores NULL. Here both store what the expression gives. And `ALTER TABLE … ADD c … DEFAULT (UUID())`,
-which MySQL refuses for its binary log (1674), gives each row a value of its own here.
+which MySQL refuses for its binary log (1674), gives each row a value of its own here. A `BEFORE INSERT` trigger sees in NEW what the expression gives, and 0 or '' there. And a default
+that reads a generated column which itself reads a column with such a default is NULL in both.
 
 **An `AUTO_INCREMENT` column whose numbers run out** gives the last one again, or 1467 where a statement needs two, as in MySQL (`basic/last_numbers`). With
 `auto_increment_increment` MySQL gives the last one again also where the next step goes past the end; here that is 1467. `REPLACE` without a number replaces the row that has the
