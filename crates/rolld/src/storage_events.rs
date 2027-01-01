@@ -28,12 +28,11 @@ pub struct RollSink {
 }
 
 impl RollSink {
-    async fn vhost(&self, name: &str) -> Result<Arc<mq_core::VHost>, String> {
+    /// The one a bucket's configuration has, by its name or its id.
+    async fn vhost(&self, kept: &str) -> Result<Arc<mq_core::VHost>, String> {
         let b = self.queues.as_ref().ok_or("roll queues are disabled on this deployment")?;
-        if !b.vhost_exists(name) {
-            return Err(format!("vhost {name} doesn't exist"));
-        }
-        b.open_vhost(name).await.ok_or_else(|| format!("vhost {name} is unavailable"))
+        let there = b.kept_vhost(kept).ok_or_else(|| format!("vhost {kept} doesn't exist"))?;
+        b.open_vhost(&there.name).await.ok_or_else(|| format!("vhost {kept} is unavailable"))
     }
 
     fn streams(&self) -> Result<&Arc<stream_broker::broker::Broker>, String> {
@@ -162,6 +161,14 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the queue got {} messages", q.shared.messages());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // The vhost goes by its id too. By its name only until it could be a stranger's.
+        let sink = RollSink { queues: Some(mq.clone()), streams: None };
+        let to = |vhost: String| RollDestination::Queue { vhost, queue: "storage-events".into() };
+        let id = mq.vhost_info("shop").unwrap().id.unwrap();
+        assert!(sink.check(&to(id.clone())).await.is_ok() && sink.check(&to("shop".into())).await.is_ok());
+        mq.meta.put("vhost_ids", "opened", &serde_json::json!({ "at": 1 })).await.unwrap();
+        mq.apply_change("vhost_ids", "opened").await.unwrap();
+        assert!(sink.check(&to(id)).await.is_ok() && sink.check(&to("shop".into())).await.is_err());
         // The stream: a test event from each validation (the refused configuration's too, as on
         // S3) and b.txt's event, durable.
         let log = streams.log(&topic, &topic.partition(0).unwrap()).unwrap();

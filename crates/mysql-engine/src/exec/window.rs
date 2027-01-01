@@ -1,20 +1,23 @@
 //! Window functions: the rows of each partition in the window's order, and a value for each.
 //!
-//! A partition is in memory while there is room for it. A larger one goes to disk and is gone through there ([`disk`]).
+//! Where the functions' values are known as the rows go by, they are made then ([`passing`]). Else a partition is in memory while there is room
+//! for it, and a larger one goes to disk and is gone through there ([`disk`]).
 
 mod disk;
+mod passing;
 
+use super::aggregate::ROW;
 use super::sort::{Sorter, compare};
-use super::spill::{Kept, List, Reader};
+use super::spill::{List, Reader};
 use super::work::{Charge, in_blocks};
-use super::{Block, Cx, one_key, stored};
+use super::{Block, Cursor, Cx, one_key, stored};
 use crate::plan::{Edge, Expr, ExprKind, Order, Window, WindowFunction, WindowKind};
 use crate::typing;
 use mysql_types::agg::{State, Window as Ranking};
 use mysql_types::{Collation, Env, Error, Result, Row, Type, Value, cast};
 use std::cmp::Ordering;
+use passing::Passing;
 use std::ops::Range;
-use std::sync::Arc;
 
 /// A row, and what the window asks of it.
 struct Asked {
@@ -37,17 +40,28 @@ impl Asked {
     }
 }
 
-/// The rows with each function's value in its slot. They are sorted on disk when they are many.
-pub async fn run(windows: &[Window], mut rows: Arc<Kept>, cx: &mut Cx<'_>, block: &mut Block) -> Result<Arc<Kept>> {
+/// The rows of `input` with each function's value in its slot. They are sorted on disk when they are many.
+pub async fn run(windows: &[Window], input: &mut Cursor, cx: &mut Cx<'_>, block: &mut Block) -> Result<Reader> {
+    // What the window before gave. (The first one takes its rows from the input.)
+    let mut given: Option<Reader> = None;
     let last = windows.iter().flat_map(|w| &w.functions).map(|f| f.slot).max().unwrap_or(0);
     for w in windows {
         // The partition's key as bytes, and then the window's order.
         let key = typing::column(0, Type::varchar(0, Collation::BINARY), false);
         let by: Vec<Order> = std::iter::once(Order { expr: key, desc: false }).chain(w.order.iter().cloned()).collect();
         let mut sorter = Sorter::new(usize::MAX, &cx.budget);
-        let mut each = Reader::new(rows);
         let mut width = 0;
-        while let Some(mut row) = each.next().await? {
+        let mut batch = Vec::new().into_iter();
+        loop {
+            let Some(mut row) = batch.next() else {
+                let next = match &mut given {
+                    Some(rows) => rows.batch().await?,
+                    None => input.next(cx, block).await?,
+                };
+                let Some(next) = next else { break };
+                batch = next.into_iter();
+                continue;
+            };
             cx.step().await?;
             row.resize(row.len().max(last + 1), Value::Null);
             width = row.len();
@@ -81,9 +95,20 @@ pub async fn run(windows: &[Window], mut rows: Arc<Kept>, cx: &mut Cx<'_>, block
             sorter.push(key, row, &by).await?;
         }
         // (What is on disk of them is there once more now.)
-        drop(each);
+        drop(given.take());
         let mut sorted = sorter.finish(&by).await?;
         let mut out = List::new(&cx.budget);
+        if let Some(mut passing) = Passing::new(w, width, cx) {
+            while let Some(batch) = sorted.pairs(&by).await? {
+                for (key, row) in batch {
+                    cx.step().await?;
+                    passing.push(key, row, &mut out, cx).await?;
+                }
+            }
+            passing.give(&mut out, cx).await?;
+            given = Some(Reader::new(out.finish().await?));
+            continue;
+        }
         let (mut here, mut its, mut charge) = (Vec::new(), Value::Null, cx.charge());
         // The partition, once it doesn't fit in memory.
         let mut large: Option<List> = None;
@@ -128,9 +153,9 @@ pub async fn run(windows: &[Window], mut rows: Arc<Kept>, cx: &mut Cx<'_>, block
             Some(all) => disk::give(all.finish().await?, w, width, &mut out, cx).await?,
             None => give(here, w, &mut out, cx).await?,
         }
-        rows = out.finish().await?;
+        given = Some(Reader::new(out.finish().await?));
     }
-    Ok(rows)
+    Ok(given.expect("there is a window"))
 }
 
 impl WindowFunction {
@@ -174,7 +199,7 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
     let mut peers = 0..0;
     let mut groups = 0u64;
     let mut edges = [0; 2];
-    // An aggregate goes on from the frame before when that only grew at its end.
+    // An aggregate goes on from the frame before when that only grew at its end, or what left at its start can be taken off.
     let mut running: Option<(Range<usize>, State)> = None;
     for at in 0..rows.len() {
         cx.step().await?;
@@ -187,11 +212,20 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
             WindowKind::Aggregate(a) => {
                 let frame = frame(rows, by, n, f, at, &peers, &mut edges, cx)?;
                 let func = &a.func.as_ref().expect("a function").0;
-                let (seen, mut state) = match running.take() {
-                    Some((r, s)) if r.start == frame.start && r.end <= frame.end => (r.end, s),
-                    _ => (frame.start, func.state()),
-                };
                 cx.turn().await?;
+                let mut goes_on = None;
+                if let Some((r, mut s)) = running.take() && goes_on_from(&r, &frame, func) {
+                    let mut gone = rows[r.start..frame.start].iter();
+                    let all = loop {
+                        cx.env.work.step(ROW)?;
+                        match gone.next() {
+                            None => break true,
+                            Some(g) => if !s.take_off(func, &g.args[n].0, cx.env)? { break false },
+                        }
+                    };
+                    goes_on = all.then_some((r.end, s));
+                }
+                let (seen, mut state) = goes_on.unwrap_or_else(|| (frame.start, func.state()));
                 for r in &rows[seen..frame.end] {
                     state.add(func, &r.args[n].0, cx.env)?;
                 }
@@ -215,6 +249,11 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
         out.push(value);
     }
     Ok(out)
+}
+
+/// Whether what an aggregate made of one frame can become that of the next.
+fn goes_on_from(before: &Range<usize>, frame: &Range<usize>, f: &mysql_types::agg::Aggregate) -> bool {
+    before.end <= frame.end && (before.start == frame.start || f.gives_back() && before.start < frame.start && frame.start <= before.end)
 }
 
 fn positive(v: &Value, name: &str) -> Result<u64> {

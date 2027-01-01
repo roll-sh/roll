@@ -1266,7 +1266,7 @@ fn handle(
         errors: 0,
         sync_lost: false,
         log: crate::log::Conn::new(peer, stream.local_addr().ok(), false),
-        started: crate::types::datetime::Clock::system().now,
+        started: crate::types::datetime::Clock::system().now(),
         pre_session_log: None,
     };
     // Notices a statement raises before it waits for a lock go out then, as Postgres
@@ -2015,7 +2015,7 @@ fn authenticate(
 ) -> Result<()> {
     let cat = engine.auth_catalog(database)?;
     let role = cat.role_by_name(user).cloned();
-    let now = crate::types::datetime::Clock::system().now;
+    let now = crate::types::datetime::Clock::system().now();
     let shadow_detail = match &role {
         None => Some(format!("Role \"{user}\" does not exist.")),
         Some(r) if r.password.is_none() => Some(format!("User \"{user}\" has no password assigned.")),
@@ -2112,7 +2112,7 @@ fn authenticate(
             let expired = role
                 .as_ref()
                 .and_then(|r| r.valid_until)
-                .is_some_and(|t| t < crate::types::datetime::Clock::system().now);
+                .is_some_and(|t| t < crate::types::datetime::Clock::system().now());
             if !real || expired {
                 return Err(failed());
             }
@@ -2126,7 +2126,7 @@ fn authenticate(
 fn check_login(role: Option<&crate::catalog::Role>, ok: bool, failed: impl Fn() -> Error) -> Result<()> {
     let expired = role
         .and_then(|r| r.valid_until)
-        .is_some_and(|t| t < crate::types::datetime::Clock::system().now);
+        .is_some_and(|t| t < crate::types::datetime::Clock::system().now());
     match role {
         Some(_) if ok && !expired => Ok(()),
         _ => Err(failed()),
@@ -2211,7 +2211,7 @@ fn statement_done_activity(act: &Act, s: &Session) {
         let state = activity_state(s);
         if a.state != state {
             // (The clock read only when the state changes.)
-            let now = crate::types::datetime::Clock::system().now;
+            let now = crate::types::datetime::Clock::system().now();
             state_time(s, a, now);
             a.state.clear();
             a.state.push_str(state);

@@ -1248,10 +1248,12 @@ impl Brancher for Queue {
 
     async fn branch(&self, parent: &str, name: &str, _mode: Mode) -> anyhow::Result<Branched> {
         let vhosts = self.0.get("/v1/queues/vhosts").await?;
-        let parent_v = vhosts.as_array().and_then(|a| a.iter().find(|v| v["name"] == parent).cloned()).ok_or_else(|| anyhow::anyhow!("no vhost {parent}"))?;
+        let one = |by: &str| vhosts.as_array().and_then(|a| a.iter().find(|v| v[by] == parent).cloned());
+        let parent_v = one("id").or_else(|| one("name")).ok_or_else(|| anyhow::anyhow!("no vhost {parent}"))?;
+        let parent = parent_v["name"].as_str().unwrap_or(parent);
         let exists = vhosts.as_array().is_some_and(|a| a.iter().any(|v| v["name"] == name));
         if !exists {
-            let body = json!({ "name": name, "description": format!("roll preview of {parent}"), "default_queue_type": parent_v["default_queue_type"] });
+            let body = json!({ "name": name, "description": format!("roll preview of {parent}"), "default_queue_type": parent_v["default_queue_type"], "preview": true });
             match self.0.post("/v1/queues/vhosts", body).await {
                 Ok(_) => {}
                 Err(e) if conflict_is_ours(&e) => {}

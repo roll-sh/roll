@@ -520,7 +520,7 @@ one budget holds everything that clients make the node keep in memory:
 | A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, a client that is slow keeps no place for the rest, and one that sends nothing for 2 s keeps none |
 | A query over HTTP (`mysql-control/src/held.rs`) | its body as it arrives, and three times its length while it's read, five with escapes in it: refused at once (503 `busy`) where there's no room. Then its statements and the values of one of them, as each statement's are made when its turn comes; its rows as they come, by what they take here and not in JSON (1041, and a statement that did something answers without the rest); its answer until the client has it |
 | The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there. Two thirds of that are for the plan; if binding holds more, that is counted when it is there (`bounds.rs`) |
-| What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
+| What it sorts, groups, joins and keeps | in steps of 256 KB; with a sixth of the database's part, 32 MB at most, or when a quarter of the database's part is left, it goes to disk |
 | A large value (from 256 KB) that is read | before it is read, until its row is counted |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
 | Variables, prepared statements, names of locks, savepoints | before they are kept |
@@ -532,7 +532,7 @@ one budget holds everything that clients make the node keep in memory:
 | Compiling one | as a part of the statement that needs it. One statement compiles it, and the others that need it wait as long as that computes |
 | The words of a row in a `FULLTEXT` index | while they are written: 32 MB at a time, a longer row in several rounds |
 | What `MATCH` looks for and finds | until the statement is over; it can't go to disk |
-| `information_schema`'s rows | as other rows: with 32 MB they go to disk |
+| `information_schema`'s rows | as other rows |
 
 Not counted, but bounded: the rows of one step of a scan, 256 at most. Read through a secondary index each may lie in a
 block of its own, which is 8 MB. A value's bytes know what they are a part of (`mysql_types::Text`), and whoever keeps a
@@ -626,15 +626,17 @@ up, so it ends without a word, whoever it is. And a customer in the same network
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
 - **What a query keeps in memory and can't put on disk**, a difference from MySQL. Where there is no room for it the answer is 1041:
-  - the rows of a frame whose start moves, for an aggregate over it: with `ROWS 6 PRECEDING` seven, from the current row to the partition's end all of
-    them. It adds its frame up anew for each row, so a long one takes long; `max_execution_time` and KILL end it.
+  - the rows of a frame whose start moves, for MIN, MAX, a sum of DOUBLEs and the like: with `ROWS 6 PRECEDING` seven, from the current row to the partition's
+    end all of them. They are gone through anew for each row, so a long frame takes long; `max_execution_time` and KILL end it. COUNT, SUM and AVG of exact numbers take
+    off what leaves the frame, and keep no rows.
   - for each group or frame, the rows of a `GROUP_CONCAT(… ORDER BY …)` that its text may need, up to `group_concat_max_len`, that text, and the elements of a JSON array
     or object
   - the groups of a GROUP BY … WITH ROLLUP, and what `MATCH` finds
 
   All else of a window goes to disk when memory is short, and so do other groups and the values of a DISTINCT in an aggregate. A window's partition is
   there three times then, sorted, while it is gone through and with its answers: one that takes more than a third of the disk that a statement may have is
-  refused with 1114.
+  refused with 1114. Ranks, `ROW_NUMBER`, `LAG` by a constant up to 1,000, `FIRST_VALUE` and aggregates from the partition's start to the current row don't need the second,
+  but for rows that are equal in the order and so share an aggregate's value.
 - **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
   numbers (8.4.13 took 7,000,000 with its defaults), a list of pairs `(a, b) IN (…)` about 59,000, and a SELECT about
   102,000 operators such as `+` in all. A number takes 158 bytes as it was parsed and 338 in the plan, for which parsing
@@ -1016,6 +1018,10 @@ in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always
   `ROUND(a / b, 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns, `NOT EXISTS (SELECT 1 FROM r WHERE a * d = b * c)`. (NOT EXISTS also takes
   the rows in which `a` or `b` is NULL.)
 - A window function in the subquery of an UPDATE or DELETE with an ORDER BY or a LIMIT is refused there (1235). Here it is done.
+- A frame that ends before it begins, `ROWS BETWEEN 5 FOLLOWING AND 1 PRECEDING`, is refused there (3586). Here it's empty.
+- BIT_AND, BIT_OR and BIT_XOR of a DECIMAL beyond BIGINT take the nearest end of BIGINT there, 9223372036854775807 for 1e61, and that of BIGINT UNSIGNED here.
+- The ORDER BY within GROUP_CONCAT takes a NULL for 0 there. Here NULLs come first, as in any other ORDER BY.
+- AVG over a window of a DECIMAL with 30 digits after the point has its last digit rounded there, and cut here.
 - `RANGE INTERVAL … PRECEDING` over a TIMESTAMP goes by local times. In the hour that comes twice when clocks go back other rows can be in the frame than there, where
   a row's own can be missing in it.
 - `optimizer_switch` and hints such as `NO_MERGE` in a DELETE with a join change it there, and nothing here.

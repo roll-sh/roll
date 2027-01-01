@@ -106,7 +106,7 @@ pub(crate) fn join(code: &Arc<Code>, db: code_sql::Db, cfg: ClusterConfig) -> an
         Ok(Cluster::join(backend, cfg)?)
     };
     let cluster = match rt.runtime_flavor() {
-        tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(join)?,
+        tokio::runtime::RuntimeFlavor::MultiThread => steps::aside(join)?,
         _ => join()?,
     };
     let ownership = cluster.subscribe_ownership();

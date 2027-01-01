@@ -331,7 +331,7 @@ impl Evaluation {
         self.killer.listen()?;
         if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
             self.killer.place().long();
-            tokio::task::block_in_place(|| {
+            steps::aside(|| {
                 // For the other thread to begin: without it this one would take the work back.
                 std::thread::sleep(Duration::from_micros(50));
                 turns::next(&self.turns, &self.budget.work.turns, &self.killer)

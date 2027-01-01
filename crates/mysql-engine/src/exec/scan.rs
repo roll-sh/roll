@@ -144,11 +144,7 @@ impl ScanCursor {
             }
             let out = match &mut self.open {
                 None => {
-                    if let (true, Some(o)) = (self.ranges.is_empty(), &mut self.others) {
-                        let Some(next) = o.heads.pop_front() else { return Ok(None) };
-                        self.ranges = o.ranges.iter().map(|r| under(r, &o.first, &next)).collect();
-                    }
-                    let Some(range) = self.ranges.pop_front() else { return Ok(None) };
+                    let Some(range) = self.next_range() else { return Ok(None) };
                     self.open = Some(self.begin(range, cx)?);
                     continue;
                 }
@@ -176,6 +172,42 @@ impl ScanCursor {
         }
     }
 
+    /// Each entry is a row of the result, whatever is in it: there are as many rows as entries.
+    pub fn is_counted(&self, cx: &Cx<'_>) -> bool {
+        self.lock.is_none() && self.scan.filter.is_empty() && !self.looks_through(cx)
+    }
+
+    /// How many entries are left. Their values aren't read.
+    pub async fn count(&mut self, cx: &mut Cx<'_>) -> Result<u64> {
+        let mut n = 0;
+        while let Some(range) = self.next_range() {
+            let mut c = cx.tx.scan(range, ScanOptions { direction: Direction::Forward, limit_hint: 0, keys_only: true }).map_err(from_store)?;
+            loop {
+                cx.step().await?;
+                let batch = cx.killer.guard(std::pin::pin!(c.next_batch())).await?.map_err(from_store)?;
+                if batch.is_empty() {
+                    break;
+                }
+                n += batch.len() as u64;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Of this partition, or else of the next one.
+    fn next_range(&mut self) -> Option<KeyRange> {
+        if let (true, Some(o)) = (self.ranges.is_empty(), &mut self.others) {
+            let next = o.heads.pop_front()?;
+            self.ranges = o.ranges.iter().map(|r| under(r, &o.first, &next)).collect();
+        }
+        self.ranges.pop_front()
+    }
+
+    /// An entry of a second index doesn't say enough: its row is looked up.
+    fn looks_through(&self, cx: &Cx<'_>) -> bool {
+        self.scan.index != 0 && (!self.scan.covering || cx.tx.has_writes() || cx.tx.isolation() == Isolation::ReadUncommitted)
+    }
+
     fn begin(&self, range: KeyRange, cx: &Cx<'_>) -> Result<Open> {
         let direction = if self.scan.reverse { Direction::Backward } else { Direction::Forward };
         let Some(lock) = self.lock else {
@@ -200,7 +232,7 @@ impl ScanCursor {
         // And what others have written is read as it is, an entry before its row or after it.
         let uncommitted = self.scan.index != 0 && cx.tx.isolation() == Isolation::ReadUncommitted;
         let own = self.scan.index != 0 && cx.tx.has_writes() || uncommitted;
-        let through = own || self.scan.index != 0 && !self.scan.covering;
+        let through = self.looks_through(cx);
         let mut found = VecDeque::new();
         // Rows are fetched by a few megabytes at a time, whatever each of them turns out to have.
         let mut fetch = 8;

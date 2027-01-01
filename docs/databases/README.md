@@ -547,6 +547,12 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   and at READ UNCOMMITTED, which reads what nobody has committed.
 - **Tables a job works on are its alone** (`Tree::claimed`), chosen and claimed in one step. A dropped
   range is forgotten when no table, claimed ones included, may still have its rows.
+- **A deletion is an entry of its own**, newer than the row. It may only go in a merge that has nothing older below it, and that is
+  asked for everything the merge reads (`Job::has_below`): the tables of the level it goes into reach further than those that come
+  down, and have deletions there, too. Were one dropped too early, the row would be back. `kv-store/tests/levels.rs` builds that case,
+  and the random model (`tests/model.rs`) has databases in three levels for it, in one of three seeds or in all with `KV_DEEP=1`.
+  Afterwards it can't be seen in the tables. `CHECK TABLE` finds what disagrees between a table and its indexes, and so a row or an
+  entry that is back alone, but not a row that is back with all of its entries, nor one of a table without other indexes.
 - **Small things live in the manifest**: tables up to 16 KiB, and the indexes of others while they fit in
   128 KiB. A small database is one object. Indexes that aren't there are fetched while the tenant is
   being taken over, so the first row takes three round trips (up to 64 tables, about 2 GB stored; one

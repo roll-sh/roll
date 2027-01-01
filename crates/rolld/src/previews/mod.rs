@@ -528,7 +528,7 @@ pub fn open_store(args: &crate::Args, home: &Path) -> anyhow::Result<Arc<Store>>
         None => code_sql::Target::Sqlite(home.join("previews.db")),
     };
     let pg = code_sql::PgOptions { max_connections: args.db_budget()?.previews, ca: args.code.code_db_ca.clone(), ..Default::default() };
-    Ok(Arc::new(tokio::task::block_in_place(|| Store::open(&target, pg))?))
+    Ok(Arc::new(steps::aside(|| Store::open(&target, pg))?))
 }
 
 /// This node's own API, as the operator.

@@ -250,7 +250,7 @@ fn pg_sleep_until(a: &[Value], c: &FnCtx) -> Result<Value> {
     let Value::Timestamptz(t) = &a[0] else {
         return Ok(Value::Null);
     };
-    let now = crate::types::datetime::Clock::system().now;
+    let now = crate::types::datetime::Clock::system().now();
     pg_sleep(&[Value::Float8((t - now) as f64 / 1e6)], c)
 }
 /// Who may signal backend `pid` (pg_signal_backend): Ok(false) after a WARNING when it is no

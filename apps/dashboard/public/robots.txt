@@ -1,0 +1,7 @@
+# Everything public is there to be read, by search engines and AI assistants too.
+User-agent: *
+Disallow: /dashboard/
+Disallow: /oauth/
+Disallow: /request/
+
+Sitemap: https://roll.sh/sitemap.xml

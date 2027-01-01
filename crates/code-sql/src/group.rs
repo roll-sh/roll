@@ -104,9 +104,5 @@ fn gone() -> Error {
 
 /// Waiting blocks the thread: a Tokio worker is handed back meanwhile.
 fn wait<O>(rx: &Receiver<Told<O>>) -> Result<Told<O>> {
-    let recv = || rx.recv().map_err(|_| gone());
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(recv),
-        _ => recv(),
-    }
+    steps::aside(|| rx.recv().map_err(|_| gone()))
 }

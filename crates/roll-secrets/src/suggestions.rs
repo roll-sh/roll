@@ -39,7 +39,7 @@ impl Secrets {
     pub fn suggestions(&self, project: &str, caller: &Caller) -> Result<Vec<Suggestion>> {
         caller.need(Action::Read, &Scope::whole(project))?;
         self.project(project)?;
-        let members = self.members(project)?;
+        let members = self.members_as_kept(project)?;
         type Seen = (Vec<String>, BTreeSet<(String, String, String)>, BTreeMap<String, BTreeSet<String>>);
         let (envs, linked, keys): Seen = self.db.read(|c| {
             let envs: Vec<String> = envs::all(c, project)?.into_iter().filter(|e| e.kind == envs::Kind::Standard).map(|e| e.slug).collect();

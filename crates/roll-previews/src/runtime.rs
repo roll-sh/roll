@@ -6778,6 +6778,58 @@ mod tests {
         assert_eq!(sent("/busy").len(), 1, "a write the app answered isn't sent again");
     }
 
+    /// A visitor who comes while the preview changes nodes waits until it has one again, through
+    /// whichever node, and is let in there. (What ran here was stopped with the move, and nothing can
+    /// be built in this test: the preview says so.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_visitor_waits_while_the_preview_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&code_sql::Target::Sqlite(dir.path().join("p.db")), Default::default()).unwrap());
+        let (row, _) = store
+            .create(&crate::store::New {
+                project_id: "prj_1".into(),
+                key: "pr1".into(),
+                project_name: "shop".into(),
+                repo: "acme/web".into(),
+                change_id: Some("chg_1".into()),
+                branch: None,
+                number: Some(1),
+                title: "t".into(),
+                github_pr: Some(1),
+                head: "cs_1".into(),
+                trusted: false,
+                state: crate::State::Ready,
+                expires_at: None,
+                created_by: "roll".into(),
+            })
+            .unwrap();
+        store.want_service(&row.id, "web", "acme/web", "cs_1", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+        let up = "127.0.0.1:9".parse().unwrap();
+        let (holder, other, holds) = two_nodes(&store, &row.id, up, None).await;
+        let key = crate::engine::preview_key(&row.id);
+        let Ok(roll_cluster::Route::Local(running)) = holds.route_async(&key).await else { panic!("the holder doesn't have it") };
+        // (It's placed here, so it comes back.)
+        assert!(holds.handoff(&key));
+        let cookie = format!("roll_access_{}={}", row.id, store.access(&row.id).unwrap().unwrap().token);
+        let visits: Vec<_> = [holder, other]
+            .map(|at| {
+                let r = reqwest::Client::new().post(format!("http://{at}/")).header("host", "web-pr1-shop.preview.test").header("cookie", &cookie).body("{}");
+                tokio::spawn(async move {
+                    let r = r.send().await.unwrap();
+                    (r.status().as_u16(), r.text().await.unwrap())
+                })
+            })
+            .into();
+        // Longer than a node asks again for by itself.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let early = visits.iter().filter(|v| v.is_finished()).count();
+        drop(running);
+        for v in visits {
+            let (status, page) = tokio::time::timeout(Duration::from_secs(20), v).await.expect("the visit ends").unwrap();
+            assert!(early == 0 && status == 502 && page.contains("The preview didn't start"), "{early} of them early, {status}: {page}");
+        }
+    }
+
     /// An answer that is still on its way to a visitor on another node when the preview's holder
     /// stops: the preview moves at once, and the holder leaves only once the answer is sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

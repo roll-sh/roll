@@ -134,6 +134,16 @@ impl Aggregate {
         Ok(Aggregate { kind, ty, nullable, coercibility, args, separator: sep })
     }
 
+    /// Whether a row can be taken off again ([`State::take_off`]): counts and exact sums. A DOUBLE's would keep another last digit. So would a
+    /// DECIMAL's whose values each have digits of their own: its sum has as many as the longest, which may be gone.
+    pub fn gives_back(&self) -> bool {
+        match self.kind {
+            Kinds::Count => true,
+            Kinds::Sum | Kinds::Avg => self.ty.kind == Kind::Decimal && ![&self.ty, &self.args[0]].iter().any(|t| t.is_widest() || t.scale == crate::types::NOT_FIXED),
+            _ => false,
+        }
+    }
+
     pub fn state(&self) -> State {
         match self.kind {
             Kinds::Count => State::Count(0),
@@ -267,6 +277,25 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// A row that was added is one of the group no more: then this is what it would be without it. Of what
+    /// [`Aggregate::gives_back`]. `false`: the sum has too many digits meanwhile, and has to be made anew.
+    pub fn take_off(&mut self, f: &Aggregate, args: &[Value], env: &mut Env) -> Result<bool> {
+        if args.iter().any(Value::is_null) {
+            return Ok(true);
+        }
+        match self {
+            State::Count(n) => *n -= 1,
+            State::Exact { n: 1, .. } => *self = f.state(),
+            State::Exact { sum, n } => {
+                let Ok(less) = sum.sub(&cast::to_decimal(&args[0], &f.args[0], env)?) else { return Ok(false) };
+                *sum = less;
+                *n -= 1;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     /// Counts rows of `COUNT(*)` at once.
@@ -538,6 +567,37 @@ mod tests {
                 _ => assert_eq!(x, y, "{name}"),
             }
         }
+    }
+
+    #[test]
+    fn a_row_is_taken_off_again() {
+        let mut env = Env::default();
+        let of = |digits: &str| Value::Decimal(cast::to_decimal(&Value::str(digits), &Type::varchar(80, Collation::DEFAULT), &mut Env::default()).unwrap());
+        let most = "9".repeat(65);
+        let f = |name, ty: &Type| Aggregate::new(by_name(name).unwrap(), &[Arg::of(ty.clone())], None, &Env::default()).unwrap();
+        let ty = Type::decimal(65, 0);
+        for name in ["sum", "avg", "count"] {
+            let f = f(name, &ty);
+            let mut s = f.state();
+            for v in [of("5"), Value::Null, of("-7"), of("9")] {
+                s.add(&f, &[v], &mut env).unwrap();
+            }
+            for (gone, left) in [(of("5"), vec![of("-7"), of("9")]), (Value::Null, vec![of("-7"), of("9")]), (of("-7"), vec![of("9")]), (of("9"), vec![])] {
+                assert!(s.take_off(&f, &[gone], &mut env).unwrap());
+                let mut new = f.state();
+                left.into_iter().for_each(|v| new.add(&f, &[v], &mut env).unwrap());
+                assert_eq!(s.finish(&f, &mut env).unwrap(), new.finish(&f, &mut env).unwrap(), "{name}");
+            }
+        }
+        // What is left has more digits than there may be: only all of it is a number again.
+        let f = f("sum", &ty);
+        let mut s = f.state();
+        for v in [format!("-{most}"), most.clone(), most.clone()] {
+            s.add(&f, &[of(&v)], &mut env).unwrap();
+        }
+        assert!(!s.take_off(&f, &[of(&format!("-{most}"))], &mut env).unwrap());
+        assert!(!["min", "bit_xor", "std"].iter().any(|name| Aggregate::new(by_name(name).unwrap(), &[Arg::of(Type::int(Kind::Int, false))], None, &env).unwrap().gives_back()));
+        assert!(!Aggregate::new(by_name("sum").unwrap(), &[Arg::of(Type::double())], None, &env).unwrap().gives_back());
     }
 
     #[test]

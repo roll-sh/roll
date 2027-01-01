@@ -245,7 +245,7 @@ fn subscription_stats(a: &[Value], c: &FnCtx) -> Result<SrfIter> {
 /// pg_stat_reset_subscription_stats(subid): its statistics start again now (every
 /// subscription's for NULL).
 pub fn reset_subscription_stats(a: &[Value], c: &FnCtx) -> Result<Value> {
-    let now = crate::types::datetime::Clock::system().now;
+    let now = crate::types::datetime::Clock::system().now();
     let (k, w) = cluster(c);
     let mut r = RESETS.lock();
     match a[0].as_i64() {

@@ -430,6 +430,49 @@ async fn of_two_nodes_serving_a_database_only_the_last_to_load_it_can_write() {
     assert_eq!(cc.cmd(["GET", "k"]).await.unwrap(), bulk("b"));
 }
 
+/// A call about a database that comes while the database changes nodes waits for the next owner,
+/// through whichever node: the control API and the REST data plane, as connections do. It's done once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_wait_while_their_database_moves() {
+    let mut env = Env::new(Kind::Memory, "waits").unwrap();
+    env.handoff = Some(Duration::from_secs(20));
+    let nodes = [env.node("a").await, env.node("b").await];
+    assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 2)).await);
+    let (id, token) = create(&nodes[0], "moves", "sync");
+    let mut c = client(nodes[0].resp, &token).await;
+    assert_eq!(c.cmd(["SET", "n", "1"]).await.unwrap(), Reply::Ok);
+    let owner = nodes.iter().find(|n| n.loaded(&id)).unwrap();
+    let key = redis_control::cluster::db_key(&id, None);
+    let Ok(roll_cluster::Route::Local(running)) = owner.cluster.route_async(&key).await else { panic!("not where it's loaded") };
+    let stops = tokio::spawn({
+        let c = owner.cluster.clone();
+        async move { c.drain(Duration::from_secs(20)).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(owner.cluster.route_async(&key).await, Ok(roll_cluster::Route::Unavailable { .. })) {
+        assert!(Instant::now() < deadline, "it never left");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let http = reqwest::Client::new();
+    let calls: Vec<_> = nodes
+        .iter()
+        .flat_map(|n| [http.get(format!("{}/v1/redis/databases/{id}", n.url)), http.post(format!("http://{}/", n.rest)).bearer_auth(&token).body(r#"["INCR","n"]"#)])
+        .map(|r| tokio::spawn(async move { r.send().await.unwrap().status().as_u16() }))
+        .collect();
+    // Longer than a node asks again for by itself.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = calls.iter().filter(|c| c.is_finished()).count();
+    drop(running);
+    let mut statuses = vec![];
+    for c in calls {
+        statuses.push(tokio::time::timeout(Duration::from_secs(20), c).await.expect("the call ends").unwrap());
+    }
+    assert_eq!((statuses, early), (vec![200; 4], 0));
+    stops.await.unwrap();
+    let mut c = reconnect(nodes.iter().find(|n| n.id != owner.id).unwrap().resp, &token).await;
+    assert_eq!(c.cmd(["GET", "n"]).await.unwrap(), bulk("3"));
+}
+
 /// A restore is done when its database has its earlier state. It says so also while one of the
 /// database's replicas is on its way to another node, and the replica has that state then too.
 async fn a_restore_says_that_its_done_while_a_replica_moves(kind: Kind) {
