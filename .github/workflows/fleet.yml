@@ -1,6 +1,6 @@
 name: fleet
 
-# (A branch for measuring only: how fast the hashes are on each processor.)
+# (A branch for measuring only: the hashes' tests on each processor.)
 on:
   workflow_dispatch:
 
@@ -9,18 +9,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  hashes:
+  tests:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, ubuntu-24.04]
+        part: ["-p roll-crypto -p roll-seal -p s3-proto -p oci-proto", "-p code-git", "-p roll-crypto --features roll-crypto/fips"]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - run: lscpu | grep -iE 'model name|architecture|vendor|flags'
-      - working-directory: scripts/hash-speed
-        run: |
-          cargo build --release --target-dir /tmp/a && cargo build --release --features asm --target-dir /tmp/b
-          for i in 1 2; do /tmp/a/release/hash-speed; /tmp/b/release/hash-speed; done
+      - run: cargo test --locked --no-fail-fast ${{ matrix.part }}
