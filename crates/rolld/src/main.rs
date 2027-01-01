@@ -903,7 +903,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     billing::Started::run(&billing);
     // (Once it's known who is roll's own.)
     if let Some(a) = &apps {
-        a.apps.set_payers(std::sync::Arc::new(apps::Payers { workspace: workspace.clone(), orgs: billing_orgs.clone() }));
+        a.apps.set_payers(std::sync::Arc::new(apps::Payers { workspace: workspace.clone(), orgs: billing_orgs.clone(), billing: billing.clone() }));
     }
     // Notifications (docs/notifications.md): what's wrong, told where a person or an org chose.
     let notify = notify::start(&args, &home, workspace.clone(), accounts.clone(), cluster.clone())?;

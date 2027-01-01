@@ -1239,7 +1239,7 @@ type Event = { seq: number; at: number; kind: "deploy.active" | "deploy.failed" 
  *  Past `hard_usd`: one `spend.limit` event and the project is capped (`capped`): its instances
  *  stop, visitors get a 402 page, deploys, jobs and cron runs are refused, until the month ends or
  *  the limit is raised. */
-type SpendLimits = { alert_usd: number | null; hard_usd: number | null; month_usd: number; capped: boolean; account: { limit_usd: number; month_usd: number; capped: boolean } | null /* what the project's account may use over all its projects this month (`ROLL_APPS_ACCOUNT_USD`; README "An account's allowance"); null: no such limit, or roll's own account */ };
+type SpendLimits = { alert_usd: number | null; hard_usd: number | null; month_usd: number; capped: boolean; account: { limit_usd: number | null; month_usd: number; capped: boolean; billed: boolean } | null /* what the project's account used over all its projects this month, and the most it may (`ROLL_APPS_ACCOUNT_USD`; README "An account's allowance"); `billed`: it has a plan, its use is on its bill, and `capped` is its plan's word (`limit_usd` null); null: no such limit, or roll's own account */ };
 /** A project's log drain: its services' runtime output (stdout, stderr, roll's lines), POSTed as
  *  `application/x-ndjson` batches (at most 500 lines or 1 s) of
  *  { t, service, service_name, environment, instance, deployment, stream, text }, signed as

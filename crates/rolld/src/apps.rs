@@ -1947,13 +1947,71 @@ pub async fn start(
 }
 
 /// Who pays for a project's services: who owns the project, but for roll's own accounts
-/// (docs/billing.md), which nothing limits.
+/// (docs/billing.md), which nothing limits. With billing on, what an account with a plan uses is on
+/// its bill.
 pub struct Payers {
     pub workspace: Arc<roll_workspace::Workspace>,
     pub orgs: Arc<crate::billing::Orgs>,
+    pub billing: Option<Arc<roll_billing::Billing>>,
 }
 
+/// What a project used on a day so far, as a line of its bill for each thing there's a price for.
+fn metered(d: &apps_control::integrations::UsedDay, p: &apps_control::metrics::Prices, now: i64) -> Vec<roll_billing::Metered> {
+    use apps_control::store::UsageAdd;
+    let u = &d.used;
+    [
+        ("cpu", "CPU", u.cpu_seconds / 3600.0, "vCPU-hours", UsageAdd { cpu_seconds: u.cpu_seconds, ..UsageAdd::default() }),
+        ("memory", "memory", u.gb_seconds / 3600.0, "GB-hours", UsageAdd { gb_seconds: u.gb_seconds, ..UsageAdd::default() }),
+        ("egress", "network", u.egress_bytes as f64 / 1e9, "GB", UsageAdd { egress_bytes: u.egress_bytes, ..UsageAdd::default() }),
+        ("build", "builds", u.build_seconds / 60.0, "minutes", UsageAdd { build_seconds: u.build_seconds, ..UsageAdd::default() }),
+        ("stored", "kept logs and build caches", u.stored_gb_hours, "GB-hours", UsageAdd { stored_gb_hours: u.stored_gb_hours, ..UsageAdd::default() }),
+    ]
+    .into_iter()
+    .filter(|(_, _, quantity, ..)| *quantity > 0.0)
+    .map(|(kind, what, quantity, unit, of)| roll_billing::Metered {
+        billed: d.billed,
+        usage: roll_billing::Usage {
+            key: format!("apps:{}:{kind}:{}", d.project, d.day),
+            account: d.account.clone(),
+            product: "apps".into(),
+            resource: d.project.clone(),
+            description: format!("{}: {what}", d.name),
+            quantity,
+            unit: unit.into(),
+            amount_nanos: (p.cost(&of) * roll_billing::money::NANOS_PER_USD as f64).round() as i64,
+            asleep_gb_ms: 0,
+            at_ms: now.min((d.day + 1) * 86_400_000 - 1),
+            floor: None,
+        },
+    })
+    .collect()
+}
+
+#[async_trait::async_trait]
 impl apps_control::integrations::Payers for Payers {
+    fn bills(&self) -> bool {
+        self.billing.is_some()
+    }
+
+    fn billed(&self, account: &str) -> Result<Option<bool>, String> {
+        let Some(b) = &self.billing else { return Ok(None) };
+        if !b.bills(account).map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        match b.check_spend(account) {
+            Ok(()) => Ok(Some(true)),
+            Err(roll_billing::Error::SpendCap(_)) => Ok(Some(false)),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    async fn used(&self, days: Vec<apps_control::integrations::UsedDay>, prices: apps_control::metrics::Prices) -> Result<(), String> {
+        let Some(b) = &self.billing else { return Ok(()) };
+        let now = b.now();
+        let meters: Vec<_> = days.iter().flat_map(|d| metered(d, &prices, now)).collect();
+        b.meter("apps", &meters).await.map_err(|e| e.to_string())
+    }
+
     fn payer(&self, project: &str) -> Result<apps_control::integrations::Payer, String> {
         use apps_control::integrations::Payer;
         use roll_billing::Directory;
