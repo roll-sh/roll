@@ -764,6 +764,10 @@ That ref is never stored, so there's nothing to fetch first, and the push lands 
 base the agent had. A push to any other branch updates that branch and creates or revises its
 change; deleting the branch closes the change.
 
+Whoever is about to push also hears of commits the default branch was at before (`.have` lines, `Store::passed`): the last 255 by
+first parents, and then one for each distance twice as far. They all come before its tip as it is now. So git sends only what's new
+also from a clone of an older default branch. It doesn't help a clone that has only an old branch of its own: that one still sends more.
+
 ### Serving clones
 
 Upload-pack starts the pack section before planning when the protocol permits. Protocol v2
@@ -794,10 +798,12 @@ first after 5 ms, whoever computed least so far. Git's pack-objects takes up to 
 is only used when a place is free at once. Each pack has a thread of its own with a lower
 priority than the rest of the process. Planning mostly waits for the database, so at most four
 plan at once instead, two for one caller. Callers without a token have three of the four together, and one of the
-four is never for what is known to take long. Who plans for 20 seconds while somebody has waited for ten gives the place up, and hears that
-the server is busy and what to ask for instead. A known limit: when four people without a login clone very large repositories at the same moment,
-small clones that begin in the first ten seconds or so can be refused as busy after 30 seconds, as the fourth large one is ahead of them in line.
-Those that begin later get through. However many packs are under way, they ask Postgres
+four is never for what is known to take long: a whole clone with more than 50,000 commits one after the other (the database is asked before it
+waits for a place), one that took long before, and any other once it has planned for 20 seconds. So of large clones without a token two are
+planned at a time, and small ones go past those that wait. Who plans for 20 seconds while somebody has waited for ten gives the place up, and
+hears that the server is busy and what to ask for instead. A known limit: a repository that is large without a long history (very many files,
+or branches side by side) isn't known to be the first time. When four people without a login clone such ones at the same moment, small clones
+that begin in the first ten seconds or so can be refused as busy after 30 seconds. Those that begin later get through. However many packs are under way, they ask Postgres
 one after the other (`code_sql::in_turn`), so landings and pages find a connection. A client
 that takes less than 8 KiB a second for two minutes, or nothing for as long, gives its place to
 whoever waits for it. While nobody does it keeps it, unless it takes nothing for half an hour. (The

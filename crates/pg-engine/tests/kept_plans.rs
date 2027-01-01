@@ -118,6 +118,133 @@ fn kept_plans_serve_strings_of_other_types() {
     assert_eq!(one(&mut s, "SELECT count(*) FROM c WHERE id = 50 AND d = make_date(2026, 1, 2)"), Some(Value::Int8(1)));
 }
 
+/// A literal stored in a column of another type is a parameter of that type too: a number (also through a cast to the type), an array's
+/// text, in every row of an INSERT and in an ON CONFLICT's SET. What the type refuses is refused as it always was; a number that is
+/// compared keeps its own type.
+#[test]
+fn kept_plans_serve_stored_literals_of_every_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    type Make = fn(i32) -> String;
+    // (Type, a literal by number, one it refuses and what it says.)
+    let kinds: [(&str, Make, &str, &str); 16] = [
+        ("bigint", |i| format!("{}", i64::from(i) * 3_000_000_000 - 9), "9223372036854775808", "22003"),
+        ("bigint", |i| format!("{i}.5"), "1e30", "22003"),
+        ("smallint", |i| format!("-{i}"), "40000", "22003"),
+        ("integer", |i| format!("{i}.5"), "3000000000", "22003"),
+        ("real", |i| format!("{i}.1"), "1e50", "22003"),
+        ("double precision", |i| format!("{i}"), "1e400", "22003"),
+        ("numeric", |i| format!("{i}"), "", ""),
+        ("numeric(6,2)", |i| format!("{i}.005"), "10000", "22003"),
+        ("numeric(6,2)", |i| format!("-{i}"), "-9999.999", "22003"),
+        ("bigint", |i| format!("{i}::bigint"), "'x'::bigint", "22P02"),
+        ("jsonb", |i| format!("'[{i}]'::jsonb"), "'['::jsonb", "22P02"),
+        ("date", |i| format!("'{}-02-03'::date", 2000 + i), "'2026-02-30'::date", "22008"),
+        ("varchar(4)", |i| format!("'x{i}'::varchar"), "'toolong'::varchar", "22001"),
+        ("integer[]", |i| format!("'{{1,{i},null}}'"), "'{1,x}'", "22P02"),
+        ("text[]", |i| format!("'{{\"a {i}\",b}}'::text[]"), "'{a'::text[]", "22P02"),
+        ("numeric[]", |i| format!("'{{{i}.50}}'"), "", ""),
+    ];
+    for (n, (ty, make, bad, says)) in kinds.iter().enumerate() {
+        s.query(&format!("CREATE TABLE k{n} (id bigint PRIMARY KEY, v {ty}); CREATE TABLE r{n} (LIKE k{n})")).unwrap();
+        let before = s.kept_plan_uses();
+        for i in 0..40 {
+            let (a, b, c) = (make(i), make(i + 1), make(i + 2));
+            s.query(&format!("INSERT INTO k{n} VALUES ({i}, {a})")).unwrap();
+            s.query(&format!("UPDATE k{n} SET v = {b} WHERE id = {i}")).unwrap();
+            s.query(&format!("INSERT INTO k{n} (v, id) VALUES ({a}, {}), ({b}, {}), ({c}, {})", 100 + i, 200 + i, 300 + i)).unwrap();
+            s.query(&format!("INSERT INTO k{n} VALUES ({}, {a}) ON CONFLICT DO NOTHING", 100 + i)).unwrap();
+            s.query(&format!("INSERT INTO k{n} VALUES ({}, {a}) ON CONFLICT (id) DO UPDATE SET v = {c}", 200 + i)).unwrap();
+            if i == 20 && !bad.is_empty() {
+                let refused = [
+                    format!("INSERT INTO k{n} VALUES (999, {bad})"),
+                    format!("UPDATE k{n} SET v = {bad} WHERE id = 1"),
+                    format!("INSERT INTO k{n} (v, id) VALUES ({a}, 997), ({bad}, 998), ({c}, 999)"),
+                    format!("INSERT INTO k{n} VALUES (200, {a}) ON CONFLICT (id) DO UPDATE SET v = {bad}"),
+                ];
+                for q in refused {
+                    assert_eq!(s.query(&q).unwrap_err().code, *says, "{ty}: {q}");
+                }
+            }
+        }
+        let used = s.kept_plan_uses() - before;
+        assert!(used >= 180, "{ty}: used {used} times");
+        // (The same by a SELECT, which no plan is kept for.)
+        for (from, by) in [(0, 1), (100, 0), (200, 2), (300, 2)] {
+            for i in 0..40 {
+                s.query(&format!("INSERT INTO r{n} SELECT {}, {}", from + i, make(i + by))).unwrap();
+            }
+        }
+        let same = format!("SELECT count(*) FROM k{n} k FULL JOIN r{n} r USING (id) WHERE k.v::text = r.v::text");
+        assert_eq!(one(&mut s, &same), Some(Value::Int8(160)), "{ty}");
+        assert_eq!(one(&mut s, &format!("SELECT count(*) FROM k{n}")), Some(Value::Int8(160)), "{ty}");
+    }
+    s.query("CREATE TABLE c (a int PRIMARY KEY, b bigint); INSERT INTO c SELECT g, g FROM generate_series(1, 50) g").unwrap();
+    for i in 1..20 {
+        s.query(&format!("UPDATE c SET b = {i}.6 WHERE a = {i}")).unwrap();
+        assert_eq!(one(&mut s, &format!("SELECT b FROM c WHERE a = {i}")), Some(Value::Int8(i + 1)));
+    }
+    s.query("UPDATE c SET b = 0 WHERE a = 5.4; UPDATE c SET b = 0 WHERE a = 5000000000").unwrap();
+    assert_eq!(one(&mut s, "SELECT count(*) FROM c WHERE b = 0"), Some(Value::Int8(0)));
+}
+
+/// A row of ten values and more, and ten rows and more, keep a plan as others do. (Before, the first parameter was found in the tenth's
+/// name, and no plan was ever the same as the query's.) INSERTs of ever other numbers of rows too, as many as there is
+/// room for.
+#[test]
+fn kept_plans_have_ten_parameters_and_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    let cols = |f: &dyn Fn(usize) -> String| (0..14).map(f).collect::<Vec<_>>().join(", ");
+    s.query(&format!("CREATE TABLE w ({}); CREATE TABLE m (a bigint, b text)", cols(&|i| format!("c{i} {}", if i % 2 == 0 { "int" } else { "text" })))).unwrap();
+    let before = s.kept_plan_uses();
+    for k in 0..30usize {
+        s.query(&format!("INSERT INTO w VALUES ({})", cols(&|i| if i % 2 == 0 { format!("{}", k * 100 + i) } else { format!("'${i} {k}'") }))).unwrap();
+    }
+    assert!(s.kept_plan_uses() - before >= 27, "used {} times", s.kept_plan_uses() - before);
+    assert_eq!(one(&mut s, "SELECT count(*) FROM w WHERE c12 = c0 + 12 AND c13 = '$13 ' || c0 / 100 AND c1 = '$1 ' || c0 / 100"), Some(Value::Int8(30)));
+    let mut n = 0;
+    let mut insert = |s: &mut pg_engine::session::Session, size: usize| {
+        let rows: Vec<String> = (n..n + size).map(|i| format!("({i}, 'r{i}')")).collect();
+        s.query(&format!("INSERT INTO m VALUES {}", rows.join(", "))).unwrap();
+        n += size;
+    };
+    // (Sizes that have room together; then more than that, of which those that came first stay and no others are made for nothing.)
+    for (sizes, used, made) in [(10..40, 85, 30), (10..120, 160, 20)] {
+        let before = (s.kept_plan_uses(), s.kept_plans_made());
+        for _ in 0..5 {
+            sizes.clone().for_each(|size| insert(&mut s, size));
+        }
+        let (u, m) = (s.kept_plan_uses() - before.0, s.kept_plans_made() - before.1);
+        assert!(u >= used && m <= made, "{sizes:?}: used {u} times, made {m}");
+    }
+    // (Those not used any more go in time.)
+    (0..2100).for_each(|_| insert(&mut s, 1));
+    let before = s.kept_plan_uses();
+    (0..8).for_each(|_| insert(&mut s, 110));
+    assert!(s.kept_plan_uses() >= before + 5, "a size that came late: used {} times", s.kept_plan_uses() - before);
+    assert_eq!(one(&mut s, "SELECT count(*) FROM m"), Some(Value::Int8(n as i64)));
+    assert_eq!(one(&mut s, "SELECT count(*) FROM m WHERE b = 'r' || a"), Some(Value::Int8(n as i64)));
+    assert_eq!(one(&mut s, "SELECT count(DISTINCT a) FROM m"), Some(Value::Int8(n as i64)));
+}
+
+/// A cast to a type of another schema with a built-in one's name is to that one; a value for an array's element is no array.
+#[test]
+fn a_cast_by_name_is_to_the_type_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE SCHEMA o; CREATE DOMAIN o.date AS text; CREATE TABLE d (v date, t text); CREATE TABLE a (v int[])").unwrap();
+    for i in 1..9 {
+        s.query(&format!("INSERT INTO d VALUES ('2026-01-0{i}'::date, 'x'::date::text)")).unwrap_err();
+        s.query(&format!("INSERT INTO d VALUES ('2026-01-0{i}'::date, 'a')")).unwrap();
+        s.query(&format!("INSERT INTO d (t) VALUES ('{i}'::o.date)")).unwrap();
+        s.query(&format!("INSERT INTO a (v[2]) VALUES ({i})")).unwrap();
+    }
+    assert_eq!(one(&mut s, "SELECT count(DISTINCT v) FROM d"), Some(Value::Int8(8)));
+    assert_eq!(one(&mut s, "SELECT count(*) FROM d WHERE t BETWEEN '1' AND '8'"), Some(Value::Int8(8)));
+    assert_eq!(one(&mut s, "SELECT sum(v[2]) FROM a"), Some(Value::Int8(36)));
+}
+
 /// 'now' and its like are read by the clock: by each simple statement and each Parse, however often its text comes.
 #[test]
 fn a_literal_read_by_the_clock_is_in_no_kept_plan() {

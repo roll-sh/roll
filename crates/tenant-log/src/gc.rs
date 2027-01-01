@@ -159,6 +159,7 @@ impl Book {
     }
 
     /// When a pass has something to do that it hasn't now.
+    /// (Not for what is `doomed`: what storage refuses to delete waits for a pass that has another reason, and isn't one every time.)
     fn next(&self, now: i64, quarantine: i64) -> Option<i64> {
         let look = self.look.values().map(|l| l.0);
         let dropped = self.dropped.values().flat_map(|k| k.values()).map(|at| at + quarantine);
@@ -723,7 +724,16 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             if manifest::lists(&key)
                 && let Some(raw) = objects.get(&key).await?
             {
-                let named = keys_in(&key, &raw).unwrap_or_default();
+                // (What it names may be another's, whom nothing else leads there any more.)
+                let named = match keys_in(&key, &raw) {
+                    Ok(named) => named,
+                    Err(e) => {
+                        manifests.held.tenant(&owner, format!("its garbage {key} is unreadable: {e}"));
+                        // Due in every pass until somebody has looked: each says so.
+                        book.drop(key, old);
+                        continue;
+                    }
+                };
                 if !manifests.follow(&owner, named, &mut all, true).await? {
                     book.drop(key, now);
                     continue;
@@ -877,9 +887,14 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
     let held = manifests.held;
     let (held, newer) = held.say();
 
+    // What the last pass didn't get to goes before there is a book that doesn't name it any more: a list may be gone that led there. What
+    // storage doesn't let go this book names again, and nobody else waits for that.
+    let (again, new): (BTreeSet<String>, BTreeSet<String>) = doomed.keys.into_iter().partition(|k| repeated.contains(k));
+    doomed.keys = new;
+    let refused = delete_each(objects, again).await;
     // First what is known, then what follows from it.
-    book.doomed = doomed.keys.difference(&repeated).cloned().collect();
-    let gone = book.doomed.len() as u64 + doomed.logs.values().map(|(s, i)| s.len() + i.len()).sum::<u64>() + removed.len() as u64;
+    book.doomed = doomed.keys.union(&refused).cloned().collect();
+    let gone = doomed.keys.len() as u64 + doomed.logs.values().map(|(s, i)| s.len() + i.len()).sum::<u64>() + removed.len() as u64;
     let next_ms = book.next(now, quarantine);
     if book != before && objects.put_if(BOOK, segment::pack_json(&book)?, version.as_ref()).await?.is_none() {
         return Err(Error::Storage(anyhow::anyhow!("garbage is being collected elsewhere")));
@@ -904,6 +919,28 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         objects.delete(&manifest).await?;
     }
     Ok(Collected { gone, next_ms, held, newer, blind: false, kept: paid, shorter: stores })
+}
+
+/// So many that storage refuses, and it isn't about them: it lets nothing go.
+const REFUSED: usize = 40;
+
+/// Delete `keys`, all but those that storage refuses: which are still there, or may be.
+async fn delete_each(objects: &Objects, mut keys: BTreeSet<String>) -> BTreeSet<String> {
+    let Err(e) = objects.delete_all(keys.clone().into_iter()).await else { return BTreeSet::new() };
+    tracing::warn!(error = format!("{e:#}"), "garbage of the last collection couldn't be deleted together: each by itself");
+    let mut refused = 0;
+    let mut each = futures::stream::iter(keys.clone()).map(|k| async move { (objects.delete(&k).await, k) }).buffer_unordered(AT_ONCE);
+    while let Some((done, key)) = each.next().await {
+        match done {
+            Ok(()) => _ = keys.remove(&key),
+            Err(e) if refused < REFUSED => {
+                refused += 1;
+                tracing::warn!(key, error = format!("{e:#}"), "garbage that storage doesn't let go; trying again in the next collection");
+            }
+            Err(_) => break,
+        }
+    }
+    keys
 }
 
 impl Doomed {

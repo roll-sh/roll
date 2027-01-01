@@ -225,6 +225,12 @@ pub trait GitBackend: Send + Sync {
 
     async fn refs(&self, repo: &str) -> GitResult<RefList>;
 
+    /// Commits the repo has that no ref may name any more, for whoever pushes: git leaves out what comes before those it has too. A client
+    /// that fetched a branch which has moved since would send the whole history otherwise.
+    async fn passed(&self, _repo: &str) -> GitResult<Vec<ObjectId>> {
+        Ok(Vec::new())
+    }
+
     /// An object by id, or `None` if the repository doesn't have it.
     async fn read_object(&self, repo: &str, oid: &ObjectId) -> GitResult<Option<Object>>;
 
@@ -292,6 +298,12 @@ pub trait GitBackend: Send + Sync {
     /// lists can answer without reading trees.
     async fn plan_fetch(&self, repo: &str, req: &FetchRequest, cost: &Cost) -> GitResult<FetchPlan> {
         crate::walk::plan_fetch(self, repo, req, cost).await
+    }
+
+    /// Whether planning `req` is known to take long before it's planned ([`Cost::is_long`]), at the cost of a question or two: it waits for
+    /// another place then than what doesn't. `false` doesn't say that it's quick.
+    async fn takes_long(&self, _repo: &str, _req: &FetchRequest) -> GitResult<bool> {
+        Ok(false)
     }
 
     /// After planning, remove only ids supplied by a self-contained stream of
