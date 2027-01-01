@@ -165,12 +165,13 @@ export const QUESTIONS: { q: string; a: string }[] = [
   { q: "Is there a free plan?", a: `Yes. Free costs $0 and needs no card. Every month it has ${FREE_SANDBOX_HOURS} hours of a sandbox, $${APPS_FREE_USD} of apps, ${count(PLAN.free.ciMinutes)} CI minutes and ${PLAN.free.asleepGb} GB of disk for sandboxes that sleep.` },
   ...(PLANS_OPEN ? [] : [{ q: "Can I buy a paid plan today?", a: "Not yet. roll is in beta: anyone can ask to join by signing in, and nobody is charged. Paid plans are for businesses, not for private use." }]),
   { q: "What happens when I reach the limit?", a: "On Free, a product stops when what it includes is used up, and goes on next month. On a paid plan you first use up the plan’s price, then you pay for what’s above it, until your spend cap. At the cap your sandboxes go to sleep. Nothing is deleted on any plan." },
+  { q: "When am I charged?", a: "When you buy a plan you pay for the days left of the month, and you get that back as usage. After that the plan renews on the 1st. Usage past it is charged during the month, each time it reaches the plan’s price or $100, whichever is less. What’s left is charged when the month ends." },
   { q: "Do I pay while things sleep?", a: `An app that sleeps costs nothing. A sleeping sandbox only has its disk, and that’s free up to ${PLAN.free.asleepGb} GB on Free and ${PLAN.pro.asleepGb} GB on Pro. Past that it’s ${cents(ASLEEP_GB)} a GB a month.` },
   { q: "Do I pay for each person?", a: "No. A plan is for one account, yours or your organization’s, and its price is the same however many people are in it." },
   { q: "Is VAT included?", a: "No. Prices are in US dollars, without VAT or similar taxes. Where we have to charge tax, we add it and show it before you pay." },
   { q: "Can I get a refund?", a: "We don’t refund a month that has started or usage you didn’t use, except where the law or our terms say we must. Usage that’s left at the end of a month doesn’t move to the next one." },
   { q: "How do I cancel?", a: "On your billing page, at any time. The plan runs to the end of the month you’ve paid for and isn’t charged again." },
-  { q: "What if a payment fails?", a: "We try again and tell you. As long as it isn’t paid, your account can fall back to the limits of Free, and what’s running past them goes to sleep. Nothing is deleted, and your plan is back once it’s paid." },
+  { q: "What if a payment fails?", a: "Your account has the limits of Free until it’s paid, and what’s running past them stops. Nothing is deleted. We try the payment again, and your plan is back as soon as it’s paid." },
   { q: "Are AI models included?", a: "No. Your agents use the Claude, ChatGPT or other plan you already have, or your own key. roll adds nothing to what those cost." },
 ];
 
