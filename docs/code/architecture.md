@@ -604,7 +604,7 @@ requests and issues; the mirror loop) are `crates/code-control/src/hosts/` (`ing
     times each, and not again while the last asked-for attempt hasn't shown up. The redelivery
     arrives as an ordinary webhook.
   - For anything older, or missing from the log, each connected repo's owner reconciles when it
-    takes the repo (a restart, a handoff) and every 10 minutes, holding the repo's delivery lock:
+    takes the repo (a restart, a handoff) and every 10 minutes:
     it lists GitHub's branch heads (`ls-remote` with the installation's credentials) and the pull
     requests updated since its last look, and ingests what's missing through the webhook code
     paths. The default branch always goes through the push path (fast-forward, merge, or nothing
@@ -612,6 +612,13 @@ requests and issues; the mirror loop) are `crates/code-control/src/hosts/` (`ing
     parents on roll's mainline), so a mirror stopped because GitHub had commits roll never saw
     resumes. Other branches are ingested when their head is a commit roll doesn't have; pull
     requests (into any branch) unless their change already matches.
+  - Deliveries don't wait for that: it asks GitHub and fetches without the repo's delivery lock, and
+    takes the lock for one branch or pull request at a time. Every delivery is noted for the
+    branches and pull requests it's about (`github_heard`); when another one is noted than before
+    GitHub was asked, GitHub is asked again about that item, so an old answer never replaces what a
+    newer delivery brought. A look ends after 5 minutes, or as soon as the repo starts moving to
+    another node, and the next one goes on from there (half a minute later, or on the next owner);
+    what it ended in the middle of comes last.
 - **When roll is down** (the client side): `roll land -R` and `roll change create` on a
   connected repo, and an agent thread's publish (`thread.publish`, whose grant names the repo's
   GitHub side), fall back to pushing a branch of their own to GitHub and opening a pull request

@@ -388,9 +388,11 @@ node that dies mid-way leaves nothing behind that the others can't finish.
   recorded: handled in time, 200; the handler failed on a live owner, the delivery's rows and its
   id are forgotten and GitHub gets the error (its redelivery runs it all again); the owner
   couldn't be reached or died mid-way, 202, and the parts stay; still running after 1 s, 202 (it finishes in the background, retried like the rest). The
-  owner of a repo handles its recorded parts on taking it over, when kicked, and every 5 s
-  (failures again with backoff, given up after 8 attempts). A node that dies holding a part
-  leaves it due when its claim (20 s) lapses. Parts run at least once: one handled by a node that
+  owner of a repo handles its recorded parts on taking it over, when kicked, and when one comes due,
+  which it looks for at least every 45 s (failures again with backoff, given up after 8). An attempt
+  cut off by a handoff or its node's death is no failure; a part is given up after 12 of those, in
+  case it's what takes its node down. A node that dies holding a part
+  leaves it due when its claim (20 s) lapses; one whose owner was never reached is due at once. Parts run at least once: one handled by a node that
   died before deleting its row runs again, and the handlers are idempotent (keyed by GitHub's
   ids).
 - **What roll tells GitHub** (PR comments and closes, issue closes, check runs, reviews) is a

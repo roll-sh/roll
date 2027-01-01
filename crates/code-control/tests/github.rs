@@ -61,6 +61,16 @@ struct Mock {
     down: std::sync::atomic::AtomicBool,
     /// GitHub's git endpoint fails fetches (upload-pack) while set.
     fail_fetches: std::sync::atomic::AtomicBool,
+    /// The list of pull requests, and the next answer of upload-pack, arrive so long (ms) after GitHub made them.
+    slow_pulls: AtomicU64,
+    slow_refs: AtomicU64,
+    /// How often that list was made, and whether it's refused (an App that may not read them).
+    pull_lists: AtomicUsize,
+    no_pulls: std::sync::atomic::AtomicBool,
+    /// A fetch that asks for this commit gets no answer.
+    stuck: Mutex<Option<String>>,
+    /// Pull requests a page, by number (0: all on one).
+    pulls_a_page: AtomicU64,
     /// The App's webhook delivery log (newest first), and the attempts roll asked for.
     hook_log: Mutex<Vec<Value>>,
     redeliveries: Mutex<Vec<u64>>,
@@ -310,7 +320,25 @@ async fn deployment_status(State(m): S, Path((o, r, id)): Path<(String, String, 
     Json(json!({ "id": 1, "state": b["state"] }))
 }
 
-async fn pulls(State(m): S, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Json<Value> {
+async fn pulls(State(m): S, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Response {
+    if m.no_pulls.load(Ordering::SeqCst) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "message": "Resource not accessible by integration" }))).into_response();
+    }
+    let per = m.pulls_a_page.load(Ordering::SeqCst);
+    let answer = if per > 0 && q.contains_key("page") {
+        let mut all: Vec<Value> = m.pulls.lock().values().cloned().collect();
+        all.sort_by_key(|p| p["number"].as_u64());
+        let q = HashMap::from([("page".to_string(), q["page"].clone()), ("per_page".to_string(), per.to_string())]);
+        listing(&m, "/repos/acme/app/pulls", &q, all, None)
+    } else {
+        pulls_now(&m, &q).into_response()
+    };
+    m.pull_lists.fetch_add(1, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(m.slow_pulls.load(Ordering::SeqCst))).await;
+    answer
+}
+
+fn pulls_now(m: &Mock, q: &HashMap<String, String>) -> Json<Value> {
     // `head=owner:branch` narrows it to that branch's pull request, as GitHub does.
     let head = q.get("head").and_then(|h| h.split_once(':')).map(|(_, b)| b.to_string());
     Json(Value::Array(m.pulls.lock().values().filter(|p| p["state"] == "open" && head.as_ref().is_none_or(|h| p["head"]["ref"] == h.as_str())).cloned().collect()))
@@ -623,7 +651,22 @@ async fn count_pushes(State(m): S, req: axum::extract::Request, next: axum::midd
         }
         m.receive_packs.fetch_add(1, Ordering::SeqCst);
     }
-    next.run(req).await
+    let stuck = m.stuck.lock().clone();
+    let req = match stuck {
+        Some(sha) if req.uri().path().ends_with("/git-upload-pack") => {
+            let (parts, body) = req.into_parts();
+            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            if String::from_utf8_lossy(&body).contains(&format!("want {sha}")) {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            axum::extract::Request::from_parts(parts, axum::body::Body::from(body))
+        }
+        _ => req,
+    };
+    let late = if req.uri().path().ends_with("/git-upload-pack") { m.slow_refs.swap(0, Ordering::SeqCst) } else { 0 };
+    let answer = next.run(req).await;
+    tokio::time::sleep(Duration::from_millis(late)).await;
+    answer
 }
 
 /// The mock GitHub: REST under `/api`, git (a second roll code) under `/git`.
@@ -704,11 +747,15 @@ fn test_key() -> String {
 }
 
 fn enable(a: &App, g: &GitHub, mirror: MirrorConfig) {
+    enable_with(a, g, Options { mirror, ..Default::default() });
+}
+
+fn enable_with(a: &App, g: &GitHub, opts: Options) {
     let mut config = AppConfig::new(1, test_key(), SECRET, "roll-test");
     config.api_base = format!("{}/api", g.base);
     config.web_base = format!("{}/git", g.base);
     let client = ClientOptions { max_retries: 1, timeout: Duration::from_secs(10), ..Default::default() };
-    github::enable(&a.code, config, Options { mirror, client, webhook_budget: PATIENT, ..Default::default() }).unwrap();
+    github::enable(&a.code, config, Options { client, webhook_budget: PATIENT, ..opts }).unwrap();
 }
 
 fn fast_mirror() -> MirrorConfig {
@@ -1314,8 +1361,12 @@ impl Apart {
 
     /// GitHub tells `roll` of a push to its main.
     async fn heard(&self, roll: &App, before: &str, after: &str) -> StatusCode {
+        self.heard_on(roll, "main", before, after).await
+    }
+
+    async fn heard_on(&self, roll: &App, branch: &str, before: &str, after: &str) -> StatusCode {
         let push = json!({
-            "ref": "refs/heads/main", "before": before, "after": after,
+            "ref": format!("refs/heads/{branch}"), "before": before, "after": after,
             "repository": repo_json(&self.g.mock), "sender": { "login": "human", "id": 5 }, "installation": { "id": INSTALLATION },
         });
         hook(roll, "push", after, &push, SECRET).await
@@ -4230,4 +4281,215 @@ async fn github_actions_move_to_roll_in_one_pull_request() {
     g.mock.pulls.lock().clear();
     g.mock.private.store(false, Ordering::SeqCst);
     assert_eq!(a.ok("GET", LIST, None).await["repos"][0]["needs"], "public");
+}
+
+/// Every look begins with the branches, also while GitHub refuses the list of pull requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branches_are_caught_up_with_while_pull_requests_cant_be_read() {
+    let t = Apart::new(quiet_mirror()).await;
+    t.g.mock.no_pulls.store(true, Ordering::SeqCst);
+    for text in ["one\n", "two\n"] {
+        let (_, unheard) = t.on_github("feature", "unheard.txt", text);
+        assert!(t.a.code.github_reconcile_now(&t.repo_id).await.is_err(), "the list is refused");
+        let branches = t.a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+        assert!(branches.as_array().unwrap().iter().any(|c| head_git(&t.a, &t.repo_id, c) == unheard), "{text}: {branches}");
+    }
+}
+
+/// A branch that never comes through keeps nothing else waiting, not even what a look ended in the middle of before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_never_comes_through_goes_behind_the_rest() {
+    let g = github_mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let w = seed(tmp.path(), &format!("{}/git/acme/app.git", g.base));
+    let a = app(None);
+    enable_with(&a, &g, Options { mirror: quiet_mirror(), reconcile_limit: Duration::from_millis(1_500), ..Default::default() });
+    let id = connect(&a).await;
+    let (main, feature) = (rev(tmp.path(), &w, "main"), rev(tmp.path(), &w, "feature"));
+    git(tmp.path(), &w, &["checkout", "-qb", "stuck"]);
+    write(&w, "stuck.txt", "stuck\n");
+    git(tmp.path(), &w, &["add", "-A"]);
+    git(tmp.path(), &w, &["commit", "-qm", "stuck"]);
+    git(tmp.path(), &w, &["push", "-q", "origin", "stuck"]);
+    *g.mock.stuck.lock() = Some(rev(tmp.path(), &w, "stuck"));
+    for n in [21, 22] {
+        g.mock.pulls.lock().insert(n, pr_json(&g.mock, n, &format!("branch-{n}"), &feature, &main));
+    }
+    // A look before this one ended in both of these, in the branch first.
+    let before = json!({ "started": chrono::Utc::now().timestamp(), "page": 1, "failed": false, "late": ["refs/heads/stuck", "pull/22"] });
+    a.code.db.sql().execute("INSERT INTO github_marks (key, value, at) VALUES (?, ?, 0)", [format!("reconciling:{id}"), before.to_string()]).unwrap();
+    let changes = || a.code.db.sql().query("SELECT github_pr FROM changes WHERE github_pr IS NOT NULL ORDER BY github_pr", (), |r| r.get::<_, i64>(0)).unwrap();
+    a.code.github_reconcile_now(&id).await.unwrap();
+    assert_eq!(changes(), [21], "the branch took the rest of the time");
+    a.code.github_reconcile_now(&id).await.unwrap();
+    assert_eq!(changes(), [21, 22]);
+    // Once it can be fetched, it comes in, and nothing is left.
+    *g.mock.stuck.lock() = None;
+    a.code.github_reconcile_now(&id).await.unwrap();
+    let left: Vec<String> = a.code.db.sql().query("SELECT value FROM github_marks WHERE key = ?", [format!("reconciling:{id}")], |r| r.get(0)).unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    let all = a.ok("GET", "/v1/code/repos/acme/app/changes", None).await;
+    assert!(all.as_array().unwrap().iter().any(|c| head_git(&a, &id, c) == rev(tmp.path(), &w, "stuck")), "{all}");
+}
+
+/// An `issues` delivery of a new issue.
+fn new_issue(m: &Mock, n: u64) -> Value {
+    json!({ "action": "opened", "repository": repo_json(m), "installation": { "id": INSTALLATION }, "issue": issue_json(n, "New", "open", &[]) })
+}
+
+/// The change of pull request `n`, with its head's commit.
+async fn change_of(a: &App, n: u64) -> Value {
+    let ids: Vec<String> = a.code.db.sql().query("SELECT id FROM changes WHERE github_pr = ?", [n as i64], |r| r.get(0)).unwrap();
+    assert_eq!(ids.len(), 1, "pull request {n} is one change");
+    let mut c = a.ok("GET", &format!("/v1/code/changes/{}", ids[0]), None).await;
+    c["head_git"] = json!(head_git(a, c["repo_id"].as_str().unwrap(), &c));
+    c
+}
+
+/// Catching up asks GitHub beside the deliveries: one that comes meanwhile is handled at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delivery_doesnt_wait_for_a_slow_catch_up() {
+    let t = Apart::new(quiet_mirror()).await;
+    t.g.mock.slow_pulls.store(6_000, Ordering::SeqCst);
+    let (code, id) = (t.a.code.clone(), t.repo_id.clone());
+    let look = tokio::spawn(async move { code.github_reconcile_now(&id).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let began = std::time::Instant::now();
+    assert_eq!(hook(&t.a, "issues", "beside", &new_issue(&t.g.mock, 901), SECRET).await, StatusCode::OK);
+    let took = began.elapsed();
+    println!("a delivery beside a catch-up of 6 s: {took:?}");
+    assert!(!look.is_finished(), "the catch-up still waits for GitHub");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    let work = t.a.ok("GET", "/v1/code/repos/acme/app/work", None).await;
+    assert!(work.as_array().unwrap().iter().any(|w| w["source"] == "github#901"), "{work}");
+    look.await.unwrap().unwrap();
+}
+
+/// What GitHub answered before a newer delivery never takes back what the delivery brought: a pull request closed meanwhile, one
+/// whose branch was pushed to, and a branch that was pushed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_answer_of_github_changes_nothing_a_newer_delivery_brought() {
+    let t = Apart::new(quiet_mirror()).await;
+    t.git(&["checkout", "-qb", "side2", "main"]);
+    let (_, on_side) = t.on_github("side2", "side2.txt", "one\n");
+    let feature = t.github_has("feature");
+    let main = t.github_has("main");
+    t.g.mock.pulls.lock().extend([(3, pr_json(&t.g.mock, 3, "feature", &feature, &main)), (4, pr_json(&t.g.mock, 4, "side2", &on_side, &main))]);
+    t.a.code.github_reconcile_now(&t.repo_id).await.unwrap();
+    assert_eq!((change_of(&t.a, 3).await["state"].clone(), change_of(&t.a, 4).await["head_git"].clone()), (json!("open"), json!(on_side)));
+
+    // Both have a new title that no delivery told of: the list has it, as they were then.
+    for n in [3, 4] {
+        t.g.mock.pulls.lock().get_mut(&n).unwrap()["title"] = json!("Renamed");
+    }
+    t.g.mock.slow_pulls.store(4_000, Ordering::SeqCst);
+    let asked = t.g.mock.pull_lists.load(Ordering::SeqCst);
+    let (code, id) = (t.a.code.clone(), t.repo_id.clone());
+    let look = tokio::spawn(async move { code.github_reconcile_now(&id).await });
+    until("the list is asked for", || async { t.g.mock.pull_lists.load(Ordering::SeqCst) > asked }).await;
+    let closed = {
+        let mut pulls = t.g.mock.pulls.lock();
+        pulls.get_mut(&3).unwrap()["state"] = json!("closed");
+        json!({ "action": "closed", "number": 3, "repository": repo_json(&t.g.mock), "installation": { "id": INSTALLATION }, "pull_request": pulls[&3] })
+    };
+    assert_eq!(hook(&t.a, "pull_request", "closed-3", &closed, SECRET).await, StatusCode::OK);
+    let (before, pushed) = t.on_github("side2", "side2.txt", "two\n");
+    t.g.mock.pulls.lock().get_mut(&4).unwrap()["head"]["sha"] = json!(pushed);
+    assert!(t.heard_on(&t.a, "side2", &before, &pushed).await.is_success());
+    assert!(!look.is_finished(), "the list comes after the deliveries");
+    look.await.unwrap().unwrap();
+    let (three, four) = (change_of(&t.a, 3).await, change_of(&t.a, 4).await);
+    assert_eq!((&three["state"], &three["title"]), (&json!("closed"), &json!("Renamed")));
+    assert_eq!((&four["head_git"], &four["title"]), (&json!(pushed), &json!("Renamed")));
+    t.g.mock.slow_pulls.store(0, Ordering::SeqCst);
+
+    // A push nobody heard of, seen by the look, and pushed over (a sibling commit) while its answer is on the way.
+    let (_, unheard) = t.on_github("side2", "side2.txt", "three\n");
+    let head_is = |sha: &str| t.g.mock.pulls.lock().get_mut(&4).unwrap()["head"]["sha"] = json!(sha);
+    head_is(&unheard);
+    t.g.mock.slow_refs.store(4_000, Ordering::SeqCst);
+    let (code, id) = (t.a.code.clone(), t.repo_id.clone());
+    let look = tokio::spawn(async move { code.github_reconcile_now(&id).await });
+    until("the branches are asked for", || async { t.g.mock.slow_refs.load(Ordering::SeqCst) == 0 }).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    t.git(&["reset", "-q", "--hard", &pushed]);
+    write(&t.w, "side2.txt", "instead\n");
+    t.git(&["commit", "-qam", "instead"]);
+    t.git(&["push", "-q", "-f", "origin", "side2"]);
+    let instead = t.github_has("side2");
+    head_is(&instead);
+    assert!(t.heard_on(&t.a, "side2", &unheard, &instead).await.is_success());
+    assert!(!look.is_finished(), "the branches come after the delivery");
+    look.await.unwrap().unwrap();
+    assert_eq!(change_of(&t.a, 4).await["head_git"], instead.as_str());
+}
+
+/// A look ends at its limit, and the next one goes on from there: no page is read again that went in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_catch_up_ends_at_its_limit_and_goes_on_from_there() {
+    let g = github_mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let w = seed(tmp.path(), &format!("{}/git/acme/app.git", g.base));
+    let a = app(None);
+    enable_with(&a, &g, Options { mirror: quiet_mirror(), reconcile_limit: Duration::from_millis(2_500), ..Default::default() });
+    let id = connect(&a).await;
+    let (main, feature) = (rev(tmp.path(), &w, "main"), rev(tmp.path(), &w, "feature"));
+    for n in 11..19 {
+        g.mock.pulls.lock().insert(n, pr_json(&g.mock, n, &format!("branch-{n}"), &feature, &main));
+    }
+    g.mock.pulls_a_page.store(1, Ordering::SeqCst);
+    g.mock.slow_pulls.store(600, Ordering::SeqCst);
+    let pages = || g.mock.reads.lock().iter().filter_map(|r| r.strip_prefix("/repos/acme/app/pulls?page=")?.parse::<u64>().ok()).collect::<Vec<_>>();
+    let mut looks = 0;
+    loop {
+        let (read, began) = (pages().len(), std::time::Instant::now());
+        let done = a.code.github_reconcile_now(&id).await.unwrap();
+        looks += 1;
+        assert!(began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
+        let all = pages();
+        // It begins with the page the one before ended in, or the next one if it ended between two.
+        assert!(read == 0 || (all[read - 1]..=all[read - 1] + 1).contains(&all[read]), "{all:?} after {read}");
+        if !done.cut {
+            break;
+        }
+        assert!(looks < 12, "{all:?}");
+    }
+    assert!(looks > 1, "the first look had time for everything: {:?}", pages());
+    assert_eq!(pages().last(), Some(&8));
+    for n in 11..19 {
+        assert_eq!(change_of(&a, n).await["head_git"], feature.as_str(), "pull request {n}");
+    }
+}
+
+/// Attempts that a handoff or a node's death cut off don't count as failures, and have a limit of their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attempts_cut_off_are_no_failures_but_not_without_end() {
+    let t = Apart::new(quiet_mirror()).await;
+    let sql = t.a.code.db.sql();
+    let lies = |id: &str, event: &str, body: &Value, attempts: i64| {
+        sql.execute_waking(
+            "roll_github_inbox",
+            "INSERT INTO github_inbox (id, receipt, repo_id, event, payload, state, attempts, next_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, 0, 0)",
+            code_sql::params![id, id, t.repo_id, event, body.to_string(), attempts],
+        )
+        .unwrap();
+    };
+    let row = |id: &str| {
+        sql.query("SELECT state, attempts, failures, next_at FROM github_inbox WHERE id = ?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))).unwrap().pop()
+    };
+    // Cut off as often as it may be, and once more.
+    lies("often", "issues", &new_issue(&t.g.mock, 911), 11);
+    lies("too-often", "issues", &new_issue(&t.g.mock, 912), 12);
+    until("both are decided", || async { row("often").is_none() && row("too-often").is_some_and(|r| r.0 == "failed") }).await;
+    let work = t.a.ok("GET", "/v1/code/repos/acme/app/work", None).await;
+    let has = |n: u64| work.as_array().unwrap().iter().any(|w| w["source"] == format!("github#{n}"));
+    assert_eq!((has(911), has(912)), (true, false));
+    // The first failure after nine of them waits as a first failure does.
+    t.g.mock.fail_fetches.store(true, Ordering::SeqCst);
+    let (before, after) = t.on_github("main", "docs/late.md", "late\n");
+    let push = json!({ "ref": "refs/heads/main", "before": before, "after": after, "created": false, "deleted": false, "forced": false, "commits": [], "repository": repo_json(&t.g.mock), "installation": { "id": INSTALLATION }, "sender": { "login": "octo", "id": 9 } });
+    lies("fails", "push", &push, 9);
+    until("it failed once", || async { row("fails").is_some_and(|r| r.2 == 1) }).await;
+    let (state, _, _, next_at) = row("fails").unwrap();
+    assert!(state == "pending" && next_at - sql.now_ms().unwrap() <= 2_000, "{next_at}");
 }

@@ -26,6 +26,8 @@ pub(super) async fn credentials(hub: &Hub, link: &Link) -> Result<(String, Crede
 pub(crate) struct GitHubSide<'a> {
     pub hub: &'a Hub,
     pub link: &'a Link,
+    /// [`Side::until`].
+    pub until: Option<&'a ingest::Until>,
 }
 
 #[async_trait::async_trait]
@@ -36,6 +38,10 @@ impl Side for GitHubSide<'_> {
 
     fn git(&self) -> &code_git::Client {
         &self.hub.git
+    }
+
+    fn until(&self) -> Option<&ingest::Until> {
+        self.until
     }
 
     async fn endpoint(&self) -> Result<Endpoint> {
@@ -108,7 +114,7 @@ pub(crate) fn start_import(code: &Arc<Code>, repo_id: &str) {
 async fn import(code: &Arc<Code>, hub: &Hub, repo_id: &str) -> Result<()> {
     let r = code.repo_by_id(repo_id)?;
     let link = link_of(&r).ok_or_else(|| Error::Invalid("not a GitHub repository".into()))?;
-    let side = GitHubSide { hub, link: &link };
+    let side = GitHubSide { hub, link: &link, until: None };
     let (refs, total) = ingest::import_history(code, &side, &r, |done, total| set_import(code, repo_id, "importing", done, total, None)).await?;
     // Branches and tags are GitHub's now; its default branch is where the mirror starts from.
     let remote_head = refs.get(&code_store::full_ref(&r.default_branch)).map(|rf| rf.oid.to_hex());
@@ -162,7 +168,7 @@ pub(super) async fn handle_push(code: &Arc<Code>, hub: &Hub, r: &RepoRow, link: 
         }
         return Ok(());
     }
-    ingest::apply_push(code, &GitHubSide { hub, link }, r, p, is_default).await?;
+    ingest::apply_push(code, &GitHubSide { hub, link, until: None }, r, p, is_default).await?;
     // Its commits are in roll now: roll secrets' check of what it adds, on the repo's owner.
     super::push_scan::queue(code, r, p).await
 }
@@ -193,7 +199,7 @@ pub async fn webhook(code: Arc<Code>, req: Request) -> Result<StatusCode> {
         Some(full_name) => repos_for(&code, full_name)?.into_iter().map(|(r, _)| r.id).collect(),
         None => Vec::new(),
     };
-    let Some((receipt, parts, claimed_until)) = super::inbox::persist(&code, &hub, delivery.as_deref(), &event_name, &body, &repos)? else {
+    let Some((receipt, parts, claimed_until)) = super::inbox::persist(&code, &hub, delivery.as_deref(), &event_name, &body, &repos, &super::inbox::items_of(&event))? else {
         return Ok(StatusCode::OK);
     };
     // Another product's ear (roll apps' Git URL services): pushes and pull requests, once per
@@ -209,8 +215,8 @@ pub async fn webhook(code: Arc<Code>, req: Request) -> Result<StatusCode> {
         async move {
             if repo_of(&event).is_none() {
                 return match handle_app(&code, event) {
-                    Ok(()) => (super::inbox::Outcome::Done, Vec::new()),
-                    Err(e) => (super::inbox::Outcome::Failed(e), Vec::new()),
+                    Ok(()) => super::inbox::Outcome::Done,
+                    Err(e) => super::inbox::Outcome::Failed(e),
                 };
             }
             let mut unreached = Vec::new();
@@ -218,30 +224,31 @@ pub async fn webhook(code: Arc<Code>, req: Request) -> Result<StatusCode> {
                 match run_part(&code, repo, id, claimed_until).await {
                     super::inbox::Outcome::Done => {}
                     super::inbox::Outcome::Unavailable => unreached.push((id.clone(), repo.clone())),
-                    failed => return (failed, unreached),
+                    failed => return failed,
                 }
             }
-            let outcome = if unreached.is_empty() { super::inbox::Outcome::Done } else { super::inbox::Outcome::Unavailable };
-            (outcome, unreached)
-        }
-    });
-    match tokio::time::timeout(hub.opts.webhook_budget, task).await {
-        Ok(Ok((super::inbox::Outcome::Done, _))) => Ok(StatusCode::OK),
-        Ok(Ok((super::inbox::Outcome::Failed(e), _))) => {
-            tracing::warn!(event = %event_name, error = %e, "GitHub webhook failed");
-            // GitHub is told, and its redelivery runs the whole delivery again.
-            super::inbox::forget(&code, &receipt, delivery.as_deref());
-            Err(e)
-        }
-        // Recorded: the owners handle them once they can (or whoever takes their repos next).
-        Ok(Ok((super::inbox::Outcome::Unavailable, unreached))) => {
+            if unreached.is_empty() {
+                return super::inbox::Outcome::Done;
+            }
+            // Recorded: the owners handle them once they can (or whoever takes their repos next). Here, and not where GitHub is
+            // answered: that may be over by now.
             let ids: Vec<String> = unreached.iter().map(|(id, _)| id.clone()).collect();
             super::inbox::release(&code, &ids, claimed_until, 0);
             for (_, repo) in &unreached {
                 code.kick_owner(repo);
             }
-            Ok(StatusCode::ACCEPTED)
+            super::inbox::Outcome::Unavailable
         }
+    });
+    match tokio::time::timeout(hub.opts.webhook_budget, task).await {
+        Ok(Ok(super::inbox::Outcome::Done)) => Ok(StatusCode::OK),
+        Ok(Ok(super::inbox::Outcome::Failed(e))) => {
+            tracing::warn!(event = %event_name, error = %e, "GitHub webhook failed");
+            // GitHub is told, and its redelivery runs the whole delivery again.
+            super::inbox::forget(&code, &receipt, delivery.as_deref());
+            Err(e)
+        }
+        Ok(Ok(super::inbox::Outcome::Unavailable)) => Ok(StatusCode::ACCEPTED),
         Ok(Err(e)) => Err(Error::Internal(e.into())),
         // Still running: it finishes in the background, and retries on its own if it fails.
         Err(_) => Ok(StatusCode::ACCEPTED),
@@ -254,6 +261,8 @@ async fn run_part(code: &Arc<Code>, repo_id: &str, id: &str, claimed_until: i64)
     if code.cluster().is_none() || code.owns_repo(repo_id) {
         return match super::inbox::process(code, repo_id, id, claimed_until).await {
             Ok(()) => Outcome::Done,
+            // The repo is moving to another node, which handles it.
+            Err(Error::Unavailable(_)) if code.cluster().is_some() => Outcome::Unavailable,
             Err(e) => Outcome::Failed(e),
         };
     }
@@ -381,7 +390,7 @@ async fn handle_repo(code: &Arc<Code>, hub: &Hub, r: &RepoRow, link: &Link, even
     match event {
         Event::IssueComment(e) => super::commands::pr_comment(code, hub, r, link, e).await,
         Event::Push(p) => handle_push(code, hub, r, link, &mapping::push_draft(p)).await,
-        Event::PullRequest(e) => ingest::upsert_change(code, &GitHubSide { hub, link }, r, &mapping::pull_request_draft(&e.pull_request)).await,
+        Event::PullRequest(e) => ingest::upsert_change(code, &GitHubSide { hub, link, until: None }, r, &mapping::pull_request_draft(&e.pull_request)).await,
         Event::PullRequestReview(e) => super::reviews::review_event(code, hub, r, e).await,
         Event::PullRequestReviewComment(e) => super::reviews::comment_event(code, hub, r, e).await,
         Event::PullRequestReviewThread(e) => super::reviews::thread_event(code, hub, r, e).await,

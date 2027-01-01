@@ -71,6 +71,8 @@ pub struct Options {
     /// How often a repo's owner compares GitHub's branches and pull requests with roll's
     /// ([`reconcile`]); it also does when it takes the repo.
     pub reconcile_every: std::time::Duration,
+    /// How long one look of it may take ([`reconcile`]); the next one goes on from there.
+    pub reconcile_limit: std::time::Duration,
     /// How long a webhook delivery is processed before GitHub gets a 202 and it finishes in the
     /// background, retried from the inbox if it fails. Short: GitHub's wait is a request's latency
     /// on roll's own alarms, and an import's push can take seconds.
@@ -84,6 +86,7 @@ impl Default for Options {
             client: ClientOptions::default(),
             catchup_every: std::time::Duration::from_secs(5 * 60),
             reconcile_every: std::time::Duration::from_secs(10 * 60),
+            reconcile_limit: std::time::Duration::from_secs(5 * 60),
             webhook_budget: std::time::Duration::from_secs(1),
         }
     }
@@ -99,6 +102,8 @@ pub struct Hub {
     imports: Mutex<HashSet<String>>,
     /// Repos whose reconcile loop runs here ([`reconcile`]).
     reconcilers: Mutex<HashSet<String>>,
+    /// Tests: repos looked at now.
+    looking: Mutex<HashSet<String>>,
     /// One send to GitHub per repo at a time ([`outbox`]).
     outbox_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// One handler of a repo's GitHub delivery parts at a time ([`inbox`]); reconciling holds it
@@ -306,6 +311,7 @@ impl Code {
 pub fn enable(code: &Arc<Code>, config: AppConfig, opts: Options) -> anyhow::Result<()> {
     code.db.sql().ensure_schema(SCHEMA)?;
     code.db.sql().ensure_schema(inbox::SCHEMA)?;
+    code.db.sql().add_column("github_inbox", "failures", "INTEGER NOT NULL DEFAULT 0")?;
     code.db.sql().ensure_schema(people::SCHEMA)?;
     code.db.sql().ensure_schema(bindings::SCHEMA)?;
     // A bind trip (bindings.rs): newer than the table.
@@ -333,6 +339,7 @@ pub fn enable(code: &Arc<Code>, config: AppConfig, opts: Options) -> anyhow::Res
         mirrors: Mutex::new(HashMap::new()),
         imports: Mutex::new(HashSet::new()),
         reconcilers: Mutex::new(HashSet::new()),
+        looking: Mutex::new(HashSet::new()),
         outbox_locks: Mutex::new(HashMap::new()),
         inbox_locks: Mutex::new(HashMap::new()),
         inbox_hang: Default::default(),

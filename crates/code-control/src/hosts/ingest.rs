@@ -12,6 +12,8 @@ use code_forge::{ChangeDraft, ChangeState as MrState, DraftState, HostKind, Push
 use code_git::{Credentials, ObjectId, RefList};
 use code_sql::{OptionalExtension, params};
 use code_store::{ChangesetId, Edit, Expect, Kind, Mode, NewChangeset, Oid, Signature};
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
@@ -29,9 +31,42 @@ pub(crate) struct Endpoint {
     pub creds: Option<Credentials>,
 }
 
+/// How long work that asks a host may go on asking: to a limit, or until its repo starts moving to another node. What came by then is
+/// stored to its end.
+pub(crate) struct Until {
+    at: tokio::time::Instant,
+    moving: Shared<BoxFuture<'static, ()>>,
+}
+
+impl Until {
+    pub(crate) fn new(limit: std::time::Duration, moving: impl Future<Output = ()> + Send + 'static) -> Until {
+        Until { at: tokio::time::Instant::now() + limit, moving: moving.boxed().shared() }
+    }
+
+    pub(crate) fn is_over(&self) -> bool {
+        tokio::time::Instant::now() >= self.at || self.moving.clone().now_or_never().is_some()
+    }
+
+    /// `asked`'s answer, if it comes in time.
+    pub(crate) async fn wait<T>(&self, asked: impl Future<Output = T>) -> Result<T> {
+        tokio::select! {
+            biased;
+            () = self.moving.clone() => {}
+            () = tokio::time::sleep_until(self.at) => {}
+            v = asked => return Ok(v),
+        }
+        Err(Error::Unavailable("the time for asking the host is over".into()))
+    }
+}
+
 /// A connected repo's host, as ingesting needs it.
 #[async_trait::async_trait]
 pub(crate) trait Side: Send + Sync {
+    /// How long it may be asked; without an end for a delivery or an import.
+    fn until(&self) -> Option<&Until> {
+        None
+    }
+
     fn kind(&self) -> HostKind;
     fn git(&self) -> &code_git::Client;
     /// The repository's git endpoint, with fresh credentials.
@@ -182,10 +217,9 @@ fn topo_order(commits: Vec<(ObjectId, Bytes)>) -> Vec<Bytes> {
     out
 }
 
-/// Fetch `shas` (and what they need) from `ep` into the store: the changesets it made (`cs_…`),
-/// none when nothing was missing. Bounded like an import ([`import_history`]): a push of a big
-/// history comes in batches too.
-async fn ensure_commits_from(code: &Code, git: &code_git::Client, r: &RepoRow, ep: &Endpoint, shas: &[String]) -> Result<Vec<String>> {
+/// Fetch `shas` (and what they need) from `ep` into the store, as code from `outside` or not ([`change_changeset`]). Bounded like
+/// an import ([`import_history`]): a push of a big history comes in batches too.
+async fn ensure_commits_from(code: &Code, side: &dyn Side, r: &RepoRow, ep: &Endpoint, shas: &[String], outside: bool) -> Result<()> {
     let mut wants = Vec::new();
     for s in shas {
         let Some(oid) = oid_hex(s) else { continue };
@@ -194,26 +228,37 @@ async fn ensure_commits_from(code: &Code, git: &code_git::Client, r: &RepoRow, e
         }
     }
     if wants.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let haves: Vec<ObjectId> = code.store.refs(&r.id)?.iter().map(|i| ObjectId(i.commit.0)).collect();
     let has = |o: &ObjectId| code.store.has_git_object(&r.id, &Oid(o.0)).unwrap_or(false);
-    let mut history = git.history(&ep.url, ep.creds.as_ref(), &wants, &haves, IMPORT_BATCH_BYTES, has).await?;
-    let mut made = Vec::new();
-    while let Some(batch) = history.next(has).await? {
-        made.extend(store_objects(code, r, batch.objects).await?);
+    let mut history = in_time(side, side.git().history(&ep.url, ep.creds.as_ref(), &wants, &haves, IMPORT_BATCH_BYTES, has)).await??;
+    while let Some(batch) = in_time(side, history.next(has)).await?? {
+        let made = store_objects(code, r, batch.objects).await?;
+        // With each batch: the next may never come, and what's stored isn't fetched again.
+        if outside {
+            code.db.mark_outside(&r.id, &made)?;
+        }
     }
-    Ok(made)
+    Ok(())
+}
+
+/// What the host answers, in the time there is for asking it ([`Side::until`]).
+async fn in_time<T>(side: &dyn Side, asked: impl Future<Output = T>) -> Result<T> {
+    match side.until() {
+        Some(u) => u.wait(asked).await,
+        None => Ok(asked.await),
+    }
 }
 
 /// Fetch commits roll doesn't have yet (anything the host can reach) from the repository.
-pub(crate) async fn ensure_commits(code: &Code, side: &dyn Side, r: &RepoRow, shas: &[String]) -> Result<Vec<String>> {
+pub(crate) async fn ensure_commits(code: &Code, side: &dyn Side, r: &RepoRow, shas: &[String]) -> Result<()> {
     let have = |o: &Oid| code.store.changeset_of_git(&r.id, o).ok().flatten().is_some() || code.store.has_git_object(&r.id, o).unwrap_or(false);
     if shas.iter().filter_map(|s| oid_hex(s)).all(|o| have(&o)) {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let ep = side.endpoint().await?;
-    ensure_commits_from(code, side.git(), r, &ep, shas).await
+    let ep = in_time(side, side.endpoint()).await??;
+    ensure_commits_from(code, side, r, &ep, shas, false).await
 }
 
 async fn changeset_for(code: &Code, side: &dyn Side, r: &RepoRow, sha: &str) -> Result<ChangesetId> {
@@ -225,14 +270,11 @@ async fn changeset_for(code: &Code, side: &dyn Side, r: &RepoRow, sha: &str) -> 
 /// A merge request's head: what fetching it brought in is outside code when it's a fork's (or
 /// otherwise outside, [`ChangeDraft::outside`]: MCP's lockdown), every commit of it, not just
 /// the head.
-async fn change_changeset(code: &Code, side: &dyn Side, r: &RepoRow, d: &ChangeDraft) -> Result<ChangesetId> {
+pub(crate) async fn change_changeset(code: &Code, side: &dyn Side, r: &RepoRow, d: &ChangeDraft) -> Result<ChangesetId> {
     let oid = oid_hex(&d.head_sha).ok_or_else(|| Error::Invalid(format!("bad commit id {}", d.head_sha)))?;
     if code.store.changeset_of_git(&r.id, &oid)?.is_none() {
-        let ep = side.change_endpoint(code, d).await?;
-        let new = ensure_commits_from(code, side.git(), r, &ep, std::slice::from_ref(&d.head_sha)).await?;
-        if d.fork.is_some() || d.outside {
-            code.db.mark_outside(&r.id, &new)?;
-        }
+        let ep = in_time(side, side.change_endpoint(code, d)).await??;
+        ensure_commits_from(code, side, r, &ep, std::slice::from_ref(&d.head_sha), d.fork.is_some() || d.outside).await?;
     }
     code.store.changeset_of_git(&r.id, &oid)?.ok_or_else(|| Error::NotFound(format!("commit {}", d.head_sha)))
 }
@@ -721,8 +763,17 @@ async fn land(code: &Code, side: &dyn Side, r: &RepoRow, cs: ChangesetId) -> Res
 /// from where roll's branch is (so it applies however the host got there). Branches only roll
 /// has stay.
 pub(crate) async fn stale_refs(code: &Code, side: &dyn Side, r: &RepoRow) -> Result<Vec<PushDraft>> {
-    let ep = side.endpoint().await?;
-    let refs = side.git().ls_refs(&ep.url, ep.creds.as_ref()).await?;
+    stale_in(code, side, r, &host_refs(side).await?)
+}
+
+/// The host's refs now.
+pub(crate) async fn host_refs(side: &dyn Side) -> Result<RefList> {
+    let ep = in_time(side, side.endpoint()).await??;
+    Ok(in_time(side, side.git().ls_refs(&ep.url, ep.creds.as_ref())).await??)
+}
+
+/// [`stale_refs`] among `refs`, which the host answered before.
+pub(crate) fn stale_in(code: &Code, side: &dyn Side, r: &RepoRow, refs: &RefList) -> Result<Vec<PushDraft>> {
     let default_ref = code_store::full_ref(&r.default_branch);
     let mut out = Vec::new();
     for rf in refs.refs.iter().filter(|x| x.name.starts_with("refs/heads/")) {

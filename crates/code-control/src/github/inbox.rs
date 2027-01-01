@@ -15,7 +15,10 @@
 //! - **The repo is handed to another node** while the handler runs: it has a quarter of a claim's
 //!   length (5 s) to finish, then it's dropped and the row is due at once for the next owner.
 //! - **Too slow** (past `Options::webhook_budget`, 1 s): GitHub gets 202 and the part finishes in the
-//!   background; if it fails then, it's retried with backoff.
+//!   background; if it fails then, it's retried with backoff, and if its owner turns out to be gone, it's due at once as above.
+//!
+//! A part is given up after [`MAX_FAILURES`] failures. An attempt cut off by a handoff or its node's death is none; those have a
+//! limit of their own ([`MAX_CUT_OFF`]), for a part that takes its node down each time.
 //!
 //! Each attempt holds a claim on its row (`next_at` moved a claim's length ahead on the
 //! database's clock, a compare-and-swap like deliveries'), so two nodes never handle one part at
@@ -46,13 +49,72 @@ CREATE TABLE IF NOT EXISTS github_inbox (
 CREATE INDEX IF NOT EXISTS github_inbox_due ON github_inbox (state, next_at);
 CREATE INDEX IF NOT EXISTS github_inbox_repo ON github_inbox (repo_id, created_at);
 CREATE INDEX IF NOT EXISTS github_inbox_receipt ON github_inbox (receipt);
+CREATE TABLE IF NOT EXISTS github_heard (
+    repo_id TEXT NOT NULL,
+    item TEXT NOT NULL,
+    part TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, item)
+);
 "#;
+
+/// The newest part recorded for a branch or a pull request (`github_heard`), by [`branch_item`] and [`pull_item`].
+pub(super) type Heard = std::collections::HashMap<String, String>;
+
+pub(super) fn branch_item(branch: &str) -> String {
+    format!("refs/heads/{branch}")
+}
+
+pub(super) fn pull_item(number: u64) -> String {
+    format!("pull/{number}")
+}
+
+/// What pull request `d` is about: itself, and its branch, whose pushes move it too (a fork's are never delivered).
+pub(super) fn pull_items(d: &code_forge::ChangeDraft) -> Vec<String> {
+    let mut items = vec![pull_item(d.number)];
+    if d.fork.is_none() && !d.outside {
+        items.push(branch_item(&d.head_ref));
+    }
+    items
+}
+
+/// The branches and pull requests an event changes in roll.
+pub(super) fn items_of(event: &code_github::Event) -> Vec<String> {
+    match event {
+        code_github::Event::Push(p) if p.ref_name.starts_with("refs/heads/") => vec![p.ref_name.clone()],
+        code_github::Event::PullRequest(e) => pull_items(&code_github::mapping::pull_request_draft(&e.pull_request)),
+        _ => Vec::new(),
+    }
+}
+
+/// What was heard last of everything in a repo. [`super::reconcile`] reads it before it asks GitHub, and again under the repo's lock:
+/// another part there means that a delivery came after the question, and the answer may be older than what roll has.
+pub(super) fn heard(code: &Code, repo_id: &str) -> Result<Heard> {
+    Ok(code.db.sql().query("SELECT item, part FROM github_heard WHERE repo_id = ?", [repo_id], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect())
+}
+
+/// [`heard`] of `items`, in their order.
+pub(super) fn heard_of(code: &Code, repo_id: &str, items: &[String]) -> Result<Vec<Option<String>>> {
+    items
+        .iter()
+        .map(|i| Ok(code.db.sql().query_row("SELECT part FROM github_heard WHERE repo_id = ? AND item = ?", [repo_id, i.as_str()], |r| r.get(0)).optional()?))
+        .collect()
+}
+
+/// Forget what was heard over a day ago. Whoever compared with it meanwhile finds another answer, and asks GitHub again.
+pub(super) fn forget_heard(code: &Code, repo_id: &str) -> Result<()> {
+    code.db.sql().execute("DELETE FROM github_heard WHERE repo_id = ? AND at < ?", params![repo_id, crate::db::now() - 24 * 3600])?;
+    Ok(())
+}
 
 /// How long one attempt holds a part (tests shorten it).
 pub(super) const CLAIM: Duration = Duration::from_secs(20);
-/// Attempts before a part is given up (`failed`, kept for the record).
-const MAX_ATTEMPTS: i64 = 8;
-/// First retry delay, then ×4 per attempt (at most an hour).
+/// Failures before a part is given up (`failed`, kept for the record).
+const MAX_FAILURES: i64 = 8;
+/// Attempts cut off before a part is given up: its node died, or the repo went to another one. None of them says anything about the
+/// part, unless it's the part that takes its node down.
+const MAX_CUT_OFF: i64 = 12;
+/// First retry delay, then ×4 per failure (at most an hour).
 const RETRY_BASE_MS: i64 = 2_000;
 /// How often an owner looks for due parts of its repos.
 pub(super) const POLL: Duration = code_sql::Worker::SAFETY;
@@ -76,7 +138,8 @@ fn claim_ms(hub: &Hub) -> i64 {
 
 /// Record a delivery: its de-duplication row (if GitHub sent an id) and one row per repo part,
 /// claimed by the receiving node for a claim's length. `None` if GitHub sent it before.
-pub(super) fn persist(code: &Code, hub: &Hub, delivery: Option<&str>, event: &str, body: &[u8], repos: &[String]) -> Result<Option<(String, Vec<Part>, i64)>> {
+/// `items` is what it's about ([`items_of`]).
+pub(super) fn persist(code: &Code, hub: &Hub, delivery: Option<&str>, event: &str, body: &[u8], repos: &[String], items: &[String]) -> Result<Option<(String, Vec<Part>, i64)>> {
     let receipt = delivery.map(str::to_string).unwrap_or_else(|| new_id("ghd"));
     let payload = String::from_utf8_lossy(body).into_owned();
     let now = code.db.sql().now_ms()?;
@@ -95,6 +158,12 @@ pub(super) fn persist(code: &Code, hub: &Hub, delivery: Option<&str>, event: &st
                 "INSERT INTO github_inbox (id, receipt, repo_id, event, payload, state, attempts, next_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)",
                 params![id, receipt, repo, event, payload, until, now],
             )?;
+            for item in items {
+                c.execute(
+                    "INSERT INTO github_heard (repo_id, item, part, at) VALUES (?, ?, ?, ?) ON CONFLICT (repo_id, item) DO UPDATE SET part = excluded.part, at = excluded.at",
+                    params![repo, item, id, crate::db::now()],
+                )?;
+            }
             parts.push((id, repo.clone()));
         }
         Ok(Some(parts))
@@ -106,6 +175,7 @@ pub(super) fn persist(code: &Code, hub: &Hub, delivery: Option<&str>, event: &st
 pub(crate) fn delete_repo(code: &Code, repo_id: &str) -> Result<()> {
     if code.github_hub().is_some() {
         code.db.sql().execute("DELETE FROM github_inbox WHERE repo_id = ?", [repo_id])?;
+        code.db.sql().execute("DELETE FROM github_heard WHERE repo_id = ?", [repo_id])?;
     }
     Ok(())
 }
@@ -153,7 +223,7 @@ pub(crate) async fn process(code: &Arc<Code>, repo_id: &str, id: &str, expected:
     let guard = code.cluster().map(|c| c.guard(repo_id).ok_or_else(|| Error::Unavailable("the repository is moving to another node".into()))).transpose()?;
     let now = code.db.sql().now_ms()?;
     let until = now + claim_ms(&hub);
-    let row: Option<(String, String, i64, String)> = code.db.write(|c| {
+    let row: Option<(String, String, i64, String, i64)> = code.db.write(|c| {
         let n = c.execute(
             "UPDATE github_inbox SET next_at = ?, attempts = attempts + 1 WHERE id = ? AND repo_id = ? AND state = 'pending' AND next_at = ?",
             params![until, id, repo_id, expected],
@@ -161,9 +231,20 @@ pub(crate) async fn process(code: &Arc<Code>, repo_id: &str, id: &str, expected:
         if n == 0 {
             return Ok(None);
         }
-        c.query_row("SELECT event, payload, attempts, receipt FROM github_inbox WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()
+        c.query_row("SELECT event, payload, attempts, receipt, failures FROM github_inbox WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .optional()
     })?;
-    let Some((event, payload, attempts, receipt)) = row else { return Ok(()) };
+    let Some((event, payload, attempts, receipt, failures)) = row else { return Ok(()) };
+    // Every attempt before this one that didn't fail was cut off.
+    let cut_off = attempts - 1 - failures;
+    if cut_off >= MAX_CUT_OFF {
+        tracing::warn!(repo = %repo_id, event = %event, cut_off, "giving up on a GitHub delivery that never came to its end");
+        code.db.sql().execute(
+            "UPDATE github_inbox SET state = 'failed', next_at = ?, error = ? WHERE id = ? AND next_at = ? AND attempts = ?",
+            params![i64::MAX / 2, format!("cut off {cut_off} times"), id, until, attempts],
+        )?;
+        return Ok(());
+    }
     hub.inbox_started.fetch_add(1, Ordering::SeqCst);
     // The claim is renewed while the part runs (a push can take a while), so it only lapses
     // when this node stops: then another node takes the part within a claim's length.
@@ -213,16 +294,17 @@ pub(crate) async fn process(code: &Arc<Code>, repo_id: &str, id: &str, expected:
         }
         Err(e) => {
             let msg = e.to_string();
-            let (state, next) = if attempts >= MAX_ATTEMPTS {
-                tracing::warn!(repo = %repo_id, event = %event, attempts, error = %msg, "giving up on a GitHub delivery");
+            let failures = failures + 1;
+            let (state, next) = if failures >= MAX_FAILURES {
+                tracing::warn!(repo = %repo_id, event = %event, failures, error = %msg, "giving up on a GitHub delivery");
                 ("failed", i64::MAX / 2)
             } else {
-                let delay = RETRY_BASE_MS.saturating_mul(4i64.saturating_pow((attempts - 1).max(0) as u32)).min(3_600_000);
+                let delay = RETRY_BASE_MS.saturating_mul(4i64.saturating_pow((failures - 1) as u32)).min(3_600_000);
                 ("pending", now + delay)
             };
             code.db.sql().execute_waking("roll_github_inbox",
-                "UPDATE github_inbox SET state = ?, next_at = ?, error = ? WHERE id = ? AND next_at = ?",
-                params![state, next, msg, id, until],
+                "UPDATE github_inbox SET state = ?, next_at = ?, error = ?, failures = ? WHERE id = ? AND next_at = ?",
+                params![state, next, msg, failures, id, until],
             )?;
             wake_later(code, repo_id, Duration::from_millis((next - now).clamp(0, 3_600_000) as u64));
             Err(e)
