@@ -2519,6 +2519,8 @@ pub struct People {
     /// The workspace, for an org's own resources (docs/orgs.md): weak, as the workspace holds
     /// this.
     pub workspace: std::sync::Weak<roll_workspace::Workspace>,
+    /// roll apps, which keeps what project a service is in itself: weak, as it holds the workspace.
+    pub apps: Option<std::sync::Weak<apps_control::Apps>>,
 }
 
 impl People {
@@ -2706,6 +2708,18 @@ impl roll_workspace::Owners for People {
             None => given(),
         }
     }
+    /// A service is in the project roll apps keeps it in (`Access`'s own reading of it), and a
+    /// deleted one in none.
+    fn kept_in(&self, kind: roll_workspace::Kind, r#ref: &str) -> roll_workspace::Result<Option<String>> {
+        let Some(apps) = self.apps.as_ref().filter(|_| kind == roll_workspace::Kind::Service) else { return Ok(None) };
+        let unread = |e: String| roll_workspace::Error::Internal(format!("the project {ref} is in: {e}"));
+        match apps.upgrade().ok_or_else(|| unread("roll apps stopped".into()))?.store.service_any(r#ref) {
+            Ok((s, deleted)) => Ok(deleted.is_none().then_some(s.project)),
+            Err(apps_control::Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(unread(e.to_string())),
+        }
+    }
+
     /// A search cluster with an owner is a person's (a project's has none), live or kept for
     /// restoring (a deleted one's kept home trusts nothing either). A node that can't read it says
     /// so (a move then waits for one that can).
@@ -5281,7 +5295,7 @@ mod tests {
         let (_, invite, _) = accounts.invite("operator", "dev@example.com", false, None).unwrap();
         let mail = accounts.email_start("chal-test", "dev@example.com", Some(&invite), None, None).unwrap().unwrap();
         let (user, _) = accounts.email_verify("chal-test", mail.subject.split(' ').next().unwrap()).unwrap();
-        let q = Queues::start(Some(super::People { accounts: accounts.clone(), code: None, search: None, queues: None, workspace: std::sync::Weak::new() })).await;
+        let q = Queues::start(Some(super::People { accounts: accounts.clone(), code: None, search: None, queues: None, workspace: std::sync::Weak::new(), apps: None })).await;
         let mine = q.ws.create(&user, "side-project", "", None).unwrap().id;
         q.ws.place(roll_workspace::Scope::Member(&user), &mine, roll_workspace::Kind::Queue, "orders", 0.0, 0.0).unwrap();
         let path = format!("/v1/secrets/projects/{mine}/environments/production/secrets/AMQP_URL");

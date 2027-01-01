@@ -337,9 +337,13 @@ apps, buckets and secrets, as far as the role goes.
   deleted, and, for a person's own project, when that person leaves the org. Everyone who was only in through it is out
   at once: their tokens confined to it are revoked, as a group's role being taken away does.
 - **Repositories** on its canvas don't come along: who reads code is roll code's (the repo's owner and
-  collaborators).
+  collaborators). A repository is shared with the org by itself, in its settings (docs/code/collaborators.md,
+  "With an organisation").
 - Everybody in the project sees that it's shared with the org (`GET …/groups`, `source` `org:<id>`), and the org's
   people see it among its projects, with who shared it (`Project.shared_with`).
+
+One thing of a project (a database, without the rest) is shared with another project instead, an org's too:
+docs/workspace.md, "Sharing one thing".
 
 Underneath it's a group's role (docs/workspace.md, "Sharing with an org"), so there's no second way to get into a
 project.
@@ -511,7 +515,7 @@ roll code keeps an owner's old names in `owner_redirects(name_lower, owner_id)`.
   linked groups ([Groups from an identity provider](#groups-from-an-identity-provider)): a
   connection's groups are linked, not the connection itself.
 - **Billing**: plans and invoices are docs/billing.md; seats aren't planned.
-- **Outside collaborators** on one repo, and members' per-repo permissions.
+- Members' per-repo permissions.
 - **Affiliated orgs** share no bots, AI keys or GitHub connection: each has its own.
 - A base permission lowered doesn't end secrets leases at once (a removal does, through `org.lost`);
   the next request already sees the lower role.

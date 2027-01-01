@@ -1244,8 +1244,9 @@ impl Code {
         let Some(id) = &user.code_owner else { return Ok(Caller::Anonymous) };
         Ok(match self.db.owner_by_id(id)? {
             Some(o) => {
-                let repos = collaborators::grants_of(self, &o.id)?;
-                Caller::Owner { id: o.id, name: o.name, token: SESSION_TOKEN_NAME.into(), orgs: self.orgs_of(&user.user)?, bot: None, repos }
+                let orgs = self.orgs_of(&user.user)?;
+                let repos = collaborators::grants_of(self, &o.id, &orgs)?;
+                Caller::Owner { id: o.id, name: o.name, token: SESSION_TOKEN_NAME.into(), orgs, bot: None, repos }
             }
             None => Caller::Anonymous,
         })

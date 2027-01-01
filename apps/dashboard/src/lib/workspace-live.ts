@@ -70,8 +70,10 @@ export function applyLive(projects: WorkspaceProject[], events: LiveEvent[], kno
           if (!old) out.arrived.add(k);
           if (old && old.x === r.x && old.y === r.y && old.added_at === r.added_at && old.moved_at === r.moved_at && old.deleted === r.deleted && JSON.stringify(old.provisioning) === JSON.stringify(r.provisioning)) return p;
           // The event doesn't say whose it is.
-          return { ...p, resources: [...p.resources.filter((x) => resourceKey(x) !== k), { ...r, ...(old?.home && { home: old.home }), ...(old?.shared !== undefined && { shared: old.shared }) }] };
+          return { ...p, resources: [...p.resources.filter((x) => resourceKey(x) !== k), { ...r, ...(old?.home && { home: old.home }), ...(old?.shared !== undefined && { shared: old.shared }), ...(old?.shared_from && { shared_from: old.shared_from }), ...(old?.shared_to && { shared_to: old.shared_to }) }] };
         });
+        // Who shared it is the project's to say.
+        if (e.data.shared === true) out.read.add(e.project);
         if (!known(k)) out.kinds.add(r.kind);
         break;
       }
@@ -80,6 +82,8 @@ export function applyLive(projects: WorkspaceProject[], events: LiveEvent[], kno
         if (!isKind(d.kind) || typeof d.ref !== "string") break;
         const k = resourceKey({ kind: d.kind, ref: d.ref });
         if (d.reason === "deleted") out.forget.add(k);
+        // Whether it's still theirs another way is its product's to say.
+        if (d.reason === "unshared") out.kinds.add(d.kind);
         if (skip(k) && d.reason !== "deleted") break;
         withProject(e.project, (p) => (p.resources.some((x) => resourceKey(x) === k) ? { ...p, resources: p.resources.filter((x) => resourceKey(x) !== k) } : p));
         break;
@@ -108,7 +112,8 @@ export function applyLive(projects: WorkspaceProject[], events: LiveEvent[], kno
       case "resource.changed": {
         // A part of it moved (a search cluster's connector syncing, lagging, failed): its
         // product's status is the truth, read again for the card.
-        if (isKind(e.data.kind)) out.kinds.add(e.data.kind);
+        if (e.data.part === "shared") out.read.add(e.project);
+        else if (isKind(e.data.kind)) out.kinds.add(e.data.kind);
         break;
       }
       case "resource.owner_changed": {

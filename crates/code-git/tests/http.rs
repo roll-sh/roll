@@ -325,25 +325,25 @@ async fn clone_streams_before_the_history_walk_finishes() {
     // One runtime thread. Even with both pack workers stuck in synchronous
     // storage calls the HTTP server must send progress and answer health checks.
     let mem = Mem::with_repo("r");
-    let blob = code_git::Object::new(code_git::Kind::Blob, vec![1; 1 << 20]);
-    let id = blob.id;
-    mem.update("r", |r| { r.objects.insert(id, blob); });
+    // (Each clone asks for something else, or they'd share a plan.)
+    let blobs = [1, 2, 3].map(|n| code_git::Object::new(code_git::Kind::Blob, vec![n; 1 << 20]));
+    let ids = blobs.each_ref().map(|b| b.id);
+    mem.update("r", |r| r.objects.extend(blobs.into_iter().map(|b| (b.id, b))));
     let app = code_git::router(mem.clone(), ServerConfig::default())
         .route("/healthz", axum::routing::get(|| async { "ok" }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let body = pkt("command=fetch\n") + "0001" + &pkt(&format!("want {id}\n")) + &pkt("done\n") + "0000";
     let client = reqwest::Client::new();
-    let fetch = || client.post(format!("{base}/git/r.git/git-upload-pack"))
-        .header("git-protocol", "version=2").body(body.clone()).send();
+    let fetch = |n: usize| client.post(format!("{base}/git/r.git/git-upload-pack"))
+        .header("git-protocol", "version=2").body(whole(&ids[n].to_string())).send();
     let mut held = Vec::new();
-    for _ in 0..2 {
+    for n in 0..2 {
         let (resume, pause) = std::sync::mpsc::channel();
         let (started, waiting) = tokio::sync::oneshot::channel();
         *mem.pause_plan.lock().unwrap() = Some((started, pause));
-        let mut r = fetch().await.unwrap();
+        let mut r = fetch(n).await.unwrap();
         let mut bytes = Vec::new();
         while !bytes.contains(&2) {
             bytes.extend_from_slice(&r.chunk().await.unwrap().unwrap());
@@ -354,7 +354,7 @@ async fn clone_streams_before_the_history_walk_finishes() {
     }
     assert_eq!(get(&format!("{base}/healthz"), false).await.status(), 200);
     // And another clone goes through beside them.
-    assert!(fetch().await.unwrap().bytes().await.unwrap().ends_with(b"0000"));
+    assert!(fetch(2).await.unwrap().bytes().await.unwrap().ends_with(b"0000"));
     for (resume, r) in held {
         resume.send(()).unwrap();
         let pack = r.bytes().await.unwrap();
@@ -549,13 +549,134 @@ async fn a_plan_reads_each_commit_about_once() {
         _ => vec![i - 2, i - 1],
     };
     let (straight, merged) = (history(1500, |i| i.checked_sub(1).into_iter().collect()), history(1500, merges));
-    for ((mem, tip), most) in [(straight, 1510), (merged, 3000)] {
+    for (mem, tip) in [straight, merged] {
         let url = serve(mem.clone()).await;
         assert!(fetch(&url, &whole(&tip)).await.bytes().await.unwrap().ends_with(b"0000"));
         assert_eq!(mem.last_plan(), 1501);
         let read = mem.in_lines.load(std::sync::atomic::Ordering::Relaxed);
-        assert!((1400..=most).contains(&read), "{read} read of 1500");
+        assert!((1400..=1510).contains(&read), "{read} read of 1500");
     }
+}
+
+/// Clones of the same at once wait for one plan, in one place, and it goes on when the one that asked first goes away. Another clone has
+/// its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clones_of_the_same_share_a_plan() {
+    let (mem, tip) = history(2000, |i| i.checked_sub(1).into_iter().collect());
+    let budget = ServerConfig::default().budget();
+    let url = serve_with(mem.clone(), ServerConfig { memory_budget: Some(budget.clone()), ..ServerConfig::default() }).await;
+    let body = whole(&tip);
+    // The plan is held until all of them have asked.
+    let (go_on, held) = std::sync::mpsc::channel();
+    let (began, begins) = tokio::sync::oneshot::channel();
+    *mem.pause_plan.lock().unwrap() = Some((began, held));
+    let first = fetch(&url, &body).await;
+    begins.await.unwrap();
+    let same = futures::future::join_all((0..5).map(|_| fetch(&url, &body))).await;
+    until("all have asked", || budget.gate().sends.count().0 == 6).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(budget.gate().plans.count(), (1, 0));
+    drop(first);
+    let short = fetch(&url, &body.replace(&pkt("done\n"), &(pkt("deepen 1\n") + &pkt("done\n")))).await;
+    assert!(short.bytes().await.unwrap().ends_with(b"0000"));
+    go_on.send(()).unwrap();
+    for r in same {
+        assert!(r.bytes().await.unwrap().ends_with(b"0000"));
+    }
+    assert_eq!(*mem.plans.lock().unwrap(), [2, 2001]);
+
+    // When all of them are gone, so is the plan.
+    mem.read_ms.store(300, std::sync::atomic::Ordering::Relaxed);
+    let all = futures::future::join_all((0..3).map(|_| fetch(&url, &body))).await;
+    until("being planned", || budget.gate().plans.count().0 == 1).await;
+    drop(all);
+    until("ended", || budget.gate().plans.count().0 == 0 && budget.used() == 0).await;
+    assert_eq!(mem.plans.lock().unwrap().len(), 2);
+}
+
+/// A server that's told who asks, as its host does: a name in `x-who` is an address if it begins with a digit, or else a token's.
+async fn serve_whom(mem: std::sync::Arc<Mem>, config: ServerConfig) -> String {
+    use code_git::Who;
+    let app = code_git::router(mem, config).layer(axum::middleware::from_fn(|mut req: axum::extract::Request, next: axum::middleware::Next| {
+        let who = req.headers()["x-who"].to_str().unwrap();
+        let who = if who.starts_with(|c: char| c.is_ascii_digit()) { Who::Address(who.into()) } else { Who::Token(who.into()) };
+        req.extensions_mut().insert(who);
+        next.run(req)
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/git/r.git/git-upload-pack", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+fn fetch_as(url: &str, who: &'static str, body: String) -> tokio::task::JoinHandle<bytes::Bytes> {
+    let sent = reqwest::Client::new().post(url).header("git-protocol", "version=2").header("x-who", who).body(body).send();
+    tokio::spawn(async move { sent.await.unwrap().bytes().await.unwrap() })
+}
+
+/// While every place to plan is had by what takes long, a small clone gets one, with a token and without: the last of the long ones is told
+/// to come again, the others are done. When it comes again it's known, and leaves the last place to others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_small_clone_gets_through_beside_long_ones() {
+    use code_git::{Most, Who};
+    use std::time::Duration;
+    let (mem, tip) = history(20_000, |i| i.checked_sub(1).into_iter().collect());
+    mem.whole_is_long.store(true, std::sync::atomic::Ordering::Relaxed);
+    let asks = |what: String| whole(&tip).replace(&pkt("done\n"), &(pkt(&what) + &pkt("done\n")));
+    let all_up_to = |n: usize| asks(format!("filter blob:limit={n}\n"));
+    for small in ["d", "9"] {
+        mem.read_ms.store(50, std::sync::atomic::Ordering::Relaxed);
+        let budget = ServerConfig::default().budget();
+        let plans = &budget.gate().plans;
+        let most = Most { patience: Duration::from_millis(300), ..Most::default() };
+        let url = serve_whom(mem.clone(), ServerConfig { memory_budget: Some(budget.clone()), plans: most, ..ServerConfig::default() }).await;
+        let mut long = Vec::new();
+        for (i, who) in ["a", "b", "e", "c"].into_iter().enumerate() {
+            long.push(fetch_as(&url, who, all_up_to(i)));
+            until("being planned", || plans.count().0 == i + 1).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let got = fetch_as(&url, small, asks("deepen 1\n".into())).await.unwrap();
+        assert!(got.ends_with(b"0000"), "{}", String::from_utf8_lossy(&got));
+        assert_eq!(plans.count(), (3, 0), "the long ones that are left");
+        let last = long.pop().unwrap().await.unwrap();
+        assert!(String::from_utf8_lossy(&last).contains("try again"), "{}", String::from_utf8_lossy(&last));
+        let again = fetch_as(&url, "c", all_up_to(3));
+        until("in line", || plans.count() == (3, 1)).await;
+        drop(plans.enter(&Who::Token("f".into()), 1, tokio::time::Instant::now()).await.expect("for others"));
+        mem.read_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+        for all in long.into_iter().chain([again]) {
+            assert!(all.await.unwrap().ends_with(b"0000"));
+        }
+    }
+}
+
+/// A clone that waits for a place to plan holds up nobody who asks for the same: whoever has a place begins, and it's the plan of both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_has_a_place_plans_for_all() {
+    use code_git::Who;
+    let (mem, tip) = history(2000, |i| i.checked_sub(1).into_iter().collect());
+    let (go_on, held) = std::sync::mpsc::channel();
+    let (began, begins) = tokio::sync::oneshot::channel();
+    *mem.pause_plan.lock().unwrap() = Some((began, held));
+    let budget = ServerConfig::default().budget();
+    let url = serve_whom(mem.clone(), ServerConfig { memory_budget: Some(budget.clone()), ..ServerConfig::default() }).await;
+    let clone = |who: &'static str| fetch_as(&url, who, whole(&tip));
+    let plans = &budget.gate().plans;
+    let soon = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut has = vec![plans.enter(&Who::Token("a".into()), 2, soon).await.unwrap(), plans.enter(&Who::Token("a".into()), 2, soon).await.unwrap()];
+    let waits = clone("a");
+    until("in line", || plans.count() == (2, 1)).await;
+    let b = clone("b");
+    begins.await.unwrap();
+    // And it's out of the line then: a place that comes free is nobody's.
+    until("out of the line", || plans.count() == (3, 0)).await;
+    has.pop();
+    assert_eq!(plans.count(), (2, 0));
+    go_on.send(()).unwrap();
+    let (a, b) = (waits.await.unwrap(), b.await.unwrap());
+    assert!(a.ends_with(b"0000") && b.ends_with(b"0000"));
+    assert_eq!(*mem.plans.lock().unwrap(), [2001]);
 }
 
 /// A fetch that's being planned ends when its client goes away, however long the history is.

@@ -8,7 +8,7 @@ import { KIND_LABEL, resourceKey, type ResourceView } from "@/lib/workspace-reso
 import { refreshInventory, workspace, workspaceState } from "@/lib/workspace-store";
 import { refusalOf } from "../../resource/service/words";
 import { saysOf } from "../canvas/facts";
-import { branchesOf, homesFor } from "../moving";
+import { branchesOf, handsOver, homesFor } from "../moving";
 import { few } from "./words";
 
 /** One thing on the canvas of a project that's about to be deleted. */
@@ -49,6 +49,7 @@ function whose(r: PlacedResource, others: readonly WorkspaceProject[], told: boo
   // The code is its owner's, whichever project deploys it.
   if (r.kind === "repo") return { stays: `Stays with ${r.ref.split("/")[0]}` };
   if (r.kind === "ci") return { stays: "Its jobs go on running on roll" };
+  if (r.shared_from) return { stays: "Stays, it's only shared with this project" };
   const seen = inToo(r, others).map((p) => p.name);
   const too = seen.length ? `in ${few(seen)} too` : r.shared ? "on another project's canvas too" : undefined;
   if (r.home === "elsewhere") return { stays: seen.length ? `Stays, it's in ${few(seen)}` : `Stays, it's ${too ?? "another project's"}` };
@@ -87,7 +88,7 @@ export function turnedUp(homes: readonly Home[] | null | undefined, things: read
   const more = unnamed(homes, things);
   return more.length ? `${few(more.map((h) => h.name))} ${more.length === 1 ? "isn't" : "aren't"} in the list above and ${more.length === 1 ? "belongs" : "belong"} to it too` : undefined;
 }
-const inToo = (r: PlacedResource, others: readonly WorkspaceProject[]) => others.filter((p) => p.resources.some((o) => resourceKey(o) === resourceKey(r)));
+const inToo = (r: PlacedResource, others: readonly WorkspaceProject[]) => others.filter((p) => p.resources.some((o) => resourceKey(o) === resourceKey(r) && !o.shared_from));
 const NAMED: ReadonlySet<ResourceKind> = new Set(["bucket", "queue"]);
 
 type Known = Pick<ReturnType<typeof workspaceState>, "projects" | "inventory"> & {
@@ -132,7 +133,7 @@ export function thingsOf(project: WorkspaceProject, { projects, inventory, off, 
     if (!here && !homed(key) && !off?.has(r.kind) && !unread?.has(r.kind) && (!not?.stays || not.ask)) return { ...thing, stays: "Isn't there any more, or you can't see it", lone: not?.lone };
     if (not && !not.ask) {
       const homes = not.held && here ? homesFor(project, r, inToo(r, others), { said, admin: true }) : [];
-      return { ...thing, ...not, ...(homes.length > 0 && (admin ? { homes } : { held: `${not.held}. Only roll's admins can move it for now` })) };
+      return { ...thing, ...not, ...(homes.length > 0 && (handsOver(r, !!admin) ? { homes } : { held: `${not.held}. Only roll's admins can move it for now` })) };
     }
     if (!here && !off?.has(r.kind) && !unread?.has(r.kind)) return { ...thing, ...unseen };
     if (r.kind === "tasks" && r.ref === "default") return { ...thing, stays: "Stays, it's the one roll came with" };

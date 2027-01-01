@@ -37,6 +37,17 @@ describe("provisioning on the live feed", () => {
     expect([...a.kinds]).toEqual(["search"]);
   });
 
+  it("asks whose a shared thing is, keeps saying it while the card moves, and drops it once it's over", () => {
+    const db = { kind: "redis" as const, ref: "rdb_1", x: 0, y: 0, added_at: 1 };
+    const came = applyLive([project()], [ev(1, "resource.placed", { ...db, shared: true })], () => true);
+    expect([...came.read]).toEqual([project().id]);
+    const shared_from = { access: "use" as const, by: "ann" };
+    const moved = applyLive([project([{ ...db, shared_from }])], [ev(2, "resource.placed", { ...db, x: 300 })], () => true);
+    expect(moved.projects[0].resources[0]).toMatchObject({ x: 300, shared_from });
+    const over = applyLive(moved.projects, [ev(3, "resource.removed", { kind: "redis", ref: "rdb_1", reason: "unshared" })], () => true);
+    expect([over.projects[0].resources, [...over.kinds], [...over.forget]]).toEqual([[], ["redis"], []]);
+  });
+
   it("shows a repository that went to another owner as gone, whatever has its old name now, until it's back", () => {
     const main: ResourceView = { kind: "repo", ref: "acme/site", name: "site", sub: "", state: "online", stateLabel: "main", meta: "", stats: [], facts: [] };
     const moved = applyLive([project([{ kind: "repo", ref: "acme/site", x: 0, y: 0, added_at: 1 }])], [ev(1, "resource.owner_changed", { kind: "repo", ref: "acme/site", state: "moved", moved_at: 10 })], () => true);

@@ -764,7 +764,7 @@ impl Code {
             return Ok(None);
         }
         let orgs = orgs_of(self, &o.id)?;
-        let repos = crate::collaborators::grants_of(self, &o.id)?;
+        let repos = crate::collaborators::grants_of(self, &o.id, &orgs)?;
         Ok(Some(Caller::Owner { id: o.id, name: o.name, token: crate::SESSION_TOKEN_NAME.into(), orgs, bot: None, repos }))
     }
 

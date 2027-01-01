@@ -10,7 +10,7 @@ vi.mock("@/lib/workspace-api", async (real) => {
 });
 vi.mock("@/lib/workspace-store", () => ({
   workspaceState: () => ({ projects: [], inventory: new Map<string, object>([["service:svc_1", { name: "api" }], ["redis:cache-dev-try", { kind: "redis", ref: "cache-dev-try", parent: "cache-dev" }]]) }),
-  workspace: { place: (id: string, kind: string, ref: string) => does(`card ${id} ${kind} ${ref}`) },
+  workspace: { place: (id: string, kind: string, ref: string) => does(`card ${id} ${kind} ${ref}`), reread: (id: string) => does(`read ${id}`) },
 }));
 
 // What the server answers, by its path; the rest isn't there.
@@ -147,13 +147,22 @@ test("the members are let in to what's at home nowhere, by roll's admins only", 
   expect(askOf(events, shop, docs, { apps: [], keys: [], unread: false, shut: true }, { home: "here", card: true }).join("").replaceAll("\n", " ")).toBe("Move events to docs? It belongs to docs from then on. Members can't open it yet, here or there.");
 });
 
-test("only a project somebody manages is offered, of the same owner, and nothing to those the server would refuse", () => {
-  const shop = project("shop", [["redis", "cache", { home: "here" }], ["service", "api", { home: "here" }]]);
-  const [redis, api] = shop.resources;
-  const all = [shop, docs, project("seen", [], { role: "viewer" }), project("theirs", [], { owner: "org_2" })];
+test("only a project somebody manages is offered, another owner's for what's at home here, and nothing to those the server would refuse", async () => {
+  const shop = project("shop", [["redis", "cache", { home: "here" }], ["service", "api", { home: "here" }], ["bucket", "files"], ["redis", "elsewheres", { home: "elsewhere" }]]);
+  const [redis, api, bucket, elsewhere] = shop.resources;
+  const theirs = project("theirs", [], { owner: "org_2", org: { id: "org_2", name: "acme", display_name: "Acme" } });
+  const all = [theirs, shop, docs, project("seen", [], { role: "viewer" })];
   const to = (r: typeof redis, admin: boolean, from = shop) => goesTo(from, r, all, { admin }).map((p) => p.name);
-  expect(to(redis, true)).toEqual(["docs"]);
-  expect(to(redis, false)).toEqual([]);
+  for (const admin of [true, false]) expect(to(redis, admin)).toEqual(["docs", "theirs"]);
   expect(to(api, false)).toEqual(["docs"]);
+  expect([to(bucket, true), to(bucket, false), to(elsewhere, false)]).toEqual([["docs"], [], []]);
   expect(to(redis, true, { ...shop, role: "developer" })).toEqual([]);
+  // To another owner its card goes along on the server.
+  said.asked = [];
+  await moveCard({ ...cache, under: [] }, shop, theirs);
+  expect(said.asked).toEqual(["home theirs redis cache", "read shop", "read theirs"]);
+  // The question says who pays from then on.
+  const asked = (p: WorkspaceProject) => askOf(cache, shop, p, { apps: [], keys: [], unread: false }, { home: "here", card: true }).join("");
+  expect(asked(theirs)).toContain("Acme pays for it from then on.");
+  expect(asked(docs)).not.toContain("pays");
 });

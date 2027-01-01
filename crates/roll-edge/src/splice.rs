@@ -118,7 +118,7 @@ fn watched(up: Upgraded) -> (Box<dyn Io>, Option<Under>) {
             keep_alive(io.get_ref());
             let open = Open::new(io.get_ref());
             let under = open.0.clone();
-            return (Box::new(Ahead { first: parts.read_buf, _open: open, io }), Some(under));
+            return (Box::new(Ahead { first: Bytes::copy_from_slice(&parts.read_buf), _open: open, io }), Some(under));
         }
         Err(up) => up,
     };
@@ -128,7 +128,7 @@ fn watched(up: Upgraded) -> (Box<dyn Io>, Option<Under>) {
             keep_alive(&io);
             let open = Open::new(&io);
             let under = open.0.clone();
-            (Box::new(Ahead { first: parts.read_buf, _open: open, io }), Some(under))
+            (Box::new(Ahead { first: Bytes::copy_from_slice(&parts.read_buf), _open: open, io }), Some(under))
         }
         Err(up) => {
             debug!("splice: a hop's socket is of an unknown kind and has no keepalive");
@@ -139,6 +139,7 @@ fn watched(up: Upgraded) -> (Box<dyn Io>, Option<Under>) {
 
 /// A stream with bytes that were read from it already.
 struct Ahead<S> {
+    /// (Of their own: the buffer they came in is 16 KB, also when it's empty, and would stay for as long as the stream.)
     first: Bytes,
     /// Before `io`, and it has to stay there: fields go in their order, and nobody may be asking about a socket's number
     /// when it closes.

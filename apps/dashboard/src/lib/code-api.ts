@@ -657,9 +657,11 @@ export interface SavedReply {
   updated_at: number;
 }
 
-/** A person given read or write on one repo (docs/code/collaborators.md), or invited to be. */
+/** A person given read or write on one repo (docs/code/collaborators.md), or invited to be; or an org whose people all have it. */
 export interface Collaborator {
   name: string;
+  /** Absent from an older server, which only knows people. */
+  kind?: "user" | "org";
   display_name: string | null;
   permission: "read" | "write";
   /** `paused`: only a project let them in, and their role there gives them nothing now. */

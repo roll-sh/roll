@@ -17,7 +17,7 @@ Metadata:
       - Label: { default: Edge }
         Parameters: [Domain, SiteDomain, AcmeEmail, UseElasticIps]
       - Label: { default: Alarms and scaling }
-        Parameters: [ResetsPerMinute, ErrorsPerMinute, LatencyP99Ms, ConnectionsPerNode, DashboardErrorsPer5Min, DashboardStaleErrorsPer5Min]
+        Parameters: [ResetsPerMinute, ErrorsPerMinute, LatencyP99Ms, ConnectionsPerNode, DatabaseConnectionsPerNode, DashboardErrorsPer5Min, DashboardStaleErrorsPer5Min]
       - Label: { default: GitHub }
         Parameters: [GitHubRepo, GitHubOidcProviderArn, GitHubAppId, GitHubAppSlug, GitHubAppClientId]
       - Label: { default: Slack }
@@ -95,7 +95,7 @@ Parameters:
     AllowedValues: ["true", "false"]
     Description: >-
       roll sqlite on every node (docs/databases/sqlite-on.md has the steps, and the way back). It
-      needs instances with 8 GB: rolld doesn't start with it on less, and the rule below refuses it.
+      needs instances with 8 GB until what its workers hold is counted, and the rule below refuses less.
   SqliteTrial:
     Type: String
     Default: "true"
@@ -217,6 +217,13 @@ Parameters:
     Type: Number
     Default: 20000
     Description: Scale out above this many NLB flows per node.
+  DatabaseConnectionsPerNode:
+    Type: Number
+    Default: 4000
+    Description: >-
+      The same while roll sqlite or roll mysql is on, whose connections are bounded by a node's memory (budget::counts::connections):
+      10,134 with 4 GB, of which who holds many gets none once three quarters are taken. With three nodes each flow takes 1.7 of them, as most
+      databases are at another node. With 8 GB 8000.
   GitHubRepo:
     Type: String
     # The repository uses GitHub's immutable OIDC subject (owner@id/repo@id): read it with
@@ -393,7 +400,7 @@ Parameters:
     Default: /aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id
 
 Rules:
-  # A node that is too small doesn't start with roll sqlite, and then no node does.
+  # A worker of roll sqlite can take more than is counted for it: too much for a small node (docs/databases/README.md).
   SqliteNeedsLargeNodes:
     RuleCondition: !Equals [!Ref Sqlite, "true"]
     Assertions:
@@ -406,6 +413,9 @@ Rules:
 
 Conditions:
   HasSqlite: !Equals [!Ref Sqlite, "true"]
+  # Either of the two that share a node's memory. (With roll mysql it's an !Or.)
+  HasDatabases: !Equals [!Ref Sqlite, "true"]
+  ScalesByDatabases: !And [!Condition HasDatabases, !Condition Bootstrapped]
   TriesSqlite: !And [!Condition HasSqlite, !Equals [!Ref SqliteTrial, "true"]]
   HasApps: !Equals [!Ref Apps, "true"]
   TriesApps: !And [!Condition HasApps, !Equals [!Ref AppsTrial, "true"]]
@@ -2512,7 +2522,7 @@ Resources:
       PolicyType: TargetTrackingScaling
       ScalingTargetId: !Ref NodeScaling
       TargetTrackingScalingPolicyConfiguration:
-        TargetValue: !Ref ConnectionsPerNode
+        TargetValue: !If [HasDatabases, !Ref DatabaseConnectionsPerNode, !Ref ConnectionsPerNode]
         ScaleOutCooldown: 120
         ScaleInCooldown: 600
         CustomizedMetricSpecification:
@@ -2538,6 +2548,44 @@ Resources:
             - Id: perNode
               Expression: flows / nodes
               Label: flows per node
+              ReturnData: true
+  # roll sqlite and roll mysql take no more than others leave of a node, so their need isn't in its memory: clients wait, or are refused,
+  # on a node that looks half empty to the rule above. rolld counts for how long that was so, for more than one account (docs/databases/README.md,
+  # "More than three nodes hold"). One node more at a time; while it stays so none goes.
+  NodeDatabasesScaling:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Condition: ScalesByDatabases
+    Properties:
+      PolicyName: rolld-databases
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref NodeScaling
+      TargetTrackingScalingPolicyConfiguration:
+        # 10 s of each minute, in ms, on average over the nodes.
+        TargetValue: 10000
+        ScaleOutCooldown: 300
+        ScaleInCooldown: 600
+        CustomizedMetricSpecification:
+          Metrics:
+            - Id: full
+              ReturnData: false
+              MetricStat:
+                Metric:
+                  Namespace: RollCloud
+                  MetricName: DatabasesNodeFull
+                  Dimensions: [{ Name: service, Value: rolld }]
+                Stat: Average
+            - Id: nodes
+              ReturnData: false
+              MetricStat:
+                Metric:
+                  Namespace: AWS/ECS
+                  MetricName: CPUUtilization
+                  Dimensions: [{ Name: ClusterName, Value: !Ref Cluster }, { Name: ServiceName, Value: !GetAtt NodeService.Name }]
+                Stat: SampleCount
+            # Target tracking wants nodes in proportion to this. However long it was, that's one more.
+            - Id: need
+              Expression: IF(full > 10000, 10000 * (nodes + 0.9) / nodes, full)
+              Label: for how long nodes had no memory for databases
               ReturnData: true
 
   # ── the NLB: TCP passthrough on every public port, PROXY protocol v2 to the nodes ──

@@ -256,13 +256,11 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
 
   | Memory of the node | A request of 16 MiB | then 1 MiB | then 64 KiB | Answers up to 128 KiB | up to 4 MiB | larger, up to |
   | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-  | 4 GB (too little) | 1 | 6 | 120 | 86 | 6 | 6, 13 MiB |
+  | 4 GB | 1 | 6 | 120 | 86 | 6 | 6, 13 MiB |
   | 8 GB | 2 | 17 | 251 | 180 | 8 | 6, 27 MiB |
   | 16 GB | 2 | 19 | 279 | 274 | 11 | 7, 32 MiB |
 
-  **A node needs 8 GB for roll sqlite and roll mysql.** With less a BLOB of the largest size (16 MiB) fits no answer, and
-  one owner can keep the others from sending 16 MiB at once. rolld refuses to start them there, unless it's told to
-  (`ROLL_DATABASES_ON_SMALL_NODES=true`, for trying them out), and says so in its log then.
+  **On a node of 4 GB** a BLOB of the largest size (16 MiB) fits no answer of roll sqlite yet, and one owner can keep the others from sending 16 MiB at once.
 - **Who computes, when several want to** (`sqlite-worker/src/turns.rs`, places from `budget::cores`). A worker is a
   process with a thread for each statement, and the kernel shares the cores by threads: an owner with many statements at
   work would have nearly all of it. So rolld looks at a worker every 5 ms while it has statements for longer than that.
@@ -393,9 +391,20 @@ are on what the two databases take, not on what others do. When it gets tight, i
 
 The caches don't shrink: they are bounded, not elastic.
 
-A worker counts as 8 MB there, what one of a small database takes; it may take up to its `Limits`. If all that is on a
-4 GB node is in use at once, that is 1.3 GB beside the other products': **rolld doesn't start either product on a node
-with less than 8 GB** unless `ROLL_DATABASES_ON_SMALL_NODES=true` says so, and then warns. Of roll mysql's memory a plan's
+**What others leave free can be less than these bounds** (`budget::free`, `rolld/src/databases.rs`, `free`). On a node of 4 GB with everything in use they would take
+1.3 GB beside the other products', and while a release swaps rolld for the next one there are two of these. So before roll mysql's memory is given away, rolld looks at how much of the node is
+free, and keeps back
+
+- **room for a second rolld**: 1 GB, or what this one holds of its own (without its program's file) and 64 MB if that's more, and 128 MB for what is given away when nothing is free. The supervisor asks for just that before it starts a release beside this one, so the databases are never in its way.
+  While the next one runs beside it it's what that one still lacks of 1 GB, and 256 MB. For the next one itself, while the one before leaves, and where no supervisor is, it's 256 MB;
+- **what never asks**: the caches, sleeping sessions, the log, and what writes tables, up to their bounds. That is work that frees memory, so it mustn't wait for any.
+
+It goes by the instance's memory or the container's limit, whichever leaves less. The files' cache counts as free, but for what isn't on disk yet. It's read when somebody asks for memory, ten times a second at most, and never
+otherwise. What is left then is the node's bound for everybody: statements go to disk earlier, who waits hears within 50 ms of memory that others gave back, and who fits goes past one who doesn't.
+Small statements get in all the same, 64 MB of them, and as much is never taken away from the others. (roll sqlite doesn't go by it yet.)
+
+A worker counts as 8 MB in the table, what one of a small database takes; it may take up to its `Limits`. **Until what they really hold is counted, roll sqlite needs nodes with 8 GB**
+([sqlite-on.md](sqlite-on.md)). Of roll mysql's memory a plan's
 part counts for one database too, down to 32 MB: with 8 GB a `free` account has 32 MB in all, `pro` 62, the whole 125. The
 disk caches are 2 GB each (`ROLL_SQLITE_CACHE_MB`, `ROLL_MYSQL_CACHE_MB`)
 of a node's 30 GB; `ROLL_MYSQL_SCRATCH_MB` (4 GB) bounds large transactions, the same again sorts and temporary
@@ -454,6 +463,24 @@ An imported SQLite file is looked at by SQLite in such a worker before it's comm
 
 This is read from the template, the image and the code. It hasn't been tried on an instance of the fleet.
 
+### More than three nodes hold
+
+The service adds a node by processor time, memory, connections, and by what the two products lack:
+
+- **Their need isn't in the node's memory.** They take only what others leave, so customers may wait on a node that looks half empty. So rolld counts `DatabasesNodeFull`, and the template's rule
+  (`NodeDatabasesScaling`) adds one node when that was over 10 s in each of three minutes running, on average over the nodes.
+- **One account alone can't bring it about.** What it may have is its plan's, and who is at their own bound isn't counted; on a node with only 64 MB left an account with more may still be refused alone, and that isn't
+  counted either. At least two have to lack memory in the same minute. And as it's the average of all nodes, one full node of three has to be so for half of each minute. Several accounts can bring it about together:
+  `MaxNodes` (4) is the bound then. (A database of which this node doesn't know yet who pays is an owner of its own, so for a moment one account may count as two.)
+- **Connections** have a bound by the node's memory, 10,134 with 4 GB. A client whose database is at another node takes a place at both. So the template's target is 4,000 flows a node while one of the two products is on
+  (`DatabaseConnectionsPerNode`), not the 20,000 of before: it has to be reached before clients hear 1040.
+- **Until it helps** it takes some six to fifteen minutes by the parts: three minutes over the mark, then an instance that starts, and rolld on it. (Not tried for this rule. On 10 December 2026 a node had no
+  instance yet after eleven minutes.) Then it takes over the databases that are opened, or
+  that have rested for 30 s, a quarter of them. One that works without a pause stays where it is, and so does what waits there.
+- **Back to three** when every rule has been well below its mark for 15 minutes: the node hands its databases over as at a deploy.
+- **What it costs:** a `t4g.medium` is $0.0336 an hour, about $0.81 a day, with its disk and address some $1 a day for as long as it's there. The metric and its alarms are about a dollar a month
+  (to be checked against the bill). Without need it costs nothing more.
+
 ### What to watch
 
 rolld writes these metrics once a minute (namespace `RollCloud`, dimension `service` = `rolld`; docs/cloud/README.md):
@@ -461,6 +488,8 @@ rolld writes these metrics once a minute (namespace `RollCloud`, dimension `serv
 - **`StoreWait`**: how long the oldest write has been waiting for object storage, in ms. Some milliseconds are
   ordinary. From about 10,000 on, this node can't store commits: clients wait, and are then told that nobody
   knows what became of theirs.
+- **`DatabasesNodeFull`**: for how many ms of the minute somebody waited for memory or was refused because this node had none, though their
+  own plan left them some. It's 0 when it was one account alone. Sorts that go to disk earlier because the node has little left aren't in it: they're slower, and nobody waits. The fleet grows by it ("More than three nodes hold").
 - **`GarbageStoppedHours`**: for how long something hasn't been collected ([garbage.md](garbage.md)). A pass that
   failed because of storage counts from its first failure, so only a day of it is worth waking anybody for.
 - **What roll mysql told its clients** in the last minute, on this node (where roll mysql is on, as all that follow):
@@ -494,7 +523,7 @@ the first to come to a sleeping database waited.
 a break, with `db`, the connection's `id`, `what` it was (`query`, `execute`, `sleep` for a session that was put to sleep, …) and where
 its time went: `place_ms` it waited for its account's turn on the node's cores, `computed_ms`, `commit_ms` until its commit was stored (and there was room
 for it among what isn't in tables yet), `memory_ms` until there was memory for it,
-`ready_ms` it was woken and no thread came to it, and `other_ms` for the rest (a lock, the disk, a client that reads slowly, or that it
+`ready_ms` it was woken and no thread came to it, or no processor came to its thread, and `other_ms` for the rest (a lock, the disk, a client that reads slowly, or that it
 went on after a rest). `held_ms` is its longest step, without what it did aside. Never what it asked. A node writes 30 a minute of those that
 held a thread and 30 of the others, and then how many it left out (`left_out`). What the line doesn't say:
 

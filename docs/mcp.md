@@ -4128,6 +4128,8 @@ previews and packages are listed once those products are on.
 | `workspace_remove_group_role` | Take a group's role on a project away. | `DELETE /v1/workspace/projects/{id}/groups/{group}` |
 | `workspace_share_project` | Share a project with everyone in an org as viewer, developer or admin, or change that role; it stays its owner's (docs/orgs.md, "Sharing a project"). | `PUT /v1/workspace/projects/{id}/orgs/{org}` |
 | `workspace_unshare_project` | Stop sharing a project with an org. | `DELETE /v1/workspace/projects/{id}/orgs/{org}` |
+| `workspace_share_resource` | Share one thing of a project with another project, to view or to use, or change which; it stays where it is (docs/workspace.md, "Sharing one thing"). | `PUT /v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}` |
+| `workspace_unshare_resource` | Stop sharing one thing with a project. | `DELETE /v1/workspace/projects/{id}/resources/{kind}/{ref}/shares/{with}` |
 | `workspace_list_orgs` | The orgs the caller is in: their role, the base repo permission and project role, the member count (docs/orgs.md). | `GET /v1/orgs` |
 | `workspace_get_org` | One org by name or id: its settings and the caller's role in it. | `GET /v1/orgs/{org}` |
 | `workspace_list_org_members` | Who is in an org: handle, role (member, admin, owner), who added them and when. | `GET /v1/orgs/{org}/members` |

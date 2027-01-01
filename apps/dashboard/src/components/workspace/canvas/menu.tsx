@@ -1,4 +1,4 @@
-import { ArrowRightLeft, ArrowUpRight, Cable, Check, CircleArrowUp, Copy, Layers, PanelRight, Pin, PinOff, Plus, Unplug, Users } from "lucide-react";
+import { ArrowRightLeft, ArrowUpRight, Cable, Check, CircleArrowUp, Copy, Layers, PanelRight, Pin, PinOff, Plus, Share2, Unplug, Users } from "lucide-react";
 import { useRef, useState } from "react";
 import { useSession } from "@/lib/accounts-session";
 import { copyPlain, copySecret } from "@/lib/clipboard";
@@ -28,6 +28,8 @@ export type CardMenu = {
   /** The projects it could go to instead of this one. */
   goesTo?: (key: string) => readonly WorkspaceProject[];
   move?: (key: string, to: WorkspaceProject) => void;
+  /** Shares it with another project. `with`: how many have it already. */
+  share?: (key: string) => { with: number; run: () => void } | undefined;
   /** Opens it to the project's people, where they can't open it yet. */
   letIn?: (key: string) => (() => void) | undefined;
 };
@@ -67,9 +69,11 @@ export function CardMenuAt({ on, of, connects, does, close }: { on: MenuAt | und
   const gone = view?.state === "missing" || view?.state === "off" || view?.state === "closed";
   const places = says && !gone && opensPage(says.kind) ? placesOf(says.kind, does.may.card(says.kind, key)).filter((p) => !p.more).slice(1) : [];
   const to = (!gone && view && does.goesTo?.(key)) || [];
+  const owners = new Set(to.map((p) => p.owner ?? "")).size;
   const deploys = !!does.deploy && !!view?.toDeploy?.some((env) => does.may.deploys(key, env));
   const off = does.takeOff?.(key);
   const lets = !gone && view ? does.letIn?.(key) : undefined;
+  const shares = !gone && view ? does.share?.(key) : undefined;
   const adds = !!does.addSecret && says?.kind === "secrets";
   const joins = !!does.connect && connects(key);
   const copy = view?.connect && !gone ? copyOf(view, does.may.on(key, "reveal")) : undefined;
@@ -154,6 +158,11 @@ export function CardMenuAt({ on, of, connects, does, close }: { on: MenuAt | und
                 <Users strokeWidth={1.5} /> Let the members in…
               </MenuItem>
             )}
+            {shares && (
+              <MenuItem onClick={opens(shares.run)}>
+                <Share2 strokeWidth={1.5} /> {shares.with ? `Shared with ${shares.with} ${shares.with === 1 ? "project" : "projects"}…` : "Share…"}
+              </MenuItem>
+            )}
             {/* An app's own settings say what goes along with it, and what doesn't. */}
             {says?.kind === "service" && to.length > 0 && (
               <MenuItem onClick={opens(() => does.open(key, { place: "settings", item: "about" }))}>
@@ -173,7 +182,8 @@ export function CardMenuAt({ on, of, connects, does, close }: { on: MenuAt | und
                 <MenuSubPopup>
                   {to.map((p) => (
                     <MenuItem key={p.id} onClick={opens(() => does.move!(key, p))}>
-                      {p.name}
+                      <span className="truncate">{p.name}</span>
+                      {owners > 1 && p.org && <span className="ml-auto truncate pl-4 text-muted">{p.org.display_name || p.org.name}</span>}
                     </MenuItem>
                   ))}
                 </MenuSubPopup>
@@ -194,7 +204,7 @@ function Pinned({ view: { kind, ref, name } }: { view: ResourceView }) {
   const ws = useWorkspace();
   const session = useSession();
   const shortcuts = useShortcuts();
-  if (session.status !== "signed_in" || shortcuts.status === "none" || !ws.projects.some((p) => p.owner?.startsWith("org_") && p.resources.some((r) => r.kind === kind && r.ref === ref))) return null;
+  if (session.status !== "signed_in" || shortcuts.status === "none" || !ws.projects.some((p) => p.owner?.startsWith("org_") && p.resources.some((r) => r.kind === kind && r.ref === ref && !r.shared_from))) return null;
   const on = isPinned(shortcuts, kind, ref);
   return (
     <MenuItem onClick={() => void (on ? unpin(kind, ref) : pin(kind, ref)).catch((e) => noticeFailed(`Couldn't ${on ? "unpin" : "pin"} ${name}`, e))}>

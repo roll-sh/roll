@@ -80,7 +80,9 @@ CREATE TABLE IF NOT EXISTS agent_sandboxes (
     -- NULL where it can't change.
     disk_max_gb INTEGER,
     -- Ports anyone with their address may open (a JSON array; `ports.rs`). NULL: none.
-    public_ports TEXT
+    public_ports TEXT,
+    -- Its backend was asked to make it, and may still be at it, until then ([`being_made`]).
+    being_made_until INTEGER
 );
 CREATE INDEX IF NOT EXISTS agent_sandboxes_owner ON agent_sandboxes (owner_id, deleted_at);
 CREATE INDEX IF NOT EXISTS agent_sandboxes_machine ON agent_sandboxes (machine_id);
@@ -277,6 +279,29 @@ fn get(c: &Conn<'_>, id: &str) -> code_sql::Result<Option<SandboxRow>> {
 
 pub fn sandbox(db: &code_sql::Db, id: &str) -> code_sql::Result<Option<SandboxRow>> {
     db.query_row(&format!("SELECT {COLS} FROM agent_sandboxes WHERE id = ?"), [id], row).optional()
+}
+
+/// Its backend is asked to make it from `now` on, and nobody else may before `until`: false if somebody did already, or it's made.
+/// (By the database's clock: two nodes may ask.)
+pub fn make(db: &code_sql::Db, id: &str, now: i64, until: i64) -> code_sql::Result<bool> {
+    let one = "UPDATE agent_sandboxes SET being_made_until = ? WHERE id = ? AND backend_id IS NULL AND deleted_at IS NULL AND (being_made_until IS NULL OR being_made_until <= ?)";
+    Ok(db.execute(one, params![until, id, now])? == 1)
+}
+
+/// Its backend is still at it.
+pub fn making(db: &code_sql::Db, id: &str, until: i64) -> code_sql::Result<()> {
+    db.execute("UPDATE agent_sandboxes SET being_made_until = ? WHERE id = ? AND being_made_until IS NOT NULL", params![until, id]).map(drop)
+}
+
+/// Its backend answered: the backend's id for it, if it made it. That has its secrets now.
+pub fn made(db: &code_sql::Db, id: &str, backend_id: Option<&str>) -> code_sql::Result<()> {
+    db.execute("UPDATE agent_sandboxes SET being_made_until = NULL, backend_id = COALESCE(backend_id, ?), sealed = CASE WHEN ? THEN NULL ELSE sealed END WHERE id = ?", params![backend_id, backend_id.is_some(), id]).map(drop)
+}
+
+/// Whether its backend may still be making it.
+pub fn being_made(db: &code_sql::Db, id: &str) -> code_sql::Result<bool> {
+    let now = db.now_ms()?;
+    Ok(db.query_row("SELECT 1 FROM agent_sandboxes WHERE id = ? AND backend_id IS NULL AND being_made_until > ?", params![id, now], |r| r.get::<_, i64>(0)).optional()?.is_some())
 }
 
 /// An owner's sandboxes that aren't deleted yet, oldest first.

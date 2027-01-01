@@ -205,10 +205,10 @@ test("what's at home here and on another canvas too keeps the project, and so do
   const both = project("shop", [["postgres", "db"]]);
   const docs = project("docs", [["postgres", "db", { home: "elsewhere" }]]);
   const held = (p: WorkspaceProject, others: WorkspaceProject[], told: boolean) => thingsOf(p, { projects: [p, ...others], inventory: inventory(), told }).map((t) => t.held);
-  expect(held(both, [docs], true)).toEqual(["It's in docs too, so it stays. Only roll's admins can move it for now"]);
+  expect(held(both, [docs], true)).toEqual(["It's in docs too, so it stays"]);
   expect(held(both, [{ ...docs, role: "viewer" } as WorkspaceProject], true)).toEqual(["It's in docs too, so it stays"]);
   // Handed to docs, it no longer holds shop: only where the person manages docs.
-  const homes = (role: string) => thingsOf(both, { projects: [both, { ...docs, role } as WorkspaceProject], inventory: inventory(), told: true, admin: true })[0].homes?.map((p) => p.name);
+  const homes = (role: string) => thingsOf(both, { projects: [both, { ...docs, role } as WorkspaceProject], inventory: inventory(), told: true })[0].homes?.map((p) => p.name);
   expect([homes("admin"), homes("viewer")]).toEqual([["docs"], undefined]);
   expect(thingsOf(project("shop", [["postgres", "db", { home: "elsewhere", shared: true }]]), { projects: [both, docs], inventory: inventory(), told: true })[0].stays).toBe("Stays, it's in docs");
   const old = thingsOf(project("shop", [["postgres", "db", { home: undefined, shared: undefined }], ["bucket", "files", { shared: undefined }]]), { projects: [], inventory: inventory(), told: false, locked: new Map() });

@@ -171,10 +171,6 @@ struct Args {
     /// sorts and temporary results too, and all its cursors half of it. One of them may take half.
     #[arg(long, env = "ROLL_MYSQL_SCRATCH_MB", default_value_t = 4_096)]
     mysql_scratch_mb: u64,
-    /// Start roll sqlite and roll mysql on a node with less than 8 GB of memory, which rolld refuses
-    /// otherwise: for trying them out.
-    #[arg(long, env = "ROLL_DATABASES_ON_SMALL_NODES", default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
-    databases_on_small_nodes: bool,
     /// Where there's no billing: the plan whose limits every account has in roll sqlite and roll mysql, `free` for one, but roll's own.
     /// Without it nothing is limited there. With billing each account has its own plan's.
     #[arg(long, env = "ROLL_DATABASES_PLAN", value_parser = databases::a_plan)]
@@ -482,11 +478,6 @@ impl Args {
     }
 
     fn products(&self) -> anyhow::Result<Products> {
-        self.products_on(databases::small(self.databases_on_small_nodes))
-    }
-
-    /// `small`: a node that is too small for some of them.
-    fn products_on(&self, small: bool) -> anyhow::Result<Products> {
         Products::resolve(products::Switches {
             products: self.products.clone(),
             no_storage: self.no_storage,
@@ -498,7 +489,6 @@ impl Args {
             nosql_only: self.nosql.nosql_only,
             search_only: self.search.search_only,
             eval: self.eval.is_some(),
-            small,
         })
     }
 
@@ -619,7 +609,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Regions (docs/secrets/multi-region.md): off unless ROLL_REGION is set.
     let regions = region::Settings::resolve(&args.region)?;
     let on = match &regions {
-        Some(r) if !r.is_home() => region::read_region_products(args.products.is_some() || args.products()? != Products::released(databases::small(args.databases_on_small_nodes)))?,
+        Some(r) if !r.is_home() => region::read_region_products(args.products.is_some() || args.products()? != Products::released())?,
         _ => args.products()?,
     };
     // A read region's system database is its replica: every product's pool on it is read-only,
@@ -643,11 +633,6 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     anyhow::ensure!(!on.on(Product::Packages) || on.on(Product::Code), "ROLL_PRODUCTS names packages without code: roll packages' owners are roll code's; add code, or take packages out");
     let trial = on.both(args.trial());
     info!(products = %on, %trial, "starting");
-    // What a larger node would run without being told.
-    let left_out = args.products_on(false)?.without(args.products()?);
-    if left_out != Products::default() {
-        tracing::warn!(products = %left_out, "left out: they need a node with 8 GB of memory. ROLL_DATABASES_ON_SMALL_NODES=true starts them here, for trying them out");
-    }
     cluster::cap_system_db(&args.code, on)?;
     let home = std::path::absolute(&args.home)?;
     // The deployment key is wrapped by one KMS at a time (`ROLL_SECRET_KEY_KMS`, `_GCP_KMS`).
@@ -1156,7 +1141,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     apps_secrets.set_people(accounts.clone(), access.clone());
     // roll code bots' turns act as their people (crate::platform).
     let platform_accounts = accounts.clone();
-    let people = secrets::People { accounts, code: code.as_ref().map(|c| c.code.clone()), search: search.as_ref().map(|s| s.control.clone()), queues: queues.as_ref().map(|q| q.broker.clone()), workspace: std::sync::Arc::downgrade(&workspace) };
+    let people = secrets::People { accounts, code: code.as_ref().map(|c| c.code.clone()), search: search.as_ref().map(|s| s.control.clone()), queues: queues.as_ref().map(|q| q.broker.clone()), workspace: std::sync::Arc::downgrade(&workspace), apps: apps.as_ref().map(|a| std::sync::Arc::downgrade(&a.apps)) };
     workspace.set_owners(std::sync::Arc::new(people.clone()));
     // Orgs (docs/orgs.md): each has a roll code owner of its name, and roll code reads what a
     // person reaches of their orgs on every request.
@@ -1224,13 +1209,16 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             }
             // Someone out of an org (removed, gone, or the org deleted): its model gateway stops
             // taking their keys and pauses the accounts they connected (docs/code/gateway.md,
-            // "Leaving"). roll code asks whether they're still in it, so a demotion does nothing.
+            // "Leaving"), and their own repos aren't shared with it any more
+            // (docs/code/collaborators.md). roll code asks whether they're still in it, so a
+            // demotion does nothing.
             if let ("org.lost" | "org.remove" | "org.leave", Some(user)) = (e.action.as_str(), &e.subject)
                 && let Ok(org) = ws.org(roll_workspace::Scope::All, &e.project)
                 && let Some(org_owner) = org.code_owner
                 && let Some(person) = accounts.code_owner_id(user).map_err(|e| e.to_string())?
             {
                 code.gateway_person_left(&org_owner, &person).map_err(|e| e.to_string())?;
+                code.repo_shares_follow(&person).map_err(|e| e.to_string())?;
             }
             Ok(())
         }));
