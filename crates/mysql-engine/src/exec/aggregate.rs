@@ -10,7 +10,7 @@ use super::many::{Held, Many, Pace};
 use super::sort::Sorter;
 use super::spill::{Parts, Run};
 use super::work::{Budget, Charge};
-use super::{BATCH, Cx, one_key, row_key};
+use super::{BATCH, Cx, as_it_is, one_key, row_key};
 use crate::plan::{Aggregate, Expr, Order};
 use crate::typing;
 use mysql_types::agg::State;
@@ -83,6 +83,19 @@ impl Grouping {
             g.groups.push((0, vec![], aggregates.iter().map(Collected::new).collect()));
         }
         g
+    }
+
+    /// A row without GROUP BY whose values the aggregates take where they stand in it. `false`: one of them needs more than that,
+    /// and the row is still to be added.
+    pub fn add_from(&mut self, row: &[Value], aggregates: &[Aggregate], env: &mut Env) -> Result<bool> {
+        let direct = |a: &Aggregate| a.func.is_some() && !a.distinct && a.order.is_empty() && a.args.len() < 2 && a.args.iter().all(|e| as_it_is(e, row).is_some());
+        if !self.keys.is_empty() || !aggregates.iter().all(direct) {
+            return Ok(false);
+        }
+        for (c, a) in self.groups[0].2.iter_mut().zip(aggregates) {
+            c.feed(a, a.args.first().and_then(|e| as_it_is(e, row)).map_or(&[], std::slice::from_ref), env, &mut self.charge)?;
+        }
+        Ok(true)
     }
 
     /// A row: its key's values, and for each aggregate its arguments and what it orders by.

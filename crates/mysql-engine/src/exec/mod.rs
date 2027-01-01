@@ -330,7 +330,7 @@ impl Block {
         let mut out = Vec::with_capacity(exprs.len());
         for e in exprs {
             out.push(match as_it_is(e, row) {
-                Some(v) => v,
+                Some(v) => v.clone(),
                 None => self.ask(cx, Ask::Value(e), row).await?,
             });
         }
@@ -339,17 +339,17 @@ impl Block {
 
     pub async fn value(&mut self, cx: &mut Cx<'_>, e: &plan::Expr, row: &[Value]) -> Result<Value> {
         match as_it_is(e, row) {
-            Some(v) => Ok(v),
+            Some(v) => Ok(v.clone()),
             None => self.ask(cx, Ask::Value(e), row).await,
         }
     }
 }
 
 /// A column of the row or a constant: nothing is computed for it, and nothing can stop it or be noted.
-fn as_it_is(e: &plan::Expr, row: &[Value]) -> Option<Value> {
+fn as_it_is<'a>(e: &'a plan::Expr, row: &'a [Value]) -> Option<&'a Value> {
     match &e.kind {
-        plan::ExprKind::Slot(n) => Some(row[*n].clone()),
-        plan::ExprKind::Const(v) => Some(v.clone()),
+        plan::ExprKind::Slot(n) => Some(&row[*n]),
+        plan::ExprKind::Const(v) => Some(v),
         _ => None,
     }
 }
@@ -505,6 +505,12 @@ impl Cursor {
                 while let Some(rows) = input.next(cx, block).await? {
                     cx.killer.check()?;
                     for r in rows {
+                        if !*shown {
+                            cx.turn().await?;
+                            if groups.add_from(&r, aggregates, cx.env)? {
+                                continue;
+                            }
+                        }
                         let mut key = block.values(cx, keys, &r).await?;
                         if *shown {
                             key.iter_mut().zip(keys).for_each(|(v, k)| stored(v, &k.ty));
