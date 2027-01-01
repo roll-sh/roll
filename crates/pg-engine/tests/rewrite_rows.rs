@@ -46,6 +46,9 @@ fn history(mem: &str) -> Vec<(String, String)> {
     s.query("SET maintenance_work_mem = '1MB'; CREATE SEQUENCE sq; CREATE TABLE ref (id int PRIMARY KEY); INSERT INTO ref SELECT generate_series(0, 99)").unwrap();
     s.query("CREATE FUNCTION fails_at(int, int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF $1 = $2 THEN RAISE EXCEPTION 'at %', $1; END IF; RETURN $1; END $$").unwrap();
     s.query("CREATE FUNCTION key_of(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN IF $1 > 100000 THEN RAISE EXCEPTION 'no key of %', $1; END IF; RETURN $1 % 50; END $$").unwrap();
+    // (It reads the table being rewritten.)
+    s.query("CREATE FUNCTION sees(text, int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r text; BEGIN IF $2 % 40 <> 0 THEN RETURN $2; END IF; EXECUTE format('SELECT id || x FROM %I WHERE id = $1', $1) INTO r USING $2 + 1; IF $2 % 2000 = 0 THEN EXECUTE format('SELECT $1 || count(*) || '' '' || sum(k) FROM %I', $1) INTO r USING r; END IF; RETURN r; END $$").unwrap();
+    s.query("CREATE FUNCTION puts(text, int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r text; BEGIN IF $2 % 1000 = 0 THEN EXECUTE format('INSERT INTO %I (id, k) VALUES ($1, 5)', $1) USING 20000 + $2; EXECUTE format('UPDATE %I SET k = 7 WHERE id = $1 + 3', $1) USING $2; EXECUTE format('SELECT count(*)::text FROM %I', $1) INTO r; END IF; RETURN r; END $$").unwrap();
     let mut said = Vec::new();
     for (i, alter) in [
         "ALTER COLUMN k TYPE bigint",
@@ -64,6 +67,11 @@ fn history(mem: &str) -> Vec<(String, String)> {
         "ALTER COLUMN id TYPE bigint USING id / 2",
         "ADD COLUMN n int DEFAULT nullif(nextval('sq'), 5000) NOT NULL",
         "ALTER COLUMN k TYPE bigint USING k - 1, ADD CONSTRAINT more CHECK (k >= 0)",
+        "ALTER COLUMN big TYPE varchar USING sees('t15', id)",
+        "ADD COLUMN w text DEFAULT sees('t16', nextval('sq')::int) || repeat('w', 900)",
+        "ALTER COLUMN big TYPE varchar USING sees('t17', fails_at(id, 8707))",
+        // What it writes there goes with the old rows.
+        "ALTER COLUMN big TYPE varchar USING puts('t18', id)",
     ].into_iter().enumerate() {
         let t = format!("t{i}");
         table(&mut s, &t);
@@ -79,6 +87,9 @@ fn history(mem: &str) -> Vec<(String, String)> {
         s.query("ROLLBACK; SELECT setval('sq', 1, false)").unwrap();
         let r = one(&mut s, &format!("ALTER TABLE {t} {alter}"));
         said.push((alter.to_string(), whole(&mut s, &t) + &r));
+        if alter.contains("sees") {
+            said.push((format!("{alter}: seen"), one(&mut s, &format!("SELECT * FROM (SELECT left(to_jsonb({t})->>'w', 40) w, left(big, 40) b FROM {t}) q WHERE w LIKE '%8308%' OR b LIKE '%8308%' ORDER BY 1, 2"))));
+        }
         // It goes on as a table.
         said.push((format!("{alter}: used after"), one(&mut s, &format!("UPDATE {t} SET x = 'r12 again' WHERE id = 12; DELETE FROM {t} WHERE id = 14; SELECT ctid, id, x FROM {t} WHERE id IN (12, 14, 16)"))));
     }
@@ -117,6 +128,9 @@ fn a_rewrite_leaves_the_same_whether_its_rows_fit_into_memory() {
             let wrong: Vec<String> = fits.iter().zip(&streamed).filter(|(a, b)| !same(a, b)).map(|(a, b)| format!("== {}\n-- held\n{}\n-- streamed\n{}", a.0, a.1, b.1)).collect();
             assert!(wrong.is_empty(), "{mem}, {most}: {} of {} differ\n{}", wrong.len(), fits.len(), wrong.join("\n"));
         }
+        // (ROWS less every thirteenth.)
+        let (_, seen) = fits.iter().find(|(a, _)| a.starts_with("ADD COLUMN w text DEFAULT sees") && a.ends_with("seen")).expect("what was seen");
+        assert!(seen.contains("6001r6001") && seen.contains("8308 411186"), "{seen}");
         let failed = |w: &str| fits.iter().any(|(_, said)| said.contains(w));
         for w in ["at 8707", "no key of 100001", "23505", "23502", "23514"] {
             assert!(failed(w), "nothing failed with {w}");

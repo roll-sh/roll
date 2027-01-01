@@ -3264,7 +3264,7 @@ impl Ddl<'_, '_> {
         }
         let cols: Vec<usize> = (0..t.columns.len()).filter(|&i| !t.columns[i].dropped && to.within(&t.columns[i].ty)).collect();
         if !cols.is_empty() && self.has_rows(t)? {
-            self.rewrite(t, &nt, |mut r| {
+            self.rewrite(t, &nt, false, |mut r| {
                 for &i in &cols {
                     to.value(&mut r[i], &t.columns[i].ty);
                 }

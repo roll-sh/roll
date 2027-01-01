@@ -4329,14 +4329,15 @@ impl Ddl<'_, '_> {
     }
 
     /// Rewrite every row of `old` into the layout of `new` (re-keying and rebuilding all
-    /// indexes). `f` maps an old row to a new one.
+    /// indexes). `f` maps an old row to a new one. (`reads`: it may read the table, `reads_tables`.)
     pub(super) fn rewrite(
         &mut self,
         old: &Table,
         new: &Table,
+        reads: bool,
         f: impl Fn(Row) -> Result<Row>,
     ) -> Result<()> {
-        self.rewrite_column(old, new, None, f)
+        self.rewrite_column(old, new, None, reads, f)
     }
 
     fn rewrite_column(
@@ -4344,6 +4345,7 @@ impl Ddl<'_, '_> {
         old: &Table,
         new: &Table,
         change: Option<(usize, &Expr)>,
+        reads: bool,
         f: impl Fn(Row) -> Result<Row>,
     ) -> Result<()> {
         // (Its range deletion hides every row the transaction's snapshot saw.)
@@ -4355,7 +4357,7 @@ impl Ddl<'_, '_> {
         let (mut rows, stored, rest) = self.rewrite_input(old, &mut held, streams)?;
         let mut room = Room { old: held.bytes(), held, made: 0, streams };
         if let Some(rest) = rest {
-            return self.rewrite_streamed(old, new, change, f, RowsLeft::Scan(rest));
+            return self.rewrite_streamed(old, new, change, reads, f, RowsLeft::Scan(rest));
         }
         // The rows keep their places in the heap: the rewrite PostgreSQL does too happens at
         // the end of the ALTER TABLE (ATRewriteTables), which lays the heap out afresh from
@@ -4382,13 +4384,6 @@ impl Ddl<'_, '_> {
         } else {
             None
         };
-        if replacement.is_some() {
-            crate::exec::dml::reset_heap(old, self.ctx)?;
-        } else if stay {
-            crate::exec::dml::delete_table_entries(old, self.ctx)?;
-        } else {
-            crate::exec::dml::truncate_rows(old, self.ctx)?;
-        }
         let mut cat2 = self.cat.clone();
         // A scratch copy: oids it would give out aren't taken from the cluster's counter.
         cat2.oids = None;
@@ -4401,11 +4396,12 @@ impl Ddl<'_, '_> {
         let invalid_nn = unchecked_not_nulls(new);
         let checked = |r| self.rewritten_row(new, &invalid_nn, f(r)?);
         if let Some(run) = replacement {
+            crate::exec::dml::reset_heap(old, self.ctx)?;
             for i in 0..rows.len() {
                 self.ctx.check()?;
                 rows[i].1 = checked(std::mem::take(&mut rows[i].1))?;
                 if room.full(&rows[i].1, 0) {
-                    return self.rewrite_streamed(old, new, change, f, RowsLeft::held(rows, i + 1, Some(run), room));
+                    return self.rewrite_streamed(old, new, change, reads, f, RowsLeft::held(rows, i + 1, Some(run), room));
                 }
             }
             crate::exec::sizing::estkeep::before_rewrite(old, self.ctx);
@@ -4416,14 +4412,20 @@ impl Ddl<'_, '_> {
             self.laid_out_rows.push((new.oid, RewrittenRows { rows, live, measure: None, _held: Some(room.held) }));
             return Ok(());
         }
-        // With new row ids the heap and all its index entries are fresh.
+        // With new row ids the heap and all its index entries are fresh. (The old rows stay until all of the new ones are made: a
+        // function called for one of them may read the table.)
         let entries = match self.rewrite_rows(new, &mut rows, stay, &checked, &bixs, &owner, written.as_mut(), &mut room)? {
             Ok(entries) => entries,
             Err(made) => {
                 drop(stored);
-                return self.rewrite_streamed(old, new, change, f, RowsLeft::held(rows, made, None, room));
+                return self.rewrite_streamed(old, new, change, reads, f, RowsLeft::held(rows, made, None, room));
             }
         };
+        if stay {
+            crate::exec::dml::delete_table_entries(old, self.ctx)?;
+        } else {
+            crate::exec::dml::truncate_rows(old, self.ctx)?;
+        }
         let failed = owner.failed();
         if let Some(p) = &mut self.passes {
             // (All of its indexes are computed anew: what an earlier pass's rows failed with doesn't count.)
@@ -4547,12 +4549,14 @@ impl Ddl<'_, '_> {
     }
 
     /// `rewrite_column` of a table whose rows aren't held: each of `rest` is written before the next is read. The scan
-    /// began before the old heap went and goes on reading it. The indexes are built from the new one, as reindex_relation does: what one fails with comes after what a row fails with.
+    /// began before the old heap went and goes on reading it; where making a row may read the table too (`reads`), they are all made
+    /// first, into a file. The indexes are built from the new one, as reindex_relation does: what one fails with comes after what a row fails with.
     fn rewrite_streamed(
         &mut self,
         old: &Table,
         new: &Table,
         change: Option<(usize, &Expr)>,
+        reads: bool,
         f: impl Fn(Row) -> Result<Row>,
         mut rest: RowsLeft,
     ) -> Result<()> {
@@ -4563,7 +4567,7 @@ impl Ddl<'_, '_> {
                 crate::exec::dml::REWRITES_SWITCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 (made, run) = (*n, r.take());
             }
-            RowsLeft::Sorted(_) => {}
+            RowsLeft::Sorted(_) | RowsLeft::New(_) => {}
             RowsLeft::Scan(_) => {
                 let RowsLeft::Scan(scan) = rest else { unreachable!() };
                 rest = self.in_order(old, scan)?;
@@ -4573,29 +4577,8 @@ impl Ddl<'_, '_> {
         self.laid_out.retain(|(o, _)| *o != new.oid);
         self.laid_out_rows.retain(|(o, _)| *o != new.oid);
         let ctx = self.ctx;
-        let replacement = if made > 0 {
-            run
-        } else if change.is_some_and(|(i, e)| self.keep_entries(old, new, i, e))
-            && sizing::can_reuse_rowids(old.oid, if sizing::is_estimated(old.oid, &ctx.sess.db) { usize::MAX } else { 0 }, &ctx.sess.db)
-        {
-            ctx.txn.borrow_mut().begin_heap_replacement(old.oid)?
-        } else {
-            None
-        };
-        match replacement {
-            // (The old rows went before the first was made.)
-            _ if made > 0 => {}
-            Some(_) => crate::exec::dml::reset_heap(old, ctx)?,
-            None => crate::exec::dml::truncate_rows(old, ctx)?,
-        }
-        sizing::estkeep::before_rewrite(old, ctx);
-        if sizing::needs_rekey(old, &ctx.sess.db) {
-            let layout = sizing::detach(old, &ctx.sess.db);
-            ctx.txn.borrow_mut().rewriting(old.oid, layout);
-        }
-        sizing::rekey_rewrite(old, new, None, ctx);
         let invalid_nn = unchecked_not_nulls(new);
-        let each = |put: &mut dyn FnMut(&[u8], Row) -> Result<()>| -> Result<()> {
+        let each = |rest: RowsLeft, put: &mut dyn FnMut(&[u8], Row) -> Result<()>| -> Result<()> {
             let mut rest = match rest {
                 RowsLeft::Scan(scan) => scan,
                 RowsLeft::Held { rows, mut held, .. } => {
@@ -4604,6 +4587,15 @@ impl Ddl<'_, '_> {
                         // (It is in the hands of `put` now, or gone.)
                         held.now(held.bytes() - rewrite_row_memory(&row));
                         put(&key, if i < made { row } else { self.rewritten_row(new, &invalid_nn, f(row)?)? })?;
+                    }
+                    return Ok(());
+                }
+                RowsLeft::New(mut file) => {
+                    let end = file.mark()?;
+                    let mut rows = file.read(0, end)?;
+                    while let Some(row) = rows.next()? {
+                        ctx.check()?;
+                        put(&[], crate::storage::row::decode_row(row)?)?;
                     }
                     return Ok(());
                 }
@@ -4628,12 +4620,39 @@ impl Ddl<'_, '_> {
                 }
             }
         };
+        if reads {
+            let mut file = crate::exec::blockfile::BlockFile::create(ctx)?;
+            each(rest, &mut |_, row| file.push(|b| crate::storage::row::encode_row_into(b, &row)))?;
+            rest = RowsLeft::New(file);
+        }
+        let replacement = if made > 0 || reads {
+            None
+        } else if change.is_some_and(|(i, e)| self.keep_entries(old, new, i, e))
+            && sizing::can_reuse_rowids(old.oid, if sizing::is_estimated(old.oid, &ctx.sess.db) { usize::MAX } else { 0 }, &ctx.sess.db)
+        {
+            ctx.txn.borrow_mut().begin_heap_replacement(old.oid)?
+        } else {
+            None
+        };
+        match (&run, &replacement) {
+            // (The old rows went before the first was made.)
+            (Some(_), _) => {}
+            (None, Some(_)) => crate::exec::dml::reset_heap(old, ctx)?,
+            (None, None) => crate::exec::dml::truncate_rows(old, ctx)?,
+        }
+        let replacement = run.or(replacement);
+        sizing::estkeep::before_rewrite(old, ctx);
+        if sizing::needs_rekey(old, &ctx.sess.db) {
+            let layout = sizing::detach(old, &ctx.sess.db);
+            ctx.txn.borrow_mut().rewriting(old.oid, layout);
+        }
+        sizing::rekey_rewrite(old, new, None, ctx);
         let reuses = replacement.is_some();
         if let Some(mut run) = replacement {
             let mut load = sizing::Loading::start(new, false, true);
             load.begin_estimate(ctx);
             let xid = ctx.txn.borrow_mut().cur_xid();
-            each(&mut |key, row| {
+            each(rest, &mut |key, row| {
                 let (len, _) = load.measure(key, &row, ctx);
                 let tid = load.place(key, len);
                 crate::exec::toast::append_row(new, key, &row, xid, tid, &mut run, &mut ctx.txn.borrow_mut())
@@ -4643,7 +4662,7 @@ impl Ddl<'_, '_> {
         } else {
             self.stream_rows(new, Streamed::Rewrite, false, |put| {
                 let mut logged = made;
-                each(&mut |_, row| {
+                each(rest, &mut |_, row| {
                     // (Those made before are logged.)
                     match logged {
                         0 => crate::repl::log::rewrite_insert(new, &row, ctx)?,
@@ -5412,7 +5431,7 @@ impl Ddl<'_, '_> {
     /// sees afterwards are the rewrite's (`adopt_latest`).
     fn rewrite_rows_latest(&mut self, t: &Table) -> Result<()> {
         if self.adopt_latest(t)? {
-            self.rewrite(t, t, Ok)?;
+            self.rewrite(t, t, false, Ok)?;
         }
         // (Laid out by this ALTER's rewrite as it wrote them, from a table that reads as this
         // one does: columns and options the same.)
@@ -6088,7 +6107,7 @@ impl Ddl<'_, '_> {
                 if t.columns.iter().any(|c| c.missing.is_some()) {
                     if self.has_rows(&t)? {
                         let cur = t.clone();
-                        self.rewrite(&cur, &cur, Ok)?;
+                        self.rewrite(&cur, &cur, false, Ok)?;
                     }
                     for c in &mut t.columns {
                         c.missing = None;
@@ -6958,7 +6977,7 @@ impl Ddl<'_, '_> {
                     // (A virtual one is computed when read: an error computing it now isn't
                     // the statement's, `exec::dml::generated_value`.)
                     let virt = t.columns[idx].virtual_gen;
-                    self.rewrite(&old, &t, |mut r| {
+                    self.rewrite(&old, &t, reads_tables(&g), |mut r| {
                         r[idx] = match eval(&g, &r, self.ctx) {
                             Err(_) if virt => Value::Null,
                             v => v?,
@@ -7396,7 +7415,7 @@ impl Ddl<'_, '_> {
             if self.has_rows(old)? {
                 let ty = t.columns[idx].ty.clone();
                 let ctx = self.ctx;
-                self.rewrite(old, t, |mut r| {
+                self.rewrite(old, t, false, |mut r| {
                     let v = ctx.sess.db.nextval(&seq)?;
                     ctx.sess.currval.borrow_mut().insert(seq.oid, v);
                     ctx.sess.lastval.set(Some(v));
@@ -7454,7 +7473,7 @@ impl Ddl<'_, '_> {
             // only the queries reading it, `exec::dml::generated_value`.)
             let virt = t.columns[idx].virtual_gen;
             if has_rows {
-                self.rewrite(old, t, |mut r| {
+                self.rewrite(old, t, reads_tables(&g), |mut r| {
                     r.resize(idx + 1, Value::Null);
                     r[idx] = match eval(&g, &r, self.ctx) {
                         Err(_) if virt => Value::Null,
@@ -7497,7 +7516,7 @@ impl Ddl<'_, '_> {
             return Ok(());
         }
         if has_rows {
-            self.rewrite_column(old, t, Some((idx, &d)), |mut r| {
+            self.rewrite_column(old, t, Some((idx, &d)), reads_tables(&d), |mut r| {
                 r.resize(idx + 1, Value::Null);
                 r[idx] = eval(&d, &[], self.ctx)?;
                 Ok(r)
@@ -7957,7 +7976,7 @@ impl Ddl<'_, '_> {
         }
         self.store_reprints(&mut t)?;
         if !self.stored_alike(&old, &t, &[idx]) {
-            self.rewrite_column(&old, &t, Some((idx, &conv)), |mut r| {
+            self.rewrite_column(&old, &t, Some((idx, &conv)), reads_tables(&conv), |mut r| {
                 r[idx] = eval(&conv, &r, self.ctx)?;
                 Ok(r)
             })?;
@@ -7980,7 +7999,7 @@ impl Ddl<'_, '_> {
     ) -> Result<()> {
         let columns: Vec<usize> = convs.iter().map(|(i, _)| *i).collect();
         if !self.stored_alike(from, t, &columns) {
-            self.rewrite(from, t, |r| {
+            self.rewrite(from, t, convs.iter().any(|(_, e)| reads_tables(e)), |r| {
                 let mut out = r.clone();
                 for (idx, conv) in convs {
                     out[*idx] = eval(conv, &r, self.ctx)?;
@@ -11995,6 +12014,21 @@ impl Room {
     }
 }
 
+/// Whether computing `e` may read a table, as a function somebody made can: everything but the built-in functions that compute, and those
+/// of a row's own (`nextval`).
+fn reads_tables(e: &Expr) -> bool {
+    let mut reads = false;
+    e.walk(&mut |x| {
+        reads |= match x {
+            Expr::Subquery(_) | Expr::CoerceToDomain(..) => true,
+            Expr::Call(f, ..) => f.oid >= crate::catalog::FIRST_USER_OID || f.volatility == 'v'
+                && !matches!(f.name, "nextval" | "random" | "random_normal" | "gen_random_uuid" | "uuidv4" | "uuidv7" | "clock_timestamp" | "timeofday"),
+            _ => false,
+        }
+    });
+    reads
+}
+
 /// Where the rows of a rewrite that go one by one come from (`Ddl::rewrite_streamed`).
 enum RowsLeft {
     Scan(crate::txn::TxnScan),
@@ -12002,6 +12036,8 @@ enum RowsLeft {
     /// it may hold. (`run`: the heap that takes the old one's place, if it is that kind of rewrite.)
     Held { rows: Vec<(Vec<u8>, Row)>, made: usize, run: Option<crate::txn::spill::FreshRun>, held: Held },
     Sorted(crate::exec::bytesort::ByteSort),
+    /// The new rows, all of them.
+    New(crate::exec::blockfile::BlockFile),
 }
 
 impl RowsLeft {

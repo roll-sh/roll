@@ -51766,3 +51766,8 @@ Tests: `tests/rewrite_rows.rs`, `tests/matview_rows.rs` (held, streamed, gone ov
 rows; REFRESH .. CONCURRENTLY compares in memory; a CREATE TABLE AS whose inserts a change stream logs collects its rows.
 **A transaction's write buffer is a 64th of the server's memory, 64 MB at most** (`storage::default_spill_bytes`, a364, 2027-01-01): so 64 MB from 4 GB on, as before, 16 MB on a server with 1 GB. Each big transaction has one, and up to as much again
 while it goes to a run: four REFRESHes of a table with 20,000 rows of 16 kB took a server with 1 GB down by it.
+
+**A rewrite removes the old rows once all new ones are made** (a364, 2027-01-01; found by rv-a364-corr). A function called by an ALTER's USING or DEFAULT, or for a stored generated column, saw the table it rewrites empty, or a partition of it, and
+what it gave was stored without an error; an index on an expression that reads the table was built from that. 18.6's sees the old heap to the end. Rows held: the deletion comes after `rewrite_rows`. Streamed: if an expression may read a table
+(`reads_tables`: any function somebody made, a domain's checks), the new rows go into a file first (`RowsLeft::New`); else each is written as it is made, as before. CREATE TABLE AS, REFRESH and CLUSTER never had this. What the function writes
+there goes with the old rows, as in 18.6. Tests: golden a364_rewrite_reads, `tests/rewrite_rows.rs` (`sees`, `puts`).
