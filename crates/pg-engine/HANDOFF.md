@@ -51741,3 +51741,6 @@ DateStyle, IntervalStyle, lc_monetary or the search path had made of it. Now it 
 
 **A prepared statement's literals are its preparation's** (`PlanUses::literals`, a364, 2027-01-01). If a literal is read by the clock or a setting (`datetime::read_by_session`), the statement keeps the `FormatCtx` of its first analysis, and its custom plans read
 their literals with that; not those of a function's body merged into it, a view's or a rule's (`with_mode` takes it away: each planning parses those). It goes where 18.6 analyzes again: the catalog's version it was bound at no longer holds, another path, DISCARD PLANS and ALL (`Session::reset_plans`, which also forgets the session's PL/pgSQL plans). Test: golden a364_prepared_literals.
+
+**A DO block reads its literals for itself** (`Interp::of_this_run`, a364, 2027-01-01; found by rv-a368-4). Its plans were kept by its text (`PLANS`), so a block sent again after a SET of DateStyle or TimeZone stored the dates the first one had read. A plan whose binding
+read a literal by the clock or a setting (`datetime::read_by_session`) is its run's now, where it is found again whatever the block sets, as 18.6 reads a literal once. Other plans are shared between blocks of the same text as before. Test: golden a364_do_literals.

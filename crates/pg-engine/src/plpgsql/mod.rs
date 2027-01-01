@@ -2417,6 +2417,9 @@ struct Interp<'c, 'a> {
     /// planned under (`plan_fingerprint`): a loop's statements look theirs up here, not by
     /// formatting `compile_generic`'s key each time.
     memo: RefCell<HashMap<usize, (u64, Rc<Compiled>)>>,
+    /// A DO block's plans with a literal read by the clock or a setting, by `PLANS`' key: the next block reads it for itself, if its
+    /// text is the same too.
+    of_this_run: RefCell<HashMap<String, Rc<Compiled>>>,
     fn_name: String,
     /// The routine's OID (PG_ROUTINE_OID); 0 for a DO block.
     fn_oid: u32,
@@ -2603,6 +2606,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             body_key,
             do_plans: RefCell::new(HashMap::new()),
             memo: RefCell::new(HashMap::new()),
+            of_this_run: RefCell::new(HashMap::new()),
             fn_name: fn_name.to_string(),
             fn_oid: 0,
             fn_coll: None,
@@ -3079,14 +3083,22 @@ impl<'c, 'a> Interp<'c, 'a> {
         if keep && let Some(c) = PLANS.with(|p| p.borrow().get(&key).filter(|c| c.reusable()).cloned()) {
             return Ok(c);
         }
+        if keep && let Some(c) = self.of_this_run.borrow().get(&key).filter(|c| c.reusable()) {
+            return Ok(c.clone());
+        }
         let text = if stmt {
             e.text.clone()
         } else {
             format!("SELECT {}", e.text)
         };
         let text = self.lexed(e.id, &text)?;
+        let by_session = crate::types::datetime::read_by_session();
         let c = Rc::new(self.bind_text(&text, targets, true)?);
         if !keep {
+            return Ok(c);
+        }
+        if self.fn_name == "inline_code_block" && crate::types::datetime::read_by_session() != by_session {
+            self.of_this_run.borrow_mut().insert(key, c.clone());
             return Ok(c);
         }
         PLANS.with(|p| {
