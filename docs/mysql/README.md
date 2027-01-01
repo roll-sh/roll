@@ -751,7 +751,8 @@ serve connections. One call of a function isn't divided. `max_execution_time` an
 processors. It has it until it gives its thread back; then the next goes in: of the owner whose databases had the least
 (for their plan) since anybody waits, of that owner's database that had the least, and there who began first, though a command stands behind
 those that began while it computed, and four times as long: so many small ones are over one after the other, and a long one doesn't keep them waiting. So
-a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
+a thousand statements of one customer have the time of one customer, and one customer alone has all of it. An account's own statements
+share its turns: twelve that wait don't have twelve shares, or whoever opens the most connections would have the most of a node.
 
 The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
 else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
