@@ -224,6 +224,40 @@ async fn sync_durability_waits_for_the_segment() {
     assert_eq!(get(&db, T1, 1).await, vec![(1, "durable".into())]);
 }
 
+/// However much a node has logged, its next start and the open of a database it still had then ask
+/// for a few pages of the log's listing.
+#[tokio::test]
+async fn a_long_log_is_not_listed_whole() {
+    let (objects, asked) = pg_storage::pages::counted();
+    for seq in 1..=100_000 {
+        objects.put(&manifest::segment_key("n1", seq), Bytes::new()).await.unwrap();
+    }
+    let pages = || asked.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let clock = TestClock::new(1_000_000);
+    pages();
+    let s = store(&objects, "n1", &clock).await;
+    let n = pages();
+    assert!(n <= 20, "{n} pages for a start");
+    assert_eq!(s.shipper.last_seq(), 100_000);
+    let db = s.open("d1", DbConfig { durability: Durability::Sync, ..Default::default() }).await.unwrap();
+    attach(&db).await;
+    put(&db, T1, 1, 1, "kept", 1).await;
+    drop(db);
+    drop(s);
+    let s = store(&objects, "n1", &clock).await;
+    assert!(s.shipper.last_seq() > 100_000);
+    pages();
+    let db = s.open("d1", DbConfig::default()).await.unwrap();
+    let n = pages();
+    assert!(n <= 5, "{n} pages for an open");
+    attach(&db).await;
+    assert_eq!(get(&db, T1, 1).await, vec![(1, "kept".into())]);
+    pages();
+    s.branch("d1", "d2", None).await.unwrap();
+    let n = pages();
+    assert!(n <= 5, "{n} pages for a branch");
+}
+
 #[tokio::test]
 async fn shipper_retries_until_stored() {
     let objects = crate::test_objects("persist-retry");

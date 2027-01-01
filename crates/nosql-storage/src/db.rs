@@ -153,7 +153,7 @@ async fn load_replay(objects: &pg_storage::Objects, m: &Manifest) -> Result<Repl
     let listed: HashSet<(String, u64)> = m.segments.iter().map(|s| (s.node.clone(), s.seq)).collect();
     let mut unlisted = HashSet::new();
     if let Some(node) = &m.node {
-        for (k, _) in objects.list(&manifest::log_prefix(node)).await? {
+        for (k, _) in objects.list_after(&manifest::log_prefix(node), &manifest::segment_key(node, m.after_seq)).await? {
             if let Some(seq) = manifest::segment_seq(&k)
                 && seq > m.after_seq
                 && !listed.contains(&(node.clone(), seq))
