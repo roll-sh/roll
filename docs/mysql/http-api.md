@@ -85,6 +85,11 @@ differs from MySQL").
 **Restoring** keeps what the database held before as a deleted database of its own, named
 `<name>-before-restore`: undelete it within its days to look at it or go back.
 
+**A database that was restored, or made as a branch of an earlier moment, is got ready in the background**: what was written shortly before
+that moment is put in order once, which may take most of a minute when it was much. `restoring_ms` is set until then. Who uses it before
+waits for that, and is refused after eight seconds with error 1105, "The database is being restored just now: try again", a query over HTTP with 503 after thirty. A failure is tried again, less and less often, and `restoring_failed_ms` says when the
+last one was.
+
 ## Shapes
 
 TypeScript notation; `?` marks a field that may be absent, `| null` one that is present and null.
@@ -122,6 +127,8 @@ interface Database {
   parent_at_ms: number | null;
   history_days: number;
   history_ms: number | null;         // how far back it goes now, if less: its account's databases store as much with their history as its plan gives
+  restoring_ms: number | null;       // since when it's been got ready, after a restore or as a branch of an earlier moment; null: it is
+  restoring_failed_ms: number | null; // when that last failed: it's tried again
   protected: boolean;
   size_bytes: number;                // its data when it was last used
   created_ms: number;

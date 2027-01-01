@@ -4610,6 +4610,44 @@ impl World {
     }
 }
 
+/// A bot copied to another owner its person runs (docs/code/bots.md §2.4): its looks, instructions,
+/// what it remembers that isn't about one repo, and its routines turned off; the original stays.
+#[tokio::test]
+async fn a_bot_is_copied_to_another_owner_its_person_runs() {
+    let w = world().await;
+    let rev = "/v1/code/agents/acme/bots/rev";
+    let to_me = || Some(json!({ "to": "ana" }));
+    // In the org, but not one of its admins: nothing of it is theirs to take.
+    assert_eq!(w.as_person("ana", "POST", &format!("{rev}/copy"), to_me()).await.0, StatusCode::FORBIDDEN);
+    w.admin("ana", true);
+    for note in [json!({ "text": "We release on Mondays." }), json!({ "text": "The infra repo is frozen.", "repo": "acme/infra" })] {
+        assert_eq!(w.as_person("ana", "POST", &format!("{rev}/memory"), Some(note)).await.0, StatusCode::CREATED);
+    }
+    for ask in [json!({ "message": "Say what landed.", "cron": "0 9 * * *", "timezone": "Europe/Budapest" }), json!({ "message": "Look at web.", "cron": "0 10 * * *", "repo": "acme/web" })] {
+        let (s, v) = w.as_person("ana", "POST", &format!("{rev}/schedules"), Some(ask)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    // Only where she manages it, and never by a token.
+    assert!(w.as_person("ana", "POST", &format!("{rev}/copy"), Some(json!({ "to": "bo" }))).await.0.is_client_error());
+    let (s, v) = w.with_token("ana", "POST", &format!("{rev}/copy"), json!({ "to": "ana" }), None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("needs_session")), "{v}");
+    let (s, mine) = w.as_person("ana", "POST", &format!("{rev}/copy"), to_me()).await;
+    assert_eq!(s, StatusCode::CREATED, "{mine}");
+    assert_eq!((mine["owner"].as_str(), mine["handle"].as_str(), mine["display_name"].as_str(), mine["personal"].as_bool()), (Some("ana"), Some("rev"), Some("Rev"), Some(true)), "{mine}");
+    let copy = "/v1/code/agents/ana/bots/rev";
+    let text = w.as_person("ana", "GET", &format!("{copy}/instructions"), None).await.1;
+    assert_eq!(text["text"].as_str(), Some("Review carefully."), "{text}");
+    let notes = w.as_person("ana", "GET", &format!("{copy}/memory"), None).await.1;
+    assert!(notes.to_string().contains("We release on Mondays.") && !notes.to_string().contains("frozen"), "{notes}");
+    let asks = w.as_person("ana", "GET", &format!("{copy}/schedules"), None).await.1;
+    assert!(asks.to_string().contains("Say what landed.") && !asks.to_string().contains("Look at web."), "{asks}");
+    assert!(asks.to_string().contains("\"enabled\":false") && asks.to_string().contains("Europe/Budapest"), "{asks}");
+    // Once; the one it's a copy of is as it was.
+    let (s, v) = w.as_person("ana", "POST", &format!("{rev}/copy"), to_me()).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("handle_taken")), "{v}");
+    assert_eq!(w.as_person("ana", "GET", &format!("{rev}/memory"), None).await.1.as_array().map(Vec::len), Some(2));
+}
+
 /// §11, "a schedule": an admin's scheduled ask runs on the engine's own cron trigger as a turn in
 /// its maker's chat with the bot, unattended and marked `schedule` (not their own words), its
 /// rights theirs (never more often than every 15 minutes; Run now with a key answers one turn);

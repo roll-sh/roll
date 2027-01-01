@@ -534,6 +534,8 @@ pub struct DatabaseSignals {
     pub node_full: Duration,
     /// Since when some garbage isn't collected (Unix ms).
     pub garbage_stopped_ms: Option<i64>,
+    /// How many restored databases aren't ready, and since when the one that has waited longest (Unix ms).
+    pub restoring: (u64, Option<i64>),
     /// Where roll mysql is on, with the worst of its commands since the last line.
     pub mysql: Option<(mysql_control::engine::Signals, mysql_server::Worst)>,
 }
@@ -548,6 +550,8 @@ impl DatabaseSignals {
             ("StoreWait", "Milliseconds", self.store_wait.as_millis() as u64),
             ("DatabasesNodeFull", "Milliseconds", self.node_full.as_millis() as u64),
             ("GarbageStoppedHours", "Count", self.garbage_stopped_ms.map_or(0, |since| (now_ms - since).max(0) as u64 / 3_600_000)),
+            ("Restoring", "Count", self.restoring.0),
+            ("RestoringMinutes", "Count", self.restoring.1.map_or(0, |since| (now_ms - since).max(0) as u64 / 60_000)),
         ];
         if let Some((m, worst)) = &self.mysql {
             all.extend([
@@ -1207,9 +1211,9 @@ mod tests {
     fn a_node_that_cant_store_and_garbage_that_stays_are_metrics() {
         let hour = 3_600_000;
         let l = |s: DatabaseSignals| line("INFO", "metrics", "databases", s.fields("n", 100 * hour, mysql_server::Told { no_memory: 5, ..Default::default() }));
-        let bad = l(DatabaseSignals { store_wait: Duration::from_secs(12), garbage_stopped_ms: Some(74 * hour), ..Default::default() });
+        let bad = l(DatabaseSignals { store_wait: Duration::from_secs(12), garbage_stopped_ms: Some(74 * hour), restoring: (2, Some(99 * hour)), ..Default::default() });
         check_emf(&bad);
-        assert_eq!((bad["StoreWait"].as_u64(), bad["GarbageStoppedHours"].as_i64()), (Some(12_000), Some(26)));
+        assert_eq!((bad["StoreWait"].as_u64(), bad["GarbageStoppedHours"].as_i64(), bad["RestoringMinutes"].as_i64()), (Some(12_000), Some(26), Some(60)));
         let well = l(DatabaseSignals::default());
         assert_eq!((well["StoreWait"].as_u64(), well["GarbageStoppedHours"].as_i64(), well.get("MysqlNoMemory")), (Some(0), Some(0), None));
         // How many were refused since the last line, and how full it is now.

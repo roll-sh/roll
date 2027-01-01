@@ -10,6 +10,9 @@ fn main() {
         let mut b = cc::Build::new();
         // (Optimised in a debug build too: tests run real queries.)
         b.file(file).include(&sqlite).opt_level(2).warnings(false);
+        // A variable that nobody set is never what was on the stack before: nothing, and something that fails at once in tests.
+        let unset = if std::env::var("PROFILE").is_ok_and(|p| p == "release") { "zero" } else { "pattern" };
+        b.flag_if_supported(format!("-ftrivial-auto-var-init={unset}"));
         b
     };
     build("src/sqlite.c").compile("roll_sqlite");

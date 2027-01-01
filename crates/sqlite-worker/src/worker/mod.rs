@@ -1,6 +1,7 @@
 //! The processes that rolld starts: the nursery, and the workers it forks, each one database's SQLite, confined.
 
 mod confine;
+mod memory;
 mod sql;
 mod sys;
 mod turns;
@@ -112,9 +113,15 @@ pub fn worker_main() -> ! {
             (Order::End { id }, _) => {
                 if let Some(pid) = workers.remove(&id) {
                     // (Not reaped before, so the number is still its own.)
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
-                        libc::waitpid(pid, std::ptr::null_mut(), 0);
+                    let mut how = 0;
+                    if unsafe { libc::waitpid(pid, &mut how, libc::WNOHANG) } != pid {
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                            libc::waitpid(pid, std::ptr::null_mut(), 0);
+                        }
+                    // (0: rolld had let go of it.)
+                    } else if how != 0 && std::io::Write::write_all(&mut &orders, &control::fell(id, how)).is_err() {
+                        break;
                     }
                 }
             }
@@ -199,7 +206,10 @@ fn work(orders: UnixStream, limits: Limits, nursery: u32) -> ! {
         Ok(jobs) => {
             // (Before its first order: no tenant's code has run here yet, so rolld can believe it. It takes the first of these only.)
             let _ = std::io::Write::write_all(&mut &orders, &control::began(process_us()));
-            obey(orders, limits, jobs)
+            let orders = Arc::new(orders);
+            memory::begin(orders.clone(), &limits);
+            let understood = obey(orders, limits, jobs);
+            unsafe { libc::_exit(if understood { 0 } else { NOT_UNDERSTOOD }) }
         }
         Err(why) => say(&orders, &why),
     }
@@ -218,6 +228,19 @@ fn process_us() -> u64 {
 pub fn worker_main_with(probe: Probe) -> ! {
     let _ = PROBE.set(probe);
     worker_main()
+}
+
+/// For [`Probe`]s: on every other connection SQLite finds memory so many times from now on, and then not once, or never again.
+/// Whether one has failed since this was last said.
+#[doc(hidden)]
+pub fn allocations_left(left: Option<(usize, bool)>) -> bool {
+    memory::allocations_left(left)
+}
+
+/// For [`Probe`]s: so many pages find memory from now on, and then none. How many were left.
+#[doc(hidden)]
+pub fn pages_left(n: usize) -> usize {
+    memory::PAGES_LEFT.swap(n, Ordering::Relaxed)
 }
 
 /// A connection for a thread to serve.
@@ -252,19 +275,28 @@ fn threads(limits: &Limits) -> std::io::Result<mpsc::Sender<Job>> {
     Ok(jobs)
 }
 
-/// Take rolld's orders until it's gone.
-fn obey(orders: UnixStream, limits: Limits, jobs: mpsc::Sender<Job>) {
+/// How a worker ends that was told something it can't do.
+const NOT_UNDERSTOOD: i32 = 3;
+
+/// Take rolld's orders until it's gone. False: one of them makes no sense.
+fn obey(orders: Arc<UnixStream>, limits: Limits, jobs: mpsc::Sender<Job>) -> bool {
     let all: Arc<Mutex<HashMap<u64, Arc<Running>>>> = Arc::default();
     let mut shared = None;
-    while let Ok((order, socket)) = control::receive(&orders) {
-        match (order, &shared) {
-            (Order::Start { version, pages }, None) => shared = Some(vfs::Shared::new(limits.clone(), version, pages)),
+    loop {
+        let (order, socket) = match control::receive(&orders) {
+            Ok(order) => order,
+            Err(e) => return e.kind() != std::io::ErrorKind::InvalidData,
+        };
+        match (order, &mut shared) {
+            (Order::Start { version, pages }, None) => memory::cache(shared.insert(vfs::Shared::new(limits.clone(), version, pages))),
+            (Order::May { number, bytes }, _) => memory::answer(number, bytes),
+            (Order::Never { number, most }, _) => memory::never(number, most),
             (Order::Connect { id }, Some(shared)) => {
-                let Some(socket) = socket else { return };
+                let Some(socket) = socket else { return false };
                 let running = Running::new();
                 all.lock().insert(id, running.clone());
                 if jobs.send(Job { id, socket: socket.into(), shared: shared.clone(), running, all: all.clone() }).is_err() {
-                    return;
+                    return false;
                 }
             }
             (Order::Interrupt { id, request }, Some(shared)) => {
@@ -273,7 +305,7 @@ fn obey(orders: UnixStream, limits: Limits, jobs: mpsc::Sender<Job>) {
                 }
                 shared.wake();
             }
-            _ => return,
+            _ => return false,
         }
     }
 }
@@ -282,8 +314,16 @@ fn obey(orders: UnixStream, limits: Limits, jobs: mpsc::Sender<Job>) {
 fn serve(id: u64, socket: Arc<UnixStream>, shared: Arc<vfs::Shared>, running: Arc<Running>) {
     // (Opened by its first request: rolld gives pages only while it waits for an answer.)
     let mut opened: Option<Result<sql::Sql, SqlError>> = None;
-    while let Ok((request, _)) = wire::receive(&mut &*socket) {
+    // (What its user's counts are, if it's to be opened once more.)
+    let mut counts: Option<wire::Counts> = None;
+    while let Ok(head) = wire::head(&mut &*socket) {
         running.next();
+        let counted = memory::Request::new();
+        let writes = matches!(&opened, Some(Ok(sql)) if sql.connection().writing());
+        let mut held = memory::Brought::new(head.message(), writes);
+        let request = if held.is_some() { head.receive(&mut &*socket).map(|(request, _)| Some(request)) } else { head.skip(&mut &*socket).map(|()| None) };
+        let Ok(request) = request else { break };
+        held.iter_mut().for_each(|h| h.read());
         let sql = opened.get_or_insert_with(|| {
             let sql = sql::Sql::open(vfs::Connection::new(id, socket.clone(), shared.clone(), running.clone()))?;
             if let Some(probe) = PROBE.get() {
@@ -292,19 +332,35 @@ fn serve(id: u64, socket: Arc<UnixStream>, shared: Arc<vfs::Shared>, running: Ar
             Ok(sql)
         });
         let (result, state, cost) = match sql {
-            Err(e) => (Err(e.clone()), State { session: true, autocommit: true, ..State::default() }, Default::default()),
+            Err(e) => {
+                let e = e.clone();
+                // (The next request tries again.)
+                opened = None;
+                (Err(e), State { not_begun: true, autocommit: true, counts: counts.unwrap_or_default(), ..State::default() }, Default::default())
+            }
             Ok(sql) => {
+                let not_begun = request.is_none();
                 let result = match request {
-                    ToWorker::Execute { statement, bounds, fresh, most, write } => sql.execute(&statement, &bounds, fresh, most, write),
-                    ToWorker::Sequence { sql: text, bounds, fresh, most, write } => sql.sequence(&text, &bounds, fresh, most, write),
-                    ToWorker::Describe { sql: text, fresh } => sql.describe(&text, fresh),
+                    None => Err(sql.not_read()),
+                    Some(ToWorker::Execute { statement, bounds, fresh, most, write }) => sql.execute(&statement, &bounds, fresh.or(counts.take()), most, write),
+                    Some(ToWorker::Sequence { sql: text, bounds, fresh, most, write }) => sql.sequence(&text, &bounds, fresh.or(counts.take()), most, write),
+                    Some(ToWorker::Describe { sql: text, fresh }) => sql.describe(&text, fresh.or(counts.take())),
                     _ => break,
                 };
                 sql.connection().turn.leave();
-                (result, sql.state(), std::mem::take(&mut sql.connection().cost))
+                let state = sql.state();
+                // (Those that are kept still, if the request that would have taken them wasn't read.)
+                (result, State { not_begun, counts: counts.unwrap_or(state.counts), ..state }, std::mem::take(&mut sql.connection().cost))
             }
         };
         let result = result.map_err(short);
+        // An extension that had no memory may have lost what it knows of its tables. So the next request has the connection anew, unless it has
+        // something of its user's: then nobody else gets it ([`State::session`]).
+        if memory::short() && state.autocommit && !state.session && opened.is_some() {
+            (opened, counts) = (None, Some(state.counts));
+        }
+        drop(held);
+        drop(counted);
         if wire::send(&mut &*socket, &FromWorker::End { result, state, cost }).is_err() {
             break;
         }

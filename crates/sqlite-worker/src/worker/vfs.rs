@@ -10,6 +10,7 @@
 //! since an older one without asking.
 
 use super::turns::{Turn, Turns};
+use super::memory::Held;
 use super::{Running, sys};
 use crate::Limits;
 use crate::wire::{self, FromWorker, MAX_READ, PAGE, ToWorker, Version};
@@ -19,11 +20,46 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::Write;
+use std::ops::{Deref, DerefMut};
 use std::os::unix::net::UnixStream;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-type Page = Box<[u8]>;
+/// A page that is kept, and counted. From libc, as SQLite's memory is: others drop it than who made it, and rolld's allocator gives such
+/// memory back only once the thread that had it comes by again.
+struct Page(NonNull<[u8; PAGE]>, #[allow(dead_code)] Held);
+// (Its bytes are its own.)
+unsafe impl Send for Page {}
+
+impl Page {
+    /// Nothing if there is no memory for it. Who is `patient` can't go on without ([`super::memory`]).
+    fn new(bytes: &[u8], patient: bool) -> Option<Self> {
+        let (bytes, held): (&[u8; PAGE], _) = (bytes.try_into().ok()?, Held::page(patient)?);
+        let at = NonNull::new(unsafe { libc::malloc(PAGE) } as *mut [u8; PAGE])?;
+        unsafe { at.write(*bytes) };
+        Some(Page(at, held))
+    }
+}
+
+impl Deref for Page {
+    type Target = [u8; PAGE];
+    fn deref(&self) -> &[u8; PAGE] {
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl DerefMut for Page {
+    fn deref_mut(&mut self) -> &mut [u8; PAGE] {
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        unsafe { libc::free(self.0.as_ptr() as *mut c_void) };
+    }
+}
 
 /// What the connections of a worker share.
 pub struct Shared {
@@ -76,7 +112,7 @@ impl Cache {
     fn get(&mut self, n: u32) -> Option<&[u8]> {
         self.pages.get_mut(&n).map(|(page, used)| {
             *used = true;
-            &**page
+            &page[..]
         })
     }
 
@@ -86,15 +122,8 @@ impl Cache {
             return;
         }
         while self.pages.len() >= self.capacity {
-            let Some(oldest) = self.order.pop_front() else { return };
-            match self.pages.get_mut(&oldest) {
-                Some((_, used)) if *used => {
-                    *used = false;
-                    self.order.push_back(oldest);
-                }
-                _ => {
-                    self.pages.remove(&oldest);
-                }
+            if !self.drop_one() {
+                return;
             }
         }
         if self.order.len() >= 2 * self.capacity {
@@ -103,6 +132,24 @@ impl Cache {
         }
         self.pages.insert(n, (page, false));
         self.order.push_back(n);
+    }
+
+    /// The oldest that nobody read lately goes. False: there is none.
+    fn drop_one(&mut self) -> bool {
+        while let Some(oldest) = self.order.pop_front() {
+            match self.pages.get_mut(&oldest) {
+                Some((_, used)) if *used => {
+                    *used = false;
+                    self.order.push_back(oldest);
+                }
+                Some(_) => {
+                    self.pages.remove(&oldest);
+                    return true;
+                }
+                None => {}
+            }
+        }
+        false
     }
 }
 
@@ -119,6 +166,13 @@ impl Shared {
         self.freed.notify_all();
         drop(state);
         self.turns.wake();
+    }
+
+    /// Drop the pages that are kept to read them again. False: there are none, or somebody is at them.
+    pub fn forget(&self) -> bool {
+        let Some(mut s) = self.state.try_lock() else { return false };
+        s.cache.order.clear();
+        !std::mem::take(&mut s.cache.pages).is_empty()
     }
 }
 
@@ -289,10 +343,15 @@ impl Connection {
             return Err("the storage gave another number of pages than it was asked for".into());
         }
         out.copy_from_slice(&bytes[at..at + out.len()]);
+        // (Counted before the lock: that can take a moment.)
+        let pages: Vec<_> = bytes.as_chunks::<PAGE>().0.iter().map(|page| Page::new(page, false)).collect();
         let mut s = self.shared.state.lock();
-        for (n, page) in want.iter().zip(bytes.as_chunks::<PAGE>().0) {
-            if s.same(*n, version) {
-                s.cache.put(*n, page[..].into());
+        for (n, page) in want.iter().zip(pages) {
+            match page {
+                Some(page) if s.same(*n, version) => s.cache.put(*n, page),
+                Some(_) => {}
+                // (The next one has its room.)
+                None => _ = s.cache.drop_one(),
             }
         }
         Ok(())
@@ -314,7 +373,7 @@ impl Connection {
         let mut to = std::io::BufWriter::with_capacity(if pages.is_empty() { 0 } else { 256 << 10 }, &*self.socket);
         to.write_all(&wire::header(message, pages.len() * PAGE)?)?;
         for n in pages {
-            to.write_all(&self.dirty[n])?;
+            to.write_all(&self.dirty[n][..])?;
         }
         to.flush()?;
         drop(to);
@@ -340,18 +399,28 @@ impl Connection {
             return ffi::SQLITE_IOERR_WRITE;
         }
         let n = (offset / PAGE + 1) as u32;
-        if !self.dirty.contains_key(&n) {
-            let (stage, most) = (self.shared.limits.stage_bytes, self.shared.limits.transaction_bytes);
-            if ((self.dirty.len() + self.staged.len() + 1) * PAGE) as u64 > most {
-                self.error = Some(format!("the transaction changes more than {} MB: do it in smaller ones", most >> 20));
-                return ffi::SQLITE_FULL;
-            }
-            if ((self.dirty.len() + 1) * PAGE) as u64 > stage && let Err(e) = self.stage() {
+        if let Some(page) = self.dirty.get_mut(&n) {
+            page.copy_from_slice(data);
+            self.pages = self.pages.max(n);
+            return OK;
+        }
+        let (stage, most) = (self.shared.limits.stage_bytes, self.shared.limits.transaction_bytes);
+        if ((self.dirty.len() + self.staged.len() + 1) * PAGE) as u64 > most {
+            self.error = Some(format!("the transaction changes more than {} MB: do it in smaller ones", most >> 20));
+            return ffi::SQLITE_FULL;
+        }
+        let mut page = if ((self.dirty.len() + 1) * PAGE) as u64 > stage { None } else { Page::new(data, false) };
+        if page.is_none() {
+            if let Err(e) = self.stage() {
                 self.error.get_or_insert(e);
                 return ffi::SQLITE_IOERR_WRITE;
             }
+            page = Page::new(data, true);
         }
-        self.dirty.insert(n, data.into());
+        // (Not `SQLITE_NOMEM`: after that SQLite believes that the file is as it was, and a transaction that couldn't be rolled back either
+        // would go on into the next commit.)
+        let Some(page) = page else { return ffi::SQLITE_IOERR_NOMEM };
+        self.dirty.insert(n, page);
         self.pages = self.pages.max(n);
         OK
     }

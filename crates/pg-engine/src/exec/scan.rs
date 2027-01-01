@@ -6367,6 +6367,13 @@ impl ScanNode {
         self.rb_max = RB_MIN as u32;
     }
 
+    /// Whether the row handed out last is the store's next one, in its batch: the scan reads the
+    /// table forward as it is stored, by its keys, and puts nothing in another order.
+    fn reads_in_key_order(&self) -> bool {
+        let as_it_comes = !self.tid_order || self.streamed || self.in_order == Some(true);
+        as_it_comes && matches!(self.iter, Some(StoreIter::Fwd(_))) && self.one.is_none() && self.hstream.is_none() && self.sorted.is_none()
+    }
+
     /// The scan's rows read from its start, then to come in heap order from where they were
     /// read (`placed`), as those of a table stored in it do. False: one has no TID.
     fn place_rows(&mut self, ctx: &ExecCtx) -> Result<bool> {
@@ -9128,6 +9135,8 @@ impl Node for ScanNode {
         // (Where in the store's batch they are: `rest` is shown the batch once its last row
         // is read, before the scan fills it again, and no row is copied for it.)
         let mut left: Vec<u32> = Vec::new();
+        // (And every row read: what `rest` and `f` were given has to be the same.)
+        let mut seen = crate::storage::rewrite::Marks::default();
         // (The rows read, counted for the statistics a batch at a time.)
         let mut read = 0u32;
         if filtered {
@@ -9151,8 +9160,16 @@ impl Node for ScanNode {
                 Ok(true) => {}
                 r => {
                     self.count_rows(ctx, read);
+                    if let Some(r) = &mut rest {
+                        r.end(seen);
+                    }
                     return r.map(|_| Some(()));
                 }
+            }
+            if rest.is_some() && !self.reads_in_key_order()
+                && let Some(r) = rest.take()
+            {
+                r.none();
             }
             // (The row borrowed from the batch, or from `one`, while `f` reads it, as `next`
             // makes its rows; the filter decided on its stored values, `filter_kernel`'s
@@ -9162,6 +9179,9 @@ impl Node for ScanNode {
                 Some((k, v)) => (&k[..], &v[..]),
                 None => self.rb.peek().expect("a row handed out"),
             };
+            if rest.is_some() {
+                seen.add(key);
+            }
             let pass = match crate::storage::toast::has_external(bytes) {
                 true => None,
                 false if filtered => match self.kfilter.as_ref().and_then(|k| k.as_ref()) {
@@ -9265,6 +9285,9 @@ impl Node for ScanNode {
                     };
                     let Some(pass) = pass else { break };
                     read += 1;
+                    if rest.is_some() {
+                        seen.add(key);
+                    }
                     // (A row filtered out isn't counted, `ExecCtx::filtered`: nothing counts
                     // under this way, which EXPLAIN ANALYZE doesn't take.)
                     let r = if !pass {

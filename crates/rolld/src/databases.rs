@@ -38,16 +38,17 @@ pub struct Databases {
     own: Arc<Own>,
 }
 
-/// What the two products may hold of this node's memory, whatever clients ask: up to two fifths of it
+/// What the two products may hold of this node's memory, whatever clients ask: up to 42% of it
 /// for both together, beside what else rolld runs (docs/databases/README.md, "What a node gives away").
 /// That's the most. What others leave free may be less ([`free`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Room {
     /// What rolld holds for roll sqlite's clients: node, owner, database.
     clients: sqlite_worker::Share,
-    /// SQLite's processes, which are databases in use.
+    /// SQLite's processes, which are databases in use, and what they hold.
     workers: sqlite_worker::Share,
-    /// Each of roll sqlite's pages, roll mysql's blocks, and its commits that aren't in tables yet.
+    held: sqlite_worker::Share,
+    /// Each of roll sqlite's pages, its commits that aren't in layers yet, roll mysql's blocks, and its commits that aren't in tables yet.
     cache: usize,
     /// What roll mysql writes tables in: flushes, merges, large transactions.
     work: usize,
@@ -65,10 +66,14 @@ impl Room {
         let mysql = (mb / 16).clamp(192, 2048);
         let mysql_database = (mysql / 8).clamp(96, 192);
         let asleep = (mb / 64).clamp(32, 512);
-        let workers = (mb / 8 / WORKER_MB).clamp(16, 512);
+        // (One may have all that a worker ever takes, and another may begin while it ends.)
+        let most = (sqlite_worker::Limits::default().memory_bytes as usize + sqlite_worker::FIRST) >> 20;
+        let held = (mb / 8).clamp(most, 4096);
+        let workers = held / (sqlite_worker::FIRST >> 20);
         Room {
             clients: sqlite_worker::Share { node: node << 20, owner: (node / 2).max(database) << 20, database: database << 20 },
             workers: sqlite_worker::Share { node: workers, owner: (workers / 4).max(4), database: 4 },
+            held: sqlite_worker::Share { node: held << 20, owner: (held / 2).max(most) << 20, database: most << 20 },
             cache: (mb / 48).clamp(32, 256) << 20,
             work: (mb / 32).clamp(128, 1024) << 20,
             mysql: budget::Share { node: mysql << 20, owner: (mysql / 4).max(mysql_database) << 20, database: mysql_database << 20 },
@@ -100,10 +105,11 @@ const SPARE: usize = 256 << 20;
 /// What the one log of both may hold: what is on its way, and what it keeps for flushes and closings.
 const LOG: usize = 128 << 20;
 
-/// What stays free where a supervisor is, for a release's other process, beside this one that holds `own`.
-fn stays(another: Option<Another>, own: u64) -> usize {
+/// What stays free where a supervisor is, for a release's other process, beside this one that holds `own`. `least`: what the budgets that go by
+/// this give away though nothing is free.
+fn stays(another: Option<Another>, own: u64, least: usize) -> usize {
     match another {
-        None => crate::supervise::second_needs(SECOND as u64, own) as usize + 2 * budget::FLOOR,
+        None => crate::supervise::second_needs(SECOND as u64, own) as usize + least,
         // (It has only just begun, and takes the rest soon.)
         Some(Another::Next(holds)) => SPARE + SECOND.saturating_sub(holds as usize),
         Some(Another::Before) => SPARE,
@@ -111,10 +117,10 @@ fn stays(another: Option<Another>, own: u64) -> usize {
 }
 
 /// What the two may still be given of the node's memory: what is free of it now, without what has to stay free, and without what those take
-/// that don't ask (`rest`: the caches, and what writes tables, up to their bounds).
-fn free(swaps: bool, rest: impl Fn() -> usize + Send + Sync + 'static) -> Arc<budget::free::Free> {
+/// that don't ask (`rest`: the caches, and what writes tables, up to their bounds). (`least`: [`stays`].)
+fn free(swaps: bool, least: usize, rest: impl Fn() -> usize + Send + Sync + 'static) -> Arc<budget::free::Free> {
     budget::free::Free::new(move || {
-        let stays = if swaps { stays(crate::supervise::another(), crate::supervise::own_memory(std::process::id()).unwrap_or(0)) } else { SPARE };
+        let stays = if swaps { stays(crate::supervise::another(), crate::supervise::own_memory(std::process::id()).unwrap_or(0), least) } else { SPARE };
         // (Files that aren't on disk yet may lie in what stays for the second: they're there before it is.)
         let (free, now) = crate::supervise::free_memory()?;
         Some(free.saturating_sub(stays).min(now.saturating_sub(SPARE)).saturating_sub(rest()))
@@ -126,9 +132,6 @@ pub fn a_plan(s: &str) -> Result<String, String> {
     let has = |product| tenant_control::Limits::of(product, s).is_some();
     if s.is_empty() || has(sqlite_control::PRODUCT) && has(mysql_control::PRODUCT) { Ok(s.into()) } else { Err("free, pro, team or scale; leave it out for no limits".into()) }
 }
-
-/// What a worker of a small database holds that no other shares.
-const WORKER_MB: usize = 8;
 
 /// A product's catalog: a file of this node's, or a schema of the cluster's system database.
 fn catalog(args: &Args, home: &Path, clustered: bool, product: tenant_control::Product) -> anyhow::Result<Catalog> {
@@ -203,17 +206,22 @@ impl Databases {
         let node = if clustered { cluster.node_id().to_string() } else { args.node.clone() };
         let log = Log::start(&node, pg_storage::Objects::new_durable(storage)?, LogConfig::default()).await?;
         let memory_mb = memory_mb.unwrap_or(16 << 10);
-        if on.on(Product::Sqlite) && memory_mb < 7_000 {
-            tracing::warn!(memory_mb, "roll sqlite on a node with less than 8 GB: what its workers hold isn't counted yet, and a few large statements can use it up");
-        }
         let room = Room::of(memory_mb);
         // What the two take without asking: up to their bounds, less what's there already.
         let rest: Arc<OnceLock<Weak<kv_store::Store>>> = Arc::default();
         let (mysql_store, mysql_most) = (rest.clone(), if on.on(Product::Mysql) { room.never_asks() } else { 0 });
-        let sqlite_most = if on.on(Product::Sqlite) { room.cache } else { 0 };
-        let free = free(crate::listen::supervised(), move || {
+        // (Its pages, and its commits.)
+        let sqlite_rest: Arc<OnceLock<Weak<sqlite_store::Store>>> = Arc::default();
+        let (sqlite_store, sqlite_most) = (sqlite_rest.clone(), if on.on(Product::Sqlite) { room.cache * 2 } else { 0 });
+        // (roll mysql has that, and as much again for small things. roll sqlite has it for its workers, none of which is small. What its clients
+        // send and are told isn't in this: it's there for seconds, and `SPARE` is enough for it.)
+        let least = budget::FLOOR * (2 * on.on(Product::Mysql) as usize + on.on(Product::Sqlite) as usize);
+        let free = free(crate::listen::supervised(), least, move || {
             let held = mysql_store.get().and_then(Weak::upgrade).map_or(0, |s| { let s = s.stats(); s.cache.memory_bytes + s.unflushed_bytes });
-            LOG + sqlite_most + mysql_most.saturating_sub(held)
+            // (Commits may be more than their part: an open isn't refused. What they are is asked under their own budget's lock, so that one must
+            // never go by what is free.)
+            let sqlite_held = sqlite_store.get().and_then(Weak::upgrade).map_or(0, |s| s.cached().min(room.cache) + s.unflushed().0.min(room.cache));
+            LOG + sqlite_most.saturating_sub(sqlite_held) + mysql_most.saturating_sub(held)
         });
         // One for both: an owner who is busy in the one has had as much less in the other.
         let cores = budget::cores::Cores::of_machine();
@@ -224,14 +232,15 @@ impl Databases {
         let sqlite = if on.on(Product::Sqlite) {
             let catalog = catalog(args, &home, clustered, sqlite_control::PRODUCT)?;
             let cache = home.join("sqlite-cache");
-            let store = sqlite_store::Store::start(log.clone(), sqlite_store::StoreConfig { memory_bytes: room.cache, disk: Some((cache, args.sqlite_cache_mb << 20)), ..Default::default() })?;
-            let worker = sqlite_worker::Config { workers: room.workers, memory: room.clients, cores: cores.clone(), ..sqlite_worker::Config::new(sqlite_worker::Program::this()?) };
+            let store = sqlite_store::Store::start(log.clone(), sqlite_store::StoreConfig { memory_bytes: room.cache, unflushed_bytes: room.cache, disk: Some((cache, args.sqlite_cache_mb << 20)), ..Default::default() })?;
+            _ = sqlite_rest.set(Arc::downgrade(&store));
+            let worker = sqlite_worker::Config { workers: room.workers, held: room.held, free: Some(free.clone()), memory: room.clients, cores: cores.clone(), ..sqlite_worker::Config::new(sqlite_worker::Program::this()?) };
             let address = match domain("sqlite") {
                 Some(d) => sqlite_control::Address::Domain(d),
                 None => sqlite_control::Address::Shared(format!("http://{}:{}", args.public_host, args.sqlite.port())),
             };
             sqlite_listener = Some(crate::listen::bind(args.sqlite)?);
-            Some(Sqlite::new(catalog, store, worker, sqlite_control::engine::IDLE, region, address)?)
+            Some(Sqlite::new(catalog, store, worker, sqlite_control::engine::IDLE, region, address, budget::counts::connections(memory_mb / 2))?)
         } else {
             None
         };
@@ -524,6 +533,7 @@ impl Databases {
             mysql: mysql.as_ref().map(|m| (m.signals(), mysql_server::worst_since_last())),
             store_wait: log.waiting_for().unwrap_or_default(),
             garbage_stopped_ms: controls.iter().filter_map(|(_, c)| c.catalog.garbage_stopped_ms().ok().flatten()).min(),
+            restoring: controls.iter().filter_map(|(_, c)| c.catalog.restoring_now().ok()).fold((0, None), |(n, since), (more, its)| (n + more as u64, since.into_iter().chain(its).min())),
         }
     }
 
@@ -702,7 +712,7 @@ mod tests {
     #[test]
     fn what_stays_free_is_for_who_still_takes_memory() {
         let mb = |n: u64| n << 20;
-        let stay = |another, own| stays(another, mb(own)) >> 20;
+        let stay = |another, own| stays(another, mb(own), 2 * budget::FLOOR) >> 20;
         assert_eq!((stay(None, 300), stay(None, 1_350)), (1_024 + 128, 1_414 + 128));
         assert_eq!((stay(Some(Another::Next(mb(80))), 1_350), stay(Some(Another::Next(mb(1_200))), 1_350)), (256 + 944, 256));
         assert_eq!(stay(Some(Another::Before), 300), 256);
@@ -732,8 +742,8 @@ mod tests {
     fn what_a_node_gives_away_fits_it() {
         for mb in [3_800, 8_000, 16_000, 64_000] {
             let r = Room::of(mb);
-            let all = (r.clients.node >> 20) + r.workers.node * WORKER_MB + 3 * (r.cache >> 20) + (r.work >> 20) * 3 / 2 + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
-            assert!(all as u64 <= mb * 40 / 100, "{all} MB of {mb}");
+            let all = (r.clients.node >> 20) + (r.held.node >> 20) + 4 * (r.cache >> 20) + (r.work >> 20) * 3 / 2 + (r.mysql.node >> 20) + (r.mysql_asleep.node >> 20);
+            assert!(all as u64 <= mb * 42 / 100, "{all} MB of {mb}");
             assert!(r.mysql.database >= 96 << 20 && r.mysql.owner >= r.mysql.database && r.mysql.node >= 2 * r.mysql.owner);
             assert!(r.work / 2 >= 2 * r.table() + (32 << 20), "a merge has room in its part");
             // The largest request there is, with its values and its answer.

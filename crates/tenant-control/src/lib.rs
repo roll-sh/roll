@@ -23,6 +23,7 @@ mod formats;
 mod history;
 mod limits;
 mod notice;
+mod restoring;
 pub mod sql;
 mod together;
 mod usage;

@@ -242,7 +242,7 @@ impl mysql_server::Engine for Stored {
 
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<Open> {
         let Entry { database: d, account } = self.catalog.entry(id).await?;
-        let (keeps, tenant, counted) = (d.keeps(), d.tenant, d.size_bytes);
+        let (keeps, tenant, counted, restoring) = (d.keeps(), d.tenant, d.size_bytes, d.restoring_ms.is_some());
         let directory = Arc::new(users::Logins { users: self.users.clone(), db: id.to_string() });
         // (It is this node's while this runs. If it isn't any more, somebody else may have it: then too it is claimed. The
         // stay is read before what is known of it: only the one that this began in is settled, never one that began since.)
@@ -260,6 +260,9 @@ impl mysql_server::Engine for Stored {
         };
         // (Both wait: one for storage, the other for the catalog. One that can't be opened waits for nobody.)
         let (served, now) = tokio::try_join!(opening, async { Ok(self.room(id, account.as_deref(), &connections).await) })?;
+        if restoring && let Err(e) = self.catalog.restored(id, &tenant) {
+            tracing::warn!(id, error = %e, "that a restored database is ready couldn't be written; it's looked at again");
+        }
         served.0.keeps(keeps);
         let (usage, of) = (self.usage.clone(), id.to_string());
         served.0.meter(move |u| {
@@ -309,6 +312,10 @@ impl mysql_server::Engine for Stored {
                 true
             }
         }
+    }
+
+    async fn is_restoring(&self, id: &str) -> bool {
+        self.catalog.is_restoring(id).await
     }
 
     fn fits(&self, state: &[u8]) -> std::result::Result<(), String> {
@@ -536,7 +543,12 @@ impl tenant_control::Engine for Engine {
     }
 
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {
-        Box::pin(async move { self.node.open(&d.id).await.map(drop).map_err(unopened) })
+        Box::pin(async move {
+            self.node.open(&d.id).await.map(drop).map_err(|e| match unopened(e) {
+                Error::Busy(why) if why == console::MOVING => Error::Elsewhere,
+                e => e,
+            })
+        })
     }
 
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()> {
@@ -560,7 +572,11 @@ impl crate::Engine for Engine {
     fn run_in<'a>(&'a self, d: &'a Database, q: Query, room: held::Room) -> Fut<'a, Result<(Answer, held::Room)>> {
         Box::pin(async move {
             let opening = tokio::time::timeout(console::TIME, self.node.open(&d.id));
-            let db = opening.await.map_err(|_| Error::Busy("opening the database takes longer than usual; try again".into()))?.map_err(unopened)?;
+            let db = match opening.await {
+                Ok(db) => db.map_err(unopened)?,
+                Err(_) if self.node.engine.catalog.is_restoring(&d.id).await => return Err(Error::Busy("the database is being restored; try again in a few seconds".into())),
+                Err(_) => return Err(Error::Busy("opening the database takes longer than usual; try again".into())),
+            };
             let places = if q.own { &db.own_queries } else { &db.queries };
             let place = places.clone().try_acquire_owned().map_err(|_| Error::Busy("as many queries of this database are at work as it may have at a time; try again".into()))?;
             db.usage.add(&d.id, Used { queries: q.statements.len() as i64, ..Default::default() });

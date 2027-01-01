@@ -8,8 +8,8 @@
 //!    node out (its health check every 5 s, out after 2 failures, then the NLB acting on it: the
 //!    delay, 40 s), and each HTTP answer closes its connection, so the ones a proxy keeps open move
 //!    too;
-//! 2. the listeners stop accepting (a connection that still arrives is refused, or hangs where a
-//!    supervisor holds the socket open: the delay has to outlast the NLB). The HTTP connections
+//! 2. the listeners stop accepting (a connection that still arrives is refused: the delay has to
+//!    outlast the NLB). The HTTP connections
 //!    they took are still served: one with an answer under way closes behind it, and one that
 //!    hasn't asked yet, or that a proxy keeps open, may have a request on the way. It closes with
 //!    its next answer, or without one after a few seconds ([`HANDOVER_LINGER`]). A request that

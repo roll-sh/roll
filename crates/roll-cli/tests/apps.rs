@@ -207,6 +207,27 @@ impl roll_workspace::People for Bo {
     }
 }
 
+/// Whether an upload's sender would still be let in once all of it is there (`crates/rolld/src/stay.rs`).
+struct StillIn(Arc<roll_access::Access>);
+
+impl roll_auth::stay::StillIn for StillIn {
+    fn still_in<'a>(&'a self, _: &'a roll_auth::stay::Question) -> roll_auth::BoxFuture<'a, Result<roll_auth::stay::Said<'a>, String>> {
+        Box::pin(async { Ok(roll_auth::stay::Said::Answer(roll_auth::stay::LetIn::Yes)) })
+    }
+    fn still_lets_in<'a>(&'a self, r: &'a roll_auth::stay::LongRequest, at: i64) -> roll_auth::BoxFuture<'a, Result<roll_auth::stay::Still, String>> {
+        use roll_auth::stay::{Rules, Still, Who};
+        Box::pin(async move {
+            let Who::Token { id, secret, .. } = &r.q.who else { return Ok(Still::CantSay) };
+            let req = roll_access::decide::GateRequest { method: r.method.as_str(), path: &r.path, headers: &r.headers, body: None, raw: None, agent: r.agent };
+            Ok(match self.0.still_lets_in(id, secret.as_ref(), r.q.on_a_yes, r.q.ip, req, at).await.map_err(|e| e.to_string())? {
+                roll_access::Still::Yes(rules) => Still::Yes(rules.map(|r| Rules { scope: r.scope, within: r.within })),
+                roll_access::Still::No => Still::NotThis,
+                roll_access::Still::Gone => Still::Gone,
+            })
+        })
+    }
+}
+
 /// Somebody who isn't roll's admin works from the CLI in a project they own, behind rolld's gate
 /// (docs/members.md): `roll up`, `roll apps function` and `roll up --all` make its services, and
 /// the databases its roll.toml declares are at home in it. With a token of theirs for that project,
@@ -237,6 +258,7 @@ async fn a_projects_owner_makes_its_services_and_databases() {
         let tokens = [token("shop", serde_json::json!([{ "project": shop }])), token("everything", serde_json::json!("*"))];
         let rules = ["/v1/workspace", "/v1/apps/services", "/v1/apps/projects", "/v1/redis"].map(|route| roll_auth::Rule { route, access: roll_auth::Access::User("their projects") }).to_vec();
         let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new("operator-token-0123456789abcdef-0123").unwrap()), rules, Arc::new(Bo), roll_auth::Origins::Local, "http://localhost:3000");
+        let stays = roll_auth::stay::Stays::new(Arc::new(StillIn(access.clone())), roll_auth::stay::EVERY);
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access)));
         // A stand-in for Redis' routes: each database it makes has an id of its own.
         let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -248,7 +270,7 @@ async fn a_projects_owner_makes_its_services_and_databases() {
             }),
         );
         made = Some((ws, shop, theirs, tokens));
-        router.merge(redis).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check))
+        router.merge(redis).layer(axum::middleware::from_fn_with_state(stays, roll_auth::stay::watch)).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check))
     })
     .await;
     let (ws, shop, theirs, tokens) = made.unwrap();

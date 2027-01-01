@@ -52,10 +52,10 @@ pub struct Sqlite {
 
 impl Sqlite {
     /// `store` is on the log both products share; `worker` says how SQLite's processes start,
-    /// and `idle` how long a database stays open after its last request ([`engine::IDLE`]).
-    pub fn new(catalog: Catalog, store: Arc<sqlite_store::Store>, worker: sqlite_worker::Config, idle: Duration, region: &str, address: Address) -> Result<Arc<Self>> {
+    /// `idle` how long a database stays open after its last request ([`engine::IDLE`]), and `sockets` how many WebSockets there may be.
+    pub fn new(catalog: Catalog, store: Arc<sqlite_store::Store>, worker: sqlite_worker::Config, idle: Duration, region: &str, address: Address, sockets: sqlite_worker::Share) -> Result<Arc<Self>> {
         let usage = Usage::new(catalog.clone());
-        let engine = Engine::start(store.clone(), worker, usage.clone(), catalog.clone(), idle)?;
+        let engine = Engine::start(store.clone(), worker, usage.clone(), catalog.clone(), idle, sockets)?;
         let control = Control::new(catalog, store.log().clone(), usage, engine.clone(), region);
         engine.counts_for(&control);
         let server = engine.server(&address);

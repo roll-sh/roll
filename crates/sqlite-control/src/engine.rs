@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use roll_cluster::{Cluster, Route};
 use sqlite_server::{Caller, Databases, Refused, Server};
 use sqlite_store::Store;
-use sqlite_worker::{Awake, Db, PAGE, Pool, Who};
+use sqlite_worker::{Awake, Db, PAGE, Pool, Share, Who};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
@@ -35,6 +35,7 @@ fn db_key(id: &str) -> String {
 
 /// How long a request waits for its database to open.
 const OPENING: Duration = Duration::from_secs(30);
+const MOVING: &str = "the database is moving to another node; try again";
 
 /// One database's place: whoever holds its lock opens or closes it, and others wait.
 type Slot = Arc<tokio::sync::Mutex<Option<Open>>>;
@@ -82,10 +83,10 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(store: Arc<Store>, worker: sqlite_worker::Config, usage: Arc<Usage>, catalog: Catalog, idle: Duration) -> Result<Arc<Self>> {
+    pub fn start(store: Arc<Store>, worker: sqlite_worker::Config, usage: Arc<Usage>, catalog: Catalog, idle: Duration, sockets: Share) -> Result<Arc<Self>> {
         let tokens = Tokens::open(catalog)?;
         let pool = Pool::new(worker);
-        let mut cfg = sqlite_server::Config::default();
+        let mut cfg = sqlite_server::Config { sockets, ..Default::default() };
         // (What a node of this size has room for.)
         cfg.answer_bytes = cfg.answer_bytes.min(pool.limits().answer_bytes as usize);
         Ok(Arc::new_cyclic(|me| Self { me: me.clone(), store, pool, usage, tokens, open: Mutex::default(), idle, cfg, control: OnceLock::new() }))
@@ -221,10 +222,11 @@ impl Engine {
             return Ok(db);
         }
         let Some(me) = self.me.upgrade() else { return Err(Error::Busy("this node is stopping; try again".into())) };
-        let id = id.to_string();
-        match tokio::time::timeout(OPENING, tokio::spawn(async move { me.opened(&id).await })).await {
+        let of = id.to_string();
+        match tokio::time::timeout(OPENING, tokio::spawn(async move { me.opened(&of).await })).await {
             Ok(Ok(opened)) => opened,
             Ok(Err(e)) => Err(Error::Internal(e.into())),
+            Err(_) if self.tokens.catalog().is_restoring(id).await => Err(Error::Busy("the database is being restored; try again in a few seconds".into())),
             Err(_) => Err(Error::Busy("opening the database takes longer than usual; try again".into())),
         }
     }
@@ -243,7 +245,7 @@ impl Engine {
                     self.tidy(id, slot);
                     return Err(match other {
                         Ok(Route::Forward(_)) => Error::Elsewhere,
-                        _ => Error::Busy("the database is moving to another node; try again".into()),
+                        _ => Error::Busy(MOVING.into()),
                     });
                 }
             },
@@ -282,6 +284,9 @@ impl Engine {
             };
             // (Both wait: one for storage, the other for the catalog. One that can't be opened waits for nobody.)
             let (store, now) = tokio::try_join!(store, async { Ok(room.await) })?;
+            if d.restoring_ms.is_some() && let Err(e) = self.tokens.catalog().restored(id, &d.tenant) {
+                tracing::warn!(id, error = %e, "that a restored database is ready couldn't be written; it's looked at again");
+            }
             store.keeps(d.keeps());
             store.counts_for(who(id, &payer));
             let was = size_of(&store).unwrap_or_default();
@@ -446,7 +451,7 @@ fn stored(e: sqlite_store::Error) -> Error {
     match e {
         E::OutOfHistory(why) => Error::OutOfHistory(why),
         E::Unknown => Error::Uncertain(e.to_string()),
-        E::Fenced | E::Closed | E::Busy => Error::Busy("the database is moving to another node; try again".into()),
+        E::Fenced | E::Closed | E::Busy => Error::Busy(MOVING.into()),
         E::Storage(why) if tenant_log::is_newer(&why) => tenant_control::newer(&why),
         e => Error::Internal(e.into()),
     }
@@ -507,7 +512,16 @@ impl tenant_control::Engine for Engine {
     }
 
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>> {
-        Box::pin(async move { self.db(&d.id).await.map(drop) })
+        Box::pin(async move {
+            let Some(me) = self.me.upgrade() else { return Err(Error::Elsewhere) };
+            let id = d.id.clone();
+            // (However long it takes: no client waits for this. On a task of its own: it's never left half open.)
+            let opened = tokio::spawn(async move { me.opened(&id).await.map(drop) }).await;
+            opened.map_err(|e| Error::Internal(e.into()))?.map_err(|e| match e {
+                Error::Busy(why) if why == MOVING => Error::Elsewhere,
+                e => e,
+            })
+        })
     }
 
     fn forget(&self, c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<()> {
@@ -604,6 +618,8 @@ mod tests {
     use crate::tokens::NewTokenBody;
     use tenant_control::Settings;
 
+    const SOCKETS: Share = Share { node: 1000, owner: 1000, database: 1000 };
+
     /// Whoever asks for a database that can't be opened may ask again, whatever is wrong with it: nothing was done.
     #[test]
     fn an_opening_that_failed_did_nothing() {
@@ -623,7 +639,7 @@ mod tests {
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
         let store = Store::start(tenant_log::Log::start("test", objects, Default::default()).await.unwrap(), Default::default()).unwrap();
         let worker = sqlite_worker::Config::new(sqlite_worker::Program::this().unwrap());
-        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Domain("sqlite.eu.example".into())).unwrap();
+        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Domain("sqlite.eu.example".into()), SOCKETS).unwrap();
         let mut made = Vec::new();
         for name in ["a", "b"] {
             let d = s.control.create(Settings { name: Some(name.into()), ..Default::default() }).await.unwrap();
@@ -646,7 +662,7 @@ mod tests {
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
         let store = Store::start(tenant_log::Log::start("test", objects, Default::default()).await.unwrap(), Default::default()).unwrap();
         let worker = sqlite_worker::Config::new(sqlite_worker::Program::this().unwrap());
-        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Shared("http://127.0.0.1:1".into())).unwrap();
+        let s = crate::Sqlite::new(catalog, store, worker, IDLE, "eu", Address::Shared("http://127.0.0.1:1".into()), SOCKETS).unwrap();
         // What the account's plan gives it; 0: nobody knows just now. And how often that was asked.
         let plan = Arc::new((AtomicI64::new(50), AtomicI64::new(0)));
         let said = plan.clone();
@@ -683,7 +699,7 @@ mod tests {
         let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
         let store = Store::start(tenant_log::Log::start("test", objects, Default::default()).await.unwrap(), Default::default()).unwrap();
         let worker = sqlite_worker::Config::new(sqlite_worker::Program::this().unwrap());
-        let s = crate::Sqlite::new(catalog, store, worker, Duration::ZERO, "eu", Address::Shared("http://127.0.0.1:1".into())).unwrap();
+        let s = crate::Sqlite::new(catalog, store, worker, Duration::ZERO, "eu", Address::Shared("http://127.0.0.1:1".into()), SOCKETS).unwrap();
         let d = s.control.create(Settings { name: Some("a".into()), ..Default::default() }).await.unwrap();
         let found = s.engine.db(&d.id).await.unwrap();
         // (Whoever read where its data was before a restore hears where it is.)

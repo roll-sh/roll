@@ -4223,6 +4223,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/code/agents/{owner}/bots", "agents", ADMIN, one(&["owner"], "owner")).publishes("bot", creates_public),
     row("*", "/v1/code/agents/{owner}/bots/{handle}", "agents", ADMIN, one(&["owner"], "owner")).publishes("bot", sets_public).lands(Lands::BotProfile),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}", "agents", R, one(&["owner"], "owner")),
+    // A copy in another owner takes what the bot remembers there: the person who manages both.
+    row("POST", "/v1/code/agents/{owner}/bots/{handle}/copy", "agents", ADMIN, one(&["owner"], "owner")).session_only("copying a bot to another owner", "/dashboard/bots/{owner}/{handle}"),
     row("*", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", ADMIN, one(&["owner"], "owner")),
     row("GET", "/v1/code/agents/{owner}/bots/{handle}/access", "agents", R, one(&["owner"], "owner")),
     // What a bot is told (every edit a revision) and what it remembers (§7.8): reading them is

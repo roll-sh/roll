@@ -34,6 +34,10 @@ pub struct Database {
     /// How far back it goes if that's less than `history_days`: its account's databases store as much with their history as
     /// they may.
     pub history_ms: Option<i64>,
+    /// It was made of an earlier moment, by a restore or as a branch of then, and isn't ready yet: since when (`restoring.rs`).
+    pub restoring_ms: Option<i64>,
+    /// Getting it ready failed, and when that was the last time. It's tried again.
+    pub restoring_failed_ms: Option<i64>,
 }
 
 /// Which databases a list wants.
@@ -47,7 +51,7 @@ pub struct Page {
     pub after: Option<String>,
 }
 
-const COLS: &str = "id, name, region, tenant, parent_id, parent_at_ms, history_days, protected, size_bytes, created_ms, last_used_ms, deleted_ms, purge_ms, history_ms";
+const COLS: &str = "id, name, region, tenant, parent_id, parent_at_ms, history_days, protected, size_bytes, created_ms, last_used_ms, deleted_ms, purge_ms, history_ms, restoring_ms, restoring_failed_ms";
 
 /// `kept`: what a tenant's branches need of what it doesn't need itself any more, and on whose bill it is
 /// (docs/databases/README.md, "Who pays for what is stored"). Both are tenants, which a restore moves from one
@@ -95,6 +99,8 @@ fn database(r: &Row) -> code_sql::Result<Database> {
         deleted_ms: r.get(11)?,
         purge_ms: r.get(12)?,
         history_ms: r.get(13)?,
+        restoring_ms: r.get(14)?,
+        restoring_failed_ms: r.get(15)?,
     })
 }
 
@@ -111,7 +117,7 @@ fn entries(db: &Db, ids: &[String]) -> HashMap<String, Result<Option<Entry>, Unr
     let read = || {
         let mut all: HashMap<_, _> = ids.iter().map(|id| (id.clone(), Ok(None))).collect();
         for part in ids.chunks(PART) {
-            let rows = db.query(&sql, [json(part)], |r| Ok(Entry { database: database(r)?, account: r.get(14)? }))?;
+            let rows = db.query(&sql, [json(part)], |r| Ok(Entry { database: database(r)?, account: r.get(16)? }))?;
             all.extend(rows.into_iter().map(|e| (e.database.id.clone(), Ok(Some(e)))));
         }
         Ok::<_, Error>(all)
@@ -178,6 +184,7 @@ impl Catalog {
         Self::add_accounts(&db)?;
         Self::add_history(&db)?;
         Self::add_notices(&db)?;
+        Self::add_restoring(&db)?;
         let entries = Together::new(PART, {
             let db = db.clone();
             move |ids| entries(&db, &ids)
@@ -323,16 +330,21 @@ impl Catalog {
         let now = now_ms();
         Ok(self.db.write(|c| {
             let there = c.query_row("SELECT COUNT(*) FROM databases WHERE id = ?1 AND tenant = ?2 AND purge_ms > ?3", params![other.id, other.tenant, now], |r| r.get::<_, i64>(0))?;
-            if there == 0 || c.execute("UPDATE databases SET tenant = ?3, history_ms = NULL WHERE id = ?1 AND tenant = ?2 AND deleted_ms IS NULL", params![d.id, d.tenant, other.tenant])? == 0 {
+            if there == 0 || c.execute("UPDATE databases SET tenant = ?3, history_ms = NULL, restoring_ms = ?4, restoring_failed_ms = NULL WHERE id = ?1 AND tenant = ?2 AND deleted_ms IS NULL", params![d.id, d.tenant, other.tenant, other.restoring_ms])? == 0 {
                 return Ok(false);
             }
             c.execute(
-                "UPDATE databases SET tenant = ?2, size_bytes = ?3, deleted_ms = ?4, purge_ms = ?5, history_ms = ?6 WHERE id = ?1",
-                params![other.id, d.tenant, d.size_bytes, now, now + RECOVER_DAYS * DAY_MS, d.history_ms],
+                "UPDATE databases SET tenant = ?2, size_bytes = ?3, deleted_ms = ?4, purge_ms = ?5, history_ms = ?6, restoring_ms = ?7 WHERE id = ?1",
+                params![other.id, d.tenant, d.size_bytes, now, now + RECOVER_DAYS * DAY_MS, d.history_ms, d.restoring_ms],
             )?;
             move_bill(c, &d.id, &other.id)?;
             Ok::<_, code_sql::Error>(true)
         })?)
+    }
+
+    /// Those of which `these` holds.
+    pub(crate) fn some(&self, these: &str) -> Result<Vec<Database>> {
+        Ok(self.db.query(&format!("SELECT {COLS} FROM databases WHERE {these}"), (), database)?)
     }
 
     /// Deleted databases whose days in the trash are over.
@@ -543,8 +555,8 @@ fn move_bill(c: &code_sql::Conn<'_>, id: &str, was: &str) -> code_sql::Result<()
 
 pub(crate) fn insert(c: &code_sql::Conn<'_>, d: &Database) -> code_sql::Result<()> {
     c.execute(
-        &format!("INSERT INTO databases ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
-        params![d.id, d.name, d.region, d.tenant, d.parent_id, d.parent_at_ms, d.history_days, d.protected, d.size_bytes, d.created_ms, d.last_used_ms, d.deleted_ms, d.purge_ms, d.history_ms],
+        &format!("INSERT INTO databases ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"),
+        params![d.id, d.name, d.region, d.tenant, d.parent_id, d.parent_at_ms, d.history_days, d.protected, d.size_bytes, d.created_ms, d.last_used_ms, d.deleted_ms, d.purge_ms, d.history_ms, d.restoring_ms, d.restoring_failed_ms],
     )
     .map(drop)
 }

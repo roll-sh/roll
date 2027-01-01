@@ -94,6 +94,8 @@ pub struct Db {
     state: Mutex<In>,
     /// A worker is being started, or the database is rewritten: connections wait.
     starting: Arc<tokio::sync::Mutex<()>>,
+    /// Who holds that waits for the node to have room for a worker.
+    no_room: AtomicBool,
     /// One commit at a time.
     commits: tokio::sync::Mutex<()>,
     /// `users` became zero, or more.
@@ -210,6 +212,15 @@ fn believed(cost: Cost, time: Duration) -> Used {
     Used { rows_read: cost.rows_read.min(most), rows_written: cost.rows_written.min(most), ..Used::default() }
 }
 
+/// Somebody waits for room for a worker as long as this is kept.
+struct Taken<'a>(&'a AtomicBool);
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Relaxed);
+    }
+}
+
 impl Db {
     /// `store` is this database's alone: nothing else writes to it. Whoever opened it closes it, after this, and gives both up
     /// once [`store::Db::lost`] says so: from then on every answer is an error.
@@ -228,7 +239,7 @@ impl Db {
         let newest = store.snapshot()?;
         let state = In { worker: None, idle: vec![], snapshots: BTreeMap::from([(newest.version(), newest)]), next: 1, users: 0, awake: 0, last_used: Instant::now(), closed: false };
         let slots = Arc::new(Semaphore::new(pool.cfg.limits.connections as usize));
-        Ok(Arc::new(Db { pool: pool.clone(), who: Mutex::new(who), most: AtomicU32::new(pool.cfg.limits.max_pages), stopped: AtomicBool::new(false), writes: AtomicBool::new(true), store, slots, state: Mutex::new(state), starting: Arc::default(), commits: Default::default(), used: Notify::new(), meter: Arc::new(meter) }))
+        Ok(Arc::new(Db { pool: pool.clone(), who: Mutex::new(who), most: AtomicU32::new(pool.cfg.limits.max_pages), stopped: AtomicBool::new(false), writes: AtomicBool::new(true), store, slots, state: Mutex::new(state), starting: Arc::default(), no_room: AtomicBool::new(false), commits: Default::default(), used: Notify::new(), meter: Arc::new(meter) }))
     }
 
     /// The meter, for working time alone.
@@ -323,14 +334,24 @@ impl Db {
     pub async fn connect_for(self: &Arc<Self>, told: &Told) -> Result<Conn, Error> {
         let slot = tokio::time::timeout(self.pool.cfg.wait, self.slots.clone().acquire_owned()).await.map_err(|_| Error::Busy("the database has too many connections in use"))?.expect("never closed");
         // (An import that begins now waits for those who are here, not for those who come.)
-        drop(tokio::time::timeout(self.pool.cfg.wait, self.starting.lock()).await.map_err(|_| Error::Busy("the database is being changed"))?);
+        let until = Instant::now() + self.pool.cfg.wait;
+        drop(self.start(until).await?);
         // From here on the database is in use, so that it isn't closed under it.
         let user = User::new(self)?;
-        let link = self.link().await?;
+        let link = self.link(until).await?;
         Ok(Conn::new(link, user, Some(slot), told.clone()))
     }
 
-    async fn link(&self) -> Result<Link, Error> {
+    /// One at a time starts the worker, or changes the database.
+    async fn start(&self, until: Instant) -> Result<tokio::sync::OwnedMutexGuard<()>, Error> {
+        tokio::time::timeout_at(until, self.starting.clone().lock_owned()).await.map_err(|_| match self.no_room.load(Relaxed) {
+            // (They hear what the one who waits hears.)
+            true => Error::Full(Full::Node),
+            false => Error::Busy("the database is being changed"),
+        })
+    }
+
+    async fn link(&self, until: Instant) -> Result<Link, Error> {
         loop {
             let link = self.state.lock().idle.pop();
             let Some(link) = link else { break };
@@ -340,14 +361,17 @@ impl Db {
             }
             link.worker.kill();
         }
-        let _one = self.starting.lock().await;
+        let _one = self.start(until).await?;
         let mut again = true;
         loop {
             let worker = self.state.lock().worker.clone().filter(|w| !w.dead());
             let worker = match worker {
                 Some(w) => w,
                 None => {
-                    let w = Arc::new(self.pool.take(&self.who(), self.tell()).await?);
+                    self.no_room.store(true, Relaxed);
+                    let taken = Taken(&self.no_room);
+                    let w = Arc::new(self.pool.take(&self.who(), self.tell(), until).await?);
+                    drop(taken);
                     let mut s = self.state.lock();
                     // (It may have been closed meanwhile. From here on `close` ends this one too.)
                     if s.closed {
@@ -380,7 +404,7 @@ impl Db {
     /// Returns once nobody has used the database for `after`.
     pub async fn idle(&self, after: Duration) {
         loop {
-            let used = self.used.notified();
+            let (used, tight) = (self.used.notified(), self.pool.tight.unused.notified());
             let (users, last) = {
                 let s = self.state.lock();
                 (s.users + s.awake, s.last_used)
@@ -389,11 +413,13 @@ impl Db {
                 used.await;
                 continue;
             }
-            if last.elapsed() >= after {
+            // (At once if somebody needs the memory of workers that nobody uses.)
+            if last.elapsed() >= after || self.pool.tight.is() {
                 return;
             }
             tokio::select! {
                 _ = used => {}
+                _ = tight => {}
                 _ = tokio::time::sleep_until(last + after) => {}
             }
         }
@@ -426,7 +452,7 @@ impl Db {
         if !self.writes.load(Relaxed) {
             return Err(SqlError { code: 8, message: wire::NO_WRITES.into() }.into());
         }
-        let one = tokio::time::timeout(self.pool.cfg.wait, self.starting.clone().lock_owned()).await.map_err(|_| Error::Busy("the database is being changed"))?;
+        let one = self.start(Instant::now() + self.pool.cfg.wait).await?;
         let user = User::new(self)?;
         let until = Instant::now() + self.pool.cfg.wait;
         loop {
@@ -556,7 +582,7 @@ impl Rewrite {
     /// Ask SQLite something about the database as it will be, with `count` pages, before any of it counts.
     pub async fn ask(&mut self, count: u32, sql: &str, bounds: Bounds) -> Result<Answer, Error> {
         let db = self.user.0.clone();
-        let worker = Arc::new(db.pool.take(&db.who(), db.tell()).await?);
+        let worker = Arc::new(db.pool.take(&db.who(), db.tell(), Instant::now() + db.pool.cfg.wait).await?);
         worker.order(Order::Start { version: self.version() + 1, pages: count }, None).map_err(Error::Start)?;
         let socket = worker.connect(1).map_err(Error::Start)?;
         let link = Link::new(1, socket, worker);
@@ -597,6 +623,8 @@ pub struct Conn {
     counts: bool,
     /// Nothing ran on it since `connect`: what its user's counts are.
     fresh: Option<Counts>,
+    /// Those that went along with the request that runs.
+    gave: Option<Counts>,
     read_only: bool,
     /// Every page it reads is the writer's: a database that is about to be there ([`Rewrite::ask`]).
     whole: bool,
@@ -717,7 +745,7 @@ impl Conn {
     fn new(link: Link, user: User, slot: Option<OwnedSemaphorePermit>, told: Told) -> Self {
         let now = Instant::now();
         let state = State { autocommit: true, ..State::default() };
-        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: Some(Counts::default()), read_only: true, whole: false, room: 0, purse: None, step: 0, rows: Default::default(), begun: None, writes: true, handed: false, pages: None, told, stop_at: now, kill_at: now, turns: Turns::default(), waited: Duration::ZERO, may_wait: Duration::MAX, stopped: false, user, slot }
+        Conn { link: Some(link), writer: None, state, busy: false, began: now, counts: false, fresh: Some(Counts::default()), gave: None, read_only: true, whole: false, room: 0, purse: None, step: 0, rows: Default::default(), begun: None, writes: true, handed: false, pages: None, told, stop_at: now, kill_at: now, turns: Turns::default(), waited: Duration::ZERO, may_wait: Duration::MAX, stopped: false, user, slot }
     }
 
     /// Its user had another before, which had come to these counts: this one goes on from there. (Before anything runs on it.)
@@ -794,7 +822,8 @@ impl Conn {
         let db = &self.user.0;
         // (A transaction that writes keeps what it was told when it began.)
         self.writes = db.writes.load(Relaxed) || (self.writes && self.state.writing);
-        (std::mem::take(&mut self.fresh), db.most_pages(), self.writes)
+        self.gave = std::mem::take(&mut self.fresh);
+        (self.gave, db.most_pages(), self.writes)
     }
 
     /// Run every statement of a text; the first that fails ends it.
@@ -808,7 +837,7 @@ impl Conn {
     }
 
     pub async fn describe(&mut self, sql: String) -> Result<Description, Error> {
-        let fresh = std::mem::take(&mut self.fresh);
+        let (fresh, ..) = self.now();
         self.request(ToWorker::Describe { sql, fresh }, Bounds { read_only: true, time_ms: 10_000, answer_bytes: 0, truncate: false }).await?;
         match self.done().await? {
             Done::Described(d) => Ok(d),
@@ -928,9 +957,13 @@ impl Conn {
     }
 
     /// What the worker did can't be trusted, or it doesn't answer.
+    #[track_caller]
     fn lose(&mut self) -> Error {
         self.cut_off();
         if let Some(link) = self.link.take() {
+            if !link.worker.dead() {
+                tracing::warn!(database = self.user.0.store.id(), at = %std::panic::Location::caller(), "SQLite's process was given up, or had ended: the database's connections are lost");
+            }
             link.worker.kill();
         }
         self.writer = None;
@@ -1094,6 +1127,9 @@ impl Conn {
                     let work_us = self.link.as_ref().map_or(0, |l| l.worker.worked(time));
                     (self.user.0.meter)(Used { queries: self.counts as u64, work_us, ..believed(cost, time) });
                     self.state = state;
+                    if state.not_begun && let Some(gave) = self.gave.take() {
+                        (self.fresh, self.state.counts) = (Some(gave), gave);
+                    }
                     self.told.add(&self.user.0, state.version);
                     self.busy = false;
                     if let Some(link) = &mut self.link {
@@ -1281,6 +1317,9 @@ enum Said {
 
 /// An error of the store on its way to a client through SQLite. Its cause is for the log only.
 fn refused(e: store::Error) -> String {
+    if matches!(e, store::Error::Busy) {
+        return wire::BUSY.into();
+    }
     let e = Error::Storage(e);
     tracing::warn!(error = ?e, "a database's storage failed");
     e.to_string()

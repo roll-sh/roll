@@ -233,6 +233,8 @@ pub trait Rest {
     /// A batch of the store's the scan has read to its end: its rows `left` (their indexes,
     /// ascending) are the ones left out. (The batch is the scan's to fill again after.)
     fn batch(&mut self, batch: &crate::storage::batch::RowBatch, left: &[u32]);
+    /// The scan is done, and these are all the rows it read, left out or not.
+    fn end(&mut self, read: crate::storage::rewrite::Marks);
 }
 
 /// A running plan node.
