@@ -354,6 +354,12 @@ GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the fil
 GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header). `HEAD` answers the same headers
     without reading the file (Content-Length its size, Content-Type by its name): the dashboard asks before it downloads
      Range: bytes=… → 206 with that part (Content-Range; 416 past the end; If-Range with another ETag: the whole file); Accept-Ranges: bytes on every answer
+     A file over 64 KiB, and the list of a folder of more than some 1,500 entries, take room on the node until they're sent
+     (docs/cloud/README.md, "What requests take of a node"): 503 with Retry-After when there's none for 5 s; 413 `file_too_long` (over
+     128 MiB; without a sign-in over 100) and `folder_too_long` (some 200,000 entries): clone it. One account has 256 MiB at a time, a
+     file counting twice while it's read: two of more than 86 MiB each at once don't fit, and the second is a 503 (an org's token is
+     one account: jobs that run side by side share it). While others wait, a client that takes nothing for two minutes, or less than
+     8 KiB/s (64 KiB/s of a file over 4 MiB), is cut off: the body ends before its Content-Length.
 GET /archive/{rev}.zip | /archive/{rev}.tar.gz → the files at rev under `<repo>-<rev>/` (a download: Content-Disposition;
      streamed as it's built; submodules have no files, symlinks stay symlinks, a path with an empty, `.` or `..` part
      is left out); past 100,000 files or 2 GiB, 413 `archive_too_large` (clone it); 404 for a rev that isn't one;
@@ -408,7 +414,8 @@ and `changesets` that aren't on the default branch; `/blob` and `?format=diff` a
 `x-roll-outside: true` header. A team's own branches and changes don't.
 
 ChangesetSummary = {id, git_commit: sha | null, generation, parents: string[],
-                    author: Author, message, files_changed}
+                    author: Author, message, files_changed,
+                    message_cut?: true /* in a list (the log, a compare): the message is longer than 64 KiB; the changeset has all of it */}
 Author = {name, email, time, handle? /* the roll person whose address it is, where they have a hand in the repo: they can work in it, or
           landed, opened or reviewed something there. Their account's address, their linked GitHub or Google account's, GitHub's private
           one, or roll's `<handle>@users.roll.sh`. A commit says any address it likes: it's who it says it's by, never proof. In a log,

@@ -751,11 +751,11 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
         move |mut req: Request, guard: Guard| async move {
             code.duties.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(grace) = grace else {
-                let fetches = req.uri().path().ends_with("/git-upload-pack");
+                let sends = req.uri().path().ends_with("/git-upload-pack") || sends_files(req.method(), req.uri().path());
                 let guard = keep(guard);
-                if fetches {
-                    // A planned pack may take minutes to send, and needs its repo no more: that may move meanwhile, and a node
-                    // that stops stays for the packs it's still sending.
+                if sends {
+                    // A planned pack, or a file that's read, may take minutes to send, and needs its repo no more: that may move
+                    // meanwhile, and a node that stops stays for what it's still sending.
                     let kept = guard.clone();
                     let planned = move || {
                         let mut kept = kept.lock();
@@ -862,6 +862,11 @@ fn unavailable_for(resp: &Response) -> Option<Duration> {
 
 /// A request's guard, and what is left of it once its key may move while its answer is sent ([`Guard::let_go`]).
 type Kept = Arc<Mutex<(Option<Guard>, Option<Stay>)>>;
+
+/// A file, or a folder's list: its handler says when it needs the repo no more.
+fn sends_files(method: &axum::http::Method, path: &str) -> bool {
+    method == axum::http::Method::GET && path.strip_prefix("/v1/code/repos/").is_some_and(|p| p.split('/').nth(2).is_some_and(|what| matches!(what, "blob" | "tree")))
+}
 
 fn keep(guard: Guard) -> Kept {
     Arc::new(Mutex::new((Some(guard), None)))

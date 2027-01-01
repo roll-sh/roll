@@ -11,7 +11,7 @@
 
 use crate::pages::PAGE;
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
@@ -106,7 +106,10 @@ pub fn s3_builder(bucket: &str, region: Option<&str>, endpoint: Option<&str>) ->
     Ok(b)
 }
 
-const PART_SIZE: usize = 8 * 1024 * 1024;
+/// How large the parts are in which an object is sent.
+pub const PART_SIZE: usize = 8 * 1024 * 1024;
+/// So many parts of one object are under way at once, at most.
+const PARTS: usize = 4;
 
 /// What [`Objects::highest`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -536,19 +539,43 @@ impl Objects {
 
     /// Stream a reader into one object (multipart). Returns the number of bytes stored. If it fails or
     /// is dropped, the parts sent so far go ([`Ending`]).
-    pub async fn upload(&self, key: &str, mut reader: impl AsyncRead + Unpin) -> anyhow::Result<u64> {
+    pub async fn upload(&self, key: &str, reader: impl AsyncRead + Unpin) -> anyhow::Result<u64> {
+        self.upload_within(key, reader, || true).await
+    }
+
+    /// [`Objects::upload`] with one part under way at first, and one more each time that isn't enough (the reader is faster than
+    /// storage) and `another` says there's room for it: [`PART_SIZE`] of memory. It has 2 MiB besides.
+    pub async fn upload_within(&self, key: &str, mut reader: impl AsyncRead + Unpin, mut another: impl FnMut() -> bool) -> anyhow::Result<u64> {
         let mut writer = self.in_parts(key).await?;
         let mut buf = vec![0u8; 1024 * 1024];
-        let mut total = 0u64;
+        let (mut total, mut parts) = (0u64, 1);
         let result: anyhow::Result<()> = async {
             loop {
-                let n = reader.read(&mut buf).await?;
+                // Whole, before storage is asked: a line's many little pieces come faster than any part is stored.
+                let mut n = 0;
+                while n < buf.len() {
+                    match reader.read(&mut buf[n..]).await? {
+                        0 => break,
+                        more => n += more,
+                    }
+                }
                 if n == 0 {
                     return Ok(());
                 }
-                writer.wait_for_capacity(4).await?;
+                match writer.wait_for_capacity(parts).now_or_never() {
+                    Some(there) => there?,
+                    None => {
+                        if parts < PARTS && another() {
+                            parts += 1;
+                        }
+                        writer.wait_for_capacity(parts).await?;
+                    }
+                }
                 writer.write(&buf[..n]);
                 total += n as u64;
+                if n < buf.len() {
+                    return Ok(());
+                }
             }
         }
         .await;
@@ -587,7 +614,7 @@ impl Objects {
                 if encoder.get_ref().len() >= PART_SIZE {
                     let chunk = std::mem::take(encoder.get_mut());
                     stored += chunk.len() as u64;
-                    writer.wait_for_capacity(4).await?;
+                    writer.wait_for_capacity(PARTS).await?;
                     writer.write(&chunk);
                 }
             }
@@ -724,6 +751,7 @@ pub(crate) mod tests {
         Works,
         Fails,
         Hangs,
+        TakesASecond,
         /// Of completing: it's done, and the answer is lost.
         IsLost,
     }
@@ -751,6 +779,10 @@ pub(crate) mod tests {
             Does::Works => Ok(()),
             Does::Fails | Does::IsLost => Err(object_store::Error::Generic { store: "test", source: name.into() }),
             Does::Hangs => std::future::pending().await,
+            Does::TakesASecond => {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Ok(())
+            }
         }
     }
 
@@ -898,6 +930,41 @@ pub(crate) mod tests {
         assert!(format!("{e:#}").contains("completing failed"), "{e:#}");
         assert_eq!(p.ended.load(SeqCst), 1);
         assert_eq!(o.list("").await.unwrap(), vec![]);
+    }
+
+    #[tokio::test]
+    async fn an_upload_has_more_parts_under_way_only_where_there_is_room() {
+        let data = noise(PART_SIZE * 8);
+        for (room, under_way) in [(0, 1), (2, 3), (9, 4)] {
+            let (o, p) = parts(Does::Hangs, Does::Works);
+            let mut left: usize = room;
+            let another = || {
+                let there = left > 0;
+                left -= usize::from(there);
+                there
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), o.upload_within("k", &data[..], another)).await.unwrap_err();
+            // (The first is stored at once, the others never are.)
+            assert_eq!(p.sent.load(SeqCst), 1 + under_way, "room for {room} more");
+        }
+    }
+
+    /// What counts is a MiB against a part, not how small the pieces are that a line brings.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_line_faster_than_storage_asks_for_more() {
+        for (pause, asks) in [(20, false), (10, true)] {
+            let (o, _) = parts(Does::TakesASecond, Does::Works);
+            let (mut line, reader) = tokio::io::duplex(16 << 10);
+            tokio::spawn(async move {
+                for _ in 0..PART_SIZE * 3 / (16 << 10) {
+                    tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+                    line.write_all(&[7; 16 << 10]).await.unwrap();
+                }
+            });
+            let mut asked = 0;
+            assert_eq!(o.upload_within("k", reader, || { asked += 1; false }).await.unwrap(), PART_SIZE as u64 * 3);
+            assert_eq!(asked > 0, asks, "a MiB in {} ms: asked {asked} times", pause * 64);
+        }
     }
 
     #[tokio::test]

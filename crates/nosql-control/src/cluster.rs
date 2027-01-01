@@ -286,7 +286,7 @@ pub async fn route(State(control): State<Arc<Control>>, req: Request, next: Next
     let Some(cluster) = control.cluster().cloned() else { return next.run(req).await };
     let Some(named) = db_in_path(req.uri().path()) else { return next.run(req).await };
     let Ok(d) = control.get(&urlencoding::decode(named).map(|s| s.into_owned()).unwrap_or_else(|_| named.to_string())) else { return next.run(req).await };
-    cluster.dispatch_waiting(&key(&d.id), req, move |req| next.run(req)).await
+    cluster.dispatch_waiting(&key(&d.id), req, move |req| async move { roll_cluster::ran(next.run(req).await) }).await
 }
 
 /// Where forwarded Alternator requests arrive on the owner.

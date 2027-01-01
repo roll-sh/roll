@@ -180,6 +180,8 @@ pub struct SearchConfig {
     pub catalog: Option<String>,
     /// Connections the catalog's Postgres pool may open (rolld's share of the system database).
     pub catalog_connections: usize,
+    /// Certificates to trust for it besides the system's (rolld: `ROLL_CODE_DB_CA`).
+    pub catalog_ca: Option<PathBuf>,
     pub defaults: Defaults,
     pub pricing: Pricing,
     /// The deployment's key (rolld: `ROLL_SECRET_KEY`). It seals the secrets clients give the
@@ -255,6 +257,7 @@ impl SearchConfig {
             max_analysis_bytes: None,
             catalog: None,
             catalog_connections: 8,
+            catalog_ca: None,
             defaults: Defaults {
                 flavor: "elasticsearch".into(),
                 idle_timeout_s: 300,
@@ -1172,7 +1175,7 @@ impl Control {
                 let Some(sealer) = cfg.sealer.clone() else {
                     anyhow::bail!("search on a fleet needs ROLL_SECRET_KEY: clusters' passwords in the shared catalog are sealed with it");
                 };
-                Arc::new(Store::postgres(url, code_sql::PgOptions { max_connections: cfg.catalog_connections.max(1), ..Default::default() }, sealer)?)
+                Arc::new(Store::postgres(url, code_sql::PgOptions { max_connections: cfg.catalog_connections.max(1), ca: cfg.catalog_ca.clone(), ..Default::default() }, sealer)?)
             }
             (None, None) => {
                 let (sealer, former) = match &cfg.sealer {

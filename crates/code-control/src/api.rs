@@ -759,26 +759,63 @@ struct TreeQuery {
     fold: Option<String>,
 }
 
-async fn tree_root(State(code): S, caller: Caller, Path((owner, repo, rev)): Path<(String, String, String)>, Q(q): Q<TreeQuery>) -> Result<Json<Value>> {
-    tree_at(code, caller, owner, repo, rev, String::new(), q).await
+async fn tree_root(State(code): S, caller: Caller, ext: axum::http::Extensions, Path((owner, repo, rev)): Path<(String, String, String)>, Q(q): Q<TreeQuery>) -> Result<Response> {
+    tree_at(code, caller, ext, owner, repo, rev, String::new(), q).await
 }
 
 async fn tree(
     State(code): S,
     caller: Caller,
+    ext: axum::http::Extensions,
     Path((owner, repo, rev, path)): Path<(String, String, String, String)>,
     Q(q): Q<TreeQuery>,
-) -> Result<Json<Value>> {
-    tree_at(code, caller, owner, repo, rev, path, q).await
+) -> Result<Response> {
+    tree_at(code, caller, ext, owner, repo, rev, path, q).await
 }
 
-async fn tree_at(code: Arc<Code>, caller: Caller, owner: String, repo: String, rev: String, path: String, q: TreeQuery) -> Result<Json<Value>> {
+#[allow(clippy::too_many_arguments)]
+async fn tree_at(code: Arc<Code>, caller: Caller, ext: axum::http::Extensions, owner: String, repo: String, rev: String, path: String, q: TreeQuery) -> Result<Response> {
     let r = code.readable(&caller, &owner, &repo)?;
+    // A long list has its room before it's made.
+    let cs = code.resolve_rev(&r, &rev)?;
+    let bytes = code.store.folder_bytes(&r.id, &cs, &path)?.unwrap_or(0);
+    let room = code.files.folder(&caller, client_ip(&ext), bytes).await?;
     let mut v = code.tree_view(&r, &rev, &path, matches!(q.fold.as_deref(), Some("1" | "true"))).await?;
     // A fork's tree names its own files (MCP's lockdown), the root's too.
     let cs = v["changeset"].as_str().map(str::to_string);
-    code.mark_at(&r, cs.as_deref(), &mut v, &["entries"], None);
-    Ok(Json(v))
+    let outside = code.mark_at(&r, cs.as_deref(), &mut v, &["entries"], None);
+    if room.is_none() {
+        return Ok(Json(v).into_response());
+    }
+    let list = serde_json::to_vec(&v).map_err(|e| Error::Internal(e.into()))?;
+    drop(v);
+    let n = list.len();
+    needs_no_repo(&ext);
+    let mut resp = code.files.send(list.into(), room, within(&ext)).into_response();
+    // (It's sent in pieces, which nobody looks into for the mark.)
+    if outside {
+        resp.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, HeaderValue::from_static("true"));
+    }
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(n));
+    Ok(resp)
+}
+
+/// Where a request is from, for what it takes of the node.
+fn client_ip(ext: &axum::http::Extensions) -> Option<std::net::IpAddr> {
+    roll_cluster::client_in(ext)?.parse().ok()
+}
+
+/// All that's still to do is to send it, which may take long: its repo may move to another node meanwhile.
+fn needs_no_repo(ext: &axum::http::Extensions) {
+    if let Some(code_git::Planned(done)) = ext.get() {
+        done();
+    }
+}
+
+/// A tool's request, on the node that it came to: it's answered within this process.
+fn within(ext: &axum::http::Extensions) -> bool {
+    ext.get::<roll_auth::mcp::McpCall>().is_some()
 }
 
 async fn blob(
@@ -786,6 +823,7 @@ async fn blob(
     caller: Caller,
     method: axum::http::Method,
     headers: axum::http::HeaderMap,
+    ext: axum::http::Extensions,
     Path((owner, repo, rev, path)): Path<(String, String, String, String)>,
 ) -> Result<Response> {
     let r = code.readable(&caller, &owner, &repo)?;
@@ -809,7 +847,9 @@ async fn blob(
         h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         return Ok(resp);
     }
-    let (cs, file) = code.blob(&r, &rev, &path).await?;
+    let (cs, file, room) = code.blob(&r, &rev, &path, &caller, client_ip(&ext)).await?;
+    let outside = code.outside_at(&r, &cs);
+    needs_no_repo(&ext);
     // A range of it (a video seeking, Safari's player asks for nothing else): RFC 9110's, the
     // whole file when an `If-Range` names another version.
     let size = file.data.len() as u64;
@@ -828,14 +868,23 @@ async fn blob(
             res
         }
         Some(Ok(span)) => {
-            let mut res = file.data.slice(span.start as usize..span.end as usize).into_response();
+            let part = file.data.slice(span.start as usize..span.end as usize);
+            // (A small part keeps no large file.)
+            let part = if part.len() < file.data.len() / 2 { axum::body::Bytes::copy_from_slice(&part) } else { part };
+            let n = part.len();
+            let mut res = code.files.send(part, room, within(&ext)).into_response();
+            res.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(n));
             *res.status_mut() = StatusCode::PARTIAL_CONTENT;
             if let Ok(v) = HeaderValue::from_str(&format!("bytes {}-{}/{size}", span.start, span.end - 1)) {
                 res.headers_mut().insert(header::CONTENT_RANGE, v);
             }
             res
         }
-        None => file.data.clone().into_response(),
+        None => {
+            let mut res = code.files.send(file.data.clone(), room, within(&ext)).into_response();
+            res.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+            res
+        }
     };
     let h = resp.headers_mut();
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -852,7 +901,7 @@ async fn blob(
         h.insert("x-roll-changeset", v);
     }
     // A file in a fork's change is its author's text (MCP's lockdown), which bytes can't say.
-    if code.outside_at(&r, &cs) {
+    if outside {
         h.insert(roll_auth::lockdown::OUTSIDE_HEADER, HeaderValue::from_static("true"));
     }
     if let Ok(v) = HeaderValue::from_str(&file.oid.hex()) {

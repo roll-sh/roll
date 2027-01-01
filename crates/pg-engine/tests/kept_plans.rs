@@ -43,6 +43,30 @@ fn kept_plans_follow_values_sizes_and_ddl() {
     assert_eq!(one(&mut s, "SELECT v FROM t WHERE id = 8"), Some(Value::Int4(-35)));
 }
 
+/// A string stored in a text column, or compared with one, is a parameter as a number is.
+#[test]
+fn kept_plans_serve_any_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE TABLE t (id int PRIMARY KEY, b text UNIQUE, c varchar(4), d date)").unwrap();
+    for i in 0..60 {
+        s.query(&format!("INSERT INTO t (b, id, c) VALUES ('it''s {i}', {i}, 'v')")).unwrap();
+        s.query(&format!("UPDATE t SET b = 'x{i} ' WHERE b = 'it''s {i}'")).unwrap();
+        assert_eq!(one(&mut s, &format!("SELECT id FROM t WHERE b = 'x{i} '")), Some(Value::Int4(i)));
+        assert_eq!(one(&mut s, &format!("SELECT id FROM t WHERE b = 'x{i}'")), None);
+    }
+    assert!(s.kept_plan_uses() > 220, "used {} times", s.kept_plan_uses());
+    // Another type's string is read as that type, and says so when it can't be.
+    for i in 1..9 {
+        s.query(&format!("INSERT INTO t VALUES ({}, 'd{i}', 'ab{i}', '2026-12-0{i}')", 100 + i)).unwrap();
+    }
+    let e = s.query("INSERT INTO t VALUES (200, 'e', 'abcde', '2026-12-01')").unwrap_err();
+    assert!(e.message.contains("too long"), "{e:?}");
+    let e = s.query("INSERT INTO t VALUES (200, 'e', 'a', '2026-13-01')").unwrap_err();
+    assert!(e.message.contains("out of range"), "{e:?}");
+    assert_eq!(one(&mut s, "SELECT count(*) FROM t WHERE d = '2026-12-08' AND c = 'ab8' AND b = 'd8'"), Some(Value::Int8(1)));
+}
+
 /// A text that differs in every query makes few plans to keep, not one each; a text that comes again finds its plan again soon, and
 /// one that comes in between keeps its own.
 #[test]
@@ -74,10 +98,16 @@ fn texts_that_never_come_again_keep_no_plans() {
         assert!(used > 900, "{k} texts in turn: {used} used");
     }
     assert_eq!(one(&mut s, "SELECT count(*) FROM t WHERE b = 'same'"), Some(Value::Int8(4 * 600)));
-    // (A LIMIT's number is no parameter either.)
-    let was = s.kept_plans_made();
-    (1..=600).for_each(|i| drop(s.query(&format!("SELECT b FROM t WHERE id = 5 LIMIT {i}")).unwrap()));
-    assert!(s.kept_plans_made() - was < 20, "a LIMIT: {} plans made", s.kept_plans_made() - was);
+    // What else differs each time: a text for two queries, a number that is no parameter, a setting.
+    let mut made = |what: &str, each: &dyn Fn(usize) -> String| {
+        let was = s.kept_plans_made();
+        (0..600).for_each(|i| drop(s.query(&each(i)).unwrap()));
+        let made = s.kept_plans_made() - was;
+        assert!(made < 30, "{what}: {made} plans made");
+    };
+    made("two of each", &|i| format!("INSERT INTO t (b) VALUES ('two {}')", i / 2));
+    made("a LIMIT", &|i| format!("SELECT b FROM t WHERE id = 5 LIMIT {}", i + 1));
+    made("a setting", &|i| format!("SET application_name = 'a{i}'; INSERT INTO t (b, id) VALUES ('one', {i})"));
 }
 
 /// One extended-protocol round (Parse, Bind, Execute, Sync) of `sql` with text parameters

@@ -73,7 +73,7 @@ fn crash_child() {
         s.query(&format!("UPDATE t SET n = {k} WHERE id >= {} AND id < {}", k * ROWS, (k + 1) * ROWS))
             .unwrap();
         s.query("COMMIT").unwrap();
-        writeln!(log, "{k}").unwrap();
+        log.write_all(format!("{k}\n").as_bytes()).unwrap(); // (One write: a kill between the number and its newline would join it to the next round's first.)
         log.sync_all().unwrap();
     }
 }
@@ -181,7 +181,7 @@ fn deletes_child() {
         s.query(&format!("INSERT INTO c VALUES ({k}, 0)")).unwrap();
         s.query("COMMIT").unwrap();
         s.query(&format!("UPDATE c SET n = {k} WHERE k = {k}")).unwrap();
-        writeln!(log, "{k}").unwrap();
+        log.write_all(format!("{k}\n").as_bytes()).unwrap(); // (One write: a kill between the number and its newline would join it to the next round's first.)
         log.sync_all().unwrap();
     }
 }
@@ -308,7 +308,7 @@ fn rewrite_work(dir: &Path) {
             std::thread::sleep(Duration::from_millis(2));
         }
         s.query(&format!("DELETE FROM r WHERE k < {k}")).unwrap();
-        writeln!(log, "{k}").unwrap();
+        log.write_all(format!("{k}\n").as_bytes()).unwrap(); // (One write: a kill between the number and its newline would join it to the next round's first.)
         log.sync_all().unwrap();
         let installed = pg_engine::storage::rewrite::INSTALLED.load(std::sync::atomic::Ordering::Relaxed);
         std::fs::write(dir.join("installed"), installed.to_string()).unwrap();
@@ -428,7 +428,7 @@ fn parts_child() {
         s.query(&format!("INSERT INTO b SELECT id, k FROM a WHERE k = {k}")).unwrap();
         s.query(&format!("INSERT INTO c VALUES ({k})")).unwrap();
         s.query("COMMIT").unwrap();
-        writeln!(log, "{k}").unwrap();
+        log.write_all(format!("{k}\n").as_bytes()).unwrap(); // (One write: a kill between the number and its newline would join it to the next round's first.)
         log.sync_all().unwrap();
     }
 }

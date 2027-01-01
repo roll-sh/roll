@@ -62,13 +62,14 @@ impl Apps {
     /// this has asked before whether they may.
     pub(crate) async fn store_upload(self: &Arc<Self>, service: &str, mut sent: Sent, image: bool) -> Result<Stored> {
         let most = self.cfg.upload_max as u64;
-        let _place = self.upload_place(service, sent.size(), most).await?;
+        let mut place = self.upload_place(service, sent.size(), most).await?;
         let key = format!("apps/uploads/{}.{}", crate::model::random(16), if image { "image.tar" } else { "tgz" });
         // (From here it goes if this fails or nobody waits for it any more.)
         let stored = Stored { apps: self.clone(), key: Some(key) };
         match &self.deps.objects {
             Some(o) => {
-                o.upload(stored.key(), sent.arriving(most)).await.map_err(roll_uploads::Error::from)?;
+                let another = || roll_uploads::another(&mut place, pg_storage::objects::PART_SIZE);
+                o.upload_within(stored.key(), sent.arriving(most), another).await.map_err(roll_uploads::Error::from)?;
             }
             None => {
                 let file = sent.into_file(&self.arriving_file(), most).await?;

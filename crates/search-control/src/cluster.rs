@@ -243,10 +243,7 @@ where
     }
     cluster
         .dispatch_waiting_with(&key(name), req, |req, guard| async move {
-            let mut r = run(req).await;
-            // Whatever it answers, the call ran, and isn't sent again: that another node had no owner
-            // for it isn't a handler's to pass on.
-            r.headers_mut().remove(roll_cluster::sign::UNAVAILABLE_HEADER);
+            let r = roll_cluster::ran(run(req).await);
             // (A node that stops stays in the cluster until the answer is sent: another may be passing it on.)
             guard.let_go().until_sent(r)
         })

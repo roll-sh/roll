@@ -1,0 +1,27 @@
+> select '"\x00"'::jsonpath
+ERROR 22P05: unsupported Unicode escape sequence (at 8)
+DETAIL: \u0000 cannot be converted to text.
+
+> select '"\x0"'::jsonpath
+ERROR 42601: invalid hexadecimal character sequence at or near "\x0" of jsonpath input (at 8)
+
+> select '"\x41"'::jsonpath
+jsonpath:4072
+"A"
+-- SELECT 1
+
+> select '"\u0000"'::jsonpath
+ERROR 22P05: unsupported Unicode escape sequence (at 8)
+DETAIL: \u0000 cannot be converted to text.
+
+> select '"\x"'::jsonpath
+ERROR 42601: invalid hexadecimal character sequence at or near "\x" of jsonpath input (at 8)
+
+> select '"a\x4g"'::jsonpath
+ERROR 42601: invalid hexadecimal character sequence at or near "\x4" of jsonpath input (at 8)
+
+> select '$."\x4142"'::jsonpath
+jsonpath:4072
+$."A42"
+-- SELECT 1
+

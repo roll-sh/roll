@@ -389,13 +389,13 @@ impl Code {
         if !Self::can_read(caller, &r) || !Self::searchable(caller, &r) {
             return Err(missing());
         }
-        let (cs, file) = self.blob(&r, &rev, &path).await.map_err(|e| if matches!(e, Error::NotFound(_)) { missing() } else { e })?;
+        let (cs, file, _room) = self.blob(&r, &rev, &path, caller, None).await.map_err(|e| if matches!(e, Error::NotFound(_)) { missing() } else { e })?;
         let text = String::from_utf8_lossy(&file.data);
-        let lines: Vec<&str> = text.lines().collect();
-        let line = (line as usize).clamp(1, lines.len().max(1));
+        let lines = text.lines().count();
+        let line = (line as usize).clamp(1, lines.max(1));
         let from = line.saturating_sub(FILE_LINES / 10).max(1);
-        let to = (from + FILE_LINES - 1).min(lines.len());
-        let body = lines.get(from - 1..to).unwrap_or_default().join("\n");
+        let to = (from + FILE_LINES - 1).min(lines);
+        let body = text.lines().skip(from - 1).take(FILE_LINES).collect::<Vec<_>>().join("\n");
         let rev = crate::cs_id(&cs);
         // Text at a fork's change's revision is an outsider's: marked so, lockdown withholds it,
         // as every read at a revision does (`Code::outside_at`); a team's own branches read as
@@ -406,7 +406,7 @@ impl Code {
             "title": format!("{}: {path}", r.full_name()),
             "text": body,
             "url": format!("{}/blob/{rev}/{path}#L{line}", self.web_url(&r)),
-            "metadata": { "kind": "file", "repo": r.full_name(), "path": path, "rev": rev, "line": line, "from": from, "to": to, "lines": lines.len() },
+            "metadata": { "kind": "file", "repo": r.full_name(), "path": path, "rev": rev, "line": line, "from": from, "to": to, "lines": lines },
             "repo": r.full_name(),
             "outside": outside,
         }))
