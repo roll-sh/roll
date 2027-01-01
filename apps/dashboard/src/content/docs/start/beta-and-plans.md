@@ -28,6 +28,8 @@ Until billing starts, the limit on sandboxes is a different one: a person or an 
 
 Nothing on Free turns into a bill. An account's apps may use {{apps.free}} a month at no charge. Past that they pause until the month ends, and visitors see a page that says so. Their settings, variables and data stay.
 
+You can make as many organisations as you like. What Free includes is for a person and all the Free organisations they made together: sandboxes, disk of sleeping sandboxes, CI minutes and apps. An organisation on a paid plan has its own.
+
 [Limits](/docs/reference/limits) lists every number.
 
 ## What beta means for you

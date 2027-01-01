@@ -197,6 +197,9 @@ keep them from others (`crates/roll-workspace/src/names.rs`):
   on one node; rolld's `OrgUse` says what's in one). `Org.name_free_at` is when, once they were told.
 - `GET /v1/code/names/{name}` answers the first three for the caller, with the `domain`.
 
+Making more orgs gives nothing more for free: a person and the orgs they made without a plan have one
+free month together (docs/billing.md, "A free month is a person's").
+
 `ORGS_MAX` (1,000 a person, and as many under one parent) is only there so that what every request reads
 has an end: at this pace it's years away.
 
