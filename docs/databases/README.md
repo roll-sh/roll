@@ -562,6 +562,15 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   and at READ UNCOMMITTED, which reads what nobody has committed.
 - **Tables a job works on are its alone** (`Tree::claimed`), chosen and claimed in one step. A dropped
   range is forgotten when no table, claimed ones included, may still have its rows.
+- **A table stays what it is when nothing falls into it** from above, between its first and its last key, and a merge writes around
+  it. So rows that come in order are written out, go down once, and stay, though every commit also writes the table's counter, whose key
+  lies before all rows. A table under half the full size (`STAYS` in `tree.rs`) is always written anew with what lies beside it: at most
+  one of those lies between two that stay.
+- **A branch leaves what it shares with its parent where it is until it has written about as much itself** as the merge would write
+  anew of that, which is the branch's own from then on, for what it may store and for its bill. Until then its own runs in level 0 are
+  merged among themselves, one with those newer than it once they have an eighth of it together (`NEAR`): a few more runs to read than
+  in other databases. A restored database is such a branch too. The ranges of dropped tables, which a whole database carries out at
+  once, are remembered where they cut through the parent's tables, up to 32 of them.
 - **A deletion is an entry of its own**, newer than the row. It may only go in a merge that has nothing older below it, and that is
   asked for everything the merge reads (`Job::has_below`): the tables of the level it goes into reach further than those that come
   down, and have deletions there, too. Were one dropped too early, the row would be back. `kv-store/tests/levels.rs` builds that case,
@@ -807,9 +816,9 @@ roll's own accounts have no limit, with billing and without: an admin's, the org
 
 - **Both count databases that aren't deleted**, so deleting one helps at once. With those in the trash there may be
   three times as many (proposed).
-- **Stored** is their data as it is now, so deleting data helps at once too. Neither their history counts, which is
-  there for days whatever is deleted, nor what a branch shares with where it came from. It is known when a database
-  closes; while it is open, what it has grown by since then counts.
+- **Stored** is their data as it is now, so deleting data helps, and soon ("When there is room again", below). Neither their
+  history counts, which is there for days whatever is deleted, nor what a branch shares with where it came from. It is known when a
+  database closes; while it is open, what it has grown by since then counts.
 - **All of it together** (history, and the trash) may be ten times as much stored, three times on the free plan. Past that
   **new databases and branches are refused** until some of it is over, and nothing else: no write, no restore. What is in
   the trash stays for all of its days, and history for as long as it was set to.
@@ -859,15 +868,48 @@ roll's own accounts have no limit, with billing and without: an admin's, the org
   plan. A restore makes no database that counts, and going back to before what filled a database is a way out: only
   the trash, where it puts what was there, can refuse it.
 - Past the storage, the account's databases **don't grow**: roll sqlite answers `SQLITE_FULL`, "the database may not
-  grow any further", MySQL 1114, "The table is full". Reads, deletes and drops go on, and so does everything after enough was deleted. An
-  open database is told how many bytes are left, when it's opened and about every minute, and a statement that comes to that end fails with
+  grow any further", MySQL 1114, "The table is full". Reads, deletes and drops go on, and so does everything after enough was deleted
+  (below). An open database is told how many bytes are left, when it's opened and about every minute, or every 15 seconds while there are
+  none, and a statement that comes to that end fails with
   the same error and is undone, whoever else has a transaction open. What is left is the account's: each of its open databases may use
-  it up until they are told again, so several together can go past it, each by as much as was left. A large statement
+  it up until they are told again, so several together can go past it, each by as much as was left. At worst an account on the free plan
+  fills ten roll mysql databases in the same minute: that's ten times 500 MB, if they are written that fast. Then it is refused until it
+  stores less than it may again, whichever node its databases are on or move to, and error 1114 says how much it is over. A large statement
   that was refused counts until its transaction is over, or idle for ten minutes: until then others may be refused too early. (Not
   bound by this, but by what an account may have with its history: a branch that writes over what it shares with its parent. Its size stays.)
 - An account's limits hold for a database from its first statement. If its project went to another account while a MySQL database slept,
   and nobody has heard of that when it's opened, the old account's hold for up to about a minute and a half more, never none
   (`Stored::room` in `mysql-control/src/engine.rs`).
+
+### When there is room again
+
+An account that is full and makes room can write again **within 90 seconds**, in all of its databases that are open, without doing
+anything else. What takes that long is that its databases hear of it: every 15 seconds while the account is full and they're in use, on
+each node (`SOON` in `crates/tenant-control/src/control.rs`).
+
+- **Dropping or emptying a table, or deleting a database**, makes room at once, with the next time it's counted. An `ALTER TABLE` that
+  writes the table anew doesn't: it needs room for the new one first, and is refused. What is in the trash
+  doesn't count towards what is stored; it does towards the number of databases and towards all of it together (above).
+- **roll sqlite**: what was deleted is free in the same database at once. The account's others get it with `VACUUM`, which also works
+  while the account is full.
+- **roll mysql: deleted rows** lie in the database's files until they are written anew without them (`crates/kv-store/src/freeing.rs`).
+  While a database is full that is done ahead of time, a second after the deletion, and only where it's worth it: **once about 2 % of
+  what the files hold is deleted**. Less than that adds up, over any number of statements and also when the database moves to another
+  node, which looks for it once somebody is refused in that database there: the 90 seconds begin then. Error 1114 says how much too much there is, and why there is no room yet: too little was deleted, or an open transaction still reads what was (what it sees
+  stays for it, until it ends).
+  - Who fills and deletes again and again has at most 1 GB written anew for that at once, on a node and for all of the account's
+    databases together, and as much more in an hour (`StoreOptions::freeing_bytes`). After that it may take **up to an hour** until
+    what was deleted makes room, and longer in an account of many gigabytes, which has more to write anew. The error says that too, and the node's log once. An account that is always full and deletes a little
+    each time meets this: with 500 MB of log lines, say, of which it deletes the oldest again and again, it has room soon about twice,
+    and from then on about every half hour. It helps to delete more at a time, or to keep below what the account may store.
+  - An `UPDATE` that makes rows smaller isn't counted as a deletion: what it frees comes with the merges that are due by themselves.
+  - Large values (over 32 KB) lie together in files of their own. What is left of such a file is moved by the same rule.
+  - In a branch, and after a restore, what it shares with where it came from doesn't count as the account's, so deleting it makes no
+    room, and nothing of it is written anew for that. Error 1114 says so.
+  - It's done for one account at a time on a node, in turns, beside the merges that are due by themselves.
+  - A database whose last client left meanwhile goes to sleep only once it's done, 90 seconds later at most (`AT_WORK` in
+    `crates/mysql-server/src/node.rs`). One that moves to another node moves at once, and goes on there.
+  - Going back to before a deletion works as ever: what was written anew replaces nothing in the history.
 
 ## Bills and the spend cap
 

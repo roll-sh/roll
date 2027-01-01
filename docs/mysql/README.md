@@ -67,6 +67,9 @@ What `mysql-control` decides:
       still going on then, everybody works on where the database is, new logins too, until 8 seconds are over. From then on new
       commands wait again, for the 2 seconds that are left. So nobody waits much longer than 3 seconds for somebody else's
       transaction. (`mysql_server::Config`, `grace`, of which all of these are parts.)
+    - **When a node hands everything over, its databases leave in turns:** eight at a time, and beside them, one after the other, those with
+      more than 1 MB that isn't in tables yet and those nobody is connected to. The others go on where they are until it's their turn,
+      for 4 of the 10 seconds at most; then they leave too. One that a transaction holds up gives its turn to the next.
     - Once what was in the way in the first second is over, the move is tried again, for a quarter of a second. It succeeds if
       nobody else has a transaction open.
     - What was in the way from the beginning is ended first, and whoever waited for its locks has another second.

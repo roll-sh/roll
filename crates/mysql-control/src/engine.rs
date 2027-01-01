@@ -138,6 +138,7 @@ impl Engine {
 /// What a database may do from now on.
 fn tell(db: &mysql_engine::Engine, room: Room) {
     db.may_grow(room.left);
+    db.is_over(room.over);
     db.may_write(room.writes);
 }
 
@@ -239,12 +240,20 @@ impl mysql_server::Engine for Stored {
             usage.add(&of, Used { rows_read: count(u.rows_read), rows_written: count(u.rows_written), commits: count(u.commits), ..Default::default() });
         });
         let was = served.0.size_now() as i64;
-        tell(&served.0, now.room.after(was - counted));
+        let (room, control) = (now.room.after(was - counted), self.control.get().cloned());
+        tell(&served.0, room);
+        if let Some(c) = control.as_ref().and_then(Weak::upgrade) {
+            c.told(id, room);
+        }
         if let Some(later) = now.later {
-            let db = Arc::downgrade(&served.0);
+            let (db, id) = (Arc::downgrade(&served.0), id.to_string());
             tokio::spawn(async move {
                 if let Ok(room) = later.await && let Some(db) = db.upgrade() {
-                    tell(&db, room.after(db.size_now() as i64 - counted));
+                    let room = room.after(db.size_now() as i64 - counted);
+                    tell(&db, room);
+                    if let Some(c) = control.and_then(|c| c.upgrade()) {
+                        c.told(&id, room);
+                    }
                 }
             });
         }
@@ -255,7 +264,7 @@ impl mysql_server::Engine for Stored {
             let (usage, id) = (self.usage.clone(), id.to_string());
             Arc::new(move |work| usage.add(&id, Used { work_us: work.as_micros() as i64, ..Default::default() }))
         };
-        Ok(Open { served, id: id.to_string(), tenant, usage: self.usage.clone(), works, opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone(), queries: Arc::new(Semaphore::new(self.queries.load(Ordering::Relaxed))), own_queries: Arc::new(Semaphore::new(OWN_QUERIES)) })
+        Ok(Open { served, id: id.to_string(), tenant, usage: self.usage.clone(), works, opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone(), control: self.control.get().cloned(), queries: Arc::new(Semaphore::new(self.queries.load(Ordering::Relaxed))), own_queries: Arc::new(Semaphore::new(OWN_QUERIES)) })
     }
 
     async fn is_current(&self, id: &str, db: &Open) -> bool {
@@ -294,6 +303,7 @@ pub struct Open {
     /// In good order: nothing of it is on its way to storage any more.
     closed: AtomicBool,
     cluster: Leases,
+    control: Option<Weak<Control>>,
     /// Places for queries over HTTP.
     queries: Arc<Semaphore>,
     own_queries: Arc<Semaphore>,
@@ -334,6 +344,10 @@ impl mysql_server::Database for Open {
         Ok(self.counted(session))
     }
 
+    fn unwritten(&self) -> usize {
+        self.served.unwritten()
+    }
+
     async fn close(&self) -> anyhow::Result<()> {
         self.served.close().await?;
         self.closed.store(true, Ordering::Release);
@@ -341,7 +355,14 @@ impl mysql_server::Database for Open {
         let stored_bytes = self.served.0.stored_bytes().map(|(own, _)| own as i64);
         let closed = Closed { tenant: self.tenant.clone(), size_bytes: Some(self.served.0.size_now() as i64), stored_bytes };
         self.usage.add(&self.id, Used { closed: vec![closed], ..Default::default() });
+        if let Some(c) = self.control.as_ref().and_then(Weak::upgrade) {
+            c.closed(&self.id);
+        }
         Ok(())
+    }
+
+    fn is_at_work(&self) -> bool {
+        self.served.0.makes_room()
     }
 
     async fn lost(&self) {

@@ -52,6 +52,13 @@ pub struct Counts {
     pub between: AtomicUsize,
     /// Closing the next database panics.
     pub breaks: AtomicBool,
+    /// The databases are at work, also when nobody uses them.
+    pub at_work: AtomicBool,
+    /// So many milliseconds of the one processor there is a close needs.
+    pub close_computes: AtomicU64,
+    pub processor: tokio::sync::Mutex<()>,
+    /// And how often one had it for a moment: that says how much was done, however fast the machine is.
+    pub slices: AtomicUsize,
 }
 
 impl Counts {
@@ -156,9 +163,19 @@ impl Database for FakeDb {
     }
 
     async fn close(&self) -> anyhow::Result<()> {
+        // A little at a time, in turn with the others that close.
+        for _ in 0..self.counts.close_computes.load(Ordering::SeqCst).div_ceil(5) {
+            let _one = self.counts.processor.lock().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.counts.slices.fetch_add(1, Ordering::SeqCst);
+        }
         self.counts.closed.fetch_add(1, Ordering::SeqCst);
         assert!(!self.counts.breaks.swap(false, Ordering::SeqCst), "as asked");
         Ok(())
+    }
+
+    fn is_at_work(&self) -> bool {
+        self.counts.at_work.load(Ordering::SeqCst)
     }
 
     async fn lost(&self) {
