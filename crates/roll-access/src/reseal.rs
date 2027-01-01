@@ -148,19 +148,22 @@ impl Access {
             code_sql::started().await;
             loop {
                 let Some(a) = weak.upgrade() else { return };
-                let _ = tokio::task::spawn_blocking(move || {
-                    for _ in 0..8 {
-                        match a.reseal_page() {
-                            Ok(true) => {}
-                            Ok(false) => return,
-                            Err(e) => {
-                                tracing::warn!(error = %e, "access: resealing under the current deployment key");
-                                return;
+                let _ = a
+                    .in_background(|a| {
+                        for _ in 0..8 {
+                            match a.reseal_page() {
+                                Ok(true) => {}
+                                Ok(false) => break,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "access: resealing under the current deployment key");
+                                    break;
+                                }
                             }
                         }
-                    }
-                })
-                .await;
+                        Ok(())
+                    })
+                    .await;
+                drop(a);
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });

@@ -136,7 +136,7 @@ pub(crate) mod failpoint {
 mod tests;
 
 pub use compare::{BytesComparator, ClusteringComparator};
-pub use pg_storage::{Objects, StorageConfig};
+pub use pg_storage::{Objects, Passing, StorageConfig};
 
 /// Object storage for tests: S3 under a unique prefix when `ROLL_E2E_S3_BUCKET` is set (with
 /// `ROLL_E2E_S3_ENDPOINT` and the usual AWS credentials), otherwise a fresh temp directory.

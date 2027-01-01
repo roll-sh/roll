@@ -203,6 +203,10 @@ impl Broker {
             dirty_ratio: e.min_cleanable_dirty_ratio,
         };
         let Some(plan) = log.compaction_plan(at, policy) else { return Ok(None) };
+        if let Some(w) = plan.chunks.windows(2).find(|w| w[1].first <= w[0].last) {
+            warn!(topic = %topic.name, partition = p.index, one = %w[0].key, other = %w[1].key, "two chunks have the same offsets; the partition isn't compacted");
+            return Ok(None);
+        }
 
         let mut map = HashMap::new();
         let mut held: Vec<Option<Bytes>> = Vec::with_capacity(plan.chunks.len());
@@ -251,29 +255,29 @@ impl Broker {
             written.push(self.put_compacted(stream, topic, p, (generation, log.tenure()), pending).await?);
         }
 
-        let discard = |b: &Broker, chunks: Vec<Chunk>| {
-            let objects = b.objects.clone();
-            async move {
-                for c in chunks {
-                    let _ = objects.delete(&c.key).await;
-                }
-            }
+        // The catalog first: the log has the new chunks once they're recorded, never before. After an
+        // error nobody knows whether they are (the answer may be lost), and both stay as they are: the
+        // old objects, which the log goes on with, and the new ones. The next pass finds out.
+        code_sql::lock(&p.unrecorded).extend(written.iter().map(|c| c.key.clone()));
+        let recorded = match topic.deleted.load(Ordering::SeqCst) {
+            true => None,
+            false => self.store.replace_chunks(&stream.id, log.tenure(), &topic.id, p.index, &plan.chunks, &written, now())?,
         };
-        if topic.deleted.load(Ordering::SeqCst) || !log.compacted(&plan, written.clone()) {
-            discard(self, written).await;
+        // (From here on nothing that was asked before can still be recorded.)
+        let mut settled = std::mem::take(&mut *code_sql::lock(&p.unrecorded));
+        let Some(old) = recorded else {
+            // Nothing of it is recorded: retention was there first, or an earlier pass was after all.
+            if !topic.deleted.load(Ordering::SeqCst) {
+                self.reread_chunks(topic, p, log)?;
+            }
+            self.discard(&settled).await?;
             return Ok(None);
-        }
-        let firsts: Vec<i64> = plan.chunks.iter().map(|c| c.first).collect();
-        let old = match self.store.replace_chunks(&stream.id, log.tenure(), &topic.id, p.index, &firsts, &written, now()) {
-            // Only the old chunks no branch still reads.
-            Ok(free) => free,
-            Err(err) => {
-                // The catalog still points at the old chunks, which are intact; the in-memory
-                // log serves the new ones until the partition is reopened.
-                warn!(topic = %topic.name, partition = p.index, error = %err, "recording compacted chunks");
-                return Err(err);
-            }
         };
+        settled.retain(|k| written.iter().all(|c| c.key != *k));
+        // (Only the old chunks no branch still reads are free.)
+        if !log.compacted(&plan, written) {
+            self.reread_chunks(topic, p, log)?;
+        }
         debug!(
             stream = %stream.id, topic = %topic.name, partition = p.index,
             records_in = stats.records_in, records_out = stats.records_out, bytes_in = stats.bytes_in, bytes_out = stats.bytes_out,
@@ -292,7 +296,17 @@ impl Broker {
                 }
             }
         });
+        self.discard(&settled).await?;
         Ok(Some(stats))
+    }
+
+    /// Delete those of these objects that no chunk is in.
+    async fn discard(&self, keys: &[String]) -> anyhow::Result<()> {
+        let used = self.store.referenced(keys)?;
+        for key in keys.iter().filter(|k| !used.contains(*k)) {
+            let _ = self.objects.delete(key).await;
+        }
+        Ok(())
     }
 
     async fn put_compacted(&self, s: &Stream, t: &Topic, p: &Partition, (generation, tenure): (i64, Option<i64>), batches: Vec<(Header, Bytes)>) -> anyhow::Result<Chunk> {

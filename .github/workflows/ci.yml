@@ -102,7 +102,7 @@ jobs:
   # The Rust smoke tests, under a minute with main's cache: git framing and packs (code-git);
   # reviewer schemas, pricing and key sealing (code-review); RESP and S3 auth and parsing; secrets
   # (values bound to their row, references, .env, token scopes), no credential in a `Debug`, every
-  # TLS config's provider from roll-tls; roll search's segment format (the rest of search runs in
+  # TLS config's provider from roll-tls, no thread's work handed on but by steps; roll search's segment format (the rest of search runs in
   # `pnpm test:search` and the on-demand `search` workflow); the permission model scoped tokens are
   # decided by (roll-auth).
   rust:
@@ -134,7 +134,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: >-
           cargo test --locked --lib -p code-git -p code-review -p redis-proto -p s3-proto -p roll-secrets
-          -p roll-debug-scan -p roll-tls -p search-codec -p roll-auth
+          -p roll-debug-scan -p roll-tls -p search-codec -p roll-auth -p steps
       # What roll sqlite and roll mysql store is written as it was, and every version there was can be read
       # (docs/databases/README.md, "What a release may write"). The larger crates' are in their local gates.
       - run: cargo test --locked --lib --test formats -p kept-formats -p tenant-log -p kv-store -p sqlite-store -p mysql-types

@@ -99,6 +99,7 @@ import { Route as DashboardSpacesIdRouteImport } from './routes/dashboard/spaces
 import { Route as DashboardSqliteIndexRouteImport } from './routes/dashboard/sqlite/index'
 import { Route as DashboardStorageIndexRouteImport } from './routes/dashboard/storage/index'
 import { Route as DashboardStorageBucketRouteImport } from './routes/dashboard/storage/$bucket'
+import { Route as DocsChar123SectionChar125Char123PageChar125RouteImport } from './routes/docs/{-$section}/{-$page}'
 import { Route as PackagesOwnerSplatRouteImport } from './routes/packages/$owner/$'
 import { Route as OwnerRepoChangesIndexRouteImport } from './routes/$owner/$repo/changes/index'
 import { Route as OwnerRepoChangesNumberRouteImport } from './routes/$owner/$repo/changes/$number'
@@ -592,6 +593,12 @@ const DashboardStorageBucketRoute = DashboardStorageBucketRouteImport.update({
   path: '/dashboard/storage/$bucket',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DocsChar123SectionChar125Char123PageChar125Route =
+  DocsChar123SectionChar125Char123PageChar125RouteImport.update({
+    id: '/docs/{-$section}/{-$page}',
+    path: '/docs/{-$section}/{-$page}',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const PackagesOwnerSplatRoute = PackagesOwnerSplatRouteImport.update({
   id: '/packages/$owner/$',
   path: '/packages/$owner/$',
@@ -889,6 +896,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
   '/dashboard/spaces/$id': typeof DashboardSpacesIdRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
+  '/docs/{-$section}/{-$page}': typeof DocsChar123SectionChar125Char123PageChar125Route
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/$owner/@{$handle}/': typeof OwnerAtChar123handleChar125IndexRoute
@@ -1020,6 +1028,7 @@ export interface FileRoutesByTo {
   '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
   '/dashboard/spaces/$id': typeof DashboardSpacesIdRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
+  '/docs/{-$section}/{-$page}': typeof DocsChar123SectionChar125Char123PageChar125Route
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo': typeof OwnerRepoIndexRoute
   '/$owner/@{$handle}': typeof OwnerAtChar123handleChar125IndexRoute
@@ -1153,6 +1162,7 @@ export interface FileRoutesById {
   '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
   '/dashboard/spaces/$id': typeof DashboardSpacesIdRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
+  '/docs/{-$section}/{-$page}': typeof DocsChar123SectionChar125Char123PageChar125Route
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
   '/$owner/@{$handle}/': typeof OwnerAtChar123handleChar125IndexRoute
@@ -1287,6 +1297,7 @@ export interface FileRouteTypes {
     | '/dashboard/settings/$page'
     | '/dashboard/spaces/$id'
     | '/dashboard/storage/$bucket'
+    | '/docs/{-$section}/{-$page}'
     | '/packages/$owner/$'
     | '/$owner/$repo/'
     | '/$owner/@{$handle}/'
@@ -1418,6 +1429,7 @@ export interface FileRouteTypes {
     | '/dashboard/settings/$page'
     | '/dashboard/spaces/$id'
     | '/dashboard/storage/$bucket'
+    | '/docs/{-$section}/{-$page}'
     | '/packages/$owner/$'
     | '/$owner/$repo'
     | '/$owner/@{$handle}'
@@ -1550,6 +1562,7 @@ export interface FileRouteTypes {
     | '/dashboard/settings/$page'
     | '/dashboard/spaces/$id'
     | '/dashboard/storage/$bucket'
+    | '/docs/{-$section}/{-$page}'
     | '/packages/$owner/$'
     | '/$owner/$repo/'
     | '/$owner/@{$handle}/'
@@ -1675,6 +1688,7 @@ export interface RootRouteChildren {
   DashboardSettingsPageRoute: typeof DashboardSettingsPageRoute
   DashboardSpacesIdRoute: typeof DashboardSpacesIdRoute
   DashboardStorageBucketRoute: typeof DashboardStorageBucketRoute
+  DocsChar123SectionChar125Char123PageChar125Route: typeof DocsChar123SectionChar125Char123PageChar125Route
   PackagesOwnerSplatRoute: typeof PackagesOwnerSplatRoute
   OwnerAtChar123handleChar125IndexRoute: typeof OwnerAtChar123handleChar125IndexRoute
   DashboardAccessIndexRoute: typeof DashboardAccessIndexRoute
@@ -2339,6 +2353,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardStorageBucketRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/docs/{-$section}/{-$page}': {
+      id: '/docs/{-$section}/{-$page}'
+      path: '/docs/{-$section}/{-$page}'
+      fullPath: '/docs/{-$section}/{-$page}'
+      preLoaderRoute: typeof DocsChar123SectionChar125Char123PageChar125RouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/packages/$owner/$': {
       id: '/packages/$owner/$'
       path: '/packages/$owner/$'
@@ -2796,6 +2817,8 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardSettingsPageRoute: DashboardSettingsPageRoute,
   DashboardSpacesIdRoute: DashboardSpacesIdRoute,
   DashboardStorageBucketRoute: DashboardStorageBucketRoute,
+  DocsChar123SectionChar125Char123PageChar125Route:
+    DocsChar123SectionChar125Char123PageChar125Route,
   PackagesOwnerSplatRoute: PackagesOwnerSplatRoute,
   OwnerAtChar123handleChar125IndexRoute: OwnerAtChar123handleChar125IndexRoute,
   DashboardAccessIndexRoute: DashboardAccessIndexRoute,

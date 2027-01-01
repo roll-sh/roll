@@ -389,7 +389,7 @@ impl Session {
                 return Err(e);
             }
             // (First: whoever was refused with room there would try without a pause.)
-            self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)))).await?;
+            self.killer.wait(crate::MEMORY, std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)))).await?;
             place.has_waited_midway(began.elapsed());
             if waits.is_its_turn(std::ptr::from_ref(place).addr(), lacks, |n| room.fits(n)) {
                 return Ok(());
@@ -1003,7 +1003,12 @@ impl Session {
         let Some(tx) = t.tx.take() else { return Ok(()) };
         let tx = Arc::into_inner(tx).ok_or_else(|| Error::new(1105, "Unknown error: a statement of the transaction is still at work"))?;
         // The names stay locked until the commit is stored: DDL waits for it. (Also if nobody waits for this any more.)
-        let out = tx.commit_holding(t).await.map(|_| ()).map_err(crate::error::of_commit);
+        let stored = std::pin::pin!(tx.commit_holding(t));
+        let out = match self.killer.runs() {
+            Some(runs) => runs.waits_for(budget::cores::For::Commit, stored).await,
+            None => stored.await,
+        };
+        let out = out.map(|_| ()).map_err(crate::error::of_commit);
         self.engine.watched.ended(self.login.connection_id);
         out
     }

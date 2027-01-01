@@ -34,6 +34,7 @@ s3-store.workspace = true
 sec1.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+steps.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true

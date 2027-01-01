@@ -286,11 +286,7 @@ struct PoolState {
 /// Do what may take seconds, as a statement can: the Tokio worker is handed on meanwhile, so that unrelated work (in particular
 /// /healthz and the supervisor's readiness signals) is still polled.
 pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
-    if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
-        tokio::task::block_in_place(f)
-    } else {
-        f()
-    }
+    steps::aside(f)
 }
 
 /// A session that nobody is behind any more ends: after `silent` when its transaction hears nothing (a node that is gone without a
@@ -1476,18 +1472,31 @@ thread_local!(static TURNS: RefCell<Option<Turns>> = const { RefCell::new(None) 
 /// `f`, in which every call to Postgres waits until none of the others in `turns` has a connection, in the order they came. (One after
 /// another for each call, not for all of `f`; SQLite has readers of its own.)
 pub async fn in_turn<F: Future>(turns: &Turns, f: F) -> F::Output {
-    struct Before(Option<Turns>);
-    impl Drop for Before {
-        fn drop(&mut self) {
-            TURNS.set(self.0.take());
-        }
-    }
     let mut f = std::pin::pin!(f);
-    std::future::poll_fn(|cx| {
-        let _before = Before(TURNS.replace(Some(turns.clone())));
-        f.as_mut().poll(cx)
-    })
-    .await
+    std::future::poll_fn(|cx| turns.with(|| f.as_mut().poll(cx))).await
+}
+
+impl Turns {
+    /// [`in_turn`] for what runs on this thread.
+    pub fn with<T>(&self, f: impl FnOnce() -> T) -> T {
+        Turns::set(Some(self.clone()), f)
+    }
+
+    /// What others wait for too, in the middle of `f` of [`Turns::with`]: it takes no turn.
+    pub fn aside<T>(f: impl FnOnce() -> T) -> T {
+        Turns::set(None, f)
+    }
+
+    fn set<T>(turns: Option<Turns>, f: impl FnOnce() -> T) -> T {
+        struct Before(Option<Turns>);
+        impl Drop for Before {
+            fn drop(&mut self) {
+                TURNS.set(self.0.take());
+            }
+        }
+        let _before = Before(TURNS.replace(turns));
+        f()
+    }
 }
 
 /// This thread's turn, if it takes turns and hasn't a connection already.

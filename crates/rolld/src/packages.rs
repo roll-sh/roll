@@ -161,7 +161,7 @@ pub async fn start(args: &crate::Args, home: &std::path::Path, storage: &pg_stor
     let db = match args.code.cluster.system_database.as_deref().filter(|u| !u.is_empty()) {
         Some(url) => {
             let pg = code_sql::PgOptions { max_connections: args.db_budget()?.packages, ca: args.code.code_db_ca.clone(), ..Default::default() };
-            tokio::task::block_in_place(|| code_sql::Db::connect(url, "packages", pg))?
+            steps::aside(|| code_sql::Db::connect(url, "packages", pg))?
         }
         None => code_sql::Db::open_or_test(&code_sql::Target::Sqlite(home.join("packages.db")), "packages")?,
     };
@@ -191,7 +191,7 @@ pub async fn start(args: &crate::Args, home: &std::path::Path, storage: &pg_stor
     // The tokens that open everything on this node: an admin handle holds while one still does.
     let admin_hashes: HashSet<String> = [env("ROLL_ADMIN_TOKEN"), d.code.config.admin_token.clone()].into_iter().flatten().map(|t| sha256_hex(t.trim())).collect();
     let credentials = Arc::new(RollCredentials { code: d.code.clone(), access: d.access.clone(), accounts: d.accounts.clone(), apps: apps.clone(), admin_hashes });
-    let packages = tokio::task::block_in_place(|| packages_control::Packages::open(config, db, objects, owners.clone(), credentials))?;
+    let packages = steps::aside(|| packages_control::Packages::open(config, db, objects, owners.clone(), credentials))?;
     if let Some(b) = d.billing {
         packages.set_meter(b);
     }

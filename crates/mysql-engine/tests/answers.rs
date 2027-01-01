@@ -271,3 +271,48 @@ async fn a_local_time_that_was_twice() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Rows come, change and go until their deletions and old versions lie in three levels of small tables: COUNT(*) is the number of
+/// rows there are, and for a snapshot of those there were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_count_is_of_the_rows_there_are() {
+    let small = kv_store::StoreOptions { memtable_bytes: 64 << 10, table_bytes: 4 << 10, block_bytes: 512, inline_bytes: 512, ..Default::default() };
+    let s = Server::on(|_| {}, small).await;
+    let (mut c, mut old) = (s.connect(Some("test")).await, s.connect(Some("test")).await);
+    all(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, s VARCHAR(200), KEY k (k))").await;
+    let counts = |rows: &std::collections::BTreeMap<u32, u32>| {
+        let within = rows.range(3000..9000).count();
+        let of_k = |k| rows.values().filter(|v| **v == k).count();
+        format!("{}|{}\n{within}\n{}\n{}", rows.len(), rows.len(), of_k(3), rows.len() - of_k(0))
+    };
+    const ASKED: &str = "SELECT COUNT(*), COUNT(id) FROM t; SELECT COUNT(*) FROM t WHERE id >= 3000 AND id < 9000; SELECT COUNT(*) FROM t FORCE INDEX (k) WHERE k = 3; SELECT COUNT(*) FROM t FORCE INDEX (k) WHERE k > 0";
+    let (mut rows, mut then) = (std::collections::BTreeMap::new(), None);
+    // (Always the same numbers.)
+    let mut seed = 7u32;
+    let mut number = |most: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) % most
+    };
+    for round in 0..10 {
+        let values: Vec<String> = (0..1000).map(|_| {
+            let (id, k) = (number(12_000), number(5));
+            rows.insert(id, k);
+            format!("({id}, {k}, CONCAT(MD5({id}), MD5({round}), MD5({id} + {round})))")
+        }).collect();
+        all(&mut c, &format!("REPLACE INTO t VALUES {}", values.join(", "))).await;
+        let (from, k) = (number(12_000), number(5));
+        rows.retain(|id, _| !(from..from + 300).contains(id));
+        rows.range_mut(from + 300..from + 600).for_each(|(_, v)| *v = k);
+        all(&mut c, &format!("DELETE FROM t WHERE id >= {from} AND id < {from} + 300; UPDATE t SET k = {k} WHERE id >= {from} + 300 AND id < {from} + 600")).await;
+        assert_eq!(c.run(ASKED).await, counts(&rows), "after round {round}");
+        if round % 3 == 2 {
+            let was = counts(then.get_or_insert_with(|| rows.clone()));
+            if round > 2 {
+                assert_eq!(old.run(ASKED).await, was, "what a snapshot has, after round {round}");
+            }
+            all(&mut old, "ROLLBACK; BEGIN").await;
+            assert_eq!(old.run(ASKED).await, counts(&rows), "a new snapshot, after round {round}");
+            then = Some(rows.clone());
+        }
+    }
+}

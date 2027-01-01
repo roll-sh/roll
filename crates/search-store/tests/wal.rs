@@ -820,3 +820,98 @@ async fn runs_start_past_every_earlier_run_even_after_their_files_are_collected(
     let n2 = open(&objects, &temp_dir("wal-run-order-b"), fast_config("n2")).await;
     assert_eq!(replay_only(&n2, "c1", &x).await.iter().map(|o| o.0).collect::<Vec<_>>(), (60..300).collect::<Vec<_>>());
 }
+
+/// A file whose number somebody else took under this node's name isn't written over theirs: the log
+/// fails, and says so to whoever waits. One left by an earlier run stays on the node, and the next run
+/// goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_taken_number_is_never_written_over() {
+    let objects = test_objects("wal-taken");
+    let s = shard("idxTAKEN", 0);
+    let dir = temp_dir("wal-taken");
+    let mut slow = fast_config("n1");
+    slow.wal.ship_interval = Duration::from_secs(3600);
+    let theirs = bytes::Bytes::from_static(b"somebody else's");
+
+    let store = open(&objects, &dir, slow.clone()).await;
+    let (wal, m, _) = recover(&store, "c1", &s).await;
+    let key = search_store::keys::wal_key("n1", m.wal[0].from);
+    let lsn = wal.append(0, &payload("c1", 0)).unwrap();
+    store.wal().durable(lsn).await.unwrap();
+    objects.put(&key, theirs.clone()).await.unwrap();
+    let e = store.wal().durable_remote(lsn).await.unwrap_err();
+    assert!(e.to_string().contains("another process"), "{e:#}");
+    assert!(wal.append(1, b"more").is_err(), "nothing more is taken");
+    assert!(tokio::time::timeout(Duration::from_secs(5), store.wal().failed()).await.unwrap().taken);
+    assert_eq!(objects.get(&key).await.unwrap().unwrap(), theirs);
+    drop((wal, store));
+
+    // The next run on the same disk still has the record, and goes on past the number.
+    let store = open(&objects, &dir, fast_config("n1")).await;
+    let (wal, m, ops) = recover(&store, "c1", &s).await;
+    assert_eq!(ops, [(0, payload("c1", 0))]);
+    let lsn = wal.append(1, &payload("c1", 1)).unwrap();
+    store.wal().durable_remote(lsn).await.unwrap();
+    assert!(search_store::keys::wal_key("n1", m.wal.last().unwrap().from) > key);
+    assert_eq!(objects.get(&key).await.unwrap().unwrap(), theirs);
+}
+
+/// Two processes of one name that start at the same moment begin at numbers of their own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starts_at_the_same_moment_take_numbers_of_their_own() {
+    let objects = test_objects("wal-same-moment");
+    let dirs: Vec<_> = (0..4).map(|_| temp_dir("wal-same-moment")).collect();
+    futures::future::join_all(dirs.iter().map(|d| open(&objects, d, fast_config("n1")))).await;
+    let runs = objects.list("search/wal/n1/").await.unwrap().iter().filter(|(k, _)| search_store::keys::parse_run_key(k).is_some()).count();
+    assert_eq!(runs, 4);
+}
+
+/// Object storage that refuses for five minutes fails nothing: what was logged waits, and is stored
+/// once it's back.
+#[tokio::test(start_paused = true)]
+async fn object_storage_that_is_away_fails_no_log() {
+    let (objects, refuses) = pg_storage::pages::refusing();
+    let s = shard("idxAWAY", 0);
+    let store = open(&objects, &temp_dir("wal-away"), fast_config("n1")).await;
+    let (wal, _, _) = recover(&store, "c1", &s).await;
+    refuses.store(true, std::sync::atomic::Ordering::SeqCst);
+    let lsn = wal.append(0, &payload("c1", 0)).unwrap();
+    // (The log seals its files by the real clock; simulated time stands still for a blocking thread.)
+    while store.wal().stats().ship_retries == 0 {
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(10))).await.unwrap();
+    }
+    assert!(tokio::time::timeout(Duration::from_secs(300), store.wal().durable_remote(lsn)).await.is_err());
+    assert!(store.wal().stats().ship_retries >= 50, "{:?}", store.wal().stats());
+    assert!(tokio::time::timeout(Duration::from_secs(1), store.wal().failed()).await.is_err());
+    let lsn = wal.append(1, &payload("c1", 1)).unwrap();
+    refuses.store(false, std::sync::atomic::Ordering::SeqCst);
+    store.wal().durable_remote(lsn).await.unwrap();
+    let other = open(&objects, &temp_dir("wal-away-b"), fast_config("n2")).await;
+    assert_eq!(replay_only(&other, "c1", &s).await, [(0, payload("c1", 0)), (1, payload("c1", 1))]);
+}
+
+/// A shard whose WAL range couldn't be let go takes the next write all the same, and nothing is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_range_that_couldnt_be_let_go_is_written_on() {
+    for fails in [false, true] {
+        let (objects, refuses) = pg_storage::pages::refusing();
+        let s = shard("idxQUIET", 0);
+        let store = open(&objects, &temp_dir("wal-let-go"), fast_config("n1")).await;
+        let (wal, m, _) = recover(&store, "c1", &s).await;
+        let lsn = wal.append(0, &payload("c1", 0)).unwrap();
+        store.wal().durable_remote(lsn).await.unwrap();
+        let m = store.write_manifest("c1", &s, &ShardManifest { max_seq_no: 0, local_checkpoint: 0, ..m }).await.unwrap();
+        refuses.store(fails, std::sync::atomic::Ordering::SeqCst);
+        let (rec, r) = store.let_go(wal, m).await;
+        assert_eq!(r.is_err(), fails);
+        refuses.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(store.read_manifest("c1", &s).await.unwrap().unwrap().wal.len(), usize::from(fails));
+        let (wal, m) = store.attach_shard(rec).await.unwrap();
+        assert_eq!(m.wal.len(), 1, "{:?}", m.wal);
+        let lsn = wal.append(1, &payload("c1", 1)).unwrap();
+        store.wal().durable_remote(lsn).await.unwrap();
+        store.wal().abandon().await;
+        let other = open(&objects, &temp_dir("wal-let-go-b"), fast_config("n2")).await;
+        assert_eq!(replay_only(&other, "c1", &s).await, [(1, payload("c1", 1))], "fails: {fails}");
+    }
+}

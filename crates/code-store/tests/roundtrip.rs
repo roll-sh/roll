@@ -265,3 +265,55 @@ async fn a_line_of_commits_is_read_at_once() {
     let missing = rev_list(&w, &["main", "^main~280"]).difference(&sent).count();
     assert_eq!(missing, 0);
 }
+
+/// Whoever wanted an import may go at any moment that it gives way. What's stored by then is whole, and the next one goes on from it to
+/// the same changesets.
+#[tokio::test]
+async fn an_import_that_ends_early_is_gone_on_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("data")).unwrap();
+    git(&src, &["init", "-q", "-b", "main"]);
+    for i in 0..15 {
+        for j in 0..10 {
+            std::fs::write(src.join(format!("data/{i}-{j}")), format!("{i} {j}\n")).unwrap();
+        }
+        git(&src, &["add", "-A"]);
+        git(&src, &["commit", "-qm", &format!("commit {i}")]);
+    }
+    let objects: Vec<(Kind, Bytes)> = all_objects(&src).into_iter().map(|(_, k, d)| (k, d)).collect();
+    let whole = store(&dir.path().join("whole"));
+    whole.create_repo(REPO).unwrap();
+    let mut expected = whole.import_git(REPO, objects.clone()).await.unwrap().commits;
+    expected.sort();
+
+    let broken = store(&dir.path().join("broken"));
+    broken.create_repo(REPO).unwrap();
+    for turns in (0..40).step_by(3) {
+        // So many turns, then nobody waits for it any more.
+        let mut import = Box::pin(broken.import_git(REPO, objects.clone()));
+        let mut had = 0;
+        let ended = std::future::poll_fn(|cx| {
+            had += 1;
+            if had > turns {
+                return std::task::Poll::Ready(false);
+            }
+            import.as_mut().poll(cx).map(|r| r.map(|_| true).unwrap())
+        });
+        if ended.await {
+            break;
+        }
+        drop(import);
+        // Every commit that's there has its tree, and its parents.
+        for (oid, cs) in &expected {
+            if let Some(there) = broken.changeset_of_git(REPO, oid).unwrap() {
+                assert_eq!(there, *cs);
+                assert!(broken.list_tree(REPO, cs, "data").unwrap().is_some());
+            }
+        }
+    }
+    broken.import_git(REPO, objects).await.unwrap();
+    for (oid, cs) in &expected {
+        assert_eq!(broken.changeset_of_git(REPO, oid).unwrap(), Some(*cs));
+    }
+}

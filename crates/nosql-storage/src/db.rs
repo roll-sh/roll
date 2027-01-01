@@ -69,7 +69,7 @@ struct Meta {
 }
 
 /// Segments fetched ahead while replaying.
-const PREFETCH: usize = 8;
+pub(crate) const PREFETCH: usize = 8;
 
 pub struct Database {
     pub id: String,
@@ -506,12 +506,12 @@ impl Database {
     }
 
     fn log_frame_parts(&self, parts: &[&[u8]]) -> (u64, u64) {
-        let now = self.env.now_ms();
         let mut log = self.log.lock();
         let lsn = log.next_lsn;
         log.next_lsn += 1;
         log.in_flight.insert(lsn);
-        let generation = self.shipper.append_parts(&self.stream, lsn, now, parts);
+        // (Its moment is taken with both held, so moments go up with positions.)
+        let generation = self.shipper.append_now(&self.stream, lsn, || self.env.now_ms(), parts);
         (lsn, generation)
     }
 
@@ -582,6 +582,8 @@ impl Database {
             return Err(Fenced { db: self.id.clone() }.into());
         }
         let w = self.low_watermark_now();
+        // (Before the position is taken.)
+        let logged_ms = self.env.now_ms();
         let next_lsn = self.log.lock().next_lsn;
         let tables = self.tables();
         let now = self.env.now_ms();
@@ -589,6 +591,7 @@ impl Database {
         let m = {
             let mut meta = self.meta.lock();
             meta.m.next_lsn = next_lsn;
+            meta.m.logged_ms = logged_ms;
             for t in &tables {
                 if t.all_recorded()
                     && let Some(e) = meta.m.tables.get_mut(&t.id)
@@ -845,6 +848,10 @@ impl TableHost for Database {
             self.shipper.wait_stored(generation).await?;
             self.confirm_owner(generation).await
         })
+    }
+
+    fn logged(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.shipper.wait_appended())
     }
 
     fn sync_durability(&self) -> bool {

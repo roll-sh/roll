@@ -1695,7 +1695,7 @@ pub(crate) fn long_running<R>(args: &[Bytes], f: impl FnOnce() -> R) -> R {
 }
 
 fn blocking<R>(long: bool, f: impl FnOnce() -> R) -> R {
-    if long && ldb_runtime().is_some() { tokio::task::block_in_place(f) } else { f() }
+    if long { steps::aside(f) } else { f() }
 }
 
 /// The multi-thread runtime, where a call may block in place (and do blocking socket I/O).

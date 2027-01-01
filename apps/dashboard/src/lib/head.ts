@@ -32,7 +32,7 @@ export const CARD = { width: 1200, height: 630, type: "image/png" } as const;
 
 export const titled = (title: string) => `${title} · roll`;
 
-export function pageHead(m: PageMeta): { meta: MetaTag[]; links?: { rel: string; href: string }[] } {
+export function pageHead(m: PageMeta): { meta: MetaTag[]; links?: { rel: string; href: string; type?: string }[] } {
   const meta: MetaTag[] = [];
   if (m.title !== undefined) meta.push({ title: titled(m.title) });
   if (m.description !== undefined) meta.push({ name: "description", content: m.description });

@@ -481,7 +481,7 @@ impl Databases {
     pub fn signals(&self) -> impl Fn() -> crate::logs::DatabaseSignals + Send + Sync + 'static {
         let (log, controls, mysql) = (self.log.clone(), self.controls(), self.mysql_engine.clone());
         move || crate::logs::DatabaseSignals {
-            mysql: mysql.as_ref().map(|m| m.signals()),
+            mysql: mysql.as_ref().map(|m| (m.signals(), mysql_server::worst_since_last())),
             store_wait: log.waiting_for().unwrap_or_default(),
             garbage_stopped_ms: controls.iter().filter_map(|(_, c)| c.catalog.garbage_stopped_ms().ok().flatten()).min(),
         }
@@ -640,11 +640,7 @@ pub fn branch_follows(ws: Arc<Workspace>, kind: Kind) -> impl Fn(&str, &str) -> 
                 other => Err(roll_workspace::Error::Conflict(format!("its home is {other:?}, not {project}"))),
             }
         };
-        match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
-            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(home),
-            _ => home(),
-        }
-        .map_err(|e| e.to_string())
+        steps::aside(home).map_err(|e| e.to_string())
     }
 }
 
