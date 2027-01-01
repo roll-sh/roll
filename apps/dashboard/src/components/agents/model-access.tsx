@@ -55,6 +55,7 @@ import { AccountLogo } from "./account-logos";
 import { UpdateGateway } from "./gateway/manage";
 import { GatewayNotice } from "./gateway/notice";
 import { message, primaryBtn, smallBtn, useGatewayPlan } from "./gateway/shared";
+import { useSharing } from "./gateway/sharing";
 import { cn, Popover, PopoverPopup, PopoverTrigger } from "./ui";
 import { useAgents } from "./use-agents";
 
@@ -233,7 +234,9 @@ export function MachineModelAccess({ machine, uses }: { machine: Machine; uses: 
     if (was.current && !going) void g.reload();
     was.current = going;
   }, [going, g]);
-  const offer = !readOnly && !g.unavailable && g.plan !== undefined && !uses && !joined;
+  // An organization on somebody's gateway: its sandboxes join by themselves, and nothing is set up here.
+  const { sharing } = useSharing(services?.gateway, owner, g.plan === null);
+  const offer = !readOnly && !g.unavailable && g.plan !== undefined && !uses && !joined && !sharing?.shared;
   const join = async () => {
     const api = services?.gateway;
     if (!g.plan || !api) return;

@@ -109,7 +109,7 @@ async fn save(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b)
     if (s.default_credential == "pool" || s.unattended == "pool") && !pool {
         return Err(Error::Coded(400, "no_pool", format!("{} has no pool: make one first, or choose another way to pay.", o.name)));
     }
-    if (s.default_credential == "gateway" || s.unattended == "gateway") && crate::agents::gateway::plan(code.db.sql(), &o.id)?.is_none() {
+    if (s.default_credential == "gateway" || s.unattended == "gateway") && crate::agents::gateway_share::serving(&code, &o.id)?.is_none() {
         return Err(Error::Coded(400, "no_gateway", format!("{} has no model gateway: set up model access first, or choose another way to pay.", o.name)));
     }
     if s.default_credential == "endpoint" && s.default_endpoint.is_none() {

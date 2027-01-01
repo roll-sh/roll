@@ -86,7 +86,10 @@ CREATE TABLE IF NOT EXISTS agent_gateway_keys (
     -- Revoked here but not yet on the gateway's machine (it was away): sent as it next connects.
     revoke_pending INTEGER NOT NULL DEFAULT 0,
     -- Who made it (a roll user id): they may revoke it, as may whoever manages the gateway.
-    created_by TEXT
+    created_by TEXT,
+    -- The org it was made for, where the gateway is shared with one (`gateway_share.rs`): taken at
+    -- the address only while that share stands.
+    org_id TEXT
 );
 CREATE INDEX IF NOT EXISTS agent_gateway_keys_client ON agent_gateway_keys (owner_id, client_id);
 "#;
@@ -172,6 +175,8 @@ pub(super) async fn put_plan(State(code): State<Arc<Code>>, caller: Caller, Path
         unretire_on(c, &next.host.0)?;
         Ok((next, before))
     })?;
+    // An org with a gateway of its own now stops using a person's.
+    super::gateway_share::end_for_own(&code, &o.id, &sender(&caller))?;
     if had_host.as_ref() != Some(&saved.host) {
         code.follow_gateway(&o.id, &saved.host.0).await;
     }
@@ -187,6 +192,10 @@ pub(super) async fn put_plan(State(code): State<Arc<Code>>, caller: Caller, Path
 /// host that still reports one forgets it as it next connects). Refused while machines use it.
 pub(super) async fn delete_plan(State(code): State<Arc<Code>>, caller: Caller, Path(owner): Path<String>) -> Result<axum::http::StatusCode> {
     let o = manageable(&code, &caller, &owner)?;
+    // The orgs using it stop first: their machines forget it.
+    if plan(code.db.sql(), &o.id)?.is_some_and(|p| p.members.is_empty()) {
+        super::gateway_share::end_all_from(&code, &o.id, &sender(&caller))?;
+    }
     code.db.sql().write(|c| -> Result<()> {
         let Some(old) = plan_on(c, &o.id)? else { return Err(no_plan()) };
         if !old.members.is_empty() {
@@ -473,6 +482,7 @@ pub(super) async fn leave(State(code): State<Arc<Code>>, caller: Caller, Path((o
 /// Every other machine, and members that have their key, are left alone.
 pub(crate) fn member_hello(code: &Arc<Code>, machine: &MachineRow) {
     let db = code.db.sql();
+    super::gateway_share::hello(code, machine);
     let p = match plan(db, &machine.owner_id) {
         Ok(p) => p,
         Err(e) => return tracing::warn!(machine = %machine.id, error = %e, "reading the owner's gateway"),
@@ -549,7 +559,10 @@ pub(crate) fn member_hello(code: &Arc<Code>, machine: &MachineRow) {
 /// next connects. Whether the host has it revoked now.
 pub(crate) async fn send_revoke(code: &Code, owner_id: &str, host: &MachineRow, client: &str, by: &str) -> bool {
     let revoke = Command::GatewayClientRevoke { client: client.to_string() };
-    let done = match code.machine_command(host, format!("gw-revoke-{client}-{}", super::api::random_hex(6)), by.to_string(), revoke, None).await {
+    let id = format!("gw-revoke-{client}-{}", super::api::random_hex(6));
+    // An org's turn ending may be on another node than the gateway's machine.
+    let sent = if code.agents.online(&host.id) { code.machine_command(host, id, by.to_string(), revoke, None).await } else { super::gateway_share::on_host(code, host, id, revoke, false).await };
+    let done = match sent {
         Reply::Ok => true,
         Reply::Error(e) if e.code == ErrorCode::NotFound => true,
         other => {
@@ -621,6 +634,17 @@ fn ensure_slug_on(c: &code_sql::Conn<'_>, owner: &crate::model::Owner, p: &mut G
         }
     };
     p.public = Some(GatewayPublic { slug, on: false, url: String::new() });
+    Ok(())
+}
+
+/// The gateway has an address, whether it's on for its owner's own keys or not: an org it's shared
+/// with reaches it there.
+pub(super) fn ensure_address_on(c: &code_sql::Conn<'_>, owner: &crate::model::Owner, plan: &mut GatewayPlan) -> Result<()> {
+    if plan.public.is_none() {
+        ensure_slug_on(c, owner, plan)?;
+        plan.updated_at = now();
+        save_on(c, &owner.id, plan)?;
+    }
     Ok(())
 }
 
@@ -965,6 +989,8 @@ pub(super) async fn move_gateway(State(code): State<Arc<Code>>, caller: Caller, 
     code.follow_gateway(&o.id, &to.id).await;
     // Streams through roll went to the old machine; members open them again to the new one.
     code.agents.tunnels.close_owner(&code, &o.id, TunnelTarget::Gateway, None, "the gateway moved to another machine");
+    // The orgs it's shared with get keys of the new machine's.
+    super::gateway_share::moved(&code, &o.id)?;
     // The gateway's own machine first (it reaches it on loopback), then the rest by name.
     let mut members = switched.members.clone();
     members.sort_by_key(|m| m.machine.0 != to.id);
