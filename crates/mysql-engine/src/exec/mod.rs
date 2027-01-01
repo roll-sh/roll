@@ -19,6 +19,7 @@ mod window;
 pub mod work;
 
 use crate::api::Killer;
+use budget::computed::Computes;
 use crate::engine::Engine;
 use crate::fulltext::{Found, Search};
 use crate::kept::UserVars;
@@ -81,8 +82,8 @@ pub struct Cx<'a> {
     pub budget: Arc<Budget>,
     /// The database's, of long calls.
     turns: Arc<turns::Turns>,
-    /// Since when it has its thread.
-    since: Instant,
+    /// Since it has its thread.
+    since: Computes,
     /// `cte_max_recursion_depth`
     pub max_recursion: u64,
     /// The rows of the enclosing blocks, the next one out last.
@@ -98,7 +99,7 @@ pub struct Cx<'a> {
 impl<'a> Cx<'a> {
     pub fn new(tx: &'a Tx, env: &'a mut Env, user_vars: &'a mut UserVars, killer: &'a Killer, engine: &Engine) -> Cx<'a> {
         Cx {
-            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::of(engine, killer), turns: engine.turns.clone(), since: Instant::now(), max_recursion: 1000,
+            tx, env, user_vars, killer, locks: None, inner: None, naps: false, lock_reads: false, budget: Budget::of(engine, killer), turns: engine.turns.clone(), since: Computes::begins(), max_recursion: 1000,
             outer: Vec::new(), results: HashMap::new(), searches: HashMap::new(), working: HashMap::new(),
         }
     }
@@ -108,9 +109,9 @@ impl<'a> Cx<'a> {
     pub async fn step(&mut self) -> Result<()> {
         self.killer.check()?;
         self.killer.lets_go().await;
-        if self.since.elapsed() >= SLICE {
+        if self.since.had(SLICE) {
             tokio::task::yield_now().await;
-            self.since = Instant::now();
+            self.since = Computes::begins();
             self.env.work.rested();
         }
         Ok(())

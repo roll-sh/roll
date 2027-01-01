@@ -44,6 +44,7 @@
 //! may differ from what passed, and without what [`Runs::apart`] does.
 
 use crate::Who;
+use crate::computed::{Computes, EXACT, thread_clock};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use steps::Step;
 use std::cmp::Ordering;
@@ -94,8 +95,6 @@ const NOTHING: f32 = 100.0;
 /// 150. So with less it would be too easy, and what computes for long has to ask in between ([`Runs::go_on`]).
 const PATIENCE: u64 = 6;
 
-/// What a command does in so much is counted by the clock on the wall: the processor's takes longer to read.
-const EXACT: Duration = Duration::from_millis(1);
 /// Working time is told when it is so much, and what is left of it with the command's end if it is [`EXACT`].
 const TOLD: Duration = Duration::from_secs(1);
 
@@ -957,7 +956,7 @@ pub struct Took {
     /// For what it was said to wait for ([`Runs::waits_for`]): its commit to be stored, and memory.
     pub commit: Duration,
     pub memory: Duration,
-    /// It was woken, and no thread came to it.
+    /// It was woken and no thread came to it, or it had one that no processor came to.
     pub ready: Duration,
     /// So long it held its thread at a stretch, at most ([`steps`]).
     pub longest: Duration,
@@ -1001,9 +1000,7 @@ impl Wake for Woken {
 #[derive(Default)]
 struct Now {
     /// It computes since then.
-    since: Option<Instant>,
-    /// Its thread's clock then, once it has run for a while.
-    clock: Option<Duration>,
+    since: Option<Computes>,
     /// Of the command that runs.
     used: Duration,
     /// Working time that nobody was told of yet.
@@ -1105,7 +1102,7 @@ impl Runs {
         let counted = || {
             let now = self.now.lock();
             let t = &now.took;
-            t.place + t.computed + t.ready + t.commit + t.memory + now.since.map_or(Duration::ZERO, |s| s.elapsed())
+            t.place + t.computed + t.ready + t.commit + t.memory + now.since.map_or(Duration::ZERO, |s| s.began().elapsed())
         };
         let (began, before) = (Instant::now(), counted());
         let r = f.await;
@@ -1137,12 +1134,13 @@ impl Runs {
 
     fn count(&self, now: &mut Now, at: Instant) {
         if let Some(since) = now.since.take() {
-            let worked = at.saturating_duration_since(since);
+            let worked = since.until(at);
             let granted = if now.place.is_none() { FREE.saturating_sub(now.used) } else { Duration::ZERO };
             now.used += worked;
             now.took.computed += worked;
+            now.took.ready += at.saturating_duration_since(since.began()).saturating_sub(worked);
             self.had.iter().for_each(|h| h.add_with(granted, worked, at));
-            now.work += now.clock.map_or(worked, |c| thread_clock().saturating_sub(c)).saturating_sub(now.apart);
+            now.work += worked.saturating_sub(now.apart);
         }
     }
 
@@ -1151,9 +1149,8 @@ impl Runs {
     }
 
     fn start_at(now: &mut Now, at: Instant) {
-        now.clock = (now.used >= EXACT).then(thread_clock);
         now.apart = Duration::ZERO;
-        now.since = Some(at);
+        now.since = Some(Computes::since(at));
     }
 
     /// From here on `tells` hears how much its commands compute, in a runtime. (What they did before is somebody else's:
@@ -1305,7 +1302,7 @@ impl Runs {
             return true;
         }
         // (It has just got the thread, if it's a command's: that saves a look at the clock.)
-        if now.used < FREE && !self.is_heavy_at(now.since.unwrap_or_else(Instant::now)) {
+        if now.used < FREE && !self.is_heavy_at(now.since.map_or_else(Instant::now, |s| s.began())) {
             return true;
         }
         match self.enter(&now, now.rested, waker) {
@@ -1426,11 +1423,6 @@ impl Runs {
         self.now.lock().took.place += place.since.saturating_duration_since(began);
         Beside { runs: self.clone(), place, since: Some(Instant::now()) }
     }
-}
-
-fn thread_clock() -> Duration {
-    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
-    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
 struct Unpark(std::thread::Thread);
@@ -2542,7 +2534,7 @@ mod tests {
             let (k, place): (usize, Place) = has.take().unwrap();
             let (piece, now) = (4 * MS, Instant::now());
             // Each piece is four milliseconds long, and of these half a one is what the small commands do beside it.
-            let mut command = Now { since: Some(now - piece / 8), ..Now::default() };
+            let mut command = Now { since: Some(Computes::since(now - piece / 8)), ..Now::default() };
             small.count(&mut command, now);
             runs[k].add(piece, now);
             cores.leave(&whos[k], Place { turn: now, ..place }, now);

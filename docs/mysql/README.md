@@ -761,6 +761,9 @@ first place that somebody waits for, stays, and sleeps without a timer while non
 long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not
 only statements.
 
+All of this goes by what a command's thread computed, not by what passed meanwhile (`budget::computed`): where the processors are short others are
+on them in between, or a container's limit stops everybody, and a command of one millisecond would count as thirty.
+
 These first 5 ms count for that quarter, and not for where the owner stands in the line: everybody has them, and with them counted
 somebody whose other connections do small commands all the time would wait for a place without end.
 
