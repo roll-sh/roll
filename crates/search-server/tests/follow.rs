@@ -45,6 +45,11 @@ struct World {
     /// Leaders' notifications are delivered (off by default: the other tests say themselves
     /// when a follower looks).
     notifying: std::sync::atomic::AtomicBool,
+    /// The followers told, each time.
+    told: Mutex<Vec<String>>,
+    /// What leaders' number says ([`FollowCheck::Granted`]'s `mark`), and whether something new
+    /// comes right after it was told next.
+    number: Mutex<(Option<u64>, bool)>,
 }
 
 type Poke = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
@@ -101,7 +106,15 @@ impl Links for World {
             *left -= 1;
         }
         let granted = self.grants.lock().unwrap().get(leader).is_some_and(|g| g.iter().any(|g| g.follower == local && g.index_uuid == index_uuid));
-        if granted { FollowCheck::Granted { leader: leader.to_string() } } else { FollowCheck::Denied("the leader revoked the follower's access".into()) }
+        let mark = {
+            let mut n = self.number.lock().unwrap();
+            let told = n.0;
+            if std::mem::take(&mut n.1) {
+                n.0 = told.map(|t| t + 1);
+            }
+            told.map(|t| t.to_string())
+        };
+        if granted { FollowCheck::Granted { leader: leader.to_string(), mark } } else { FollowCheck::Denied("the leader revoked the follower's access".into()) }
     }
 }
 
@@ -122,6 +135,7 @@ impl FollowGrants for World {
         Ok(())
     }
     async fn notify(&self, follower: &str, _leader: &str, index_uuid: &str) {
+        self.told.lock().unwrap().push(follower.to_string());
         if self.notifying.load(Ordering::Relaxed) {
             for n in self.nodes() {
                 n.follow_notified(follower, index_uuid);
@@ -1012,6 +1026,99 @@ async fn probe_follow_looks() {
         }
     }
     assert_eq!(docs(&n, "foll", "logs-copy").await, docs(&n, "lead", "logs").await);
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+/// A follower that goes by its leader's number looks when it's another one, and again for what came
+/// while it looked. Without a number it looks every time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_comes_during_a_look_is_looked_for() {
+    let objects = search_store::test_objects("server-follow-number");
+    let world = Arc::new(World::default());
+    let leases = MemoryLeases::new();
+    let (n, _store) = node(&objects, "n1", &world, &leases).await;
+    ok(&n, "lead", "PUT", "/logs", json!({ "settings": { "number_of_shards": 1, "number_of_replicas": 0 } })).await;
+    index(&n, "d0", json!({ "n": 0 })).await;
+    link(&world, &n, &n).await;
+    let foll = n.get_loaded("foll").unwrap();
+    let data = foll.data.as_ref().unwrap().clone();
+    let idle = Duration::from_millis(50);
+    data.set_follow_config(FollowConfig { poll: idle, idle_poll: idle, checkpoint: Duration::ZERO, check_ttl: Duration::ZERO, full_look: Duration::from_secs(86_400 * 3650), ..FollowConfig::default() });
+    *world.number.lock().unwrap() = (Some(1), false);
+    ok(&n, "foll", "PUT", "/logs-copy/_ccr/follow?wait_for_active_shards=1", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+    let looks = || data.follow_looks.load(Ordering::Relaxed);
+    // How many looks there were once none came for twenty times as long as it waits between two.
+    let quiet = async || {
+        for _ in 0..30 {
+            let before = looks();
+            tokio::time::sleep(idle * 20).await;
+            if looks() == before {
+                return before;
+            }
+        }
+        panic!("it never stopped looking");
+    };
+    let before = quiet().await;
+    *world.number.lock().unwrap() = (Some(2), false);
+    assert_eq!(quiet().await, before + 1, "another number, one look");
+    *world.number.lock().unwrap() = (Some(3), true);
+    assert_eq!(quiet().await, before + 3, "and one more for what came during it");
+    assert_eq!(*world.number.lock().unwrap(), (Some(4), false));
+    *world.number.lock().unwrap() = (None, false);
+    tokio::time::sleep(idle * 20).await;
+    assert!(looks() > before + 6, "{} looks", looks() - before - 3);
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+/// A write just before its index gets its first follower, which may not be in object storage yet when that one looks first: it's told
+/// of it, though nothing is written after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_just_before_the_first_follow_is_told() {
+    let objects = search_store::test_objects("server-follow-before");
+    let world = Arc::new(World::default());
+    let leases = MemoryLeases::new();
+    let (n, _store) = node(&objects, "n1", &world, &leases).await;
+    ok(&n, "lead", "PUT", "/logs", json!({ "settings": { "number_of_shards": 1, "number_of_replicas": 0 } })).await;
+    index(&n, "d0", json!({ "n": 0 })).await;
+    link(&world, &n, &n).await;
+    let writes = n.clone();
+    *world.on_grant.lock().unwrap() = Some(Box::new(move || Box::pin(async move { index(&writes, "d1", json!({ "n": 1 })).await })));
+    ok(&n, "foll", "PUT", "/logs-copy/_ccr/follow?wait_for_active_shards=1", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+    let began = std::time::Instant::now();
+    while world.told.lock().unwrap().is_empty() {
+        assert!(began.elapsed() < Duration::from_secs(10), "nobody told the follower");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+/// A shard's first write after its cluster was loaded is logged on another way than the next ones. Its
+/// followers are told of it all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_write_after_a_load_is_told() {
+    let objects = search_store::test_objects("server-follow-first");
+    let world = Arc::new(World::default());
+    let leases = MemoryLeases::new();
+    let (n, _store) = node(&objects, "n1", &world, &leases).await;
+    ok(&n, "lead", "PUT", "/logs", json!({ "settings": { "number_of_shards": 1, "number_of_replicas": 0 } })).await;
+    index(&n, "d0", json!({ "n": 0 })).await;
+    link(&world, &n, &n).await;
+    ok(&n, "foll", "PUT", "/logs-copy/_ccr/follow?wait_for_active_shards=1", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+    for round in 1..=3 {
+        assert!(n.unload("lead").await);
+        // (Whatever was still to be told.)
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        world.told.lock().unwrap().clear();
+        ok(&n, "lead", "GET", "/logs/_count", Value::Null).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(world.told.lock().unwrap().is_empty(), "nothing was written");
+        index(&n, &format!("d{round}"), json!({ "n": round })).await;
+        let began = std::time::Instant::now();
+        while world.told.lock().unwrap().is_empty() {
+            assert!(began.elapsed() < Duration::from_secs(10), "round {round}: nobody told the follower");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     n.shutdown(Duration::from_secs(30)).await.unwrap();
 }
 

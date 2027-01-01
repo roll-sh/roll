@@ -295,6 +295,7 @@ impl Store {
         // Create-only: a tenure says it once, and nothing rewrites what a follower read.
         let key = keys::adopted_key(cluster, epoch);
         let data = Bytes::from(serde_json::to_vec(&record)?);
+        let _tells = self.tells(cluster, None);
         if self.objects().put_new(&key, data.clone()).await?.is_none() {
             // There is one already: this tenure's own, or one of another history that outlived
             // a delete and restore under the name (epochs start over). The key has no token, so

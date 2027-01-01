@@ -363,13 +363,32 @@ struct Inner {
     /// What [`Store::kept_bytes`] read of immutable commit points: their segments and sizes.
     kept_memo: Mutex<HashMap<String, SegmentSizes>>,
     counters: StoreCounters,
+    on_change: std::sync::OnceLock<OnChange>,
     _lock: std::fs::File,
 }
+
+/// Told of a cluster (by name) that there is something new for who follows it: a commit point of
+/// index `Some(uuid)`, or a state or an adoption record, which concern all its indices.
+pub type OnChange = Box<dyn Fn(&str, Option<&str>) + Send + Sync>;
 
 impl Drop for Inner {
     fn drop(&mut self) {
         // Commit and ship what's buffered in the background; `close` waits for it instead.
         self.wal.begin_close();
+    }
+}
+
+struct Tells<'a> {
+    f: Option<&'a OnChange>,
+    cluster: &'a str,
+    index_uuid: Option<&'a str>,
+}
+
+impl Drop for Tells<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = self.f {
+            f(self.cluster, self.index_uuid);
+        }
     }
 }
 
@@ -453,6 +472,7 @@ impl Store {
                 node_windows: Mutex::new(windows),
                 kept_memo: Mutex::new(HashMap::new()),
                 counters: StoreCounters::default(),
+                on_change: std::sync::OnceLock::new(),
                 _lock: lock,
             }),
         })
@@ -506,6 +526,17 @@ impl Store {
 
     pub fn config(&self) -> &StoreConfig {
         &self.inner.cfg
+    }
+
+    /// Sets who is told of what this node writes that followers look for (once).
+    pub fn on_change(&self, f: OnChange) {
+        let _ = self.inner.on_change.set(f);
+    }
+
+    /// Held over a write of such an object; tells when it's dropped, whatever became of the write:
+    /// one that failed, or that nobody waited for, may have arrived.
+    fn tells<'a>(&'a self, cluster: &'a str, index_uuid: Option<&'a str>) -> Tells<'a> {
+        Tells { f: self.inner.on_change.get(), cluster, index_uuid }
     }
 
     /// Commit and ship the WAL, then stop it.
@@ -946,7 +977,9 @@ impl Store {
         }
         m.wal_head = Some(WalHead { node: self.inner.cfg.node.clone(), file: self.inner.wal.current_file() });
         let v = ShardVersion { version: Version::fresh(m.epoch, m.generation), deleted: tombstone };
+        let tells = self.tells(cluster, Some(&shard.index_uuid));
         self.inner.objects.put(&keys::shard_version_key(cluster, shard, v), Bytes::from(m.to_json())).await?;
+        drop(tells);
         versions.push(v);
         t.written.insert(v.version, m.written_ms);
         t.last = (!tombstone).then(|| m.clone());
@@ -1014,6 +1047,7 @@ impl Store {
                 self.put_manifest(&mut t, cluster, shard, ShardManifest::default(), Put::Tombstone).await?;
             }
             Some(_) => {
+                let _tells = self.tells(cluster, Some(&shard.index_uuid));
                 self.inner.objects.delete_prefix(&keys::manifest_prefix(cluster, shard)).await?;
             }
         }
@@ -1336,7 +1370,9 @@ impl Store {
         let data = s.encode(3)?;
         let v = Version::fresh(s.epoch, s.generation);
         still()?;
+        let tells = self.tells(cluster, None);
         self.inner.objects.put(&keys::state_key(cluster, v), Bytes::from(data)).await?;
+        drop(tells);
         versions.push(v);
         written.insert(v, s.written_ms);
         self.inner.counters.states_written.fetch_add(1, Relaxed);
