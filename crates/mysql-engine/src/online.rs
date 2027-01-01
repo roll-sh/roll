@@ -354,6 +354,7 @@ struct Copy<'a> {
 /// - A number becomes the text that it shows, also among the members of an ENUM or a SET. (INSERT takes an integer for a member's place, a text
 ///   has all digits of a FLOAT, and bits are bytes.)
 /// - A text or a JSON becomes the integer that it says, for a BIT. (Its bytes are the bits otherwise.)
+/// - A date or a time becomes its number, for a YEAR.
 /// - A JSON becomes its text, for any other number, a date or a time: `true` is none. (It is 1 otherwise.)
 fn as_shown(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Option<(Value, Type)>> {
     if v.is_null() {
@@ -382,8 +383,8 @@ fn as_shown(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Option<(
         (Kind::Bit, _) => None,
         (_, Kind::Enum | Kind::Set) if is_number => text(v, env),
         _ if from.is_real() && to.is_string() => text(v, env),
-        // (A whole number has no hours of a DATE.)
-        (Kind::Date, _) if to.is_integer() && to.kind != Kind::Year => Some((v.clone(), Type { calculated: true, ..from.clone() })),
+        // (That of a date is no YEAR. INSERT … SELECT takes its year.)
+        (_, Kind::Year) if from.is_temporal() => Some((Value::Int(cast::to_i128(v, from, env)? as i64), Type::int(Kind::BigInt, false))),
         _ => None,
     })
 }

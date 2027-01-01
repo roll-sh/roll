@@ -436,8 +436,9 @@ pub enum Op {
     NestedLoop { left: Arc<Node>, right: Arc<Node>, kind: Join, first: Vec<Expr>, on: Vec<Expr> },
     /// `right` is read whole, into a table by its keys.
     HashJoin { left: Arc<Node>, right: Arc<Node>, kind: Join, keys: Vec<HashKey>, on: Vec<Expr> },
-    /// Out: the keys, then the aggregates. `shown`: they take numbers with the digits those show.
-    Aggregate { input: Arc<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool, shown: bool },
+    /// Out: the keys, then the aggregates. `shown`: they take numbers with the digits those show, as MySQL writes the groups into a table.
+    /// `known`: it doesn't, as WHERE says what they are grouped by. (Asked for dates only: [`crate::digits::origin`].)
+    Aggregate { input: Arc<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool, shown: bool, known: bool },
     /// Adds a slot for each function, after the input's.
     Window { input: Arc<Node>, windows: Vec<Window> },
     Project { input: Arc<Node>, exprs: Vec<Expr> },

@@ -1,0 +1,3537 @@
+>>> a0a66248 s1 CREATE TABLE s (id INT PRIMARY KEY, i INT, d DATE, dt DATETIME, ts TIMESTAMP NULL, ti TIME)
+  ok 0
+>>> 2715b2d0 s1 INSERT INTO s VALUES (1, 1, '2024-02-03', '2024-02-03 04:05:06', '2024-02-03 04:05:06', '00:00:20'),
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> dfc6d8a9 s1 CREATE TABLE x (x BIGINT, y YEAR, n INT)
+  ok 0
+>>> d772399b s1 CREATE TABLE one (d DATE, ti TIME)
+  ok 0
+>>> 2503a05f s1 INSERT INTO one VALUES ('2024-02-03', '00:00:20')
+  ok 1
+>>> ff99f395 s1 CREATE FUNCTION fd(x DATE) RETURNS DATE NO SQL RETURN x
+  ok 0
+>>> a7a91ac9 s1 CREATE FUNCTION ft(x TIME) RETURNS TIME NO SQL RETURN x
+  ok 0
+>>> fc920be8 s1 CREATE TABLE p (id INT PRIMARY KEY, i INT, j INT, d DATE, v VARCHAR(10), t TEXT, KEY ki (i), KEY kij
+  ok 0
+>>> 40f60294 s1 INSERT INTO p SELECT id, i, i, d, 'a', 'b' FROM s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d771bc69 s1 INSERT INTO x (x) SELECT MAKEDATE(2024, 9) k FROM s GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 11bfc8e7 s1 INSERT INTO x (n) SELECT MAKEDATE(2024, 9) k FROM s GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4cf8241a s1 INSERT INTO x (y) SELECT MAKEDATE(2024, 9) k FROM s GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 62b0ce19 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240109 | \N
+  20240109 | \N | \N
+  rows 3
+>>> 198a35be s1 TRUNCATE TABLE x
+  ok 0
+>>> c07c3731 s1 INSERT INTO x (x) SELECT MAKEDATE(2024, 9) k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 863585d3 s1 INSERT INTO x (n) SELECT MAKEDATE(2024, 9) k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ae3431c0 s1 INSERT INTO x (y) SELECT MAKEDATE(2024, 9) k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 61b0cc86 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240109 | \N
+  20240109 | \N | \N
+  rows 3
+>>> 1a8a3751 s1 TRUNCATE TABLE x
+  ok 0
+>>> b05641e4 s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 258cd016 s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2c04472b s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 60b0caf3 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240204 | \N
+  20240204 | \N | \N
+  rows 3
+>>> 178a3298 s1 TRUNCATE TABLE x
+  ok 0
+>>> c1831a2e s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM s GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d8998e7c s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 2a772b9f s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 5fb0c960 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  20240206000000 | \N | \N
+  rows 3
+>>> 188a342b s1 TRUNCATE TABLE x
+  ok 0
+>>> 872384f4 s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d57f7d42 s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 20d8f3e3 s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 66b0d465 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  \N | 20240206 | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  20240206 | \N | \N
+  rows 9
+>>> 1d8a3c0a s1 TRUNCATE TABLE x
+  ok 0
+>>> 7913bfa9 s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM one GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2f5383e3 s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM one GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> ea0a9444 s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM one GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 65b0d2d2 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  rows 1
+>>> 1e8a3d9d s1 TRUNCATE TABLE x
+  ok 0
+>>> f1eb2255 s1 INSERT INTO x (x) SELECT LAST_DAY(d) k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 663b7fc3 s1 INSERT INTO x (n) SELECT LAST_DAY(d) k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 10ff4e08 s1 INSERT INTO x (y) SELECT LAST_DAY(d) k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 64b0d13f s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240229 | \N
+  20240229 | \N | \N
+  rows 3
+>>> 1b8a38e4 s1 TRUNCATE TABLE x
+  ok 0
+>>> c33cc26d s1 INSERT INTO x (x) SELECT LAST_DAY(d) k FROM s GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2a4e91f7 s1 INSERT INTO x (n) SELECT LAST_DAY(d) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> d15ba1c2 s1 INSERT INTO x (y) SELECT LAST_DAY(d) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 63b0cfac s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240229000000 | \N | \N
+  rows 1
+>>> 1c8a3a77 s1 TRUNCATE TABLE x
+  ok 0
+>>> 78ecd109 s1 INSERT INTO x (x) SELECT LAST_DAY(d) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b2da2d4b s1 INSERT INTO x (n) SELECT LAST_DAY(d) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a2330438 s1 INSERT INTO x (y) SELECT LAST_DAY(d) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6ab0dab1 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240229 | \N
+  \N | 20240229 | \N
+  \N | 20240229 | \N
+  20240229 | \N | \N
+  20240229 | \N | \N
+  20240229 | \N | \N
+  rows 9
+>>> 118a2926 s1 TRUNCATE TABLE x
+  ok 0
+>>> 62c83b2e s1 INSERT INTO x (x) SELECT LAST_DAY(d) k FROM one GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e5da723c s1 INSERT INTO x (n) SELECT LAST_DAY(d) k FROM one GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 2ac78db5 s1 INSERT INTO x (y) SELECT LAST_DAY(d) k FROM one GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 69b0d91e s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240229000000 | \N | \N
+  rows 1
+>>> 128a2ab9 s1 TRUNCATE TABLE x
+  ok 0
+>>> 37cbbdb1 s1 INSERT INTO x (x) SELECT d k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5da4438f s1 INSERT INTO x (n) SELECT d k FROM s WHERE id = 1 GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 97a7edbc s1 INSERT INTO x (y) SELECT d k FROM s WHERE id = 1 GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 7f524282 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  rows 1
+>>> 28952db3 s1 TRUNCATE TABLE x
+  ok 0
+>>> 6fb8c3e9 s1 INSERT INTO x (x) SELECT d k FROM s GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 94c054b3 s1 INSERT INTO x (n) SELECT d k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 703e4606 s1 INSERT INTO x (y) SELECT d k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 80524415 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 27952c20 s1 TRUNCATE TABLE x
+  ok 0
+>>> 013c5095 s1 INSERT INTO x (x) SELECT d k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6941c697 s1 INSERT INTO x (n) SELECT d k FROM s GROUP BY id
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> a3727c9c s1 INSERT INTO x (y) SELECT d k FROM s GROUP BY id
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 7d523f5c s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 2a9530d9 s1 TRUNCATE TABLE x
+  ok 0
+>>> 34791532 s1 INSERT INTO x (x) SELECT d k FROM one GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> bf61b280 s1 INSERT INTO x (n) SELECT d k FROM one GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> a5141281 s1 INSERT INTO x (y) SELECT d k FROM one GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 7e5240ef s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  rows 1
+>>> 29952f46 s1 TRUNCATE TABLE x
+  ok 0
+>>> dee5cf84 s1 INSERT INTO x (x) SELECT DATE(dt) k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 20775aee s1 INSERT INTO x (n) SELECT DATE(dt) k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 00c0230b s1 INSERT INTO x (y) SELECT DATE(dt) k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7b523c36 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240203 | \N
+  20240203 | \N | \N
+  rows 3
+>>> 2c9533ff s1 TRUNCATE TABLE x
+  ok 0
+>>> 988d278e s1 INSERT INTO x (x) SELECT DATE(dt) k FROM s GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 8b16ad34 s1 INSERT INTO x (n) SELECT DATE(dt) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 16fbdebf s1 INSERT INTO x (y) SELECT DATE(dt) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 7c523dc9 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 2b95326c s1 TRUNCATE TABLE x
+  ok 0
+>>> 9f4fd3d4 s1 INSERT INTO x (x) SELECT DATE(dt) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b3df67ca s1 INSERT INTO x (n) SELECT DATE(dt) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> e264e503 s1 INSERT INTO x (y) SELECT DATE(dt) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 79523910 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240203 | \N
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  20240203 | \N | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  rows 9
+>>> 2e953725 s1 TRUNCATE TABLE x
+  ok 0
+>>> 0a6ebec2 s1 INSERT INTO x (x) SELECT IFNULL(d, d) k FROM s WHERE id = 1 GROUP BY k
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> cbf345f4 s1 INSERT INTO x (n) SELECT IFNULL(d, d) k FROM s WHERE id = 1 GROUP BY k
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> e1d5c279 s1 INSERT INTO x (y) SELECT IFNULL(d, d) k FROM s WHERE id = 1 GROUP BY k
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 7a523aa3 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 2d953592 s1 TRUNCATE TABLE x
+  ok 0
+>>> dc2a1728 s1 INSERT INTO x (x) SELECT IFNULL(d, d) k FROM s GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9294cc9e s1 INSERT INTO x (n) SELECT IFNULL(d, d) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> a03fa931 s1 INSERT INTO x (y) SELECT IFNULL(d, d) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 87524f1a s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 30953a4b s1 TRUNCATE TABLE x
+  ok 0
+>>> 66320aae s1 INSERT INTO x (x) SELECT IFNULL(d, d) k FROM s GROUP BY id
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> b64e8604 s1 INSERT INTO x (n) SELECT IFNULL(d, d) k FROM s GROUP BY id
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 20a1348d s1 INSERT INTO x (y) SELECT IFNULL(d, d) k FROM s GROUP BY id
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 885250ad s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 2f9538b8 s1 TRUNCATE TABLE x
+  ok 0
+>>> 390ab247 s1 INSERT INTO x (x) SELECT IFNULL(d, d) k FROM one GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b9e15bb9 s1 INSERT INTO x (n) SELECT IFNULL(d, d) k FROM one GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 720b6efa s1 INSERT INTO x (y) SELECT IFNULL(d, d) k FROM one GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> f94f30f9 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  rows 1
+>>> b68dbe78 s1 TRUNCATE TABLE x
+  ok 0
+>>> f16a88f4 s1 INSERT INTO x (x) SELECT IF(1, d, d) k FROM s WHERE id = 1 GROUP BY k
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 529dab1e s1 INSERT INTO x (n) SELECT IF(1, d, d) k FROM s WHERE id = 1 GROUP BY k
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> e8478039 s1 INSERT INTO x (y) SELECT IF(1, d, d) k FROM s WHERE id = 1 GROUP BY k
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f84f2f66 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b78dc00b s1 TRUNCATE TABLE x
+  ok 0
+>>> 2c442d9e s1 INSERT INTO x (x) SELECT IF(1, d, d) k FROM s GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9dc57244 s1 INSERT INTO x (n) SELECT IF(1, d, d) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> e9416ef1 s1 INSERT INTO x (y) SELECT IF(1, d, d) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> f74f2dd3 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> b88dc19e s1 TRUNCATE TABLE x
+  ok 0
+>>> a5643904 s1 INSERT INTO x (x) SELECT IF(1, d, d) k FROM s GROUP BY id
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 99f579fa s1 INSERT INTO x (n) SELECT IF(1, d, d) k FROM s GROUP BY id
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 41c5274d s1 INSERT INTO x (y) SELECT IF(1, d, d) k FROM s GROUP BY id
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f64f2c40 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b98dc331 s1 TRUNCATE TABLE x
+  ok 0
+>>> 190a24b9 s1 INSERT INTO x (x) SELECT IF(1, d, d) k FROM one GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 15314d0b s1 INSERT INTO x (n) SELECT IF(1, d, d) k FROM one GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 304794ba s1 INSERT INTO x (y) SELECT IF(1, d, d) k FROM one GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> fd4f3745 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  rows 1
+>>> ba8dc4c4 s1 TRUNCATE TABLE x
+  ok 0
+>>> dc9ce97c s1 INSERT INTO x (x) SELECT ti k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 496b926e s1 INSERT INTO x (n) SELECT ti k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 46e81543 s1 INSERT INTO x (y) SELECT ti k FROM s WHERE id = 1 GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fc4f35b2 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2020
+  \N | 20 | \N
+  20 | \N | \N
+  rows 3
+>>> bb8dc657 s1 TRUNCATE TABLE x
+  ok 0
+>>> 045102c6 s1 INSERT INTO x (x) SELECT ti k FROM s GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f823cfb4 s1 INSERT INTO x (n) SELECT ti k FROM s GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6d42be77 s1 INSERT INTO x (y) SELECT ti k FROM s GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> fb4f341f s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2020
+  \N | \N | 2021
+  \N | \N | 2022
+  \N | 20 | \N
+  \N | 21 | \N
+  \N | 22 | \N
+  20 | \N | \N
+  21 | \N | \N
+  22 | \N | \N
+  rows 9
+>>> bc8dc7ea s1 TRUNCATE TABLE x
+  ok 0
+>>> 0997f95c s1 INSERT INTO x (x) SELECT ti k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> df8cb74a s1 INSERT INTO x (n) SELECT ti k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 993c3acb s1 INSERT INTO x (y) SELECT ti k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> fa4f328c s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2020
+  \N | \N | 2021
+  \N | \N | 2022
+  \N | 20 | \N
+  \N | 21 | \N
+  \N | 22 | \N
+  20 | \N | \N
+  21 | \N | \N
+  22 | \N | \N
+  rows 9
+>>> bd8dc97d s1 TRUNCATE TABLE x
+  ok 0
+>>> 87070941 s1 INSERT INTO x (x) SELECT ti k FROM one GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> decc941b s1 INSERT INTO x (n) SELECT ti k FROM one GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1235b2bc s1 INSERT INTO x (y) SELECT ti k FROM one GROUP BY k
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 014f3d91 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2020
+  \N | 20 | \N
+  20 | \N | \N
+  rows 3
+>>> ae8db1e0 s1 TRUNCATE TABLE x
+  ok 0
+>>> 37d85116 s1 INSERT INTO x (x) SELECT MAX(d) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9d439130 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> cba5c3af s1 INSERT INTO x (y) SELECT MAX(d) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 004f3bfe s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> af8db373 s1 TRUNCATE TABLE x
+  ok 0
+>>> 669a87e7 s1 INSERT INTO x (x) SELECT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 396267b5 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 1ad5b244 s1 INSERT INTO x (y) SELECT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f34ce8f0 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> bc900681 s1 TRUNCATE TABLE x
+  ok 0
+>>> b3f4b839 s1 INSERT INTO x (x) SELECT MAX(d) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 57a26ad3 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 173ba08c s1 INSERT INTO x (y) SELECT MAX(d) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f44cea83 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> bb9004ee s1 TRUNCATE TABLE x
+  ok 0
+>>> 2c94b0a4 s1 INSERT INTO x (x) SELECT MAX(d) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 97369612 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> c93a6817 s1 INSERT INTO x (y) SELECT MAX(d) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f54cec16 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> ba90035b s1 TRUNCATE TABLE x
+  ok 0
+>>> 9e2f3505 s1 INSERT INTO x (x) SELECT MAX(d) k FROM s GROUP BY i ORDER BY i DESC
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 32f4406f s1 INSERT INTO x (n) SELECT MAX(d) k FROM s GROUP BY i ORDER BY i DESC
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> abf10078 s1 INSERT INTO x (y) SELECT MAX(d) k FROM s GROUP BY i ORDER BY i DESC
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> f64ceda9 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> b99001c8 s1 TRUNCATE TABLE x
+  ok 0
+>>> c33cad90 s1 INSERT INTO x (x) SELECT MAX(d) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> cffde906 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 5106cbd1 s1 INSERT INTO x (y) SELECT MAX(d) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f74cef3c s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> c0900ccd s1 TRUNCATE TABLE x
+  ok 0
+>>> 82b09348 s1 INSERT INTO x (x) SELECT MAX(d) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 4a3f3e4e s1 INSERT INTO x (n) SELECT MAX(d) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 3005863d s1 INSERT INTO x (y) SELECT MAX(d) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f84cf0cf s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> bf900b3a s1 TRUNCATE TABLE x
+  ok 0
+>>> ed0f2427 s1 INSERT INTO x (x) SELECT MAX(d) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ce8bfbf9 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 3aa5785a s1 INSERT INTO x (y) SELECT MAX(d) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> f94cf262 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> be9009a7 s1 TRUNCATE TABLE x
+  ok 0
+>>> 2dd8a54a s1 INSERT INTO x (x) SELECT MAX(dt) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f5766b60 s1 INSERT INTO x (n) SELECT MAX(dt) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 63326829 s1 INSERT INTO x (y) SELECT MAX(dt) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> fa4cf3f5 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204040506 | \N | \N
+  20240205040506 | \N | \N
+  rows 2
+>>> bd900814 s1 TRUNCATE TABLE x
+  ok 0
+>>> 4374ac2b s1 INSERT INTO x (x) SELECT MAX(dt) k FROM s
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> d0461005 s1 INSERT INTO x (n) SELECT MAX(dt) k FROM s
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> bbf984d2 s1 INSERT INTO x (y) SELECT MAX(dt) k FROM s
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> fb4cf588 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b48ff9e9 s1 TRUNCATE TABLE x
+  ok 0
+>>> b5a6f01d s1 INSERT INTO x (x) SELECT MAX(dt) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 66804703 s1 INSERT INTO x (n) SELECT MAX(dt) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> d54ae1ce s1 INSERT INTO x (y) SELECT MAX(dt) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> fc4cf71b s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b38ff856 s1 TRUNCATE TABLE x
+  ok 0
+>>> ae4d39d8 s1 INSERT INTO x (x) SELECT MAX(dt) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 3f8f9422 s1 INSERT INTO x (n) SELECT MAX(dt) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 47ff4c85 s1 INSERT INTO x (y) SELECT MAX(dt) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> fd5e41cf s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> ba9ccf4e s1 TRUNCATE TABLE x
+  ok 0
+>>> 9e4a1e91 s1 INSERT INTO x (x) SELECT MAX(dt) k FROM s GROUP BY i ORDER BY i DESC
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 971dc81f s1 INSERT INTO x (n) SELECT MAX(dt) k FROM s GROUP BY i ORDER BY i DESC
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 1e6e886a s1 INSERT INTO x (y) SELECT MAX(dt) k FROM s GROUP BY i ORDER BY i DESC
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> fc5e403c s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204040506 | \N | \N
+  20240205040506 | \N | \N
+  rows 2
+>>> bb9cd0e1 s1 TRUNCATE TABLE x
+  ok 0
+>>> 55af0ab4 s1 INSERT INTO x (x) SELECT MAX(dt) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> c98c8616 s1 INSERT INTO x (n) SELECT MAX(dt) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 4d4c2e57 s1 INSERT INTO x (y) SELECT MAX(dt) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> ff5e44f5 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b89ccc28 s1 TRUNCATE TABLE x
+  ok 0
+>>> 99deb53c s1 INSERT INTO x (x) SELECT MAX(dt) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 5738277e s1 INSERT INTO x (n) SELECT MAX(dt) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 0a395f8b s1 INSERT INTO x (y) SELECT MAX(dt) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> fe5e4362 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b99ccdbb s1 TRUNCATE TABLE x
+  ok 0
+>>> 5093c89b s1 INSERT INTO x (x) SELECT MAX(dt) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 7fad1c89 s1 INSERT INTO x (n) SELECT MAX(dt) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 1934669c s1 INSERT INTO x (y) SELECT MAX(dt) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> f95e3b83 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204040506 | \N | \N
+  20240205040506 | \N | \N
+  rows 2
+>>> be9cd59a s1 TRUNCATE TABLE x
+  ok 0
+>>> 836c82f5 s1 INSERT INTO x (x) SELECT MIN(ti) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 69a46f57 s1 INSERT INTO x (n) SELECT MIN(ti) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4aaf88fa s1 INSERT INTO x (y) SELECT MIN(ti) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f85e39f0 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2020
+  \N | \N | 2022
+  \N | 20 | \N
+  \N | 22 | \N
+  20 | \N | \N
+  22 | \N | \N
+  rows 6
+>>> bf9cd72d s1 TRUNCATE TABLE x
+  ok 0
+>>> 5a303cde s1 INSERT INTO x (x) SELECT MIN(ti) k FROM s
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 1eb93c4c s1 INSERT INTO x (n) SELECT MIN(ti) k FROM s
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 63d06c7b s1 INSERT INTO x (y) SELECT MIN(ti) k FROM s
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> fb5e3ea9 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> bc9cd274 s1 TRUNCATE TABLE x
+  ok 0
+>>> c1c1806a s1 INSERT INTO x (x) SELECT MIN(ti) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 4adf9174 s1 INSERT INTO x (n) SELECT MIN(ti) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 664b384d s1 INSERT INTO x (y) SELECT MIN(ti) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> fa5e3d16 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> bd9cd407 s1 TRUNCATE TABLE x
+  ok 0
+>>> cea6be41 s1 INSERT INTO x (x) SELECT MIN(ti) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 251d08ff s1 INSERT INTO x (n) SELECT MIN(ti) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 79438d68 s1 INSERT INTO x (y) SELECT MIN(ti) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 055e4e67 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b29cc2b6 s1 TRUNCATE TABLE x
+  ok 0
+>>> 9c97842e s1 INSERT INTO x (x) SELECT MIN(ti) k FROM s GROUP BY i ORDER BY i DESC
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f8d365f0 s1 INSERT INTO x (n) SELECT MIN(ti) k FROM s GROUP BY i ORDER BY i DESC
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> d3d6ce01 s1 INSERT INTO x (y) SELECT MIN(ti) k FROM s GROUP BY i ORDER BY i DESC
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 045e4cd4 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2020
+  \N | \N | 2022
+  \N | 20 | \N
+  \N | 22 | \N
+  20 | \N | \N
+  22 | \N | \N
+  rows 6
+>>> b39cc449 s1 TRUNCATE TABLE x
+  ok 0
+>>> c0302ac3 s1 INSERT INTO x (x) SELECT MIN(ti) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 4a9f55c9 s1 INSERT INTO x (n) SELECT MIN(ti) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 9a83d504 s1 INSERT INTO x (y) SELECT MIN(ti) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f75bf9c6 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> c09f1757 s1 TRUNCATE TABLE x
+  ok 0
+>>> 39c79017 s1 INSERT INTO x (x) SELECT MIN(ti) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 31784245 s1 INSERT INTO x (n) SELECT MIN(ti) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 568356ec s1 INSERT INTO x (y) SELECT MIN(ti) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f85bfb59 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> bf9f15c4 s1 TRUNCATE TABLE x
+  ok 0
+>>> 52542348 s1 INSERT INTO x (x) SELECT MIN(ti) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 27355492 s1 INSERT INTO x (n) SELECT MIN(ti) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1ed5582b s1 INSERT INTO x (y) SELECT MIN(ti) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f55bf6a0 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2020
+  \N | \N | 2022
+  \N | 20 | \N
+  \N | 22 | \N
+  20 | \N | \N
+  22 | \N | \N
+  rows 6
+>>> c29f1a7d s1 TRUNCATE TABLE x
+  ok 0
+>>> fb735220 s1 INSERT INTO x (x) SELECT ANY_VALUE(d) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2ca29f46 s1 INSERT INTO x (n) SELECT ANY_VALUE(d) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 96d2b2e1 s1 INSERT INTO x (y) SELECT ANY_VALUE(d) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> f65bf833 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> c19f18ea s1 TRUNCATE TABLE x
+  ok 0
+>>> 7f7ad545 s1 INSERT INTO x (x) SELECT ANY_VALUE(d) k FROM s
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> a96af037 s1 INSERT INTO x (n) SELECT ANY_VALUE(d) k FROM s
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> ab72c54a s1 INSERT INTO x (y) SELECT ANY_VALUE(d) k FROM s
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> fb5c0012 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> bc9f110b s1 TRUNCATE TABLE x
+  ok 0
+>>> 46716743 s1 INSERT INTO x (x) SELECT ANY_VALUE(d) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 84d8e2e9 s1 INSERT INTO x (n) SELECT ANY_VALUE(d) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 77a841c6 s1 INSERT INTO x (y) SELECT ANY_VALUE(d) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> fc5c01a5 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> bb9f0f78 s1 TRUNCATE TABLE x
+  ok 0
+>>> 9a30b1e2 s1 INSERT INTO x (x) SELECT ANY_VALUE(d) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 0d526c74 s1 INSERT INTO x (n) SELECT ANY_VALUE(d) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> f29d3f1d s1 INSERT INTO x (y) SELECT ANY_VALUE(d) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f95bfcec s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> be9f1431 s1 TRUNCATE TABLE x
+  ok 0
+>>> 0b78e6df s1 INSERT INTO x (x) SELECT ANY_VALUE(d) k FROM s GROUP BY i ORDER BY i DESC
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0606aeb5 s1 INSERT INTO x (n) SELECT ANY_VALUE(d) k FROM s GROUP BY i ORDER BY i DESC
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 8f936132 s1 INSERT INTO x (y) SELECT ANY_VALUE(d) k FROM s GROUP BY i ORDER BY i DESC
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> fa5bfe7f s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> bd9f129e s1 TRUNCATE TABLE x
+  ok 0
+>>> a6daa3d6 s1 INSERT INTO x (x) SELECT ANY_VALUE(d) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 029559a0 s1 INSERT INTO x (n) SELECT ANY_VALUE(d) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> f46a495f s1 INSERT INTO x (y) SELECT ANY_VALUE(d) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> ff5c065e s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b89f0abf s1 TRUNCATE TABLE x
+  ok 0
+>>> 781e3cbe s1 INSERT INTO x (x) SELECT ANY_VALUE(d) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 5fb36278 s1 INSERT INTO x (n) SELECT ANY_VALUE(d) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 8a507363 s1 INSERT INTO x (y) SELECT ANY_VALUE(d) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 005c07f1 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b79f092c s1 TRUNCATE TABLE x
+  ok 0
+>>> 71eb37c9 s1 INSERT INTO x (x) SELECT ANY_VALUE(d) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1480bab7 s1 INSERT INTO x (n) SELECT ANY_VALUE(d) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 88c5bd04 s1 INSERT INTO x (y) SELECT ANY_VALUE(d) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 91591a9d s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> 2e9775bc s1 TRUNCATE TABLE x
+  ok 0
+>>> 9567bb2f s1 INSERT INTO x (x) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> d35210f5 s1 INSERT INTO x (n) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c383f82c s1 INSERT INTO x (y) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9059190a s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240205 | \N
+  \N | 20240206 | \N
+  20240205 | \N | \N
+  20240206 | \N | \N
+  rows 6
+>>> 2f97774f s1 TRUNCATE TABLE x
+  ok 0
+>>> 6cd318c4 s1 INSERT INTO x (x) SELECT MAX(d) + INTERVAL 1 DAY k FROM s
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 326ee6de s1 INSERT INTO x (n) SELECT MAX(d) + INTERVAL 1 DAY k FROM s
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ef706bc1 s1 INSERT INTO x (y) SELECT MAX(d) + INTERVAL 1 DAY k FROM s
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8f591777 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240206 | \N
+  20240206 | \N | \N
+  rows 3
+>>> 309778e2 s1 TRUNCATE TABLE x
+  ok 0
+>>> 36bd240c s1 INSERT INTO x (x) SELECT MAX(d) + INTERVAL 1 DAY k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0894be6a s1 INSERT INTO x (n) SELECT MAX(d) + INTERVAL 1 DAY k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3c5e2c4f s1 INSERT INTO x (y) SELECT MAX(d) + INTERVAL 1 DAY k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8e5915e4 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240204 | \N
+  20240204 | \N | \N
+  rows 3
+>>> 31977a75 s1 TRUNCATE TABLE x
+  ok 0
+>>> 2988be97 s1 INSERT INTO x (x) SELECT MAX(d) + INTERVAL 1 DAY k FROM s WHERE id = 1 GROUP BY i
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9b1f2841 s1 INSERT INTO x (n) SELECT MAX(d) + INTERVAL 1 DAY k FROM s WHERE id = 1 GROUP BY i
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9ede335e s1 INSERT INTO x (y) SELECT MAX(d) + INTERVAL 1 DAY k FROM s WHERE id = 1 GROUP BY i
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8d591451 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240204 | \N
+  20240204 | \N | \N
+  rows 3
+>>> 2a976f70 s1 TRUNCATE TABLE x
+  ok 0
+>>> 605fd7f8 s1 INSERT INTO x (x) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY i ORDER BY i DESC
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f1fc922e s1 INSERT INTO x (n) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY i ORDER BY i DESC
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3c459683 s1 INSERT INTO x (y) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY i ORDER BY i DESC
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8c5912be s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240205 | \N
+  \N | 20240206 | \N
+  20240205 | \N | \N
+  20240206 | \N | \N
+  rows 6
+>>> 2b977103 s1 TRUNCATE TABLE x
+  ok 0
+>>> a56f2b51 s1 INSERT INTO x (x) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY i WITH ROLLUP
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 214058c3 s1 INSERT INTO x (n) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY i WITH ROLLUP
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5389cd62 s1 INSERT INTO x (y) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY i WITH ROLLUP
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 8b59112b s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240205 | \N
+  \N | 20240206 | \N
+  \N | 20240206 | \N
+  20240205 | \N | \N
+  20240206 | \N | \N
+  20240206 | \N | \N
+  rows 9
+>>> 2c977296 s1 TRUNCATE TABLE x
+  ok 0
+>>> db3de371 s1 INSERT INTO x (x) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> fa5fec43 s1 INSERT INTO x (n) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> e2f90dd8 s1 INSERT INTO x (y) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 8a590f98 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  \N | 20240206 | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  20240206 | \N | \N
+  rows 9
+>>> 2d977429 s1 TRUNCATE TABLE x
+  ok 0
+>>> dbcf75bd s1 INSERT INTO x (x) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY 1 + 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6df7fe17 s1 INSERT INTO x (n) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY 1 + 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e841444a s1 INSERT INTO x (y) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY 1 + 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 89590e05 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240206 | \N
+  20240206 | \N | \N
+  rows 3
+>>> 36978254 s1 TRUNCATE TABLE x
+  ok 0
+>>> 870a47da s1 INSERT INTO x (x) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY i HAVING COUNT(*) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 447c1148 s1 INSERT INTO x (n) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY i HAVING COUNT(*) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> d93bdf75 s1 INSERT INTO x (y) SELECT MAX(d) + INTERVAL 1 DAY k FROM s GROUP BY i HAVING COUNT(*) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 88590c72 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240205 | \N
+  \N | 20240206 | \N
+  20240205 | \N | \N
+  20240206 | \N | \N
+  rows 6
+>>> 379783e7 s1 TRUNCATE TABLE x
+  ok 0
+>>> 35936be3 s1 INSERT INTO x (x) SELECT DATE(MAX(dt)) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 79af6a59 s1 INSERT INTO x (n) SELECT DATE(MAX(dt)) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 56d3b4d8 s1 INSERT INTO x (y) SELECT DATE(MAX(dt)) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8b56d294 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  rows 6
+>>> 3499bdc5 s1 TRUNCATE TABLE x
+  ok 0
+>>> ce990808 s1 INSERT INTO x (x) SELECT DATE(MAX(dt)) k FROM s
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1b1d5f62 s1 INSERT INTO x (n) SELECT DATE(MAX(dt)) k FROM s
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3935611d s1 INSERT INTO x (y) SELECT DATE(MAX(dt)) k FROM s
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8c56d427 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240205 | \N
+  20240205 | \N | \N
+  rows 3
+>>> 3399bc32 s1 TRUNCATE TABLE x
+  ok 0
+>>> 51d2fc90 s1 INSERT INTO x (x) SELECT DATE(MAX(dt)) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> cc7c81be s1 INSERT INTO x (n) SELECT DATE(MAX(dt)) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3796643b s1 INSERT INTO x (y) SELECT DATE(MAX(dt)) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8d56d5ba s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240203 | \N
+  20240203 | \N | \N
+  rows 3
+>>> 3299ba9f s1 TRUNCATE TABLE x
+  ok 0
+>>> 2d73934b s1 INSERT INTO x (x) SELECT DATE(MAX(dt)) k FROM s WHERE id = 1 GROUP BY i
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d5ede495 s1 INSERT INTO x (n) SELECT DATE(MAX(dt)) k FROM s WHERE id = 1 GROUP BY i
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> abba383a s1 INSERT INTO x (y) SELECT DATE(MAX(dt)) k FROM s WHERE id = 1 GROUP BY i
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8e56d74d s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240203 | \N
+  20240203 | \N | \N
+  rows 3
+>>> 3199b90c s1 TRUNCATE TABLE x
+  ok 0
+>>> 0b3d5c44 s1 INSERT INTO x (x) SELECT DATE(MAX(dt)) k FROM s GROUP BY i ORDER BY i DESC
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> edb7a21a s1 INSERT INTO x (n) SELECT DATE(MAX(dt)) k FROM s GROUP BY i ORDER BY i DESC
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1e3f4487 s1 INSERT INTO x (y) SELECT DATE(MAX(dt)) k FROM s GROUP BY i ORDER BY i DESC
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8756cc48 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  rows 6
+>>> 3099b779 s1 TRUNCATE TABLE x
+  ok 0
+>>> 7e940a15 s1 INSERT INTO x (x) SELECT DATE(MAX(dt)) k FROM s GROUP BY i WITH ROLLUP
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b70a4d67 s1 INSERT INTO x (n) SELECT DATE(MAX(dt)) k FROM s GROUP BY i WITH ROLLUP
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c970859e s1 INSERT INTO x (y) SELECT DATE(MAX(dt)) k FROM s GROUP BY i WITH ROLLUP
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 8856cddb s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  \N | 20240205 | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  20240205 | \N | \N
+  rows 9
+>>> 2f99b5e6 s1 TRUNCATE TABLE x
+  ok 0
+>>> 2bd94365 s1 INSERT INTO x (x) SELECT DATE(MAX(dt)) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7a39f1e7 s1 INSERT INTO x (n) SELECT DATE(MAX(dt)) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 0d537794 s1 INSERT INTO x (y) SELECT DATE(MAX(dt)) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 8956cf6e s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240203 | \N
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  20240203 | \N | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  rows 9
+>>> 2e99b453 s1 TRUNCATE TABLE x
+  ok 0
+>>> 0ef7acb1 s1 INSERT INTO x (x) SELECT DATE(MAX(dt)) k FROM s GROUP BY 1 + 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> afd1be3b s1 INSERT INTO x (n) SELECT DATE(MAX(dt)) k FROM s GROUP BY 1 + 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b1825876 s1 INSERT INTO x (y) SELECT DATE(MAX(dt)) k FROM s GROUP BY 1 + 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8a56d101 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240205 | \N
+  20240205 | \N | \N
+  rows 3
+>>> 2d99b2c0 s1 TRUNCATE TABLE x
+  ok 0
+>>> 389de18e s1 INSERT INTO x (x) SELECT DATE(MAX(dt)) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9abb746c s1 INSERT INTO x (n) SELECT DATE(MAX(dt)) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 19212d71 s1 INSERT INTO x (y) SELECT DATE(MAX(dt)) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8356c5fc s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  rows 6
+>>> 3c99ca5d s1 TRUNCATE TABLE x
+  ok 0
+>>> c101ad3e s1 INSERT INTO x (x) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 1e46158c s1 INSERT INTO x (n) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY i
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 187ca019 s1 INSERT INTO x (y) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 8456c78f s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 3b99c8ca s1 TRUNCATE TABLE x
+  ok 0
+>>> 58457eef s1 INSERT INTO x (x) SELECT IFNULL(MAX(d), 1) k FROM s
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> d740ece1 s1 INSERT INTO x (n) SELECT IFNULL(MAX(d), 1) k FROM s
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 30ee6ba2 s1 INSERT INTO x (y) SELECT IFNULL(MAX(d), 1) k FROM s
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 7567f913 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b27eada2 s1 TRUNCATE TABLE x
+  ok 0
+>>> 80230901 s1 INSERT INTO x (x) SELECT IFNULL(MAX(d), 1) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> ab16cfaf s1 INSERT INTO x (n) SELECT IFNULL(MAX(d), 1) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 1724a0fe s1 INSERT INTO x (y) SELECT IFNULL(MAX(d), 1) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 7467f780 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b37eaf35 s1 TRUNCATE TABLE x
+  ok 0
+>>> 22037eec s1 INSERT INTO x (x) SELECT IFNULL(MAX(d), 1) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 4100ec7e s1 INSERT INTO x (n) SELECT IFNULL(MAX(d), 1) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 826a2655 s1 INSERT INTO x (y) SELECT IFNULL(MAX(d), 1) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 7767fc39 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b07eaa7c s1 TRUNCATE TABLE x
+  ok 0
+>>> 2f6f67bd s1 INSERT INTO x (x) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY i ORDER BY i DESC
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 75f21fa3 s1 INSERT INTO x (n) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY i ORDER BY i DESC
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 8f613cda s1 INSERT INTO x (y) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY i ORDER BY i DESC
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 7667faa6 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b17eac0f s1 TRUNCATE TABLE x
+  ok 0
+>>> bda0bfc8 s1 INSERT INTO x (x) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 42173fc2 s1 INSERT INTO x (n) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 20384f27 s1 INSERT INTO x (y) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 7967ff5f s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> ae7ea756 s1 TRUNCATE TABLE x
+  ok 0
+>>> 61ddb04e s1 INSERT INTO x (x) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY id
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 628db0b8 s1 INSERT INTO x (n) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY id
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> aa9f34a7 s1 INSERT INTO x (y) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY id
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 7867fdcc s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> af7ea8e9 s1 TRUNCATE TABLE x
+  ok 0
+>>> dd6f0ff0 s1 INSERT INTO x (x) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> d2e1c82a s1 INSERT INTO x (n) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> cdfe127b s1 INSERT INTO x (y) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 7b680285 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> ac7ea430 s1 TRUNCATE TABLE x
+  ok 0
+>>> 1ea1667f s1 INSERT INTO x (x) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 193a2c15 s1 INSERT INTO x (n) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 1b9825ac s1 INSERT INTO x (y) SELECT IFNULL(MAX(d), 1) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 7a6800f2 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> ad7ea5c3 s1 TRUNCATE TABLE x
+  ok 0
+>>> e85ec93f s1 INSERT INTO x (x) SELECT MAX(DATE(dt)) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a3478075 s1 INSERT INTO x (n) SELECT MAX(DATE(dt)) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> aa22b0f4 s1 INSERT INTO x (y) SELECT MAX(DATE(dt)) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 7d6805ab s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> ba7eba3a s1 TRUNCATE TABLE x
+  ok 0
+>>> 9c498834 s1 INSERT INTO x (x) SELECT MAX(DATE(dt)) k FROM s
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> f67eb55e s1 INSERT INTO x (n) SELECT MAX(DATE(dt)) k FROM s
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> cece3069 s1 INSERT INTO x (y) SELECT MAX(DATE(dt)) k FROM s
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 7c680418 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> bb7ebbcd s1 TRUNCATE TABLE x
+  ok 0
+>>> 47e89fdc s1 INSERT INTO x (x) SELECT MAX(DATE(dt)) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 2a6279ea s1 INSERT INTO x (n) SELECT MAX(DATE(dt)) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> c28e6ad7 s1 INSERT INTO x (y) SELECT MAX(DATE(dt)) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 8f65e36a s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b880f5ab s1 TRUNCATE TABLE x
+  ok 0
+>>> ba5fbc87 s1 INSERT INTO x (x) SELECT MAX(DATE(dt)) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> c50ee6c1 s1 INSERT INTO x (n) SELECT MAX(DATE(dt)) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 28b5c626 s1 INSERT INTO x (y) SELECT MAX(DATE(dt)) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 9065e4fd s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b780f418 s1 TRUNCATE TABLE x
+  ok 0
+>>> 3e2cf988 s1 INSERT INTO x (x) SELECT MAX(DATE(dt)) k FROM s GROUP BY i ORDER BY i DESC
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 046ce1ae s1 INSERT INTO x (n) SELECT MAX(DATE(dt)) k FROM s GROUP BY i ORDER BY i DESC
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 2a1aa79b s1 INSERT INTO x (y) SELECT MAX(DATE(dt)) k FROM s GROUP BY i ORDER BY i DESC
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 8d65e044 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> ba80f8d1 s1 TRUNCATE TABLE x
+  ok 0
+>>> ae619f01 s1 INSERT INTO x (x) SELECT MAX(DATE(dt)) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> ca02b043 s1 INSERT INTO x (n) SELECT MAX(DATE(dt)) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 326b1b7a s1 INSERT INTO x (y) SELECT MAX(DATE(dt)) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 8e65e1d7 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b980f73e s1 TRUNCATE TABLE x
+  ok 0
+>>> bc5c764d s1 INSERT INTO x (x) SELECT MAX(DATE(dt)) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> cdb4e597 s1 INSERT INTO x (n) SELECT MAX(DATE(dt)) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 16882492 s1 INSERT INTO x (y) SELECT MAX(DATE(dt)) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 8b65dd1e s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> bc80fbf7 s1 TRUNCATE TABLE x
+  ok 0
+>>> cc82a04a s1 INSERT INTO x (x) SELECT MAX(DATE(dt)) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> cb81d8c8 s1 INSERT INTO x (n) SELECT MAX(DATE(dt)) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 31eefbad s1 INSERT INTO x (y) SELECT MAX(DATE(dt)) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 8c65deb1 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> bb80fa64 s1 TRUNCATE TABLE x
+  ok 0
+>>> 19b4c52d s1 INSERT INTO x (x) SELECT fd(MAX(d)) k FROM s GROUP BY i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 275419f3 s1 INSERT INTO x (n) SELECT fd(MAX(d)) k FROM s GROUP BY i
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 4db7ba7c s1 INSERT INTO x (y) SELECT fd(MAX(d)) k FROM s GROUP BY i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 8965d9f8 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> be80ff1d s1 TRUNCATE TABLE x
+  ok 0
+>>> 4031aab6 s1 INSERT INTO x (x) SELECT fd(MAX(d)) k FROM s
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> ba917338 s1 INSERT INTO x (n) SELECT fd(MAX(d)) k FROM s
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 29174371 s1 INSERT INTO x (y) SELECT fd(MAX(d)) k FROM s
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 8a65db8b s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> bd80fd8a s1 TRUNCATE TABLE x
+  ok 0
+>>> 7a9bd082 s1 INSERT INTO x (x) SELECT fd(MAX(d)) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> d5502720 s1 INSERT INTO x (n) SELECT fd(MAX(d)) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> b7d9139f s1 INSERT INTO x (y) SELECT fd(MAX(d)) k FROM s WHERE id = 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 8765d6d2 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b080e913 s1 TRUNCATE TABLE x
+  ok 0
+>>> d6d6e2b9 s1 INSERT INTO x (x) SELECT fd(MAX(d)) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 98f9a13b s1 INSERT INTO x (n) SELECT fd(MAX(d)) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> dabe6dce s1 INSERT INTO x (y) SELECT fd(MAX(d)) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 8865d865 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> af80e780 s1 TRUNCATE TABLE x
+  ok 0
+>>> 5a88af16 s1 INSERT INTO x (x) SELECT fd(MAX(d)) k FROM s GROUP BY i ORDER BY i DESC
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> de028654 s1 INSERT INTO x (n) SELECT fd(MAX(d)) k FROM s GROUP BY i ORDER BY i DESC
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 152b12d3 s1 INSERT INTO x (y) SELECT fd(MAX(d)) k FROM s GROUP BY i ORDER BY i DESC
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 207efe36 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 65d6a539 s1 TRUNCATE TABLE x
+  ok 0
+>>> d439e7ab s1 INSERT INTO x (x) SELECT fd(MAX(d)) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 29517ec5 s1 INSERT INTO x (n) SELECT fd(MAX(d)) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 67de1252 s1 INSERT INTO x (y) SELECT fd(MAX(d)) k FROM s GROUP BY i WITH ROLLUP
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 217effc9 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 64d6a3a6 s1 TRUNCATE TABLE x
+  ok 0
+>>> 127cde0b s1 INSERT INTO x (x) SELECT fd(MAX(d)) k FROM s GROUP BY id
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> ae7ac615 s1 INSERT INTO x (n) SELECT fd(MAX(d)) k FROM s GROUP BY id
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 2f69cbc8 s1 INSERT INTO x (y) SELECT fd(MAX(d)) k FROM s GROUP BY id
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 1e7efb10 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 63d6a213 s1 TRUNCATE TABLE x
+  ok 0
+>>> 69f1c9ef s1 INSERT INTO x (x) SELECT fd(MAX(d)) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 4e13e981 s1 INSERT INTO x (n) SELECT fd(MAX(d)) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> ab7b1d5a s1 INSERT INTO x (y) SELECT fd(MAX(d)) k FROM s GROUP BY 1 + 1
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 1f7efca3 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 62d6a080 s1 TRUNCATE TABLE x
+  ok 0
+>>> dc38ae10 s1 INSERT INTO x (x) SELECT fd(MAX(d)) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 3e964ebe s1 INSERT INTO x (n) SELECT fd(MAX(d)) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> bc682ce5 s1 INSERT INTO x (y) SELECT fd(MAX(d)) k FROM s GROUP BY i HAVING COUNT(*) > 0
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 247f0482 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 69d6ab85 s1 TRUNCATE TABLE x
+  ok 0
+>>> f0b510ab s1 INSERT INTO x (x) SELECT fd(d) k FROM s
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> b6857fb9 s1 INSERT INTO x (n) SELECT fd(d) k FROM s
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 2eb2d1de s1 INSERT INTO x (y) SELECT fd(d) k FROM s
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 257f0615 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 68d6a9f2 s1 TRUNCATE TABLE x
+  ok 0
+>>> ef397290 s1 INSERT INTO x (x) SELECT ft(ti) k FROM s
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> aea0bda2 s1 INSERT INTO x (n) SELECT ft(ti) k FROM s
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 2f5a06ef s1 INSERT INTO x (y) SELECT ft(ti) k FROM s
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 227f015c s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 67d6a85f s1 TRUNCATE TABLE x
+  ok 0
+>>> c149acd4 s1 INSERT INTO x (x) SELECT fd(d) k FROM s GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b5860b1a s1 INSERT INTO x (n) SELECT fd(d) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> f7bc6fff s1 INSERT INTO x (y) SELECT fd(d) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 237f02ef s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 66d6a6cc s1 TRUNCATE TABLE x
+  ok 0
+>>> 9645b6c0 s1 INSERT INTO x (x) SELECT fd(d) + INTERVAL 1 DAY k FROM s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7a5882aa s1 INSERT INTO x (n) SELECT fd(d) + INTERVAL 1 DAY k FROM s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f2dd0067 s1 INSERT INTO x (y) SELECT fd(d) + INTERVAL 1 DAY k FROM s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 287f0ace s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  \N | 20240206 | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  20240206 | \N | \N
+  rows 9
+>>> 6dd6b1d1 s1 TRUNCATE TABLE x
+  ok 0
+>>> 92500ed0 s1 INSERT INTO x (x) SELECT MAX(d) OVER (PARTITION BY i) k FROM s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d278b83a s1 INSERT INTO x (n) SELECT MAX(d) OVER (PARTITION BY i) k FROM s
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 821210c7 s1 INSERT INTO x (y) SELECT MAX(d) OVER (PARTITION BY i) k FROM s
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 297f0c61 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 6cd6b03e s1 TRUNCATE TABLE x
+  ok 0
+>>> 2a142b31 s1 INSERT INTO x (x) SELECT FIRST_VALUE(ti) OVER () k FROM s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 8a6914e3 s1 INSERT INTO x (n) SELECT FIRST_VALUE(ti) OVER () k FROM s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7896ab7c s1 INSERT INTO x (y) SELECT FIRST_VALUE(ti) OVER () k FROM s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2681463f s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2020
+  \N | \N | 2020
+  \N | \N | 2020
+  \N | 20 | \N
+  \N | 20 | \N
+  \N | 20 | \N
+  20 | \N | \N
+  20 | \N | \N
+  20 | \N | \N
+  rows 9
+>>> 5fd45d30 s1 TRUNCATE TABLE x
+  ok 0
+>>> d72a0f1c s1 INSERT INTO x (x) SELECT MAX(MAX(d)) OVER () k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6a609b4e s1 INSERT INTO x (n) SELECT MAX(MAX(d)) OVER () k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> c589cedb s1 INSERT INTO x (y) SELECT MAX(MAX(d)) OVER () k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 258144ac s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240205000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> 60d45ec3 s1 TRUNCATE TABLE x
+  ok 0
+>>> 57f1090f s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM s ORDER BY id LIMIT 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8d7a0d35 s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM s ORDER BY id LIMIT 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 979a9f80 s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM s ORDER BY id LIMIT 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 28814965 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240204 | \N
+  20240204 | \N | \N
+  rows 3
+>>> 61d46056 s1 TRUNCATE TABLE x
+  ok 0
+>>> 99773636 s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM s ORDER BY i, ti
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a160c450 s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM s ORDER BY i, ti
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 33c77f97 s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM s ORDER BY i, ti
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 278147d2 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  \N | 20240206 | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  20240206 | \N | \N
+  rows 9
+>>> 62d461e9 s1 TRUNCATE TABLE x
+  ok 0
+>>> 0c936af0 s1 INSERT INTO x (x) SELECT d k FROM s ORDER BY ti
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 8e8f80ea s1 INSERT INTO x (n) SELECT d k FROM s ORDER BY ti
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 161adb79 s1 INSERT INTO x (y) SELECT d k FROM s ORDER BY ti
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 22813ff3 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 63d4637c s1 TRUNCATE TABLE x
+  ok 0
+>>> c74e5111 s1 INSERT INTO x (x) SELECT DATE(d) k FROM s ORDER BY ti
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2974b8e3 s1 INSERT INTO x (n) SELECT DATE(d) k FROM s ORDER BY ti
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c19eca88 s1 INSERT INTO x (y) SELECT DATE(d) k FROM s ORDER BY ti
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 21813e60 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240203 | \N
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  20240203 | \N | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  rows 9
+>>> 64d4650f s1 TRUNCATE TABLE x
+  ok 0
+>>> ae257c7a s1 INSERT INTO x (x) SELECT d k FROM (SELECT d FROM s) q
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 51b99cb0 s1 INSERT INTO x (n) SELECT d k FROM (SELECT d FROM s) q
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 5ea88ea3 s1 INSERT INTO x (y) SELECT d k FROM (SELECT d FROM s) q
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 24814319 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 65d466a2 s1 TRUNCATE TABLE x
+  ok 0
+>>> 801c862b s1 INSERT INTO x (x) SELECT e k FROM (SELECT d + INTERVAL 1 DAY e FROM s) q
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 6c45349d s1 INSERT INTO x (n) SELECT e k FROM (SELECT d + INTERVAL 1 DAY e FROM s) q
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 42353d54 s1 INSERT INTO x (y) SELECT e k FROM (SELECT d + INTERVAL 1 DAY e FROM s) q
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 23814186 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  \N | 20240206 | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  20240206 | \N | \N
+  rows 9
+>>> 66d46835 s1 TRUNCATE TABLE x
+  ok 0
+>>> 09bc9425 s1 INSERT INTO x (x) SELECT e k FROM (SELECT IFNULL(d, d) e FROM s) q
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> ae7f6b1f s1 INSERT INTO x (n) SELECT e k FROM (SELECT IFNULL(d, d) e FROM s) q
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 930448a6 s1 INSERT INTO x (y) SELECT e k FROM (SELECT IFNULL(d, d) e FROM s) q
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 2e8152d7 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 67d469c8 s1 TRUNCATE TABLE x
+  ok 0
+>>> b436336d s1 INSERT INTO x (x) SELECT e k FROM (SELECT MAX(d) e FROM s) q
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6c325497 s1 INSERT INTO x (n) SELECT e k FROM (SELECT MAX(d) e FROM s) q
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> da783efa s1 INSERT INTO x (y) SELECT e k FROM (SELECT MAX(d) e FROM s) q
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 2d815144 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240205000000 | \N | \N
+  rows 1
+>>> 68d46b5b s1 TRUNCATE TABLE x
+  ok 0
+>>> 585156d2 s1 INSERT INTO x (x) SELECT e k FROM (SELECT MAX(d) e FROM s GROUP BY i) q
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 15b6f9a0 s1 INSERT INTO x (n) SELECT e k FROM (SELECT MAX(d) e FROM s GROUP BY i) q
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 7e343a47 s1 INSERT INTO x (y) SELECT e k FROM (SELECT MAX(d) e FROM s GROUP BY i) q
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b479d704 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> f1dbfecb s1 TRUNCATE TABLE x
+  ok 0
+>>> b8d70cd5 s1 INSERT INTO x (x) SELECT MAX(d) k FROM p GROUP BY i, j
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> d7a4e443 s1 INSERT INTO x (n) SELECT MAX(d) k FROM p GROUP BY i, j
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> e6290342 s1 INSERT INTO x (y) SELECT MAX(d) k FROM p GROUP BY i, j
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b579d897 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> f0dbfd38 s1 TRUNCATE TABLE x
+  ok 0
+>>> 476e3d6c s1 INSERT INTO x (x) SELECT MAX(d) k FROM p GROUP BY v
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b4f614b6 s1 INSERT INTO x (n) SELECT MAX(d) k FROM p GROUP BY v
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> ae20d555 s1 INSERT INTO x (y) SELECT MAX(d) k FROM p GROUP BY v
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b679da2a s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240205000000 | \N | \N
+  rows 1
+>>> f3dc01f1 s1 TRUNCATE TABLE x
+  ok 0
+>>> a53b71a2 s1 INSERT INTO x (x) SELECT MAX(d) k FROM p GROUP BY t
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 56897cc0 s1 INSERT INTO x (n) SELECT MAX(d) k FROM p GROUP BY t
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 4fb43d5f s1 INSERT INTO x (y) SELECT MAX(d) k FROM p GROUP BY t
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b779dbbd s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240205000000 | \N | \N
+  rows 1
+>>> f2dc005e s1 TRUNCATE TABLE x
+  ok 0
+>>> 94b6e883 s1 INSERT INTO x (x) SELECT MAX(d) k FROM p GROUP BY i + 1
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6a6d76a5 s1 INSERT INTO x (n) SELECT MAX(d) k FROM p GROUP BY i + 1
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> fe1b14e6 s1 INSERT INTO x (y) SELECT MAX(d) k FROM p GROUP BY i + 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b079d0b8 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> f5dc0517 s1 TRUNCATE TABLE x
+  ok 0
+>>> f3d2db01 s1 INSERT INTO x (x) SELECT MAX(d) k FROM p GROUP BY i, v
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> ed9ee267 s1 INSERT INTO x (n) SELECT MAX(d) k FROM p GROUP BY i, v
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> d358695e s1 INSERT INTO x (y) SELECT MAX(d) k FROM p GROUP BY i, v
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b179d24b s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> f4dc0384 s1 TRUNCATE TABLE x
+  ok 0
+>>> eda3b2f5 s1 INSERT INTO x (x) SELECT MAX(d) k FROM p WHERE v = 'a' GROUP BY v
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> dcb558db s1 INSERT INTO x (n) SELECT MAX(d) k FROM p WHERE v = 'a' GROUP BY v
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 22392b6c s1 INSERT INTO x (y) SELECT MAX(d) k FROM p WHERE v = 'a' GROUP BY v
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> b279d3de s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> f7dc083d s1 TRUNCATE TABLE x
+  ok 0
+>>> 35c01b3e s1 INSERT INTO x (x) SELECT MAX(d) k FROM s WHERE i = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> f2ff61d8 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s WHERE i = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 0e07b7a3 s1 INSERT INTO x (y) SELECT MAX(d) k FROM s WHERE i = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> b379d571 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> f6dc06aa s1 TRUNCATE TABLE x
+  ok 0
+>>> a75c8e4e s1 INSERT INTO x (x) SELECT MAX(d) k FROM p IGNORE INDEX (ki) GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a90e8ecc s1 INSERT INTO x (n) SELECT MAX(d) k FROM p IGNORE INDEX (ki) GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 4ecf9d93 s1 INSERT INTO x (y) SELECT MAX(d) k FROM p IGNORE INDEX (ki) GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> ac79ca6c s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> e9dbf233 s1 TRUNCATE TABLE x
+  ok 0
+>>> 4ed91146 s1 INSERT INTO x (x) SELECT MAX(d) k FROM s GROUP BY i LIMIT 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0eee5968 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s GROUP BY i LIMIT 1
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 211d6abf s1 INSERT INTO x (y) SELECT MAX(d) k FROM s GROUP BY i LIMIT 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> ad79cbff s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  rows 1
+>>> e8dbf0a0 s1 TRUNCATE TABLE x
+  ok 0
+>>> 03ec3a2e s1 INSERT INTO x (x) SELECT MAX(d) k FROM s GROUP BY i HAVING MAX(d) > 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3144a0d0 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s GROUP BY i HAVING MAX(d) > 0
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 8ae659a3 s1 INSERT INTO x (y) SELECT MAX(d) k FROM s GROUP BY i HAVING MAX(d) > 0
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> ba7c1f0d s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> ebd9b6c2 s1 TRUNCATE TABLE x
+  ok 0
+>>> d653a936 s1 INSERT INTO x (x) SELECT MAX(s.d) k FROM p JOIN s USING (id) GROUP BY s.i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 213adf48 s1 INSERT INTO x (n) SELECT MAX(s.d) k FROM p JOIN s USING (id) GROUP BY s.i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> d6f8eb87 s1 INSERT INTO x (y) SELECT MAX(s.d) k FROM p JOIN s USING (id) GROUP BY s.i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b97c1d7a s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> ecd9b855 s1 TRUNCATE TABLE x
+  ok 0
+>>> d1ab97eb s1 INSERT INTO x (x) SELECT MAX(s.d) k FROM s LEFT JOIN p USING (id) GROUP BY s.i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1f04f0ad s1 INSERT INTO x (n) SELECT MAX(s.d) k FROM s LEFT JOIN p USING (id) GROUP BY s.i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 97e04e74 s1 INSERT INTO x (y) SELECT MAX(s.d) k FROM s LEFT JOIN p USING (id) GROUP BY s.i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b87c1be7 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> e9d9b39c s1 TRUNCATE TABLE x
+  ok 0
+>>> f34031c9 s1 INSERT INTO x (x) SELECT MAX(s.d) k FROM s JOIN p USING (id) GROUP BY s.i, p.i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2d6c1903 s1 INSERT INTO x (n) SELECT MAX(s.d) k FROM s JOIN p USING (id) GROUP BY s.i, p.i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 33cf5baa s1 INSERT INTO x (y) SELECT MAX(s.d) k FROM s JOIN p USING (id) GROUP BY s.i, p.i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b77c1a54 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> ead9b52f s1 TRUNCATE TABLE x
+  ok 0
+>>> 6921b5cd s1 INSERT INTO x (x) SELECT MAX(d) k FROM (SELECT d, i FROM s) q GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5a294ed7 s1 INSERT INTO x (n) SELECT MAX(d) k FROM (SELECT d, i FROM s) q GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 3f16176e s1 INSERT INTO x (y) SELECT MAX(d) k FROM (SELECT d, i FROM s) q GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b67c18c1 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> e7d9b076 s1 TRUNCATE TABLE x
+  ok 0
+>>> 847dc20a s1 INSERT INTO x (x) SELECT MAX(d) k FROM s GROUP BY i, d
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4c1e1988 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s GROUP BY i, d
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 4337175d s1 INSERT INTO x (y) SELECT MAX(d) k FROM s GROUP BY i, d
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b57c172e s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> e8d9b209 s1 TRUNCATE TABLE x
+  ok 0
+>>> dd85029b s1 INSERT INTO x (x) SELECT MAX(d) k FROM s GROUP BY i HAVING STD(id) >= 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9e22a689 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s GROUP BY i HAVING STD(id) >= 0
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 900e8976 s1 INSERT INTO x (y) SELECT MAX(d) k FROM s GROUP BY i HAVING STD(id) >= 0
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b47c159b s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> e5d9ad50 s1 TRUNCATE TABLE x
+  ok 0
+>>> 3dc7fdd5 s1 INSERT INTO x (x) SELECT MAX(d) k FROM s GROUP BY i HAVING BIT_OR(id) >= 0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a0f76fe3 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s GROUP BY i HAVING BIT_OR(id) >= 0
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 3bd3a82e s1 INSERT INTO x (y) SELECT MAX(d) k FROM s GROUP BY i HAVING BIT_OR(id) >= 0
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b37c1408 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> e6d9aee3 s1 TRUNCATE TABLE x
+  ok 0
+>>> 4b4c3958 s1 INSERT INTO x (x) SELECT MAX(d) k FROM s GROUP BY i, (SELECT 1)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4696c2fa s1 INSERT INTO x (n) SELECT MAX(d) k FROM s GROUP BY i, (SELECT 1)
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> e5692fdd s1 INSERT INTO x (y) SELECT MAX(d) k FROM s GROUP BY i, (SELECT 1)
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b27c1275 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> f3d9c35a s1 TRUNCATE TABLE x
+  ok 0
+>>> b70773ab s1 INSERT INTO x (x) SELECT MAX(d) k FROM s, (SELECT 1 z) y GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e0eb51f1 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s, (SELECT 1 z) y GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 29ccb2ea s1 INSERT INTO x (y) SELECT MAX(d) k FROM s, (SELECT 1 z) y GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b17c10e2 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> f4d9c4ed s1 TRUNCATE TABLE x
+  ok 0
+>>> adfa5a1d s1 INSERT INTO x (x) SELECT MAX(d) k FROM s WHERE id IN (1, 2) GROUP BY i
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0306fc5b s1 INSERT INTO x (n) SELECT MAX(d) k FROM s WHERE id IN (1, 2) GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> cc304a16 s1 INSERT INTO x (y) SELECT MAX(d) k FROM s WHERE id IN (1, 2) GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 28747d72 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  rows 1
+>>> fde08edd s1 TRUNCATE TABLE x
+  ok 0
+>>> 44ad0da8 s1 INSERT INTO x (x) SELECT DATE(d) k FROM p GROUP BY d
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bd08c2b2 s1 INSERT INTO x (n) SELECT DATE(d) k FROM p GROUP BY d
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a3087083 s1 INSERT INTO x (y) SELECT DATE(d) k FROM p GROUP BY d
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 29747f05 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240203 | \N
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  20240203 | \N | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  rows 9
+>>> fce08d4a s1 TRUNCATE TABLE x
+  ok 0
+>>> 511c5f9d s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d3764cdf s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> c0f6363c s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 26747a4c s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  20240206000000 | \N | \N
+  rows 3
+>>> fbe08bb7 s1 TRUNCATE TABLE x
+  ok 0
+>>> b0034548 s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY d
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1f8c98a6 s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY d
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b9458209 s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY d
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 27747bdf s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  \N | 20240206 | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  20240206 | \N | \N
+  rows 9
+>>> fae08a24 s1 TRUNCATE TABLE x
+  ok 0
+>>> b0f2e08b s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k ORDER BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> e7d7e22d s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k ORDER BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> be9d18b8 s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k ORDER BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 24747726 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  20240206000000 | \N | \N
+  rows 3
+>>> f9e08891 s1 TRUNCATE TABLE x
+  ok 0
+>>> 7056a035 s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k LIMIT 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f701bfef s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k LIMIT 1
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 6333411c s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k LIMIT 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 257478b9 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  rows 1
+>>> f8e086fe s1 TRUNCATE TABLE x
+  ok 0
+>>> d51df058 s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k, i
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 77aff00e s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k, i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 99b42b33 s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k, i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 22747400 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  20240206000000 | \N | \N
+  rows 3
+>>> f7e0856b s1 TRUNCATE TABLE x
+  ok 0
+>>> 58d716a1 s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM p WHERE i = 1 GROUP BY k
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> b643bf1b s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM p WHERE i = 1 GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 3a5f02b4 s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM p WHERE i = 1 GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 23747593 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> f6e083d8 s1 TRUNCATE TABLE x
+  ok 0
+>>> d157593b s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k WITH ROLLUP
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 21324421 s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k WITH ROLLUP
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 8b3c6d12 s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM p GROUP BY k WITH ROLLUP
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 30748a0a s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> f5e08245 s1 TRUNCATE TABLE x
+  ok 0
+>>> 41d096db s1 INSERT INTO x (x) SELECT IFNULL(d, d) k FROM p GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c7585bcd s1 INSERT INTO x (n) SELECT IFNULL(d, d) k FROM p GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> d064d8c2 s1 INSERT INTO x (y) SELECT IFNULL(d, d) k FROM p GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 31748b9d s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> f4e080b2 s1 TRUNCATE TABLE x
+  ok 0
+>>> 53877f4a s1 INSERT INTO x (x) SELECT IFNULL(d, d) k FROM p GROUP BY d
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> a5a0a738 s1 INSERT INTO x (n) SELECT IFNULL(d, d) k FROM p GROUP BY d
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 0c7a5863 s1 INSERT INTO x (y) SELECT IFNULL(d, d) k FROM p GROUP BY d
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> ae778efb s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> f7de46d4 s1 TRUNCATE TABLE x
+  ok 0
+>>> b0563cc9 s1 INSERT INTO x (x) SELECT IFNULL(d, d) k FROM p GROUP BY k ORDER BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 8373d03b s1 INSERT INTO x (n) SELECT IFNULL(d, d) k FROM p GROUP BY k ORDER BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> c3861ed6 s1 INSERT INTO x (y) SELECT IFNULL(d, d) k FROM p GROUP BY k ORDER BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> ad778d68 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> f8de4867 s1 TRUNCATE TABLE x
+  ok 0
+>>> eb460223 s1 INSERT INTO x (x) SELECT IFNULL(d, d) k FROM p GROUP BY k LIMIT 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> cd605865 s1 INSERT INTO x (n) SELECT IFNULL(d, d) k FROM p GROUP BY k LIMIT 1
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 566953aa s1 INSERT INTO x (y) SELECT IFNULL(d, d) k FROM p GROUP BY k LIMIT 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b0779221 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  rows 1
+>>> f9de49fa s1 TRUNCATE TABLE x
+  ok 0
+>>> d84499da s1 INSERT INTO x (x) SELECT IFNULL(d, d) k FROM p GROUP BY k, i
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b243e628 s1 INSERT INTO x (n) SELECT IFNULL(d, d) k FROM p GROUP BY k, i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 21a34f6d s1 INSERT INTO x (y) SELECT IFNULL(d, d) k FROM p GROUP BY k, i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> af77908e s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> fade4b8d s1 TRUNCATE TABLE x
+  ok 0
+>>> 78745e67 s1 INSERT INTO x (x) SELECT IFNULL(d, d) k FROM p WHERE i = 1 GROUP BY k
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 33f1e311 s1 INSERT INTO x (n) SELECT IFNULL(d, d) k FROM p WHERE i = 1 GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> ec32766a s1 INSERT INTO x (y) SELECT IFNULL(d, d) k FROM p WHERE i = 1 GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b2779547 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  rows 2
+>>> f3de4088 s1 TRUNCATE TABLE x
+  ok 0
+>>> b5a3441d s1 INSERT INTO x (x) SELECT IFNULL(d, d) k FROM p GROUP BY k WITH ROLLUP
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 68e2bd4b s1 INSERT INTO x (n) SELECT IFNULL(d, d) k FROM p GROUP BY k WITH ROLLUP
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> b4401f1c s1 INSERT INTO x (y) SELECT IFNULL(d, d) k FROM p GROUP BY k WITH ROLLUP
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> b17793b4 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> f4de421b s1 TRUNCATE TABLE x
+  ok 0
+>>> 3690f617 s1 INSERT INTO x (x) SELECT fd(d) k FROM p GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9b1c1549 s1 INSERT INTO x (n) SELECT fd(d) k FROM p GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> d0fec11c s1 INSERT INTO x (y) SELECT fd(d) k FROM p GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> b477986d s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> f5de43ae s1 TRUNCATE TABLE x
+  ok 0
+>>> d1b0de6e s1 INSERT INTO x (x) SELECT fd(d) k FROM p GROUP BY d
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> a2ccc97c s1 INSERT INTO x (n) SELECT fd(d) k FROM p GROUP BY d
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 494d4369 s1 INSERT INTO x (y) SELECT fd(d) k FROM p GROUP BY d
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> b37796da s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> f6de4541 s1 TRUNCATE TABLE x
+  ok 0
+>>> 62beb6c5 s1 INSERT INTO x (x) SELECT fd(d) k FROM p GROUP BY k ORDER BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 73ac44a7 s1 INSERT INTO x (n) SELECT fd(d) k FROM p GROUP BY k ORDER BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> f5009bd8 s1 INSERT INTO x (y) SELECT fd(d) k FROM p GROUP BY k ORDER BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> a6778263 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> efde3a3c s1 TRUNCATE TABLE x
+  ok 0
+>>> 2bc4f187 s1 INSERT INTO x (x) SELECT fd(d) k FROM p GROUP BY k LIMIT 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 99bd3329 s1 INSERT INTO x (n) SELECT fd(d) k FROM p GROUP BY k LIMIT 1
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 29fb18bc s1 INSERT INTO x (y) SELECT fd(d) k FROM p GROUP BY k LIMIT 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> a57780d0 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  rows 1
+>>> f0de3bcf s1 TRUNCATE TABLE x
+  ok 0
+>>> 3b288596 s1 INSERT INTO x (x) SELECT fd(d) k FROM p GROUP BY k, i
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> af7da0d4 s1 INSERT INTO x (n) SELECT fd(d) k FROM p GROUP BY k, i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 2ebafa93 s1 INSERT INTO x (y) SELECT fd(d) k FROM p GROUP BY k, i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 1c6fed60 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 69e5b60f s1 TRUNCATE TABLE x
+  ok 0
+>>> 6582dd63 s1 INSERT INTO x (x) SELECT fd(d) k FROM p WHERE i = 1 GROUP BY k
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> b3b8c88d s1 INSERT INTO x (n) SELECT fd(d) k FROM p WHERE i = 1 GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 931a5fd4 s1 INSERT INTO x (y) SELECT fd(d) k FROM p WHERE i = 1 GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 1d6feef3 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  rows 2
+>>> 68e5b47c s1 TRUNCATE TABLE x
+  ok 0
+>>> 5309cc0b s1 INSERT INTO x (x) SELECT d k FROM p GROUP BY d
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4acb0505 s1 INSERT INTO x (n) SELECT d k FROM p GROUP BY d
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 3885f290 s1 INSERT INTO x (y) SELECT d k FROM p GROUP BY d
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 1e6ff086 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 6be5b935 s1 TRUNCATE TABLE x
+  ok 0
+>>> 492e33ed s1 INSERT INTO x (x) SELECT d k FROM p GROUP BY d WITH ROLLUP
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 771d5873 s1 INSERT INTO x (n) SELECT d k FROM p GROUP BY d WITH ROLLUP
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 63e000e6 s1 INSERT INTO x (y) SELECT d k FROM p GROUP BY d WITH ROLLUP
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 1f6ff219 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 6ae5b7a2 s1 TRUNCATE TABLE x
+  ok 0
+>>> c22359a4 s1 INSERT INTO x (x) SELECT SQL_BIG_RESULT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> a323c73a s1 INSERT INTO x (n) SELECT SQL_BIG_RESULT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 2e035afd s1 INSERT INTO x (y) SELECT SQL_BIG_RESULT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 206ff3ac s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 65e5afc3 s1 TRUNCATE TABLE x
+  ok 0
+>>> 5e6fb60a s1 INSERT INTO x (x) SELECT SQL_BIG_RESULT DATE(dt) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 689add3c s1 INSERT INTO x (n) SELECT SQL_BIG_RESULT DATE(dt) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4f376345 s1 INSERT INTO x (y) SELECT SQL_BIG_RESULT DATE(dt) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 216ff53f s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240203 | \N
+  20240203 | \N | \N
+  rows 3
+>>> 64e5ae30 s1 TRUNCATE TABLE x
+  ok 0
+>>> 5c430416 s1 INSERT INTO x (x) SELECT SQL_SMALL_RESULT MAX(d) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 97cc9b4c s1 INSERT INTO x (n) SELECT SQL_SMALL_RESULT MAX(d) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 665f831d s1 INSERT INTO x (y) SELECT SQL_SMALL_RESULT MAX(d) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 226ff6d2 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> 67e5b2e9 s1 TRUNCATE TABLE x
+  ok 0
+>>> 4e0da0e7 s1 INSERT INTO x (x) SELECT SQL_SMALL_RESULT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> d3ec1f21 s1 INSERT INTO x (n) SELECT SQL_SMALL_RESULT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> ff330dc6 s1 INSERT INTO x (y) SELECT SQL_SMALL_RESULT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 236ff865 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 66e5b156 s1 TRUNCATE TABLE x
+  ok 0
+>>> f74270fb s1 INSERT INTO x (x) SELECT SQL_SMALL_RESULT DATE(dt) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 474395e1 s1 INSERT INTO x (n) SELECT SQL_SMALL_RESULT DATE(dt) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ff817800 s1 INSERT INTO x (y) SELECT SQL_SMALL_RESULT DATE(dt) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 246ff9f8 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240203 | \N
+  20240203 | \N | \N
+  rows 3
+>>> 71e5c2a7 s1 TRUNCATE TABLE x
+  ok 0
+>>> 19ff832d s1 INSERT INTO x (x) SELECT SQL_BUFFER_RESULT MAX(d) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 02d84883 s1 INSERT INTO x (n) SELECT SQL_BUFFER_RESULT MAX(d) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 1f9a5380 s1 INSERT INTO x (y) SELECT SQL_BUFFER_RESULT MAX(d) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 256ffb8b s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> 70e5c114 s1 TRUNCATE TABLE x
+  ok 0
+>>> 86cfe4b6 s1 INSERT INTO x (x) SELECT SQL_BUFFER_RESULT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> c9a88568 s1 INSERT INTO x (n) SELECT SQL_BUFFER_RESULT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 352a66e5 s1 INSERT INTO x (y) SELECT SQL_BUFFER_RESULT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 22723569 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 63e36e06 s1 TRUNCATE TABLE x
+  ok 0
+>>> c4d17e70 s1 INSERT INTO x (x) SELECT SQL_BUFFER_RESULT DATE(dt) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d23c7306 s1 INSERT INTO x (n) SELECT SQL_BUFFER_RESULT DATE(dt) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 23a5092d s1 INSERT INTO x (y) SELECT SQL_BUFFER_RESULT DATE(dt) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 217233d6 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240203 | \N
+  20240203 | \N | \N
+  rows 3
+>>> 64e36f99 s1 TRUNCATE TABLE x
+  ok 0
+>>> d4fbd826 s1 INSERT INTO x (x) SELECT DISTINCT MAX(d) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f2205f18 s1 INSERT INTO x (n) SELECT DISTINCT MAX(d) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 20f29b5d s1 INSERT INTO x (y) SELECT DISTINCT MAX(d) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 20723243 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> 61e36ae0 s1 TRUNCATE TABLE x
+  ok 0
+>>> 1a72a0d7 s1 INSERT INTO x (x) SELECT DISTINCT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> e293fadd s1 INSERT INTO x (n) SELECT DISTINCT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> fc784286 s1 INSERT INTO x (y) SELECT DISTINCT MAX(d) k FROM s
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 1f7230b0 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 62e36c73 s1 TRUNCATE TABLE x
+  ok 0
+>>> ef4e3c6d s1 INSERT INTO x (x) SELECT DISTINCT d + INTERVAL 1 DAY k FROM s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 0d944d6b s1 INSERT INTO x (n) SELECT DISTINCT d + INTERVAL 1 DAY k FROM s
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> bb0322e8 s1 INSERT INTO x (y) SELECT DISTINCT d + INTERVAL 1 DAY k FROM s
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 26723bb5 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  20240206000000 | \N | \N
+  rows 3
+>>> 67e37452 s1 TRUNCATE TABLE x
+  ok 0
+>>> ad1df82b s1 INSERT INTO x (x) SELECT DISTINCT DATE(dt) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4c996125 s1 INSERT INTO x (n) SELECT DISTINCT DATE(dt) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fc83e3c0 s1 INSERT INTO x (y) SELECT DISTINCT DATE(dt) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 25723a22 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240203 | \N
+  20240203 | \N | \N
+  rows 3
+>>> 68e375e5 s1 TRUNCATE TABLE x
+  ok 0
+>>> 28170706 s1 INSERT INTO x (x) VALUES (CASE WHEN 1 THEN MAKEDATE(2024, 9) END)
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> fa88eee0 s1 INSERT INTO x (n) VALUES (CASE WHEN 1 THEN MAKEDATE(2024, 9) END)
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> bf428343 s1 INSERT INTO x (y) VALUES (CASE WHEN 1 THEN MAKEDATE(2024, 9) END)
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 2472388f s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 65e3712c s1 TRUNCATE TABLE x
+  ok 0
+>>> 5ac86cbf s1 INSERT INTO x (x) VALUES ((SELECT DATE'2024-02-03'))
+  ok 1
+>>> 76351891 s1 INSERT INTO x (n) VALUES ((SELECT DATE'2024-02-03'))
+  ok 1
+>>> 09d1a120 s1 INSERT INTO x (y) VALUES ((SELECT DATE'2024-02-03'))
+  ok 1
+>>> 237236fc s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240203 | \N
+  20240203 | \N | \N
+  rows 3
+>>> 66e372bf s1 TRUNCATE TABLE x
+  ok 0
+>>> 18e452d9 s1 INSERT INTO x (x) VALUES (fd('2024-02-03'))
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> f5334e03 s1 INSERT INTO x (n) VALUES (fd('2024-02-03'))
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> b70e6f94 s1 INSERT INTO x (y) VALUES (fd('2024-02-03'))
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 2a724201 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 6be37a9e s1 TRUNCATE TABLE x
+  ok 0
+>>> 6f320ad0 s1 INSERT INTO x (x) VALUES (ft('00:00:20'))
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> bfa22a66 s1 INSERT INTO x (n) VALUES (ft('00:00:20'))
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 77d2f995 s1 INSERT INTO x (y) VALUES (ft('00:00:20'))
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 2972406e s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 6ce37c31 s1 TRUNCATE TABLE x
+  ok 0
+>>> 91b5b5d9 s1 INSERT INTO x (x) VALUES (ADDDATE(DATE'2024-02-03', 1))
+  ok 1
+>>> 38c3ddbf s1 INSERT INTO x (n) VALUES (ADDDATE(DATE'2024-02-03', 1))
+  ok 1
+>>> baa8d9cc s1 INSERT INTO x (y) VALUES (ADDDATE(DATE'2024-02-03', 1))
+  ok 1
+>>> 30929f1e s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240204 | \N
+  20240204 | \N | \N
+  rows 3
+>>> f5eb0fa1 s1 TRUNCATE TABLE x
+  ok 0
+>>> d1c34b1b s1 INSERT INTO x (x) VALUES (TIMESTAMP('2024-02-03'))
+  ok 1
+>>> cb400b91 s1 INSERT INTO x (n) VALUES (TIMESTAMP('2024-02-03'))
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> fde3f714 s1 INSERT INTO x (y) VALUES (TIMESTAMP('2024-02-03'))
+  ok 1
+>>> 3192a0b1 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  20240203000000 | \N | \N
+  rows 2
+>>> f4eb0e0e s1 TRUNCATE TABLE x
+  ok 0
+>>> d2d8cd39 s1 INSERT INTO x (x) VALUES (CONVERT_TZ('2024-02-03 00:00:00', '+00:00', '+00:00'))
+  ok 1
+>>> ae0e304f s1 INSERT INTO x (n) VALUES (CONVERT_TZ('2024-02-03 00:00:00', '+00:00', '+00:00'))
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> d685f17a s1 INSERT INTO x (y) VALUES (CONVERT_TZ('2024-02-03 00:00:00', '+00:00', '+00:00'))
+  ok 1
+>>> 2e929bf8 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  20240203000000 | \N | \N
+  rows 2
+>>> f3eb0c7b s1 TRUNCATE TABLE x
+  ok 0
+>>> 00151d36 s1 INSERT INTO x (x) VALUES (STR_TO_DATE('2024-02-03', '%Y-%m-%d'))
+  ok 1
+>>> a35fba0c s1 INSERT INTO x (n) VALUES (STR_TO_DATE('2024-02-03', '%Y-%m-%d'))
+  ok 1
+>>> 6531820d s1 INSERT INTO x (y) VALUES (STR_TO_DATE('2024-02-03', '%Y-%m-%d'))
+  ok 1
+>>> 2f929d8b s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240203 | \N
+  20240203 | \N | \N
+  rows 3
+>>> f2eb0ae8 s1 TRUNCATE TABLE x
+  ok 0
+>>> 4fca8c6c s1 INSERT INTO x (x) VALUES (CAST(20240203 AS DATE))
+  ok 1
+>>> ce93820e s1 INSERT INTO x (n) VALUES (CAST(20240203 AS DATE))
+  ok 1
+>>> 91eb31b5 s1 INSERT INTO x (y) VALUES (CAST(20240203 AS DATE))
+  ok 1
+>>> 3492a56a s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240203 | \N
+  20240203 | \N | \N
+  rows 3
+>>> f9eb15ed s1 TRUNCATE TABLE x
+  ok 0
+>>> 33ec53ce s1 INSERT INTO x (x) VALUES (CAST(NULL AS DATE))
+  ok 1
+>>> 73c93d14 s1 INSERT INTO x (n) VALUES (CAST(NULL AS DATE))
+  ok 1
+>>> eb2b904f s1 INSERT INTO x (y) VALUES (CAST(NULL AS DATE))
+  ok 1
+>>> 3592a6fd s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | \N
+  \N | \N | \N
+  \N | \N | \N
+  rows 3
+>>> f8eb145a s1 TRUNCATE TABLE x
+  ok 0
+>>> b3b7193a s1 INSERT INTO x (x) SELECT d k FROM s UNION SELECT d FROM s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f116ee50 s1 INSERT INTO x (n) SELECT d k FROM s UNION SELECT d FROM s
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 631ee0db s1 INSERT INTO x (y) SELECT d k FROM s UNION SELECT d FROM s
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 3292a244 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> f7eb12c7 s1 TRUNCATE TABLE x
+  ok 0
+>>> 433d8bc1 s1 INSERT INTO x (x) SELECT d k FROM s UNION ALL SELECT d FROM s
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 53d6f63f s1 INSERT INTO x (n) SELECT d k FROM s UNION ALL SELECT d FROM s
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 2955aeb4 s1 INSERT INTO x (y) SELECT d k FROM s UNION ALL SELECT d FROM s
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 3392a3d7 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 6
+>>> f6eb1134 s1 TRUNCATE TABLE x
+  ok 0
+>>> 33f04633 s1 INSERT INTO x (x) SELECT d + INTERVAL 1 DAY k FROM s UNION SELECT d FROM s
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> c42f60bd s1 INSERT INTO x (n) SELECT d + INTERVAL 1 DAY k FROM s UNION SELECT d FROM s
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 6293383c s1 INSERT INTO x (y) SELECT d + INTERVAL 1 DAY k FROM s UNION SELECT d FROM s
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 28929286 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  20240206000000 | \N | \N
+  rows 4
+>>> edeb0309 s1 TRUNCATE TABLE x
+  ok 0
+>>> a6473279 s1 INSERT INTO x (x) SELECT MAX(d) k FROM s UNION SELECT NULL
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0d58854f s1 INSERT INTO x (n) SELECT MAX(d) k FROM s UNION SELECT NULL
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 2f6ac59e s1 INSERT INTO x (y) SELECT MAX(d) k FROM s UNION SELECT NULL
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 29929419 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> eceb0176 s1 TRUNCATE TABLE x
+  ok 0
+>>> ee75224b s1 INSERT INTO x (x) SELECT MAX(d) k FROM s UNION ALL SELECT MAX(d) FROM s
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6e0c1249 s1 INSERT INTO x (n) SELECT MAX(d) k FROM s UNION ALL SELECT MAX(d) FROM s
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 7726809a s1 INSERT INTO x (y) SELECT MAX(d) k FROM s UNION ALL SELECT MAX(d) FROM s
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 3694e727 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240205000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 2
+>>> 6fe7fe18 s1 TRUNCATE TABLE x
+  ok 0
+>>> ffbe8f3e s1 INSERT INTO x (x) SELECT DATE'2024-02-03' k UNION ALL SELECT MAKEDATE(2024, 9) LIMIT 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f0c60f6c s1 INSERT INTO x (n) SELECT DATE'2024-02-03' k UNION ALL SELECT MAKEDATE(2024, 9) LIMIT 1
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 46e54109 s1 INSERT INTO x (y) SELECT DATE'2024-02-03' k UNION ALL SELECT MAKEDATE(2024, 9) LIMIT 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 3594e594 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  rows 1
+>>> 70e7ffab s1 TRUNCATE TABLE x
+  ok 0
+>>> e70ae2c2 s1 INSERT INTO x (x) SELECT DISTINCT MAKEDATE(2024, id) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> eea90318 s1 INSERT INTO x (n) SELECT DISTINCT MAKEDATE(2024, id) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 96d6e2a9 s1 INSERT INTO x (y) SELECT DISTINCT MAKEDATE(2024, id) k FROM s WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3894ea4d s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | 20240101 | \N
+  20240101 | \N | \N
+  rows 3
+>>> 71e8013e s1 TRUNCATE TABLE x
+  ok 0
+>>> e5fd91f5 s1 INSERT INTO x (x) SELECT (SELECT d) k FROM s
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a4a50dcb s1 INSERT INTO x (n) SELECT (SELECT d) k FROM s
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 1d04ac1e s1 INSERT INTO x (y) SELECT (SELECT d) k FROM s
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 3794e8ba s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 72e802d1 s1 TRUNCATE TABLE x
+  ok 0
+>>> 9d0647fe s1 INSERT INTO x (x) SELECT q.d k FROM s LEFT JOIN s q ON q.id = s.id + 1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 66890ca4 s1 INSERT INTO x (n) SELECT q.d k FROM s LEFT JOIN s q ON q.id = s.id + 1
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> dd80de49 s1 INSERT INTO x (y) SELECT q.d k FROM s LEFT JOIN s q ON q.id = s.id + 1
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 3294e0db s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 73e80464 s1 TRUNCATE TABLE x
+  ok 0
+>>> 6bd6dd30 s1 INSERT INTO x (x) SELECT DATE(dt) k FROM s GROUP BY i, d
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.s.dt' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 26201fb6 s1 INSERT INTO x (n) SELECT DATE(dt) k FROM s GROUP BY i, d
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.s.dt' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 0afdf9cf s1 INSERT INTO x (y) SELECT DATE(dt) k FROM s GROUP BY i, d
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.s.dt' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 3194df48 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 74e805f7 s1 TRUNCATE TABLE x
+  ok 0
+>>> bbbd2212 s1 INSERT INTO x (x) SELECT DATE(dt) k FROM s GROUP BY DATE(dt)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d0305388 s1 INSERT INTO x (n) SELECT DATE(dt) k FROM s GROUP BY DATE(dt)
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 99fa95cd s1 INSERT INTO x (y) SELECT DATE(dt) k FROM s GROUP BY DATE(dt)
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 3494e401 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 75e8078a s1 TRUNCATE TABLE x
+  ok 0
+>>> 61eacb2d s1 INSERT INTO x (x) SELECT DATE(ts) k FROM s GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 5d395007 s1 INSERT INTO x (n) SELECT DATE(ts) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 7b4004cc s1 INSERT INTO x (y) SELECT DATE(ts) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 3394e26e s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> 76e8091d s1 TRUNCATE TABLE x
+  ok 0
+>>> 53934ca5 s1 INSERT INTO x (x) SELECT DATE(ts) k FROM s GROUP BY i, d
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.s.ts' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 6ef3e097 s1 INSERT INTO x (n) SELECT DATE(ts) k FROM s GROUP BY i, d
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.s.ts' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> bf3e3f0e s1 INSERT INTO x (y) SELECT DATE(ts) k FROM s GROUP BY i, d
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.s.ts' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 2e94da8f s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 67e7f180 s1 TRUNCATE TABLE x
+  ok 0
+>>> 783e3cc9 s1 INSERT INTO x (x) SELECT DATE(ts) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f67c23bb s1 INSERT INTO x (n) SELECT DATE(ts) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d82da072 s1 INSERT INTO x (y) SELECT DATE(ts) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2d94d8fc s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240203 | \N
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  20240203 | \N | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  rows 9
+>>> 68e7f313 s1 TRUNCATE TABLE x
+  ok 0
+>>> a1eee3cb s1 INSERT INTO x (x) SELECT DATE(ts) k FROM s GROUP BY DATE(dt)
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.s.ts' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> d096e735 s1 INSERT INTO x (n) SELECT DATE(ts) k FROM s GROUP BY DATE(dt)
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.s.ts' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> de1a8080 s1 INSERT INTO x (y) SELECT DATE(ts) k FROM s GROUP BY DATE(dt)
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.s.ts' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 40a9cc6b s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> a9228b58 s1 TRUNCATE TABLE x
+  ok 0
+>>> 5864d4b9 s1 INSERT INTO x (x) SELECT CAST(dt AS DATE) k FROM s GROUP BY k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a14760f3 s1 INSERT INTO x (n) SELECT CAST(dt AS DATE) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 8d35bf44 s1 INSERT INTO x (y) SELECT CAST(dt AS DATE) k FROM s GROUP BY k
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 3fa9cad8 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> aa228ceb s1 TRUNCATE TABLE x
+  ok 0
+>>> 6b397e29 s1 INSERT INTO x (x) SELECT CAST(dt AS DATE) k FROM s GROUP BY i, d
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.s.dt' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 70500e7b s1 INSERT INTO x (n) SELECT CAST(dt AS DATE) k FROM s GROUP BY i, d
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.s.dt' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> ec16ffe6 s1 INSERT INTO x (y) SELECT CAST(dt AS DATE) k FROM s GROUP BY i, d
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.s.dt' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 42a9cf91 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> ab228e7e s1 TRUNCATE TABLE x
+  ok 0
+>>> 24d15c05 s1 INSERT INTO x (x) SELECT CAST(dt AS DATE) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d533b4d7 s1 INSERT INTO x (n) SELECT CAST(dt AS DATE) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 87beb0fa s1 INSERT INTO x (y) SELECT CAST(dt AS DATE) k FROM s GROUP BY id
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 41a9cdfe s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | \N | 2024
+  \N | 20240203 | \N
+  \N | 20240204 | \N
+  \N | 20240205 | \N
+  20240203 | \N | \N
+  20240204 | \N | \N
+  20240205 | \N | \N
+  rows 9
+>>> ac229011 s1 TRUNCATE TABLE x
+  ok 0
+>>> e2e3d757 s1 INSERT INTO x (x) SELECT CAST(dt AS DATE) k FROM s GROUP BY DATE(dt)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 80202a81 s1 INSERT INTO x (n) SELECT CAST(dt AS DATE) k FROM s GROUP BY DATE(dt)
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 153ce678 s1 INSERT INTO x (y) SELECT CAST(dt AS DATE) k FROM s GROUP BY DATE(dt)
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 44a9d2b7 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203000000 | \N | \N
+  20240204000000 | \N | \N
+  20240205000000 | \N | \N
+  rows 3
+>>> ad2291a4 s1 TRUNCATE TABLE x
+  ok 0
+>>> 7fa33b50 s1 INSERT INTO x (x) SELECT ANY_VALUE(dt) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8dfdecba s1 INSERT INTO x (n) SELECT ANY_VALUE(dt) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> e9e25357 s1 INSERT INTO x (y) SELECT ANY_VALUE(dt) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 43a9d124 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203040506 | \N | \N
+  20240205040506 | \N | \N
+  rows 2
+>>> ae229337 s1 TRUNCATE TABLE x
+  ok 0
+>>> 0a6ec028 s1 INSERT INTO x (x) SELECT ANY_VALUE(dt) k FROM s GROUP BY i, d
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4137b666 s1 INSERT INTO x (n) SELECT ANY_VALUE(dt) k FROM s GROUP BY i, d
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 8e0fda45 s1 INSERT INTO x (y) SELECT ANY_VALUE(dt) k FROM s GROUP BY i, d
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 46a9d5dd s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203040506 | \N | \N
+  20240204040506 | \N | \N
+  20240205040506 | \N | \N
+  rows 3
+>>> af2294ca s1 TRUNCATE TABLE x
+  ok 0
+>>> 164eacf2 s1 INSERT INTO x (x) SELECT ANY_VALUE(dt) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 273a0e28 s1 INSERT INTO x (n) SELECT ANY_VALUE(dt) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 726734ff s1 INSERT INTO x (y) SELECT ANY_VALUE(dt) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 45a9d44a s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> b022965d s1 TRUNCATE TABLE x
+  ok 0
+>>> fc7e242a s1 INSERT INTO x (x) SELECT ANY_VALUE(dt) k FROM s GROUP BY DATE(dt)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 275284f8 s1 INSERT INTO x (n) SELECT ANY_VALUE(dt) k FROM s GROUP BY DATE(dt)
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 392ad9eb s1 INSERT INTO x (y) SELECT ANY_VALUE(dt) k FROM s GROUP BY DATE(dt)
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 38a9bfd3 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203040506 | \N | \N
+  20240204040506 | \N | \N
+  20240205040506 | \N | \N
+  rows 3
+>>> a1227ec0 s1 TRUNCATE TABLE x
+  ok 0
+>>> 95ed5fd6 s1 INSERT INTO x (x) SELECT MAX(dt) k FROM s GROUP BY i, d
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 281bbcd8 s1 INSERT INTO x (n) SELECT MAX(dt) k FROM s GROUP BY i, d
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> fb1d943b s1 INSERT INTO x (y) SELECT MAX(dt) k FROM s GROUP BY i, d
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 37a9be40 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203040506 | \N | \N
+  20240204040506 | \N | \N
+  20240205040506 | \N | \N
+  rows 3
+>>> a2228053 s1 TRUNCATE TABLE x
+  ok 0
+>>> 4ab9ec28 s1 INSERT INTO x (x) SELECT MAX(dt) k FROM s GROUP BY DATE(dt)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 64e3b2da s1 INSERT INTO x (n) SELECT MAX(dt) k FROM s GROUP BY DATE(dt)
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 89dcd841 s1 INSERT INTO x (y) SELECT MAX(dt) k FROM s GROUP BY DATE(dt)
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 3aa78462 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203040506 | \N | \N
+  20240204040506 | \N | \N
+  20240205040506 | \N | \N
+  rows 3
+>>> 2f259ce1 s1 TRUNCATE TABLE x
+  ok 0
+>>> 6edf365d s1 INSERT INTO x (x) SELECT MAX(ts) k FROM s GROUP BY i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 70e616df s1 INSERT INTO x (n) SELECT MAX(ts) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 98b4322e s1 INSERT INTO x (y) SELECT MAX(ts) k FROM s GROUP BY i
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 3ba785f5 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240204040506 | \N | \N
+  20240205040506 | \N | \N
+  rows 2
+>>> 2e259b4e s1 TRUNCATE TABLE x
+  ok 0
+>>> 09cd5b37 s1 INSERT INTO x (x) SELECT MAX(ts) k FROM s GROUP BY i, d
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 80fa042d s1 INSERT INTO x (n) SELECT MAX(ts) k FROM s GROUP BY i, d
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> bcbd5002 s1 INSERT INTO x (y) SELECT MAX(ts) k FROM s GROUP BY i, d
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 38a7813c s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203040506 | \N | \N
+  20240204040506 | \N | \N
+  20240205040506 | \N | \N
+  rows 3
+>>> 2d2599bb s1 TRUNCATE TABLE x
+  ok 0
+>>> 61e01189 s1 INSERT INTO x (x) SELECT MAX(ts) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'x' at row 1
+>>> 6f079c67 s1 INSERT INTO x (n) SELECT MAX(ts) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'n' at row 1
+>>> 62c7f93c s1 INSERT INTO x (y) SELECT MAX(ts) k FROM s WHERE id = 1 GROUP BY i
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 39a782cf s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  rows 0
+>>> 2c259828 s1 TRUNCATE TABLE x
+  ok 0
+>>> 5eab22d5 s1 INSERT INTO x (x) SELECT MAX(ts) k FROM s GROUP BY DATE(dt)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 54d2ddd3 s1 INSERT INTO x (n) SELECT MAX(ts) k FROM s GROUP BY DATE(dt)
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> f4e9110c s1 INSERT INTO x (y) SELECT MAX(ts) k FROM s GROUP BY DATE(dt)
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 36a77e16 s1 SELECT x, n, y FROM x ORDER BY x, n, y
+# x longlong(20) charset 63 from test.x
+# n long(11) charset 63 from test.x
+# y year(4) charset 63 unsigned zerofill from test.x
+  = x | n | y
+  20240203040506 | \N | \N
+  20240204040506 | \N | \N
+  20240205040506 | \N | \N
+  rows 3
+>>> 3325a32d s1 TRUNCATE TABLE x
+  ok 0
+>>> aa652893 s1 DROP FUNCTION fd
+  ok 0
+>>> 78325a23 s1 DROP FUNCTION ft
+  ok 0
+>>> fae813e4 s1 DROP TABLE s, x, one, p
+  ok 0

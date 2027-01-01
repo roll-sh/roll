@@ -532,7 +532,8 @@ impl<'a> Binder<'a> {
         // A program's variable goes before a column of its name.
         if let Some((v, ty)) = self.local(name)? {
             // (It holds on to its collation as a column does, whatever the client's is: `CONCAT(x, 'b')`.)
-            return Ok(typing::local(v, ty, self.types.kept));
+            let weight = typing::strength(&ty);
+            return Ok(typing::weighing(typing::constant(v, ty), weight));
         }
         let clause = self.block().clause;
         for at in (0..self.blocks.len()).rev() {

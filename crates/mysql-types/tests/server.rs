@@ -87,9 +87,7 @@ fn run(expr: &str, env: &mut Env) -> Result<(Value, Type, bool)> {
     let e = sql::parse(from, env)?;
     env.writing = true;
     let v = e.eval(env)?;
-    // (A date or a time that is written, and no column's.)
-    let from = mysql_types::Type { calculated: e.ty().is_temporal(), ..e.ty().clone() };
-    Ok((mysql_types::cast::store(&v, &from, &column, "c", env)?, column, true))
+    Ok((mysql_types::cast::store(&v, e.ty(), &column, "c", env)?, column, true))
 }
 
 fn ours(expr: &str) -> Outcome {

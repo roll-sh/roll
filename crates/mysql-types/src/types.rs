@@ -68,6 +68,9 @@ pub struct Type {
     pub members: Option<Arc<[Arc<[u8]>]>>,
     /// An `x'…'` or `b'…'` literal (a VARBINARY): its bytes are a number where one is wanted.
     pub literal_bits: bool,
+    /// A date or a time that is a column's or a program's variable, as it is: a YEAR takes its number, 20240229, which is none, and a whole number
+    /// 20240229000000 of a DATE. Of any other it's the year, and 20240229.
+    pub stored: bool,
     /// The text of a date or a time, NULLIF's: a number is made of its digits, `10:20:30` is 102030. And a date or a time that IF, a subquery and
     /// the like hand on: a YEAR or a whole number takes it as its text.
     pub dated: bool,
@@ -76,9 +79,7 @@ pub struct Type {
     /// `length` says, a UNION's with texts.)
     pub loose: bool,
     /// A DOUBLE or FLOAT whose text is a calculated number's: a DOUBLE's digits, in 22 characters. Only an argument has it: what a query
-    /// gives out is [`Type::given_out`]. And a date or a time that is written or a function's, and no column's: what a YEAR takes of it is
-    /// its year, and a whole number 20240229. Of a DATE column as it is a YEAR takes that number, which is none, and a whole number
-    /// 20240229000000.
+    /// gives out is [`Type::given_out`].
     pub calculated: bool,
 }
 
@@ -105,7 +106,7 @@ impl Type {
             Kind::Null | Kind::VarChar | Kind::Enum | Kind::Set => (0, 0),
         };
         // A YEAR column is filled up to four digits; one that was computed isn't.
-        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: kind == Kind::Year, length, scale, collation: Collation::BINARY, members: None, literal_bits: false, dated: false, loose: false, calculated: false }
+        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: kind == Kind::Year, length, scale, collation: Collation::BINARY, members: None, literal_bits: false, stored: false, dated: false, loose: false, calculated: false }
     }
 
     pub fn int(kind: Kind, unsigned: bool) -> Type {

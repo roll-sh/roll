@@ -496,11 +496,7 @@ impl Binder<'_> {
             ast::ExprKind::Default(None) => Given::Default,
             _ => Given::Value(match to {
                 Some(ty) => self.assigned(e, ty)?,
-                None => {
-                    let mut e = self.expr(e)?;
-                    typing::from_where(&mut e);
-                    e
-                }
+                None => self.expr(e)?,
             }),
         })
     }

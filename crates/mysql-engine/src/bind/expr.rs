@@ -47,10 +47,6 @@ impl Binder<'_> {
         self.hands_out = hands_out && is_choice(e);
         let bound = walk::deeper(|| self.expr_here(e));
         (self.types.kept, self.valued, self.looks_up, self.hands_out) = (kept, valued, looks_up, hands_out);
-        // `DATE(d)` of a DATE is nothing to do, but no column's as it is for where it goes: see [`typing::from_where`].
-        if let (Ok(bound), ast::ExprKind::Cast { .. }, true) = (&bound, &e.kind, kept) && bound.ty.is_temporal() && typing::is_as_it_is(bound) {
-            return Ok(Expr { kind: ExprKind::Cast(Box::new(bound.clone())), ..bound.clone() });
-        }
         bound
     }
 
@@ -1095,12 +1091,26 @@ impl Binder<'_> {
             return Err(wrong_arguments(&routine, args.len()).into());
         }
         let ty = routine.returns.as_ref().ok_or_else(|| Error::new(1033, "Incorrect information in the catalog: a function"))?.to_type()?;
-        args.iter_mut().for_each(typing::with_its_digits);
+        args.iter_mut().zip(written).for_each(|(e, written)| {
+            typing::with_its_digits(e);
+            self.says_where_from(written, e);
+        });
         self.varying += 1;
         let list: Vec<String> = written.iter().map(|a| print::expr(a, Style::default())).collect();
         let schema = name.schema.as_ref().map_or(String::new(), |s| format!("{}.", s.name));
         let text = format!("{schema}{}({})", name.name.name, list.join(","));
         Ok(typing::of(ExprKind::Stored(Arc::new(StoredCall { routine, text, by: self.settings.user.map(Into::into) }), args), ty, true))
+    }
+
+    /// A date or a time that is stored without a query: whether it's a column's or a variable's as it is, or handed on.
+    pub(crate) fn says_where_from(&self, written: &ast::Expr, e: &mut Expr) {
+        if !e.ty.is_temporal() {
+            return;
+        }
+        match &itself(written).kind {
+            ast::ExprKind::Column(name) => e.ty.stored = self.is_local(name) || self.source(name).is_some_and(|s| s.view.is_none() && s.table.id != 0),
+            _ => e.ty.dated = typing::hands_a_date_on(e),
+        }
     }
 
     /// `(SELECT SUM(o.a))` in the select list, HAVING or ORDER BY of a query with `o` sums that query's

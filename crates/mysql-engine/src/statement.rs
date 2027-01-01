@@ -1677,9 +1677,12 @@ impl<'a> What<'a> {
             }
             What::Updatable(v) => Meant::Updatable(b.updatable(v)?),
             What::Alone(e) => {
-                let mut e = b.keeping(true, |b| b.alone(e))?;
-                e.iter_mut().for_each(crate::typing::with_its_digits);
-                Meant::Alone(e)
+                let mut bound = b.keeping(true, |b| b.alone(e))?;
+                if let Some(bound) = &mut bound {
+                    crate::typing::with_its_digits(bound);
+                    b.says_where_from(e, bound);
+                }
+                Meant::Alone(bound)
             }
             What::View(q, naming) => {
                 b.shared = naming == Naming::Free;

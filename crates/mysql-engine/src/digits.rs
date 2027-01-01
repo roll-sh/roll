@@ -70,7 +70,7 @@ pub fn keep_constants(from: &mut From, having: &mut [Expr], subqueries: &mut [Su
     if !from.conditions().into_iter().chain(&*having).any(|e| e.any(&mut |e| is_in(e))) {
         return;
     }
-    let fixed = fixed(from, subqueries);
+    let fixed = fixed(from, subqueries, true);
     let mut whole = vec![];
     let mut keep = |e: &mut Expr, by_plan: bool| e.change(&mut |e| if let ExprKind::Quantified { op: Compare::Eq, all: false, left, query, .. } = &mut e.kind {
         let s = &subqueries[*query];
@@ -133,9 +133,85 @@ fn unless_joined(e: &mut Expr, taken: Taken, about: (&[Subquery], &BTreeSet<usiz
     then(e)
 }
 
+/// Whether WHERE says what each of these is, or it's a constant: there is one group then.
+pub fn are_known(f: &From, keys: &[Expr], subqueries: &[Subquery]) -> bool {
+    let fixed = fixed(f, subqueries, false);
+    let varies = |e: &Expr| matches!(&e.kind, ExprKind::Call { function, .. } if function.0.volatility() == mysql_types::func::Volatility::Volatile);
+    keys.iter().all(|k| k.slots().iter().all(|s| fixed.contains(s)) && !k.any(&mut { varies }))
+}
+
+/// Where a date or a time comes from: a YEAR and a whole number ask, and take another of each ([`Type::stored`], [`Type::dated`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    /// It stands in a table as it is, of the database or of MySQL's own on the way.
+    Stored,
+    /// IF, MAX, a subquery and the like hand it on.
+    Handed,
+    /// It's written, or a function's, or nobody knows.
+    Made,
+}
+
+fn origin(e: &Expr, input: &Node) -> Origin {
+    match e.kind {
+        ExprKind::Slot(s) => of_slot(s, input).unwrap_or(Origin::Made),
+        ExprKind::Outer(..) => Origin::Stored,
+        // (As MAX is.)
+        ExprKind::Call { ref function, .. } if function.0.name() == "any_value" => of_groups_in(input).unwrap_or(Origin::Handed),
+        _ if crate::typing::hands_a_date_on(e) => Origin::Handed,
+        _ => Origin::Made,
+    }
+}
+
+/// What the groups of these rows give of a value that is one for all of a group. `None`: there are none.
+fn of_groups_in(n: &Node) -> Option<Origin> {
+    match &n.op {
+        Op::Filter { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => of_groups_in(input),
+        Op::Aggregate { input, keys, aggregates, rollup, shown, known } => {
+            let sorts = aggregates.iter().any(|a| a.distinct || a.func.as_ref().is_some_and(|f| matches!(f.0.kind, Kinds::GroupConcat | Kinds::JsonArray | Kinds::JsonObject)));
+            Some(match () {
+                _ if keys.is_empty() || *rollup || *known || input.is_one_row() => Origin::Handed,
+                _ if *shown => Origin::Stored,
+                _ if sorts => Origin::Handed,
+                // (An index has the order of the groups. MySQL may still write them into a table.)
+                _ => Origin::Made,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `None`: the slot isn't one of these tables'.
+fn of_slot(slot: usize, n: &Node) -> Option<Origin> {
+    match &n.op {
+        Op::Filter { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => of_slot(slot, input),
+        Op::Scan(s) => (s.first_slot..s.first_slot + s.table.columns.len()).contains(&slot).then_some(Origin::Stored),
+        Op::Rows { slots, .. } | Op::Working { slots, .. } | Op::Derived { slots, shown: true, .. } => slots.contains(&slot).then_some(Origin::Stored),
+        // (MySQL has made it a part of the query around it.)
+        Op::Derived { slots, query, shown: false, .. } => slots.contains(&slot).then(|| match &query.root.op {
+            Op::Project { input, exprs } => exprs.get(slot - slots.start).map_or(Origin::Made, |e| origin(e, input)),
+            _ => Origin::Made,
+        }),
+        Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => crate::walk::deeper(|| of_slot(slot, left).or_else(|| of_slot(slot, right))),
+        Op::Aggregate { input, keys, aggregates, rollup, .. } => {
+            let of_groups = of_groups_in(n)?;
+            Some(match keys.get(slot) {
+                _ if of_groups == Origin::Stored => of_groups,
+                Some(_) if *rollup => Origin::Handed,
+                Some(k) => origin(k, input),
+                None => match aggregates.get(slot - keys.len())? {
+                    // A column beside the groups.
+                    a if a.func.is_none() => a.args.first().map_or(Origin::Made, |e| origin(e, input)),
+                    _ => of_groups,
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The slots whose values are known before a row is read: those that are equal to a constant or to another one of these, and all of a table once they have a
-/// whole unique key of it, or if it has one row.
-fn fixed(f: &From, subqueries: &[Subquery]) -> BTreeSet<usize> {
+/// whole unique key of it, or if it has one row and `counted`.
+fn fixed(f: &From, subqueries: &[Subquery], counted: bool) -> BTreeSet<usize> {
     // The tables' slots. Of a side that may be missing its own condition only fixes its own. (None is missing where WHERE asks for one of its values.)
     type Its = Vec<Range<usize>>;
     let is_of = |its: &Its, slot: usize| its.iter().any(|r| r.contains(&slot));
@@ -181,7 +257,7 @@ fn fixed(f: &From, subqueries: &[Subquery]) -> BTreeSet<usize> {
     let mut keys: Vec<(Range<usize>, Vec<usize>)> = vec![];
     for i in joined(f) {
         let Item::Table { table, first_slot, .. } = i else { continue };
-        if table.stats.as_ref().is_some_and(|s| s.rows == 1) {
+        if counted && table.stats.as_ref().is_some_and(|s| s.rows == 1) {
             new.extend(slots_of(i));
         }
         let slot = |id: u32| table.columns.iter().position(|c| c.id == id).map(|at| first_slot + at);
@@ -598,12 +674,13 @@ impl Query {
                 Op::Project { input, exprs } => break (input, exprs),
                 Op::Sort { input, .. } | Op::Limit { input, .. } => at = Arc::make_mut(input),
                 Op::Distinct { input, .. } => (at, distinct) = (Arc::make_mut(input), true),
+                // A UNION is written into a table first.
+                Op::Set { .. } => return self.columns.iter_mut().take(n).for_each(|c| c.ty.stored = c.ty.is_temporal()),
                 _ => return,
             }
         };
         let kept = kept || matches!(input.op, Op::Window { .. });
-        let averages = aggregated(input, &|a, shown| shown && a.func.as_ref().is_some_and(|f| matches!(f.0.kind, Kinds::Avg)));
-        let aggregates = aggregated(input, &|a, _| a.func.is_some());
+        let averages = averages(input);
         let one = input.is_one_row();
         // (What it reads of a table that is a part of it is calculated in there.)
         if let Op::Derived { query, shown: false, .. } = &mut Arc::make_mut(input).op {
@@ -618,13 +695,15 @@ impl Query {
                 true => !constants && !one && !matches!(e.kind, ExprKind::Slot(s) if averages.contains(&s)),
                 false => kept && !constant(e),
             };
+            if c.ty.is_temporal() {
+                let alone = one || matches!(&input.op, Op::Aggregate { keys, .. } if keys.is_empty());
+                let origin = if shown && !alone { Origin::Stored } else { origin(e, input) };
+                (c.ty.stored, c.ty.dated) = (origin == Origin::Stored, origin == Origin::Handed);
+            }
             if !shown {
                 crate::typing::with_its_digits(e);
                 if c.ty.kind == Kind::Decimal {
                     c.ty.scale = NOT_FIXED;
-                }
-                if c.ty.is_temporal() {
-                    (c.ty.calculated, c.ty.dated) = (e.ty.calculated, e.ty.dated || matches!(e.kind, ExprKind::Slot(s) if aggregates.contains(&s)));
                 }
             }
         }
@@ -639,13 +718,13 @@ fn is_constant(e: &Expr, subqueries: &[Subquery]) -> bool {
     })
 }
 
-/// The slots of these aggregates of groups, each asked with whether it takes numbers as they are shown, in groups alone. (The averages are divided after the
-/// table of the groups is read, also by DISTINCT.)
-fn aggregated(n: &Node, which: &dyn Fn(&Aggregate, bool) -> bool) -> Vec<usize> {
+/// The slots of the averages of groups: they are divided after the table of the groups is read, also by DISTINCT.
+fn averages(n: &Node) -> Vec<usize> {
     match &n.op {
-        Op::Filter { input, .. } => aggregated(input, which),
-        Op::Aggregate { keys, aggregates, rollup, shown, .. } => {
-            aggregates.iter().enumerate().filter(|(_, a)| which(a, *shown && !rollup)).map(|(n, _)| keys.len() + n).collect()
+        Op::Filter { input, .. } => averages(input),
+        Op::Aggregate { keys, aggregates, rollup: false, shown: true, .. } => {
+            let is_average = |a: &Aggregate| a.func.as_ref().is_some_and(|f| matches!(f.0.kind, Kinds::Avg));
+            aggregates.iter().enumerate().filter(|(_, a)| is_average(a)).map(|(n, _)| keys.len() + n).collect()
         }
         _ => vec![],
     }

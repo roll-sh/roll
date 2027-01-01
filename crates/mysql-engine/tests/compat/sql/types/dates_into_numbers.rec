@@ -205,20 +205,6 @@
   ok 2 Records: 2  Duplicates: 0  Warnings: 0
 >>> e8f0cab9 s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, y YEAR)
   ok 0
->>> e7c6979f s1 CREATE PROCEDURE p() BEGIN DECLARE d DATE DEFAULT '2024-02-03'
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
->>> 21059eba s1 DECLARE y YEAR
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'DECLARE y YEAR' at line 1
->>> 526d5f04 s1 SET y = d
-  error 1193 HY000 Unknown system variable 'y'
->>> d12071bf s1 SELECT y
-  error 1054 42S22 Unknown column 'y' in 'field list'
->>> 4ccb5c03 s1 INSERT INTO w (y) VALUES (d)
-  error 1054 42S22 Unknown column 'd' in 'field list'
->>> b7284091 s1 END
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
->>> 142f088f s1 CALL p()
-  error 1305 42000 PROCEDURE g4.p does not exist
 >>> 219b7cf6 s1 CREATE TABLE g (d DATE, y YEAR AS (d) STORED)
   ok 0
 >>> 23e6ab65 s1 INSERT INTO g (d) VALUES ('2024-02-03')
@@ -262,8 +248,6 @@
 >>> 7e3c53eb s1 INSERT INTO w (y) SELECT IFNULL(ti, NULL) FROM t
   error 1265 01000 Data truncated for column 'y' at row 1
 >>> f9985ef2 s1 INSERT INTO w (y) SELECT GREATEST(ti, '00:00:01') FROM t
-  error 1265 01000 Data truncated for column 'y' at row 1
->>> 651bfe89 s1 INSERT INTO w (y) SELECT ANY_VALUE(ti) FROM t GROUP BY id
   error 1265 01000 Data truncated for column 'y' at row 1
 >>> 0b669b25 s1 INSERT INTO w (y) SELECT ti FROM t GROUP BY id, ti
   ok 2 id 1 Records: 2  Duplicates: 0  Warnings: 0
@@ -359,60 +343,6 @@
   ok 2 Records: 2  Duplicates: 0  Warnings: 0
 >>> ebf0cf72 s1 CREATE TABLE w (k INT AUTO_INCREMENT PRIMARY KEY, y YEAR)
   ok 0
->>> b98f1a23 s1 CREATE PROCEDURE p(x DATE) BEGIN DECLARE y YEAR
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
->>> 51319070 s1 SET y = x
-  error 1193 HY000 Unknown system variable 'y'
->>> d020702c s1 SELECT y
-  error 1054 42S22 Unknown column 'y' in 'field list'
->>> b6283efe s1 END
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
->>> 3a69fcec s1 CALL p('2024-02-03')
-  error 1305 42000 PROCEDURE g7.p does not exist
->>> 09e0d20e s1 CREATE PROCEDURE p2(x TIME) BEGIN DECLARE y YEAR
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
->>> 52319203 s1 SET y = x
-  error 1193 HY000 Unknown system variable 'y'
->>> d32074e5 s1 SELECT y
-  error 1054 42S22 Unknown column 'y' in 'field list'
->>> b5283d6b s1 END
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
->>> ee0d3c49 s1 CALL p2('00:00:20')
-  error 1305 42000 PROCEDURE g7.p2 does not exist
->>> 67605a16 s1 CREATE PROCEDURE p3() BEGIN DECLARE y YEAR
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
->>> 1bac4f79 s1 SET y = CURDATE()
-  error 1193 HY000 Unknown system variable 'y'
->>> ee9b8d01 s1 SELECT y = YEAR(NOW())
-  error 1054 42S22 Unknown column 'y' in 'field list'
->>> d6cc8cd3 s1 SET y = (SELECT d FROM t WHERE id = 1)
-  error 1193 HY000 Unknown system variable 'y'
->>> d2207352 s1 SELECT y
-  error 1054 42S22 Unknown column 'y' in 'field list'
->>> b4283bd8 s1 END
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
->>> 41eb7d5a s1 CALL p3()
-  error 1305 42000 PROCEDURE g7.p3 does not exist
->>> 41e39b49 s1 CREATE PROCEDURE p4() BEGIN DECLARE y YEAR
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
->>> 161805c1 s1 SELECT d INTO y FROM t WHERE id = 1
-  error 1327 42000 Undeclared variable: y
->>> cd206b73 s1 SELECT y
-  error 1054 42S22 Unknown column 'y' in 'field list'
->>> bb2846dd s1 END
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
->>> 090db3cb s1 CALL p4()
-  error 1305 42000 PROCEDURE g7.p4 does not exist
->>> aa790f88 s1 CREATE PROCEDURE p5() BEGIN DECLARE y YEAR
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
->>> 2418f960 s1 SELECT ti INTO y FROM t WHERE id = 1
-  error 1327 42000 Undeclared variable: y
->>> cc2069e0 s1 SELECT y
-  error 1054 42S22 Unknown column 'y' in 'field list'
->>> ba28454a s1 END
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
->>> a0529748 s1 CALL p5()
-  error 1305 42000 PROCEDURE g7.p5 does not exist
 >>> 67902c00 s1 CREATE FUNCTION f(x DATE) RETURNS YEAR NO SQL RETURN x
   ok 0
 >>> 34302836 s1 SELECT f('2024-02-03')
@@ -653,16 +583,6 @@
   = d | b | e
   2024-02-03 | 20240203000000 | 20240203000000
   rows 1
->>> deeb7d6a s1 CREATE PROCEDURE p(x DATE) BEGIN DECLARE b BIGINT
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
->>> 7486de39 s1 SET b = x
-  error 1193 HY000 Unknown system variable 'b'
->>> 273cf1c2 s1 SELECT b
-  error 1054 42S22 Unknown column 'b' in 'field list'
->>> b92843b7 s1 END
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
->>> 3b69fe7f s1 CALL p('2024-02-03')
-  error 1305 42000 PROCEDURE g12.p does not exist
 >>> a9178369 s1 USE test
   ok 0
 >>> 6ed4b798 s1 DROP DATABASE g12
@@ -804,21 +724,73 @@
   = d | y | b | c | e
   2024-02-03 | 2024 | 20240203 | 20240203 | 20240203
   rows 1
->>> dfeb7efd s1 CREATE PROCEDURE p(x DATE) BEGIN DECLARE b BIGINT
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '' at line 1
->>> 2205a04d s1 DECLARE y YEAR
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'DECLARE y YEAR' at line 1
->>> 34a44572 s1 SET b = DATE(x)
-  error 1193 HY000 Unknown system variable 'b'
->>> 6e2dd726 s1 SET y = CAST(x AS DATE)
-  error 1193 HY000 Unknown system variable 'y'
->>> 54a070dd s1 SELECT b, y
-  error 1054 42S22 Unknown column 'b' in 'field list'
->>> b8284224 s1 END
-  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'END' at line 1
->>> 3c6a0012 s1 CALL p('2024-02-03')
-  error 1305 42000 PROCEDURE g16.p does not exist
 >>> ad1789b5 s1 USE test
   ok 0
 >>> aa6fe984 s1 DROP DATABASE g16
   ok 3
+>>> b3cfe64c s1 CREATE DATABASE g17
+  ok 1
+>>> a237e5ce s1 USE g17
+  ok 0
+>>> 34124479 s1 CREATE TABLE w (k INT, y YEAR, b BIGINT)
+  ok 0
+>>> 749122bb s1 INSERT INTO w VALUES (1, 1, 1)
+  ok 1
+>>> 2a6e58ee s1 CREATE PROCEDURE a(x DATE) UPDATE w SET b = x
+  ok 0
+>>> 73c4d6d8 s1 CREATE PROCEDURE b(x DATE) UPDATE w SET y = x
+  ok 0
+>>> 1896968d s1 CREATE PROCEDURE c(x TIME) UPDATE w SET y = x, b = x
+  ok 0
+>>> 66065674 s1 CREATE PROCEDURE d(x DATE) UPDATE w SET y = DATE(x), b = CAST(x AS DATE)
+  ok 0
+>>> c5e89031 s1 CREATE PROCEDURE e(x DATE) UPDATE w SET b = x + INTERVAL 1 DAY
+  ok 0
+>>> 834d594f s1 CREATE PROCEDURE f(x DATE) UPDATE w SET b = IFNULL(x, 1)
+  ok 0
+>>> 158ee21f s1 CALL a('2024-02-03')
+  ok 1
+>>> c7f61b7f s1 SELECT y, b FROM w
+# y year(4) charset 63 unsigned zerofill from g17.w
+# b longlong(20) charset 63 from g17.w
+  = y | b
+  2001 | 20240203000000
+  rows 1
+>>> c9da4d62 s1 CALL b('2024-02-03')
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 7bf8bf1e s1 CALL c('00:00:20')
+  ok 1
+>>> c8f61d12 s1 SELECT y, b FROM w
+# y year(4) charset 63 unsigned zerofill from g17.w
+# b longlong(20) charset 63 from g17.w
+  = y | b
+  2020 | 20
+  rows 1
+>>> 8dc76d88 s1 CALL d('2024-02-03')
+  ok 1
+>>> c9f61ea5 s1 SELECT y, b FROM w
+# y year(4) charset 63 unsigned zerofill from g17.w
+# b longlong(20) charset 63 from g17.w
+  = y | b
+  2024 | 20240203
+  rows 1
+>>> f1c4eb4b s1 CALL e('2024-02-03')
+  ok 1
+>>> c2f613a0 s1 SELECT y, b FROM w
+# y year(4) charset 63 unsigned zerofill from g17.w
+# b longlong(20) charset 63 from g17.w
+  = y | b
+  2024 | 20240204
+  rows 1
+>>> d18a131e s1 CALL f('2024-02-03')
+  error 1265 01000 Data truncated for column 'b' at row 1
+>>> c3f61533 s1 SELECT y, b FROM w
+# y year(4) charset 63 unsigned zerofill from g17.w
+# b longlong(20) charset 63 from g17.w
+  = y | b
+  2024 | 20240204
+  rows 1
+>>> aa1784fc s1 USE test
+  ok 0
+>>> 88b834ef s1 DROP DATABASE g17
+  ok 1

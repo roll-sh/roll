@@ -596,13 +596,15 @@ impl Binder<'_> {
         if let ast::ExprKind::Param(n) = e.kind {
             let ty = beside(to, self.text_type());
             let text = self.text_type();
-            let mut e = self.parameter(e.span, n, &text, Sits::Free)?;
-            e.ty.calculated |= e.ty.is_temporal();
+            let e = self.parameter(e.span, n, &text, Sits::Free)?;
             self.says(n, &ty);
             return Ok(e);
         }
         let mut bound = self.keeping(true, |s| s.expr_as(e, to))?;
         typing::with_its_digits(&mut bound);
+        if to.is_integer() {
+            self.says_where_from(e, &mut bound);
+        }
         Ok(bound)
     }
 }

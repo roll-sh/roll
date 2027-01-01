@@ -272,27 +272,17 @@
   ok 2 Records: 2  Duplicates: 0  Warnings: 0
 >>> 830f9423 s1 CREATE TABLE w (id INT, b BIT(16), y YEAR)
   ok 0
->>> 98685db5 s1 INSERT INTO w SELECT id, v, d FROM t
-  error 1264 22003 Out of range value for column 'y' at row 1
->>> c222cb6c s1 SELECT id, b + 0, y FROM w
-# id long(11) charset 63 from g9.w
-# b + 0 longlong(17) charset 63 unsigned binary
-# y year(4) charset 63 unsigned zerofill from g9.w
-  = id | b + 0 | y
-  rows 0
->>> 91fad37d s1 INSERT INTO w SELECT id, x, dt FROM t
-  error 1264 22003 Out of range value for column 'y' at row 1
->>> d8e72067 s1 INSERT INTO w SELECT id, b, ti FROM t WHERE id = 2
-  ok 1 Records: 1  Duplicates: 0  Warnings: 0
->>> 16c70010 s1 INSERT INTO w SELECT id, j, ts FROM t
-  error 1264 22003 Out of range value for column 'y' at row 1
->>> c322ccff s1 SELECT id, b + 0, y FROM w
-# id long(11) charset 63 from g9.w
-# b + 0 longlong(17) charset 63 unsigned binary
-# y year(4) charset 63 unsigned zerofill from g9.w
-  = id | b + 0 | y
-  2 | 12594 | 2020
-  rows 1
+>>> 597b0015 s1 ALTER TABLE t MODIFY j INT
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c233159f s1 SELECT id, j FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from g9.t
+# j long(11) charset 63 from g9.t
+  = id | j
+  1 | 1
+  2 | 12
+  rows 2
+>>> 1a4996f4 s1 UPDATE t SET e = '5'
+  ok 1 Rows matched: 2  Changed: 1  Warnings: 0
 >>> 7a2082cd s1 USE test
   ok 0
 >>> 19755972 s1 DROP DATABASE g9
@@ -307,17 +297,17 @@
   ok 2 Records: 2  Duplicates: 0  Warnings: 0
 >>> 820f9290 s1 CREATE TABLE w (id INT, b BIT(16), y YEAR)
   ok 0
->>> 597b0015 s1 ALTER TABLE t MODIFY j INT
-  ok 2 Records: 2  Duplicates: 0  Warnings: 0
->>> c233159f s1 SELECT id, j FROM t
+>>> 0d026b66 s1 UPDATE t SET j = 'true' WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 587afe82 s1 ALTER TABLE t MODIFY j INT
+  error 1366 HY000 Incorrect integer value: 'true' for column 'j' at row 1
+>>> c133140c s1 SELECT id, j FROM t
 # id long(11) charset 63 not_null pri_key no_default_value part_key from g10.t
-# j long(11) charset 63 from g10.t
+# j json(4294967295) charset 63 blob binary from g10.t
   = id | j
-  1 | 1
+  1 | true
   2 | 12
   rows 2
->>> 1a4996f4 s1 UPDATE t SET e = '5'
-  ok 1 Rows matched: 2  Changed: 1  Warnings: 0
 >>> 7920813a s1 USE test
   ok 0
 >>> cc041b0e s1 DROP DATABASE g10
@@ -325,31 +315,6 @@
 >>> d56417d6 s1 CREATE DATABASE g11
   ok 1
 >>> 80a3b444 s1 USE g11
-  ok 0
->>> a4c0d4a6 s1 CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), c CHAR(5), x TEXT, b VARBINARY(10), bi BINARY(2),
-  ok 0
->>> 795224d2 s1 INSERT INTO t VALUES (1, '1', '1', '1', '1', '1', '1', '2024-02-03', '2024-02-03 01:02:03', '2024-02
-  ok 2 Records: 2  Duplicates: 0  Warnings: 0
->>> 6e9772c8 s1 CREATE TABLE w (id INT, b BIT(16), y YEAR)
-  ok 0
->>> 0d026b66 s1 UPDATE t SET j = 'true' WHERE id = 1
-  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
->>> 587afe82 s1 ALTER TABLE t MODIFY j INT
-  error 1366 HY000 Incorrect integer value: 'true' for column 'j' at row 1
->>> c133140c s1 SELECT id, j FROM t
-# id long(11) charset 63 not_null pri_key no_default_value part_key from g11.t
-# j json(4294967295) charset 63 blob binary from g11.t
-  = id | j
-  1 | true
-  2 | 12
-  rows 2
->>> a81781d6 s1 USE test
-  ok 0
->>> 2b88d179 s1 DROP DATABASE g11
-  ok 2
->>> 767d322b s1 CREATE DATABASE g12
-  ok 1
->>> 3d57ce25 s1 USE g12
   ok 0
 >>> 9f61dd18 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
   ok 0
@@ -364,13 +329,13 @@
   1 | 1
   1.8446744073709552e19 | 1.8446744073709552e19
   rows 2
->>> a9178369 s1 USE test
+>>> a81781d6 s1 USE test
   ok 0
->>> 6ed4b798 s1 DROP DATABASE g12
+>>> 2b88d179 s1 DROP DATABASE g11
   ok 1
->>> f8357de0 s1 CREATE DATABASE g13
+>>> 767d322b s1 CREATE DATABASE g12
   ok 1
->>> 5dd24e3a s1 USE g13
+>>> 3d57ce25 s1 USE g12
   ok 0
 >>> a061deab s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
   ok 0
@@ -386,13 +351,13 @@
   = v + 0 | j + 0
   1 | 2
   rows 1
->>> a6177eb0 s1 USE test
+>>> a9178369 s1 USE test
   ok 0
->>> cdbb9d43 s1 DROP DATABASE g13
+>>> 6ed4b798 s1 DROP DATABASE g12
   ok 1
->>> 9084328d s1 CREATE DATABASE g14
+>>> f8357de0 s1 CREATE DATABASE g13
   ok 1
->>> a3ef6803 s1 USE g14
+>>> 5dd24e3a s1 USE g13
   ok 0
 >>> a161e03e s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
   ok 0
@@ -408,13 +373,13 @@
   = v + 0 | j + 0
   0 | 1
   rows 1
->>> a7178043 s1 USE test
+>>> a6177eb0 s1 USE test
   ok 0
->>> 879e837a s1 DROP DATABASE g14
+>>> cdbb9d43 s1 DROP DATABASE g13
   ok 1
->>> 919de402 s1 CREATE DATABASE g15
+>>> 9084328d s1 CREATE DATABASE g14
   ok 1
->>> 45088258 s1 USE g15
+>>> a3ef6803 s1 USE g14
   ok 0
 >>> a261e1d1 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
   ok 0
@@ -430,13 +395,13 @@
   = v + 0 | j + 0
   7 | 7
   rows 1
->>> ac178822 s1 USE test
+>>> a7178043 s1 USE test
   ok 0
->>> 67240365 s1 DROP DATABASE g15
+>>> 879e837a s1 DROP DATABASE g14
   ok 1
->>> b2186417 s1 CREATE DATABASE g16
+>>> 919de402 s1 CREATE DATABASE g15
   ok 1
->>> 01bc9c39 s1 USE g16
+>>> 45088258 s1 USE g15
   ok 0
 >>> a361e364 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
   ok 0
@@ -453,13 +418,13 @@
   7 | 0
   rows 1
   warning 3156 Invalid JSON value for CAST to DOUBLE from column j at row 1
->>> ad1789b5 s1 USE test
+>>> ac178822 s1 USE test
   ok 0
->>> aa6fe984 s1 DROP DATABASE g16
+>>> 67240365 s1 DROP DATABASE g15
   ok 1
->>> b3cfe64c s1 CREATE DATABASE g17
+>>> b2186417 s1 CREATE DATABASE g16
   ok 1
->>> a237e5ce s1 USE g17
+>>> 01bc9c39 s1 USE g16
   ok 0
 >>> a461e4f7 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
   ok 0
@@ -476,13 +441,13 @@
   1 | 0
   rows 1
   warning 3156 Invalid JSON value for CAST to DOUBLE from column j at row 1
->>> aa1784fc s1 USE test
+>>> ad1789b5 s1 USE test
   ok 0
->>> 88b834ef s1 DROP DATABASE g17
+>>> aa6fe984 s1 DROP DATABASE g16
   ok 1
->>> 2b8097d9 s1 CREATE DATABASE g18
+>>> b3cfe64c s1 CREATE DATABASE g17
   ok 1
->>> 88546877 s1 USE g18
+>>> a237e5ce s1 USE g17
   ok 0
 >>> a561e68a s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
   ok 0
@@ -519,13 +484,13 @@
   rows 2
 >>> c41bcb45 s1 SET sql_mode = DEFAULT
   ok 0
->>> ab17868f s1 USE test
+>>> aa1784fc s1 USE test
   ok 0
->>> 556d1af6 s1 DROP DATABASE g18
+>>> 88b834ef s1 DROP DATABASE g17
   ok 1
->>> 4d384c6e s1 CREATE DATABASE g19
+>>> 2b8097d9 s1 CREATE DATABASE g18
   ok 1
->>> 08cf7fac s1 USE g19
+>>> 88546877 s1 USE g18
   ok 0
 >>> a661e81d s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
   ok 0
@@ -566,13 +531,13 @@
   rows 6
 >>> bd1bc040 s1 SET sql_mode = DEFAULT
   ok 0
->>> b0178e6e s1 USE test
+>>> ab17868f s1 USE test
   ok 0
->>> d3b4cf41 s1 DROP DATABASE g19
+>>> 556d1af6 s1 DROP DATABASE g18
   ok 1
->>> e83f08b2 s1 CREATE DATABASE g20
+>>> 4d384c6e s1 CREATE DATABASE g19
   ok 1
->>> 122f735c s1 USE g20
+>>> 08cf7fac s1 USE g19
   ok 0
 >>> 9761d080 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
   ok 0
@@ -617,13 +582,13 @@
   rows 6
 >>> be1bc1d3 s1 SET sql_mode = DEFAULT
   ok 0
->>> b1179001 s1 USE test
+>>> b0178e6e s1 USE test
   ok 0
->>> 38ae12fd s1 DROP DATABASE g20
+>>> d3b4cf41 s1 DROP DATABASE g19
   ok 1
->>> e687867d s1 CREATE DATABASE g21
+>>> e83f08b2 s1 CREATE DATABASE g20
   ok 1
->>> 1115c1e7 s1 USE g21
+>>> 122f735c s1 USE g20
   ok 0
 >>> 9861d213 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
   ok 0
@@ -652,19 +617,19 @@
 >>> cbcd8a2d s1 ALTER TABLE t MODIFY j ENUM('true', '1')
   error 1265 01000 Data truncated for column 'j' at row 1
 >>> a744bffe s1 SELECT * FROM t
-# id long(11) charset 63 from g21.t
-# v var_string(120) charset 255 from g21.t
-# j year(4) charset 63 unsigned zerofill from g21.t
+# id long(11) charset 63 from g20.t
+# v var_string(120) charset 255 from g20.t
+# j year(4) charset 63 unsigned zerofill from g20.t
   = id | v | j
   1 | 1 | 2001
   rows 1
->>> c2156c2d s1 USE test
+>>> b1179001 s1 USE test
   ok 0
->>> 3a659532 s1 DROP DATABASE g21
+>>> 38ae12fd s1 DROP DATABASE g20
   ok 1
->>> 09d33a3c s1 CREATE DATABASE g22
+>>> e687867d s1 CREATE DATABASE g21
   ok 1
->>> ef5e0d52 s1 USE g22
+>>> 1115c1e7 s1 USE g21
   ok 0
 >>> 15116e01 s1 CREATE TABLE t (id INT, v VARCHAR(30), j JSON)
   ok 0
@@ -681,9 +646,9 @@
 >>> f78febd4 s1 INSERT INTO n (b) SELECT j FROM t
   error 1406 22001 Data too long for column 'b' at row 1
 >>> 747a7937 s1 SELECT i, d, m, b + 0 FROM n
-# i long(11) charset 63 from g22.n
-# d double(22,31) charset 63 from g22.n
-# m newdecimal(7,2) charset 63 from g22.n
+# i long(11) charset 63 from g21.n
+# d double(22,31) charset 63 from g21.n
+# m newdecimal(7,2) charset 63 from g21.n
 # b + 0 longlong(9) charset 63 unsigned binary
   = i | d | m | b + 0
   0 | \N | \N | \N
@@ -696,7 +661,7 @@
   \N | \N | 1.00 | \N
   \N | \N | 1.00 | \N
   rows 9
->>> c1156a9a s1 USE test
+>>> c2156c2d s1 USE test
   ok 0
->>> dae0dec7 s1 DROP DATABASE g22
+>>> 3a659532 s1 DROP DATABASE g21
   ok 2
