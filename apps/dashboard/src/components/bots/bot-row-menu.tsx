@@ -9,6 +9,7 @@ import { useOrgs } from "@/lib/org-scope";
 import { useViewer } from "@/lib/viewer";
 import { noticeFailed } from "@/lib/notice";
 import { OnDesks } from "../desks/on-desks";
+import { CopyTo } from "./copy-to";
 
 /** A row's menu (a right-click, or its "…"): Open, Profile, the spaces it's in, Start fresh, its place in the list, Pause or Resume. */
 export function RowMenu({ row: r, at, onTop, onReset, onClose }: { row: TeamRow; at: Element | { x: number; y: number } | null; onTop?: () => void; onReset?: () => void; onClose: () => void }) {
@@ -67,6 +68,7 @@ export function RowMenu({ row: r, at, onTop, onReset, onClose }: { row: TeamRow;
             Back to roll&apos;s order
           </MenuItem>
         )}
+        <CopyTo bot={b} />
         {pauses && (
           <>
             <MenuSeparator />
