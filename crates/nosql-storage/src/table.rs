@@ -92,6 +92,8 @@ pub(crate) trait TableHost: Send + Sync {
     fn end_write(&self, lsn: u64);
     fn wait_durable(&self, generation: u64) -> BoxFuture<'_, Result<()>>;
     fn sync_durability(&self) -> bool;
+    /// Wait until the log has every write so far in object storage.
+    fn logged(&self) -> BoxFuture<'_, Result<()>>;
     /// Wait until memory (memtables, the commit log buffer) lets a write in
     /// ([`crate::memory::Overloaded`] after the write timeout).
     fn admit(&self) -> BoxFuture<'_, Result<()>>;
@@ -610,8 +612,22 @@ impl Table {
         // Frozen first, so writers move on to the new memtable while this one waits its turn.
         let _permit = self.env.flushes.clone().acquire_owned().await?;
         let run = rand::random::<u64>();
+        // An SSTable joins the table, for any manifest to name, once the log has its rows too. Both
+        // are stored at the same time.
+        let host = self.host();
+        let logged = async {
+            match &host {
+                Some(h) => h.logged().await,
+                None => Ok(()),
+            }
+        };
+        let mut logged = Some(Box::pin(logged));
         for m in frozen {
-            let sst = self.write_memtable(&m, &opts, run).await?;
+            let written = self.write_memtable(&m, &opts, run);
+            let sst = match logged.take() {
+                Some(l) => futures::future::try_join(written, l).await?.0,
+                None => written.await?,
+            };
             {
                 let mut st = self.state.write();
                 let mut next = (**st).clone();

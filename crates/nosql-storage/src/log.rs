@@ -357,6 +357,16 @@ impl Shipper {
         Ok(())
     }
 
+    /// Wait until every frame appended so far is stored.
+    pub async fn wait_appended(&self) -> Result<()> {
+        let generation = {
+            let p = self.pending.lock();
+            // (With nothing buffered, the one before may still be on its way.)
+            if p.data.is_empty() { p.generation - 1 } else { p.generation }
+        };
+        self.wait_stored(generation).await
+    }
+
     /// Ship everything buffered now as one segment (retrying until stored). It's every database's,
     /// so it's written to its end whatever becomes of the caller.
     pub async fn flush(self: &Arc<Self>) -> Result<()> {

@@ -258,7 +258,8 @@ appended to the node's commit log buffer. The buffer ships to object storage as 
 
 **Flush.** A memtable over its size budget, or any memtable at unload, is written as an
 SSTable, uploaded, and recorded in a new manifest version. The manifest's replay position moves
-past the flushed frames.
+past the flushed frames. The SSTable joins the table once the log has its rows too (both are stored
+at the same time).
 
 **SSTables** use our own format, designed for range reads from object storage:
 
