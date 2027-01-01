@@ -251,7 +251,7 @@ fn hands_on(e: &mut Expr) -> bool {
     };
     match &mut e.kind {
         // (A constant may have been calculated here already: `Typing::kept`. A slot has what somebody else calculated.)
-        ExprKind::Const(_) | ExprKind::Slot(_) | ExprKind::Outer(..) => {}
+        ExprKind::Const(_) | ExprKind::Slot(_) | ExprKind::Outer(..) | ExprKind::Scalar(_) => {}
         ExprKind::AssignUserVar(_, its) => of(its),
         ExprKind::Call { function, args } => {
             let Some(from) = hands_on_from(function.0.name()) else { return false };

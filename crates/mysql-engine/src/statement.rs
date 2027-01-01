@@ -1662,7 +1662,10 @@ impl<'a> What<'a> {
             }
             What::Values(q, list) => {
                 b.given = Some(list);
-                Meant::Query(b.query(q)?)
+                let mut q = b.keeping(true, |b| b.query(q))?;
+                // (What a variable or a parameter is given keeps its digits, as in a column.)
+                q.goes_into_columns(list.len(), false);
+                Meant::Query(q)
             }
             What::Insert(i) => Meant::Insert(b.insert(i)?),
             What::Update(u) => Meant::Target(b.update(u)?),
@@ -1672,7 +1675,11 @@ impl<'a> What<'a> {
                 Meant::Rules(b.rules(t)?)
             }
             What::Updatable(v) => Meant::Updatable(b.updatable(v)?),
-            What::Alone(e) => Meant::Alone(b.alone(e)?),
+            What::Alone(e) => {
+                let mut e = b.keeping(true, |b| b.alone(e))?;
+                e.iter_mut().for_each(crate::typing::with_its_digits);
+                Meant::Alone(e)
+            }
             What::View(q, naming) => {
                 b.shared = naming == Naming::Free;
                 b.makes_columns = naming == Naming::Read;

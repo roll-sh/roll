@@ -650,7 +650,9 @@ impl Session {
     fn converted(&mut self, v: &Value, from: &Type, to: &Type, name: &str) -> Result<Value> {
         let mut env = self.env();
         env.writing = true;
-        let out = cast::store(v, from, to, name, &mut env);
+        // (An exact number goes into a text with the digits that it has, as into a column: `typing::with_its_digits`.)
+        let its = (to.is_string() && from.kind == mysql_types::Kind::Decimal).then(|| Type { scale: mysql_types::types::NOT_FIXED, ..from.clone() });
+        let out = cast::store(v, its.as_ref().unwrap_or(from), to, name, &mut env);
         self.keep_env(env);
         out
     }

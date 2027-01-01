@@ -1029,7 +1029,10 @@ impl Binder<'_> {
         let strict = self.settings.only_full_group_by;
         self.settings.only_full_group_by = strict && !any;
         let builtin = if name.schema.is_none() { name.name.name.to_ascii_lowercase() } else { String::new() };
-        let args = self.arguments(&builtin, written, wanted);
+        // (A stored function takes a number with its digits, as a column does.)
+        let stored = name.schema.is_some() || !typing::Typing::is_builtin(&builtin);
+        let kept = self.types.kept || stored;
+        let args = self.keeping(kept, |b| b.arguments(&builtin, written, wanted));
         self.settings.only_full_group_by = strict;
         let mut args = args?;
         // Its two are compared, and refused as they would be beside each other.
@@ -1069,7 +1072,7 @@ impl Binder<'_> {
     }
 
     /// A stored function.
-    fn stored(&mut self, name: &ast::ObjectName, args: Vec<Expr>, written: &[ast::Expr]) -> Bound<Expr> {
+    fn stored(&mut self, name: &ast::ObjectName, mut args: Vec<Expr>, written: &[ast::Expr]) -> Bound<Expr> {
         let n = self.name(name)?;
         if self.naming != Naming::Free {
             self.settings.reader.rights.routine(true, &n, Privileges::EXECUTE)?;
@@ -1088,6 +1091,7 @@ impl Binder<'_> {
             return Err(wrong_arguments(&routine, args.len()).into());
         }
         let ty = routine.returns.as_ref().ok_or_else(|| Error::new(1033, "Incorrect information in the catalog: a function"))?.to_type()?;
+        args.iter_mut().for_each(typing::with_its_digits);
         self.varying += 1;
         let list: Vec<String> = written.iter().map(|a| print::expr(a, Style::default())).collect();
         let schema = name.schema.as_ref().map_or(String::new(), |s| format!("{}.", s.name));

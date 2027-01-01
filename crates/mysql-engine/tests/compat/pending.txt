@@ -4991,6 +4991,7 @@ types/digits_into_texts fd6148f9 columns
 types/digits_into_texts fe5b4a99 columns
 types/digits_into_texts fe614a8c answer
 types/digits_into_texts ff5b4c2c columns
+types/digits_of_programs 07b165c2 answer
 types/doubles_between_two_texts 0ae62625 columns
 types/doubles_between_two_texts 191c964a columns
 types/doubles_between_two_texts 21ca39d3 answer

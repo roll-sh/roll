@@ -523,7 +523,7 @@ impl Binder<'_> {
 
     /// Binds what goes into a text column or a quotient, with the digits it has ([`typing::Typing::kept`]), or what goes nowhere itself, the
     /// condition of a choice.
-    pub(super) fn keeping<T>(&mut self, kept: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub(crate) fn keeping<T>(&mut self, kept: bool, f: impl FnOnce(&mut Self) -> T) -> T {
         let around = std::mem::replace(&mut self.types.kept, kept);
         let out = f(self);
         self.types.kept = around;
