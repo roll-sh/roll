@@ -1031,6 +1031,53 @@ fn room_fields(product: &str, now: budget::room::Crowded, was: budget::room::Cro
     f
 }
 
+/// A product or a part of one, and how many bytes of this node's memory it holds by its own count; `None` once it's gone.
+pub type Holds = (&'static str, Box<dyn Fn() -> Option<u64> + Send>);
+
+/// Who holds this node's memory ([`watch_memory`]).
+#[derive(Default)]
+pub struct Memory {
+    /// In this process.
+    pub held: Vec<Holds>,
+    /// In processes that it started.
+    pub beside: Vec<Holds>,
+    /// What the two databases may still be given.
+    pub more: Option<Holds>,
+}
+
+/// Every minute (JSON logs only): what this process holds of the node's memory, and which products hold how much of it. What none of them counts is
+/// `rest_mb`: a node that is short of memory says by this whom to ask.
+pub fn watch_memory(node: String, all: Memory) {
+    if !json_on() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(ClusterMetrics::EVERY);
+        let now = |holds: &[Holds]| -> Vec<(&'static str, u64)> { holds.iter().filter_map(|(name, held)| Some((*name, held()?))).collect() };
+        loop {
+            tick.tick().await;
+            let Some(own) = crate::supervise::own_memory(std::process::id()) else { return };
+            let system = (crate::supervise::available_memory(), all.more.as_ref().and_then(|(_, more)| more()));
+            write_line(line("INFO", "metrics", "memory", memory_fields(&node, own, system, &now(&all.held), &now(&all.beside))));
+        }
+    });
+}
+
+/// `system`: what the machine has for anybody, and what of it the databases may still have.
+fn memory_fields(node: &str, own: u64, system: (Option<u64>, Option<u64>), held: &[(&str, u64)], beside: &[(&str, u64)]) -> Map<String, Value> {
+    let counted: u64 = held.iter().map(|(_, n)| n).sum();
+    let kb = |parts: &[(&str, u64)]| Value::from(parts.iter().map(|(name, n)| (name.to_string(), Value::from(n >> 10))).collect::<Map<_, _>>());
+    let mut f = Map::new();
+    f.insert("node".into(), node.into());
+    f.insert("own_mb".into(), (own >> 20).into());
+    f.insert("rest_mb".into(), (own.saturating_sub(counted) >> 20).into());
+    f.insert("available_mb".into(), system.0.map(|n| n >> 20).into());
+    f.insert("databases_more_mb".into(), system.1.map(|n| n >> 20).into());
+    f.insert("held_kb".into(), kb(held));
+    f.insert("beside_kb".into(), kb(beside));
+    f
+}
+
 fn gate_fields(too_large: u64, busy: u64) -> Map<String, Value> {
     let mut f = Map::new();
     f.insert("service".into(), SERVICE.into());
@@ -1069,6 +1116,16 @@ mod tests {
             a.fields(0)["method"].as_str().unwrap().to_string()
         };
         assert_eq!([&b"PATCH"[..], b"LIST", b"get", b"UNUSUAL"].map(named), ["PATCH", "LIST", "other", "other"]);
+    }
+
+    #[test]
+    fn the_memorys_line_says_what_nobody_counts() {
+        let mb = |n: u64| n << 20;
+        let f = memory_fields("n1", mb(900), (Some(mb(1_500)), Some(mb(200))), &[("redis", mb(100)), ("search", mb(250) + 4096)], &[("sqlite_workers", mb(300))]);
+        assert_eq!(["own_mb", "available_mb", "databases_more_mb", "rest_mb"].map(|k| f[k].as_u64().unwrap()), [900, 1_500, 200, 549]);
+        assert_eq!((&f["held_kb"], &f["beside_kb"]), (&json!({ "redis": 102_400, "search": 256_004 }), &json!({ "sqlite_workers": 307_200 })));
+        // (What is counted twice, or isn't in memory, isn't less than nothing.)
+        assert_eq!(memory_fields("n1", mb(9), (None, None), &[("redis", mb(10))], &[])["rest_mb"], 0);
     }
 
     #[test]
