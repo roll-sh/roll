@@ -692,8 +692,9 @@ async fn github_mock() -> GitHub {
     GitHub { base, mock, gh }
 }
 
-/// Time enough for a delivery to be done before it's answered, on a slow machine too.
-const PATIENT: Duration = Duration::from_secs(30);
+/// Time enough for a delivery to be done before it's answered, on a slow machine too: the largest here, a push of 1,100 commits, takes
+/// 8 to 20 seconds on four processors, and over 30 beside other tests.
+const PATIENT: Duration = Duration::from_secs(120);
 
 /// One App key for every test in the file (generating an RSA-2048 key per test was slow).
 fn test_key() -> String {
