@@ -252,7 +252,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 43911 of 47385 answers right (3015 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 45576 of 49050 answers right (3015 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -606,6 +606,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/dates | 114 | 114 | 0 |
 | types/dates_into_numbers | 273 | 289 | 6 |
 | types/dates_of_groups | 1084 | 1087 | 0 |
+| types/dates_of_one_row | 1665 | 1665 | 0 |
 | types/dates_on_the_way | 166 | 166 | 40 |
 | types/digits_into_texts | 2474 | 2499 | 152 |
 | types/digits_of_programs | 75 | 76 | 0 |

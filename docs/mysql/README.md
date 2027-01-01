@@ -1156,7 +1156,11 @@ DOUBLE(12,3) that goes through a function into a VARCHAR is stored as 19.99, whe
 | a column or a program's variable as it is, or out of a table that MySQL makes on the way: DISTINCT, UNION, most GROUP BY | its number: 1264 for a date, 2020 for 00:00:20 | 20240228000000 for a DATE |
 | handed on by IF, COALESCE, a subquery, a stored function, and MAX without such a table | 1265 | 1265 |
 
-`YEAR(d)` and `DATE(d)` say what is meant, and `d + 0`. Where it is MySQL's plan that decides, it's the first line here: MAX and what groups are made of where an index of one of the tables has their order (MySQL
+`YEAR(d)` and `DATE(d)` say what is meant, and `d + 0`. One row that MySQL reads before it makes its plan stands in no such table
+(`types/dates_of_one_row`): of a table whose whole key is given, `WHERE id = (SELECT MAX(id) …)` too, and of a derived table that has one.
+What differs there, for a date or a time of that row that goes through groups, DISTINCT or a window into a whole number or a YEAR: with STRAIGHT_JOIN MySQL does write a table for DISTINCT. Where
+the row is given by `id IN (SELECT …)` or EXISTS, or by `VALUES ROW(3)` in a join, it doesn't, and here 20240228000000 is stored where it has 20240228 or 1265. And `id >= 3 AND id <= 3` is no
+given key there, and one here, as `BETWEEN 3 AND 3` is in both. Where it is MySQL's plan that decides, it's the first line here: MAX and what groups are made of where an index of one of the tables has their order (MySQL
 mostly refuses it, or stores the six zeros), `DATE(d)` of a DATE in GROUP BY, and a choice of constants, `COALESCE(NULL, DATE'2024-02-28')`. ALTER makes 20240228 of a DATE column in both.
 
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): CAST of a

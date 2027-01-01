@@ -187,7 +187,7 @@ pub fn join(mut f: From) -> Planned {
 }
 
 /// Slots of which a NULL makes the condition false or NULL.
-fn rejects(c: &Expr, out: &mut BTreeSet<usize>) {
+pub fn rejects(c: &Expr, out: &mut BTreeSet<usize>) {
     match &c.kind {
         ExprKind::Compare(op, a, b, _) if *op != Compare::NullSafeEq => {
             strict(a, out);
@@ -811,7 +811,7 @@ fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>, exact: b
 /// Whether a column of `ty` has the order of its index in a comparison with this, which becomes a key of that type;
 /// and then whether one value of the column at most equals it. (Beside a double an integer is one too, and past 2^53
 /// several are the same one.)
-fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
+pub fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
     if matches!(other.kind, ExprKind::Const(Value::Real(r)) if r.is_nan()) || other.any(&mut |e| matches!(e.kind, ExprKind::Refused(_))) {
         return None;
     }

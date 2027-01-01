@@ -279,7 +279,7 @@ impl Binder<'_> {
             if self.assigns {
                 root.row_by_row(&|name| self.given_vars.contains_key(name));
             }
-            let q = Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, otherwise: b.otherwise, rules: b.rules, ..Query::new(root, b.width, columns, b.subqueries.into()) };
+            let q = Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, settled: b.settled, gathers: b.gathers, otherwise: b.otherwise, rules: b.rules, ..Query::new(root, b.width, columns, b.subqueries.into()) };
             if !self.assigns {
                 return (q, b.reads);
             }
@@ -563,7 +563,13 @@ impl Binder<'_> {
         if shown {
             digits::of_groups(&mut exprs, &mut having, keys.len(), &aggregates);
         }
-        let written = if shown && exprs.iter().any(|e| e.ty.is_temporal()) { digits::are_written(&from, &keys, &b.subqueries) } else { plan::Written::Yes };
+        let mut written = plan::Written::Yes;
+        // (Of a query inside one that stores, which has no dates itself, it's asked too.)
+        let has_dates = exprs.iter().any(|e| e.ty.is_temporal());
+        if has_dates || self.types.env.writing {
+            b.settled = digits::settled(&from, &b.subqueries, b.straight || s.options.straight_join);
+            written = if shown && has_dates { digits::are_written(&from, &keys, &b.settled) } else { written };
+        }
         // (MySQL looks for a key in the table that is named, and not in one behind a view or a derived table.)
         let named = groups || from.items.len() == 1 && b.tables.iter().all(|t| t.merged.is_none());
         let differ = !s.rollup && named && digits::never_twice(&from, &exprs[..width], groups.then_some(keys.len()));
@@ -943,6 +949,7 @@ impl Binder<'_> {
                 for t in optional {
                     self.block().tables[t].optional = true;
                 }
+                self.block().straight |= j.kind == JoinKind::Straight;
                 let (left, right, kind) = match j.kind {
                     JoinKind::Right => (right, left, Join::Left),
                     JoinKind::Left => (left, right, Join::Left),
