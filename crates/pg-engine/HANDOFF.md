@@ -51810,5 +51810,7 @@ session's second such statement on, `statement_rules` takes them as they were ke
 that by a binder of their own, which runs no function, and kept only if it is as new afterwards: `left` takes `Binder` apart without `..`, so **a field added to `Binder`, `Level`, `SelectState` or `TableRules` has to be decided about
 there.** What a binding may leave (the functions of generated columns, names a plan depends on, three flags) is kept with them and added to each statement. A call that runs a function (`PlCall`) has an id by which its result
 is cached: each statement's copy has new ones; anything else with an id isn't kept. No answer about rights is in them, nor row security. Builds with assertions bind them the usual way at every use and compare. DISCARD PLANS empties
-it. `RUST_LOG=pg_engine::kept_rules=debug` says why a table's aren't kept: 2 of 745 tables of the goldens. What they take: some 10 KB a table, about
+it. `RUST_LOG=pg_engine::kept_rules=debug` says why a table's aren't kept: 173 of
+the 5,451 tables that the golden scripts make, most of them for a sub-select or a function's call with a plan of its own (58), a user's IMMUTABLE function
+called with constants in a default or a generated column (41; in a CHECK it is kept), or the clock, a setting or a size read while binding (30). What they take: some 10 KB a table, about
 650 KB more in a session that keeps 64 tables, which is the most it keeps (`MAX_TABLES`); that counts on a server with many idle sessions. Not in it: COPY, DDL, the partitions rows are routed to.
