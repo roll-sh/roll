@@ -142,6 +142,7 @@ impl Binder<'_> {
                     return Err(wrong_count(1).into());
                 }
                 let kept = matches!(&i.source, ast::InsertSource::Query(q) if matches!(&q.body, ast::QueryBody::Select(s) if s.options.buffer_result));
+                q.is_storable()?;
                 q.goes_into_columns(columns.len(), kept || q.root.reads(table.id) && !q.root.is_one_row());
                 Some(q)
             }
@@ -284,6 +285,11 @@ impl Binder<'_> {
             }
             Ok(changed)
         })?;
+        // (The rows are found before the first is changed.)
+        let given: Vec<&Expr> = set.iter().filter_map(|(_, _, g)| if let Given::Value(e) = g { Some(e) } else { None }).collect();
+        if let Some(name) = query.gives_to(&given) {
+            return Err(Error::unsupported(format!("@{name} read in the SET of an UPDATE whose condition or order gives it a value, or that gives it one itself over a join: write the expression itself, or a window function in a query that is joined")).into());
+        }
         Ok(Target { tables, query, set })
     }
 

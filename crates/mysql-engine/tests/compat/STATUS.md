@@ -13,7 +13,7 @@ In capitals: rows that are wrong.
 | 9 | 42 | 262 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 9 | 16 | 42 | column definitions: extra not_null, length of var_string | apps/hibernate: `SELECT @@session.transaction_isolation` |
 | 7 | 22 | 57 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
-| 5 | 18 | 121 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
+| 5 | 19 | 122 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 5 | 11 | 38 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
 | 4 | 20 | 120 | answer: HOW MANY ROWS | apps/pma: `SELECT `CHARACTER_SET_NAME` AS `Charset`, `DEFAULT_COLLATE_NAME` AS `Default collation`, `DESCRIPTION` AS `Des` |
@@ -96,7 +96,7 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: extra multiple_key, no pri_key | apps/prisma: `SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma`.`_PostTo` |
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
-| 0 | 23 | 1019 | answer: affected rows, id or info | query/all_and_any_quotients: `UPDATE t SET z = 1 / 3 IN (SELECT r.n / r.k FROM r WHERE r.id < 3)` |
+| 0 | 24 | 1020 | answer: affected rows, id or info | query/all_and_any_quotients: `UPDATE t SET z = 1 / 3 IN (SELECT r.n / r.k FROM r WHERE r.id < 3)` |
 | 0 | 17 | 435 | 1292 22007 Incorrect datetime value: '…' | query/date_ranges_sent: `DELETE FROM k WHERE d BETWEEN ? AND ?` |
 | 0 | 14 | 129 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
 | 0 | 13 | 190 | answer: no warning 1292 | query/day_of_a_query: `SELECT id FROM a WHERE d = (SELECT y FROM b WHERE id = 1) ORDER BY id` |
@@ -146,7 +146,6 @@ In capitals: rows that are wrong.
 | 0 | 2 | 2 | column definitions: extra not_null, type var_string is blob | session/old_in_programs: `CALL j()` |
 | 0 | 2 | 2 | column definitions: extra part_key, extra pri_key, length of var_string | query/decided_by_keys: `SELECT o.id, UPPER(c.name), IF(c.born > '2000-01-01', c.mail, y.name) FROM ord o JOIN cust c ON c.id = o.cust_` |
 | 0 | 2 | 2 | column definitions: table | ddl/programs_more: `SELECT * FROM vf ORDER BY id` |
-| 0 | 2 | 2 | column definitions: type longlong is long | basic/prepared: `SELECT @a := id FROM t ORDER BY id` |
 | 0 | 1 | 25 | 1292 22007 Truncated incorrect DOUBLE value: '  ' | types/words_of_every_length: `UPDATE w SET z = z WHERE id = 12 AND s = 2` |
 | 0 | 1 | 20 | column definitions: extra not_null, length of newdecimal | types/digits_into_texts: `EXECUTE q USING @v0` |
 | 0 | 1 | 12 | column definitions: extra binary, length of blob, no blob | types/digits_into_texts: `EXECUTE q USING @v0` |
@@ -210,6 +209,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: charset, length of blob, length of timestamp, … | ddl/routines: `SHOW FUNCTION STATUS WHERE Db = 'test' AND Name = 's'` |
 | 0 | 1 | 1 | column definitions: charset, length of date | ddl/routines: `CALL types()` |
 | 0 | 1 | 1 | column definitions: charset, length of datetime, length of json | ddl/programs_more: `CALL types(1.239, 'y', 'text', '2020-01-02 03:04:05.6789', 'abc', 5, '{"a": 1}')` |
+| 0 | 1 | 1 | column definitions: charset, no binary, type long_blob is blob | basic/prepared: `SELECT @a, @b, @c, @nope, @n := @n + 1` |
 | 0 | 1 | 1 | column definitions: extra binary, length of newdecimal | query/all_and_any_quotients: `EXECUTE p USING @w7` |
 | 0 | 1 | 1 | column definitions: extra binary, no multiple_key, no part_key, … | query/calculated_digits_by_plan: `SELECT g, SUM(x), MAX(x) * 3 FROM (SELECT g, i / 3 x FROM k) s GROUP BY g ORDER BY g LIMIT 2` |
 | 0 | 1 | 1 | column definitions: extra binary, no part_key, table | query/subqueries: `SELECT * FROM (SELECT u, MAX(t) AS m FROM o GROUP BY u) d JOIN u ON u.id = d.u` |
@@ -228,10 +228,9 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: length of var_string, no no_default_value, type long is longlong | meta/show: `SHOW CHARACTER SET LIKE 'utf8%'` |
 | 0 | 1 | 1 | column definitions: length of var_string, type var_string is blob | types/small_numbers_as_texts: `SELECT CAST(g AS CHAR), CONCAT(g, ''), CAST(g + 0 AS CHAR), CONCAT(CAST(g AS DOUBLE)), CONCAT(CAST(f / 1e300 A` |
 | 0 | 1 | 1 | column definitions: no binary | types/json_table: `SELECT JSON_VALUE('{"a": 7}', '$.b' ERROR ON EMPTY)` |
-| 0 | 1 | 1 | column definitions: type double is longlong | types/extremes_of_texts: `SELECT i, GREATEST(h, @x) + 0, GREATEST(h, IFNULL(@x, s)) + 0 FROM t ORDER BY i` |
 | 0 | 1 | 1 | column definitions: type long is longlong, type long_blob is blob | ddl/handlers: `CALL diag()` |
 | 0 | 1 | 1 | column definitions: type long_blob is blob, type medium_blob is blob | session/prepared_forms: `SELECT GROUP_CONCAT(id ORDER BY id SEPARATOR ',') a, CONCAT_WS(?, 1, 2) b FROM t` |
-| 0 | 1 | 1 | column definitions: type long_blob is null | basic/prepared: `SELECT @a, @b, @c, @nope, @n := @n + 1` |
+| 0 | 1 | 1 | column definitions: type longlong is long | query/made_once: `SELECT DISTINCT (SELECT MAX(b.id) FROM t b WHERE b.n = a.n) AS m FROM t a ORDER BY m` |
 | 0 | 1 | 1 | column definitions: type medium_blob is var_string | session/prepared_forms: `SELECT DATE_FORMAT('2024-02-09', ?) d` |
 | 0 | 1 | 1 | column definitions: type newdecimal is longlong | types/numbers_into_tables: `EXECUTE q USING @v0` |
 | 0 | 1 | 1 | column definitions: type null is var_string | meta/show: `SELECT * FROM information_schema.schemata WHERE schema_name = 'test'` |
@@ -247,7 +246,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 40301 of 43710 answers right (2911 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 40444 of 43854 answers right (2910 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -477,7 +476,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | basic/defaults | 37 | 40 | 1 |
 | basic/given_numbers | 151 | 151 | 0 |
 | basic/keys | 28 | 29 | 1 |
-| basic/prepared | 36 | 38 | 4 |
+| basic/prepared | 36 | 38 | 3 |
 | basic/tables | 49 | 49 | 1 |
 | basic/temporary | 44 | 47 | 3 |
 | basic/writes | 47 | 50 | 0 |
@@ -531,6 +530,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/stops_early | 135 | 140 | 4 |
 | query/subqueries | 40 | 40 | 8 |
 | query/texts_as_keys | 720 | 735 | 119 |
+| query/variables_row_by_row | 143 | 144 | 1 |
 | query/with_changes | 23 | 23 | 1 |
 | query/without_a_key | 19 | 19 | 6 |
 | review/random_finds | 23 | 83 | 1 |
@@ -584,7 +584,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/dates | 114 | 114 | 0 |
 | types/digits_into_texts | 2474 | 2499 | 152 |
 | types/doubles_between_two_texts | 30 | 32 | 5 |
-| types/extremes_of_texts | 11 | 20 | 1 |
+| types/extremes_of_texts | 11 | 20 | 0 |
 | types/floats_handed_on | 42 | 48 | 13 |
 | types/functions | 19 | 22 | 3 |
 | types/greatest_of_dates | 9 | 16 | 0 |

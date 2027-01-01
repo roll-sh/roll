@@ -491,6 +491,8 @@ pub enum Awake {
     TemporaryTable,
     UserLock,
     LockTables,
+    /// A prepared statement takes a user variable as what it was at PREPARE, and that isn't what it is now.
+    PreparedVariable,
 }
 
 /// A session with its database unloaded: everything the connection must find again. Small (what a

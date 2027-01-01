@@ -94,6 +94,47 @@ fn incorrect(env: &mut Env, what: &str, b: &[u8], t: &Type) -> Result<()> {
     env.strict(1292, format!("Truncated incorrect {what} value: '{s}'"))
 }
 
+/// What a user variable has now, for a statement that began when it was a `ty`: an integer is what the text begins with or the number
+/// rounded, whatever it says, and a text is the number's own. (A variable has integers, exact numbers, doubles and texts only.)
+pub fn as_begun(v: Value, ty: &Type, env: &mut Env) -> Result<Value> {
+    let is = |v: &Value| match v {
+        Value::Int(_) => Type::int(Kind::BigInt, false),
+        Value::UInt(_) => Type::int(Kind::BigInt, true),
+        Value::Decimal(d) => Type::decimal(65, d.scale()),
+        Value::Real(_) => Type::double(),
+        _ => Type { kind: Kind::LongText, ..Type::varchar(0, if ty.is_string() { ty.collation } else { Collation::UTF8MB4_BIN }) },
+    };
+    let its = is(&v);
+    Ok(match (&v, ty.kind) {
+        (Value::Null, _) => v,
+        _ if ty.is_integer() => {
+            let n = match &v {
+                Value::Bytes(b) => parse_int(b).0,
+                // (Cut, and no larger than a BIGINT: rounded it would be another one.)
+                Value::Real(r) => *r as i64 as i128,
+                v => to_i128(v, &its, env)?,
+            };
+            // (One that is too large is the end of its type, but a BIGINT UNSIGNED is taken bit by bit.)
+            let most = if ty.unsigned || matches!(v, Value::UInt(_)) { u64::MAX as i128 } else { i64::MAX as i128 };
+            let n = n.clamp(i64::MIN as i128, most);
+            if ty.unsigned { Value::UInt(n as u64) } else { Value::Int(n as i64) }
+        }
+        (Value::Bytes(b), Kind::Decimal) => match Decimal::parse_clamped(b.trim_ascii()) {
+            Some((d, read, _)) if read > 0 => Value::Decimal(d),
+            _ => {
+                env.strict(1366, "Incorrect DECIMAL value: '0' for column '' at row -1")?;
+                Value::Decimal(Decimal::ZERO)
+            }
+        },
+        (_, Kind::Decimal) => Value::Decimal(to_decimal(&v, &its, env)?),
+        _ if ty.is_real() => Value::Real(to_f64(&v, &its, env)?),
+        (Value::Bytes(_), _) => v,
+        // (A double in the 15 digits that a text's calculation has.)
+        _ if ty.is_string() => Value::Bytes(text(&v, ty, &env.zone).unwrap_or_default()),
+        _ => v,
+    })
+}
+
 /// The number an `x'…'` literal's last eight bytes are.
 fn literal_number(b: &[u8]) -> u64 {
     b[b.len().saturating_sub(8)..].iter().fold(0, |n, x| n << 8 | *x as u64)

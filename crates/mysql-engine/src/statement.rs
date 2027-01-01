@@ -244,7 +244,7 @@ impl Session {
             S::Execute { name, using } => {
                 let id = self.named(&name.name).ok_or_else(|| unknown_statement(&name.name, "EXECUTE"))?;
                 let params = using.iter().map(|v| {
-                    let (value, ty) = self.user_vars.get(&v.name.to_lowercase()).cloned().unwrap_or((Value::Null, Type::new(Kind::Null)));
+                    let (value, ty) = self.user_vars.get(&v.name.to_lowercase()).cloned().filter(|(v, _)| !v.is_null()).unwrap_or((Value::Null, Type::new(Kind::Null)));
                     crate::api::Param { value, ty }
                 }).collect();
                 self.programs.using = Some(using.clone());
@@ -391,7 +391,7 @@ impl Session {
         let grown = self.grown.mark();
         let lets_go = matches!(self.level_now()?, Isolation::ReadCommitted | Isolation::ReadUncommitted);
         let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_) | What::Values(..)), lets_go)), false);
-        let (mut assigns, mut anew) = (false, false);
+        let (mut assigns, mut anew, mut opens) = (false, false, false);
         let engine = self.engine.clone();
         let (mut waits, mut since) = (engine.turns.line.middle(), None);
         loop {
@@ -423,6 +423,7 @@ impl Session {
                     said: self.said || self.programs.locals().is_some(),
                     only_full_group_by: vars.has_mode("ONLY_FULL_GROUP_BY"),
                     user_vars: &self.user_vars,
+                    prepared_vars: self.prepared_vars.as_deref().filter(|_| self.executes != PREPARE),
                     executes: self.executes,
                     // (A function may give one a value, and so may a trigger: of any table that a change names. A
                     // cascade fires none. Whatever is still unknown is bound once more.)
@@ -439,12 +440,17 @@ impl Session {
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
                 b.anew = anew;
+                b.has_params |= opens;
                 // (Whatever becomes of the text: see `bounds`.)
                 let bound = crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || roomy(self.text.0.len(), || what.bind(&mut b)));
                 match bound.unwrap_or_else(|e| Err(Fail::Error(e))) {
                     // The variables it gives a value aren't what they were.
                     Ok(_) if b.assigns && !assigns => {
                         assigns = true;
+                        vec![]
+                    }
+                    Ok(_) if b.opens && !opens => {
+                        opens = true;
                         vec![]
                     }
                     Ok(_) if b.timed && b.unfit && !anew => {
@@ -459,6 +465,7 @@ impl Session {
                     Ok(out) => {
                         if self.executes == PREPARE {
                             self.described = std::mem::take(&mut b.described);
+                            self.described_vars = std::mem::take(&mut b.vars);
                         }
                         let notes = std::mem::take(&mut b.notes);
                         let locks = b.locks;
@@ -477,6 +484,11 @@ impl Session {
                     }
                     Err(Fail::Error(e)) if e.code == 1041 => {
                         no_room = Some(e);
+                        vec![]
+                    }
+                    // (Nor what they are now decides whether it is right.)
+                    Err(Fail::Error(_)) if !assigns && self.text.0.windows(2).any(|w| w == b":=") => {
+                        assigns = true;
                         vec![]
                     }
                     Err(Fail::Error(e)) => return Err(e),
@@ -940,6 +952,7 @@ impl Session {
     /// What PREPARE answers: how many parameters, and the columns.
     pub(crate) async fn describe(&mut self, text: &[u8]) -> Result<(u32, Vec<Column>)> {
         self.described.clear();
+        self.described_vars.clear();
         let mut tree = Kept::of(&self.engine, &self.killer);
         let parsed = self.parsed(text.len(), &mut tree, |mode, tree| crate::kept::parse(text, mode, tree)).await?.map_err(crate::error::from_parser)?;
         let _planned = self.grown.planned(tree.plan());
@@ -1689,9 +1702,20 @@ fn count(n: u64) -> (Value, Type) {
 /// A user variable has one of a few types: integers, a double, a decimal, or text.
 pub(crate) fn kept_type(v: Value, ty: Type, env: &Env) -> (Value, Type) {
     match (&v, ty.kind) {
-        (Value::Null, _) => (Value::Null, Type::new(Kind::Null)),
+        // (Of the type it would have had, if anything says one.)
+        (Value::Null, k) => {
+            let ty = match k {
+                Kind::Null => Type::new(Kind::Null),
+                Kind::Decimal => Type::decimal(65, ty.scale.min(30)),
+                Kind::Bit | Kind::Year => Type::int(Kind::BigInt, true),
+                _ if ty.is_integer() => Type::int(Kind::BigInt, ty.unsigned),
+                _ if ty.is_real() => Type::double(),
+                _ => Type::string(Kind::LongText, u32::MAX, if ty.is_string() || matches!(k, Kind::Enum | Kind::Set) { ty.collation } else { env.collation }),
+            };
+            (Value::Null, ty)
+        }
         (Value::Int(_), _) => (v, Type::int(Kind::BigInt, false)),
-        (Value::UInt(n), k) if !matches!(k, Kind::Enum | Kind::Set | Kind::Bit) => (Value::UInt(*n), Type::int(Kind::BigInt, true)),
+        (Value::UInt(n), k) if !matches!(k, Kind::Enum | Kind::Set) => (Value::UInt(*n), Type::int(Kind::BigInt, true)),
         (Value::Real(_), _) => (v, Type::double()),
         (Value::Decimal(d), _) => {
             let scale = d.scale();

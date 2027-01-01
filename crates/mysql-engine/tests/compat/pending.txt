@@ -477,7 +477,6 @@ basic/keys 617cafee columns
 basic/keys d41e13f1 answer
 basic/prepared 31f57c01 columns
 basic/prepared 46cc81b8 answer
-basic/prepared 50968361 columns
 basic/prepared 5bab1194 columns
 basic/prepared a18fb9c1 answer
 basic/prepared ee737be3 columns
@@ -3482,6 +3481,8 @@ query/texts_as_keys fc851947 columns
 query/texts_as_keys fd715d98 columns
 query/texts_as_keys fd851ada columns
 query/texts_as_keys fe851c6d columns
+query/variables_row_by_row 6973254e answer
+query/variables_row_by_row 9377f725 columns
 query/with_changes b2aed318 columns
 query/without_a_key 253b0898 columns
 query/without_a_key 453fc05f columns
@@ -4997,7 +4998,6 @@ types/extremes_of_texts 69bbc53f answer
 types/extremes_of_texts 6bac5974 answer
 types/extremes_of_texts aef77e3c answer
 types/extremes_of_texts bc7956b9 answer
-types/extremes_of_texts d57b8b77 columns
 types/extremes_of_texts dbe3e4b9 answer
 types/extremes_of_texts efad41b2 answer
 types/floats_handed_on 0215d29d columns

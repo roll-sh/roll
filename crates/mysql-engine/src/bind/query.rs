@@ -274,7 +274,12 @@ impl Binder<'_> {
             out = self.select_in(s, order, limit, locking, true);
             b = self.blocks.pop().unwrap();
         }
-        out.map(|(root, columns, plain)| (Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, otherwise: b.otherwise, rules: b.rules, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
+        out.map(|(root, columns, plain)| {
+            let q = Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, otherwise: b.otherwise, rules: b.rules, ..Query::new(root, b.width, columns, b.subqueries.into()) };
+            // (Most statements give no variable a value.)
+            let out_of_order = if self.assigns { q.reads_out_of_order() } else { None };
+            (Query { out_of_order, ..q }.evaluated_last(), b.reads)
+        })
     }
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking], grouped: bool) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
@@ -297,6 +302,21 @@ impl Binder<'_> {
         from.filter.append(&mut self.block().filter);
         self.lock_items(locking, &mut from.items)?;
 
+        // (MySQL binds the select list before WHERE.)
+        let given = self.given_vars.clone();
+        if s.filter.is_some() {
+            let mut listed = |e: &ast::Expr| {
+                if let ast::ExprKind::AssignUserVar { name, .. } = &e.kind {
+                    self.given_vars.entry(name.name.to_lowercase()).or_insert(self.types.env.collation);
+                }
+                false
+            };
+            for i in &s.items {
+                if let SelectItem::Expr { expr, .. } = i {
+                    walk::any(expr, &mut listed);
+                }
+            }
+        }
         if let Some(f) = &s.filter {
             let e = self.during("where clause", Phase::Input, |b| {
                 b.stands = Stands::Itself;
@@ -319,6 +339,7 @@ impl Binder<'_> {
             self.block().aliases = items.iter().map(|i| (i.name.clone(), i.ast.clone().into_owned())).collect();
         }
 
+        let given = std::mem::replace(&mut self.given_vars, given);
         self.block().window_names = s.windows.clone();
         let groups = grouped || !s.group_by.is_empty()
             || items.iter().any(|i| self.groups(&i.ast))
@@ -384,6 +405,7 @@ impl Binder<'_> {
             exprs.push(e);
         }
         self.hands_out = false;
+        self.given_vars.extend(given);
         let mut columns = Vec::with_capacity(items.len());
         for (i, e) in items.iter().zip(&exprs) {
             let mut o = Output { origin: origin(&i.ast), ..Output::plain(i.name.clone(), e) };

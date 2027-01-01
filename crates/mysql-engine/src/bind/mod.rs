@@ -76,6 +76,8 @@ pub struct Settings<'a> {
     /// What is old in it was said before: when a statement was prepared, or the program was made that it's in.
     pub said: bool,
     pub user_vars: &'a UserVars,
+    /// What they were when this was prepared.
+    pub prepared_vars: Option<&'a BTreeMap<String, Option<Type>>>,
     /// What runs a prepared statement, by its name in messages.
     pub executes: &'static str,
     /// Nothing in the statement gives a user variable a value.
@@ -229,8 +231,8 @@ pub struct Binder<'a> {
     varying_ctes: usize,
     /// What is bound are the columns of a table that is to be made: `CREATE TABLE … SELECT`.
     pub makes_columns: bool,
-    /// The statement has parameters at all.
-    has_params: bool,
+    /// The statement has parameters at all, or variables that are like them.
+    pub has_params: bool,
     /// What the open expression that is bound next is.
     wanted: Option<Type>,
     /// And where it stands.
@@ -278,6 +280,12 @@ pub struct Binder<'a> {
     grouped: std::collections::HashSet<(u32, u32)>,
     /// It has given a user variable a value.
     pub assigns: bool,
+    /// It names a variable that never had a value, and wasn't bound as a statement with parameters: once more, then.
+    pub opens: bool,
+    /// The variables it names, and what each was. `None`: it never had a value.
+    pub vars: BTreeMap<String, Option<Type>>,
+    /// Those that it has given a value so far.
+    given_vars: BTreeMap<String, mysql_types::Collation>,
     pub naming: Naming,
     /// Warnings of what is old in the text, by where it stands: an expression may be bound more than once.
     pub notes: BTreeMap<u32, (u16, Cow<'static, str>)>,
@@ -443,7 +451,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, given: None, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, makes_columns: false, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, as_sent: false, looks_up: None, hands_out: false, valued: false, goes_into: GoesInto::default(), through: false, changes: None, asked: 0, row_by_row: false, stands: Stands::Within, unwritten: false, which: false, exists: Stands::Within, described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, given: None, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, makes_columns: false, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, as_sent: false, looks_up: None, hands_out: false, valued: false, goes_into: GoesInto::default(), through: false, changes: None, asked: 0, row_by_row: false, stands: Stands::Within, unwritten: false, which: false, exists: Stands::Within, described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, opens: false, vars: BTreeMap::new(), given_vars: BTreeMap::new(), naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {

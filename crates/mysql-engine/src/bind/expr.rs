@@ -69,8 +69,38 @@ impl Binder<'_> {
             A::Column(name) => self.column(name)?,
             A::UserVar(name) => {
                 let name = name.name.to_lowercase();
+                let now = self.settings.user_vars.get(&name);
+                // It is read as what it was when the statement was prepared, or begins, whatever it is given meanwhile.
+                let known = match self.settings.prepared_vars.and_then(|v| v.get(&name)) {
+                    Some(ty) => ty.clone(),
+                    None => now.map(|(_, ty)| ty.clone()),
+                };
+                self.vars.insert(name.clone(), known.clone());
                 // Of the lengths the server says of one.
-                let mut ty = self.settings.user_vars.get(&name).map_or(Type::varchar(65_532, Collation::BINARY), |(_, t)| t.clone());
+                let mut ty = match known {
+                    // (A NULL says nothing of what it will be given.)
+                    Some(ty) if ty.kind == Kind::Null => Type::string(Kind::MediumText, 16_777_215, Collation::BINARY),
+                    Some(ty) => ty,
+                    // One that never had a value is a NULL once it is given one further to the left, and has the type that a
+                    // parameter would have there until then.
+                    None if let Some(c) = self.given_vars.get(&name) => Type::varchar(16_383, *c),
+                    None if self.has_params => match wanted {
+                        Some(ty) if matches!(ty.kind, Kind::BigInt | Kind::Decimal | Kind::Double) => {
+                            self.varying += 1;
+                            let its = typing::of(ExprKind::UserVar(name), Type::varchar(65_532, self.types.env.collation), true);
+                            return Ok(typing::of(ExprKind::Cast(Box::new(its)), ty, true));
+                        }
+                        // (Nobody said one: what is returned below.)
+                        Some(ty) if ty.length == 65_532 => ty,
+                        Some(_) => Type::varchar(16_383, self.types.env.collation),
+                        None if self.settings.given => return Err(Fail::Open(Box::new(Type::varchar(65_532, Collation::BINARY)))),
+                        None => return Err(Fail::Open(Box::new(Type::varchar(16_383, self.types.env.collation)))),
+                    },
+                    None => {
+                        self.opens = true;
+                        Type::varchar(65_532, Collation::BINARY)
+                    }
+                };
                 match ty.kind {
                     Kind::BigInt => ty.length = 21,
                     Kind::Decimal => ty = Type::decimal(65, 30),
@@ -78,23 +108,38 @@ impl Binder<'_> {
                     Kind::LongText => ty.length = 50_331_645,
                     _ => {}
                 }
-                let kind = match self.settings.given {
+                match (self.settings.given, now) {
                     // What it is now, all through the statement: an index can be asked for it.
-                    true => ExprKind::Const(self.settings.user_vars.get(&name).map_or(Value::Null, |(v, _)| v.clone())),
-                    false => {
+                    (true, None) => typing::of(ExprKind::Const(Value::Null), ty, true),
+                    (true, Some((v, its))) if v.is_null() || its.kind == ty.kind && its.unsigned == ty.unsigned => typing::of(ExprKind::Const(v.clone()), ty, true),
+                    _ => {
                         self.varying += 1;
-                        ExprKind::UserVar(name)
+                        typing::variable(name, ty)
                     }
-                };
-                typing::of(kind, ty, true)
+                }
             }
             A::AssignUserVar { name, value } => {
-                let v = self.expr(value)?;
-                let v = self.types.text(v)?;
-                self.varying += 1;
                 self.assigns = true;
+                let v = self.expr(value)?;
+                let mut v = self.types.text(v)?;
+                // (A date or a time is its text in a variable.)
+                if v.ty.is_temporal() {
+                    let ty = Type::varchar(cast::text_width(&v.ty), self.types.env.collation);
+                    v = self.types.cast(v, ty)?;
+                }
+                let collation = if v.ty.is_string() { v.ty.collation } else { self.types.env.collation };
+                self.given_vars.insert(name.name.to_lowercase(), collation);
+                self.varying += 1;
                 // (A FLOAT is a DOUBLE in a variable, and so it's shown.)
-                let ty = if v.ty.is_real() { Type { length: 23, ..Type::double() }.calculated() } else { v.ty.clone() };
+                let ty = match v.ty.kind {
+                    _ if v.ty.is_real() => Type { length: 23, ..Type::double() }.calculated(),
+                    // (Bits and a year are numbers there too.)
+                    Kind::Bit | Kind::Year => Type { length: v.ty.length, ..params::whole(true) },
+                    _ if v.ty.is_integer() => Type { length: v.ty.length, ..Type::int(Kind::BigInt, v.ty.unsigned) },
+                    _ => v.ty.clone(),
+                };
+                // (It has the digits that the number has, whatever its type shows.)
+                typing::with_its_digits(&mut v);
                 Expr { ty, nullable: v.nullable, strength: v.strength, kind: ExprKind::AssignUserVar(name.name.to_lowercase(), Box::new(v)) }
             }
             A::SystemVar { scope, base, name } => {
@@ -168,7 +213,9 @@ impl Binder<'_> {
             }
             A::IsNull { expr, not } => {
                 let a = self.expr(expr)?;
-                negate(sure(ExprKind::IsNull(Box::new(a))), *not)
+                // (What is never NULL isn't worked out for this, and gives no variable its value.)
+                let known = !a.nullable && plan::assign(std::slice::from_ref(&a));
+                negate(sure(if known { ExprKind::Const(Value::Int(0)) } else { ExprKind::IsNull(Box::new(a)) }), *not)
             }
             A::IsTruth { expr, value, not } => {
                 self.stands = match value {
@@ -188,7 +235,7 @@ impl Binder<'_> {
             A::Between { expr, low, high, not } => {
                 let text = Type::varchar(0, self.types.env.collation);
                 self.sits = Sits::Several;
-                let Ok([mut a, mut l, mut h]) = <[Expr; 3]>::try_from(self.operands(&[expr, low, high], text, By::First)?) else { unreachable!("three") };
+                let Ok([mut a, mut l, mut h]) = <[Expr; 3]>::try_from(self.operands(&[expr, low, high], text, if matches!(expr.kind, A::UserVar(_)) { By::Together } else { By::First })?) else { unreachable!("three") };
                 self.literals((expr, &mut a), (low, &mut l), Beside::Between)?;
                 self.literals((expr, &mut a), (high, &mut h), Beside::Between)?;
                 self.numbers_fit((expr, &a), &[(low, &l), (high, &h)])?;

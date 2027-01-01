@@ -363,6 +363,8 @@ it stay until the connection ends (`wait_timeout`, 8 hours). Here the store ends
   and where rows, tables or names are locked (`FOR UPDATE`, `FOR SHARE`, `LOCK TABLES`, `GET_LOCK`): whoever asks
   for those counts on what they saw, and gets the error.
 - `BEGIN` alone holds nothing: the session sleeps and is still in it when it wakes.
+- A prepared statement that names a user variable keeps the database loaded while the variable isn't what it was at `PREPARE`, until
+  it is deallocated or the connection ends.
 
 ## What a transaction sees
 
@@ -382,6 +384,22 @@ in `tests/compat/pending.txt`.
   or a function can change in the select list for each row just before that is written, as MySQL does. **Not the same**: a
   user variable in the select list of a derived table or a common table expression, which MySQL takes into the query
   around it, is evaluated while the rows are read here.
+- **A user variable that gets a value in each row** (`SELECT @n := @n + 1 …`), as running sums, row numbers and ranks were written
+  before window functions, is worked out in MySQL's order: after `ORDER BY`, `LIMIT` and `HAVING`, from the left to the right, and
+  what a condition gives it is for the row that it lets through. It's read as what it was when the statement began: 2.50 in a variable
+  that was an integer is 3. `SET @n = NULL` leaves the type it had, and one that never had a value is taken for what a `?` would be
+  there (`query/variables_row_by_row`). MySQL calls this deprecated and its order undefined: write window functions in new statements.
+  - **Refused with 1235 where the answer is stored** (`INSERT … SELECT`, `REPLACE`, `CREATE TABLE … SELECT`), as MySQL's own answer hangs on
+    how it goes about it: a variable that is given a value and read in one query with `GROUP BY` or an aggregate, or over an inner join of
+    tables, or given one in a window function, in `ORDER BY` or in the `ON` of an outer join and read beside it. Put the groups in a query of their own
+    and count around it: `SELECT g, s, @n := @n + 1 FROM (SELECT g, SUM(x) s FROM t GROUP BY g) v ORDER BY s`. So is an `UPDATE` whose `SET` reads what its
+    condition gives, or what it gives itself over a join. (`FROM t, (SELECT @n := 0) v` is one row beside a table, and no such join.) A plain `SELECT` of these shows an answer, which may be another one than MySQL's.
+  - **Not the same**: a condition that gives a variable a value which a subquery
+    of the same condition reads. What a variable has after a statement that failed, or after `DISTINCT`. The number of a variable that was a
+    DECIMAL has its own digits in a text column, 30 at most, where MySQL writes 30 after a sort or a group. A BIGINT UNSIGNED past BIGINT in
+    `COALESCE` or `GREATEST` is stored, and an error (1292) there. A text that is a date, given to a variable that was a DECIMAL or an integer
+    and calculated with, is an error (1292) in a strict change, and there the number that it begins with. A prepared statement takes the types
+    that its variables had at `PREPARE` until it is prepared again; MySQL takes them anew once its table was altered or truncated.
 - At `READ COMMITTED` a locking read, an `UPDATE` or a `DELETE` lets go of rows that don't fit its condition, also of
   those it found through an index: a job queue's workers lock only the jobs they take. What the transaction had locked
   or changed before stays locked, and what a subquery of the condition locked. **Two deliberate differences**, both
@@ -1072,7 +1090,7 @@ table that has some keeps them, and what mysqldump writes of it loads, as a dump
 
 **A new table's columns from a query**, `CREATE TABLE … SELECT`, are those that MySQL makes, of sent values too, which make a column of the
 parameter's type (`tests/compat/sql/ddl/columns_of_a_query.sql`). These differ, and hold the same values: a subquery's or a window's INT is
-an INT (`(SELECT MAX(n) FROM t)`, BIGINT there), `COALESCE(NULL, ?)` with a text is a TEXT (BLOB there), a user variable that has no value yet is a BLOB (TEXT there), `@x + 1` is a DOUBLE until `@x` has a value,
+an INT (`(SELECT MAX(n) FROM t)`, BIGINT there), `COALESCE(NULL, ?)` with a text is a TEXT (BLOB there), 
 `CAST(d AS CHAR)` of a DOUBLE column has 24 characters (22 there, where a number whose text is longer is refused), with several
 sent values the number types may be wider or narrower (MySQL prepares anew with all of them when one doesn't fit), and what a function
 makes of constants takes NULL where it could be NULL for others (`REPEAT('a', 5)`, `UUID()`, `CHAR(65)`; NOT NULL there).

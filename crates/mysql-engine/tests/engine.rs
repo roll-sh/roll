@@ -133,6 +133,52 @@ async fn a_session_sleeps_and_wakes_as_it_was() {
     assert_eq!(out.lines, ["7|5"]);
 }
 
+/// Where MySQL's own answer hangs on how it goes about groups, windows, an order or an outer join, what a variable has isn't stored.
+#[tokio::test]
+async fn a_variable_that_depends_on_the_plan_is_not_stored() {
+    let s = Server::start().await;
+    let mut a = s.connect(Some("test")).await;
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT); INSERT INTO t VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7); CREATE TABLE w (id INT, a INT, b INT); SET @n = 0, @l = 0").await;
+    for q in [
+        "SELECT g, @n := @n + SUM(x), 0 FROM t GROUP BY g",
+        "SELECT g, SUM(@n := x), @n FROM t GROUP BY g",
+        "SELECT g, @n, 0 FROM t GROUP BY g HAVING (@n := SUM(x)) > 0",
+        "SELECT id, @n := SUM(x) OVER (ORDER BY id), @n FROM t",
+        "SELECT id, @n, 0 FROM t ORDER BY (@n := x)",
+        "SELECT t.id, @n, w.a FROM t LEFT JOIN w ON w.id = t.id AND (@n := t.id) > 1",
+        "SELECT t.id, @n := @n + 1, 0 FROM t JOIN t u ON u.g = t.g",
+        "SELECT * FROM (SELECT g, @n := @n + SUM(x), 0 FROM t GROUP BY g) v",
+    ] {
+        for how in ["INSERT INTO w", "REPLACE INTO w", "CREATE TABLE c (id INT, a INT, b INT)"] {
+            let said = a.run(&format!("{how} {q}")).await;
+            assert!(said.starts_with("1235 ") && said.contains("@n given a value and read"), "{how} {q}: {said}");
+        }
+        assert!(!a.run(q).await.contains("1235 "), "{q} may be shown");
+    }
+    assert!(a.run("UPDATE t SET x = @n WHERE (@n := id) > 1").await.starts_with("1235 "));
+    assert!(a.run("UPDATE t JOIN t u ON u.g = t.g SET t.x = (@n := @n + 1)").await.starts_with("1235 "));
+    assert_eq!(a.run("SELECT COUNT(*) FROM w; SHOW TABLES LIKE 'c'; SELECT SUM(x) FROM t").await, "0\n18");
+    // What doesn't hang on it is: the groups in a query of their own, and a variable that is only given a value.
+    a.run("SET @n = 0").await;
+    assert_eq!(a.run("INSERT INTO w SELECT g, s, @n := @n + s FROM (SELECT g, SUM(x) s FROM t GROUP BY g) v ORDER BY g; INSERT INTO w SELECT g, @l := SUM(x), 0 FROM t GROUP BY g").await, "ok 2\nok 2");
+    assert_eq!(a.run("INSERT INTO w SELECT t.id, @c := @c + 1, 100 FROM t, (SELECT @c := 0) v ORDER BY x DESC; SELECT id, a FROM w WHERE b = 100 ORDER BY id; DELETE FROM w WHERE b = 100").await, "ok 3\n1|3\n2|2\n3|1\nok 3");
+    assert_eq!(a.run("SELECT * FROM w ORDER BY b, id").await, "1|11|0\n2|7|0\n1|11|11\n2|7|18");
+}
+
+/// A prepared statement takes a variable as what it was then, and that isn't kept asleep.
+#[tokio::test]
+async fn a_session_sleeps_when_its_prepared_statements_need_no_more_than_their_text() {
+    let s = Server::start().await;
+    let mut a = s.connect(Some("test")).await;
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, x DECIMAL(5,2)); INSERT INTO t VALUES (1, 2.50), (2, 1.00); SET @l = 0; PREPARE p FROM 'SELECT id, @l, @l := x FROM t ORDER BY id'").await;
+    let asleep = a.0.sleep().ok().unwrap();
+    let mut a = support::Client(s.engine.wake(asleep, Access::Full).await.unwrap());
+    assert_eq!(a.run("EXECUTE p").await, "1|0|2.50\n2|3|1.00");
+    let (why, session) = *a.0.sleep().err().unwrap();
+    assert_eq!(why, Awake::PreparedVariable);
+    drop(session);
+}
+
 #[tokio::test]
 async fn a_reader_only_reads() {
     let s = Server::start().await;

@@ -6,7 +6,7 @@ use crate::api::Killer;
 use crate::exec::place::All;
 use budget::{Full, Hold, Who};
 use bytes::Bytes;
-use mysql_types::{Error, Result, Type, Value};
+use mysql_types::{Error, Kind, Result, Type, Value};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -171,7 +171,11 @@ impl UserVars {
     }
 
     pub fn insert(&mut self, name: String, value: (Value, Type)) -> Result<()> {
-        let value = (value.0.own(), value.1);
+        let mut value = (value.0.own(), value.1);
+        // (`NULL` itself leaves the type that the variable was of. One that never had a value has none then.)
+        if let (Type { kind: Kind::Null, .. }, Some((_, was))) = (&value.1, self.all.get(&name)) {
+            value.1 = was.clone();
+        }
         let before = self.all.get(&name).map_or(0, |(v, _)| size(&name, v));
         self.kept.set(self.kept.bytes() - before + size(&name, &value.0))?;
         self.all.insert(name, value);

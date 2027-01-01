@@ -372,8 +372,8 @@ enum State {
     Placed(Reader, usize),
     Sorted(Sorted),
     Groups(Box<Grouping>),
-    /// One input whose rows go through.
-    Over(Box<Cursor>),
+    /// One input whose rows go through, and those of its batch that weren't looked at yet.
+    Over(Box<Cursor>, std::vec::IntoIter<Row>),
     /// With the rows of the input's batch that are still to be made into others.
     Made(Box<Cursor>, std::vec::IntoIter<Row>),
     Loop(Box<Loop>),
@@ -473,7 +473,7 @@ impl Cursor {
                     None => State::Done,
                 })
             }
-            Op::Filter { input, .. } => Ok(State::Over(self.input(input))),
+            Op::Filter { input, .. } => Ok(State::Over(self.input(input), Vec::new().into_iter())),
             Op::Project { input, .. } => {
                 let mut input = self.input(input);
                 input.enough = self.enough;
@@ -634,17 +634,23 @@ impl Cursor {
                 g.batch(aggregates, cx).await
             }
             (State::Scan(s), _) => {
-                s.enough = usize::try_from(self.enough).unwrap_or(usize::MAX);
+                s.enough = if plan::assign(s.conditions()) { 1 } else { usize::try_from(self.enough).unwrap_or(usize::MAX) };
                 s.next(cx, block).await
             }
-            (State::Over(input), Op::Filter { on, .. }) => {
-                while let Some(rows) = input.next(cx, block).await? {
+            (State::Over(input, rest), Op::Filter { on, .. }) => {
+                // What it gives a variable is for the row that it let through: that one goes on before the next is looked at.
+                let enough = if plan::assign(on) { 1 } else { self.enough };
+                loop {
+                    if rest.len() == 0 {
+                        let Some(rows) = input.next(cx, block).await? else { return Ok(None) };
+                        *rest = rows.into_iter();
+                    }
                     cx.killer.check()?;
-                    let mut out = Vec::with_capacity(rows.len());
-                    for r in rows {
+                    let mut out = Vec::with_capacity(rest.len().min(usize::try_from(enough).unwrap_or(usize::MAX)));
+                    for r in rest.by_ref() {
                         if block.all_hold(cx, on, &r).await? {
                             out.push(r);
-                            if out.len() as u64 >= self.enough {
+                            if out.len() as u64 >= enough {
                                 break;
                             }
                         }
@@ -653,7 +659,6 @@ impl Cursor {
                         return Ok(Some(out));
                     }
                 }
-                Ok(None)
             }
             (State::Made(input, rest), Op::Project { exprs, .. }) => {
                 if rest.len() == 0 {

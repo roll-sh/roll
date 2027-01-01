@@ -343,6 +343,7 @@ impl Session {
                 env.writing = true;
                 let mut plan = apart(|| self.bind_query(&env, params, q)).await?;
                 let kept = matches!(&q.body, mysql_parser::ast::QueryBody::Select(s) if s.options.buffer_result);
+                plan.is_storable()?;
                 plan.goes_into_columns(plan.columns.len(), kept);
                 Some(plan)
             }
