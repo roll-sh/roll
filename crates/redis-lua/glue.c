@@ -348,6 +348,10 @@ void roll_sethook(lua_State *L, roll_fn check) {
     }
 }
 
+void roll_sethook_now(lua_State *L) {
+    lua_sethook(L, count_hook, LUA_MASKCOUNT, 1);
+}
+
 /* ---- the Lua debugger ---- */
 
 static roll_ldb_fn ldb_line;

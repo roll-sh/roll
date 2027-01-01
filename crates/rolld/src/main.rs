@@ -758,6 +758,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         r.control.on_branch(Box::new(move |parent, branch| follow(&parent.id, &branch.id)));
         r.control.copies.halve(listen::held());
         r.control.copies.accounts(databases::accounts(workspace.clone(), roll_workspace::Kind::Redis));
+        r.control.places.accounts(databases::accounts(workspace.clone(), roll_workspace::Kind::Redis));
     }
     if let Some(d) = &databases {
         d.at_home_in(&workspace);

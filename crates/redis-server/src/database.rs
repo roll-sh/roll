@@ -14,7 +14,7 @@ use bytes::{Bytes, BytesMut};
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use redis_engine::acl::Acl;
 use redis_engine::commands::scripting::ScriptCtl;
-use redis_engine::{Config, Effect, Engine, Hub};
+use redis_engine::{Client, Config, Effect, Engine, Hub, Reply};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,6 +41,15 @@ pub struct Shard {
     maxclients: AtomicU64,
     memory: std::sync::atomic::AtomicUsize,
     keys: std::sync::atomic::AtomicUsize,
+    /// Signalled when a script runs past `busy-reply-threshold`, or is debugged.
+    pub told_busy: Arc<tokio::sync::Notify>,
+}
+
+impl Shard {
+    /// A script runs past `busy-reply-threshold`, or somebody debugs one: who wants the engine isn't to wait for it.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.scripts.busy.load(Ordering::SeqCst) || self.scripts.debugging.load(Ordering::SeqCst)
+    }
 }
 
 type Later = Box<dyn FnOnce(&mut Engine) + Send>;
@@ -127,6 +136,8 @@ pub struct Database {
     /// Held while whom it follows changes, and is stored ([`crate::repl::psync::switch`]): when that was
     /// last asked for.
     pub following: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    /// Who waits with a command that leaves the core's thread.
+    pub long: crate::long::Line,
     /// The node's room for copies of primaries, if they take turns there.
     pub copies: std::sync::OnceLock<Arc<crate::copies::Copies>>,
     /// A FAILOVER under way (`server.failover_state`).
@@ -368,6 +379,9 @@ impl Database {
                 e.shard = i as u16;
                 e.acl = acl.clone();
                 let scripts = e.scripting.ctl.clone();
+                let told_busy = Arc::new(tokio::sync::Notify::new());
+                let tell = told_busy.clone();
+                let _ = scripts.on_busy.set(Box::new(move || tell.notify_waiters()));
                 Shard {
                     engine: Mutex::new(e),
                     scripts,
@@ -378,6 +392,7 @@ impl Database {
                     maxclients: AtomicU64::new(config.maxclients),
                     memory: Default::default(),
                     keys: Default::default(),
+                    told_busy,
                 }
             })
             .collect();
@@ -411,6 +426,7 @@ impl Database {
             upstream: Mutex::new(None),
             following: Default::default(),
             attaching: Mutex::new(()),
+            long: Default::default(),
             copies: Default::default(),
             failover: Mutex::new(None),
             replicas_reset: tokio::sync::Notify::new(),
@@ -525,7 +541,7 @@ impl Database {
     }
 
     /// Lock shard `i`'s engine, unless a script holding it runs past `busy-reply-threshold`:
-    /// then `None`, and the caller answers with [`redis_engine::commands::scripting::while_busy`].
+    /// then `None`, and the caller answers with [`Database::while_busy`].
     pub fn engine_unless_busy(&self, i: usize) -> Option<EngineGuard<'_>> {
         let shard = &self.shards[i];
         loop {
@@ -547,28 +563,71 @@ impl Database {
         if let Some(eng) = shard.engine.try_lock() {
             return Some(EngineGuard::new(self, i, eng));
         }
-        let busy = || shard.scripts.busy.load(Ordering::SeqCst) || shard.scripts.debugging.load(Ordering::SeqCst);
         if crate::cores::current().is_none() {
             let start = redis_engine::util::mono_us();
-            while redis_engine::util::mono_us().saturating_sub(start) < YIELD_FOR.as_micros() as u64 && !busy() {
+            while redis_engine::util::mono_us().saturating_sub(start) < YIELD_FOR.as_micros() as u64 && !shard.is_busy() {
                 tokio::task::yield_now().await;
                 if let Some(eng) = shard.engine.try_lock() {
                     return Some(EngineGuard::new(self, i, eng));
                 }
             }
         }
+        // (Somebody may have had the lock itself for a moment, and told nobody. Many wait here for one script: not all of them every 10 ms.)
+        let mut look = Duration::from_millis(10);
         loop {
-            let released = shard.released.notified();
-            tokio::pin!(released);
+            let (released, told) = (shard.released.notified(), shard.told_busy.notified());
+            tokio::pin!(released, told);
             released.as_mut().enable();
+            told.as_mut().enable();
             if let Some(eng) = shard.engine.try_lock() {
                 return Some(EngineGuard::new(self, i, eng));
             }
-            if busy() {
+            if shard.is_busy() {
                 return None;
             }
-            // Looked at again every 10ms for the busy flag a script's hook sets.
-            let _ = tokio::time::timeout(Duration::from_millis(10), released).await;
+            tokio::select! {
+                () = released => {}
+                () = told => {}
+                () = tokio::time::sleep(look) => look = (look * 2).min(Duration::from_millis(320)),
+            }
+        }
+    }
+
+    /// Resolves while a script on shard `i` is busy, or debugged.
+    pub async fn busy(&self, i: usize) {
+        self.told(i, Shard::is_busy).await;
+    }
+
+    async fn told(&self, i: usize, what: impl Fn(&Shard) -> bool) {
+        let shard = &self.shards[i];
+        loop {
+            let told = shard.told_busy.notified();
+            tokio::pin!(told);
+            told.as_mut().enable();
+            if what(shard) {
+                return;
+            }
+            told.await;
+        }
+    }
+
+    /// What a command hears while a script is busy, or what ends it. Who isn't allowed to ask for it hears that first.
+    pub fn while_busy(&self, client: &Client, args: &[Bytes]) -> Reply {
+        match redis_engine::acl::check_command(&self.acl, client, args, self.databases) {
+            Ok(()) => redis_engine::commands::scripting::while_busy(&self.shards[0].scripts, args),
+            Err(r) => r,
+        }
+    }
+
+    /// For who wants to end a script: whether one runs that can be ended, as soon as that's known. (It may run for long before it's busy.)
+    pub async fn can_end(&self, i: usize) -> bool {
+        if !self.shards[i].engine.is_locked() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            () = self.told(i, |s| s.scripts.busy.load(Ordering::SeqCst) || s.scripts.long.load(Ordering::SeqCst)) => true,
+            eng = self.engine_unless_busy_async(i) => eng.is_none(),
         }
     }
 

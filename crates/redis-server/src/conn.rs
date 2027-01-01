@@ -3,6 +3,8 @@
 
 use crate::database::Database;
 use crate::directory::{AuthError, AuthRequest, Directory, Session};
+use crate::long::{Ran, Refused};
+use redis_engine::commands::scripting::is_kill;
 use crate::repl::psync;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use redis_engine::client::{ConnStats, ReplyBuf, ReplyMode};
@@ -915,6 +917,12 @@ impl Conn {
             while db.shard(0).scripts.debugging.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            if self.client.multi.is_none() && is_kill(self.pending.front().unwrap()) && db.can_end(0).await {
+                let args = self.pop_pending();
+                let r = db.while_busy(&self.client, &args);
+                self.emit(&args, r);
+                continue;
+            }
             let on_core = crate::cores::current().is_some();
             if on_core && self.client.ldb != LdbMode::Off {
                 // A debugging session blocks in place: it goes on on the multi-thread runtime.
@@ -931,7 +939,7 @@ impl Conn {
                         continue;
                     }
                     let args = self.pop_pending();
-                    let r = redis_engine::commands::scripting::while_busy(&db.shard(0).scripts, &args);
+                    let r = db.while_busy(&self.client, &args);
                     self.emit(&args, r);
                     continue;
                 };
@@ -1089,37 +1097,30 @@ impl Conn {
         }
     }
 
-    /// A command that may run long (a script, MIGRATE, DEBUG) from a core thread: it runs on a
-    /// blocking thread, so the core's other connections (BUSY replies, SCRIPT KILL) and databases
+    /// A command that may run long (a script, MIGRATE, DEBUG) from a core thread: it runs beside it, in
+    /// turn ([`crate::long`]), so the core's other connections (BUSY replies, SCRIPT KILL) and databases
     /// go on meanwhile. False if it didn't run (the engine was busy; answered, or retried after a
     /// debugging session).
     async fn run_long(&mut self, db: &Arc<Database>, actions: &mut Vec<ServerAction>) -> bool {
         let args = self.pop_pending();
         self.client.reply_budget = self.reply_budget(db);
         self.client.pending_replies = !self.out.is_empty();
-        let mut client = std::mem::replace(&mut self.client, Client::new(0));
-        let shard_db = db.clone();
-        let (client, args, ran) = tokio::task::spawn_blocking(move || {
-            let ran = shard_db.engine_unless_busy(0).map(|mut eng| {
-                let out = eng.call(&mut client, &args);
-                let deadline = matches!(out, Outcome::Blocked).then(|| eng.block_deadline(client.id).unwrap_or(0));
-                (out, eng.take_after_reply(), eng.take_server_actions(), deadline)
-            });
-            (client, args, ran)
-        })
-        .await
-        .expect("command thread");
+        let client = std::mem::replace(&mut self.client, Client::new(0));
+        let (client, args, ran) = crate::long::command(db, client, args).await;
         self.client = client;
-        let Some((out, pushes, acts, deadline)) = ran else {
-            if db.shard(0).scripts.debugging.load(Ordering::SeqCst) {
-                // Run once the debugging session ends.
-                self.pending_bytes += redis_proto::command_len(&args) as u64;
-                self.pending.push_front(args);
+        let Ran { out, pushes, actions: acts, deadline } = match ran {
+            Ok(ran) => ran,
+            Err(why) => {
+                if why == Refused::Busy && db.shard(0).scripts.debugging.load(Ordering::SeqCst) {
+                    // Run once the debugging session ends.
+                    self.pending_bytes += redis_proto::command_len(&args) as u64;
+                    self.pending.push_front(args);
+                    return false;
+                }
+                let r = crate::long::refusal(db, why, &self.client, &args);
+                self.emit(&args, r);
                 return false;
             }
-            let r = redis_engine::commands::scripting::while_busy(&db.shard(0).scripts, &args);
-            self.emit(&args, r);
-            return false;
         };
         actions.extend(acts);
         self.finish_call(&args, out, pushes, actions, deadline);
@@ -1737,7 +1738,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LdbIo for SockIo<'_, R, W> {
 }
 
 /// Commands that may run long or block on I/O (scripts, MIGRATE, DEBUG), and an EXEC of any.
-fn is_long(args: &[Bytes], client: &Client) -> bool {
+pub(crate) fn is_long(args: &[Bytes], client: &Client) -> bool {
     // Most commands are ruled out by their first letter.
     if !matches!(args.first().and_then(|n| n.first()).map(|c| c | 0x20), Some(b'e' | b'f' | b'm' | b'd')) {
         return false;

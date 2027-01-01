@@ -722,6 +722,9 @@ unsafe fn command(l: *mut lua_State, raise: bool) -> c_int {
         }
         run.cx().eng.last_rejected = false;
         let reply = run.call(&args);
+        if run.ends_between() {
+            roll_sethook_now(l);
+        }
         let resp = run.client.resp;
         match &reply {
             // Refused before running (`luaProcessReplyError`): the error as scripts word it, after

@@ -135,6 +135,8 @@ pub struct Control {
     pub store: Arc<Store>,
     /// Copies of servers outside take turns in it.
     pub copies: Arc<redis_server::copies::Copies>,
+    /// So do an account's databases for the threads of their scripts ([`redis_server::long`]).
+    pub places: Arc<redis_server::long::Places>,
     /// Databases whose copy waits for its turn: loading them went well so far ([`crate::following`]).
     pub(crate) in_line: Mutex<HashSet<String>>,
     pub node: Arc<Node>,
@@ -272,6 +274,7 @@ impl Control {
         let seal = cfg.keys.as_ref().map(|k| Arc::new(crate::seal::Sealer::new(k)) as Arc<dyn redis_server::follows::Seal>);
         let shipper = Shipper::start(&cfg.node_name, objects, ShipperConfig { flush_interval: cfg.flush_interval, codec: Some(Arc::new(redis_server::RdbCodec)), seal, ..Default::default() }).await?;
         let copies = redis_server::copies::Copies::new(cfg.copies_mb << 20);
+        let places = Arc::<redis_server::long::Places>::default();
         let node = Node::new(
             Arc::new(StoreCatalog(store.clone())),
             Some(shipper.clone()),
@@ -281,10 +284,11 @@ impl Control {
                 handoff_spread: cfg.handoff_spread,
                 public_only: cfg.public_only,
                 copies: Some(copies.clone()),
+                places: places.clone(),
                 ..Default::default()
             },
         );
-        let control = Arc::new(Self { cfg, store, node, shipper, copies, cluster: Default::default(), on_branch: Default::default(), in_line: Default::default() });
+        let control = Arc::new(Self { cfg, store, node, shipper, copies, places, cluster: Default::default(), on_branch: Default::default(), in_line: Default::default() });
         crate::following::count_copies(&control);
         control.clone().start_metering();
         let weak = Arc::downgrade(&control);

@@ -142,6 +142,11 @@ it does). `mem()` must be O(1).
 - On a cluster or behind the edge, `MIGRATE`, `REPLICAOF` and `FAILOVER` connect to public addresses
   only (`Config::refused_addr`; rolld's `ROLL_REDIS_ALLOW_PRIVATE` allows the others).
 - Unordered listings (`KEYS`, `SMEMBERS` of a hash table) come in another order.
+- A script can be ended between its commands too, and not only every 100,000 instructions. And after five seconds also
+  where `busy-reply-threshold` is 0 or more than that.
+- On a node with others, 16 databases of an account run scripts (`EVAL`, `FCALL`, `MIGRATE`, `DEBUG`) at the same time. Those of
+  further ones wait, and after five seconds answer `BUSY Scripts of your other databases are running …`.
+  The 16 is chosen, not measured (`long::THREADS` in `crates/redis-server`).
 
 A feature comes from Valkey's documentation, source or behaviour. Don't read or port the source of
 Redis 7.4 or later, or of its modules: it is under another licence.
