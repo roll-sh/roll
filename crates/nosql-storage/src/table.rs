@@ -31,6 +31,7 @@ use futures::future::BoxFuture;
 use parking_lot::RwLock;
 use pg_storage::Objects;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AO};
 use std::sync::{Arc, Weak};
@@ -129,6 +130,14 @@ pub enum DataSource {
 impl TableState {
     fn memtables(&self) -> impl Iterator<Item = &Arc<Memtable>> {
         std::iter::once(&self.active).chain(self.frozen.iter())
+    }
+
+    /// Which of `of`, tables of this state, can go without being read ([`fully_expired`]), by
+    /// everything else the table holds.
+    fn expired_of(&self, of: &[Arc<SsTable>], gc_before: i64) -> Vec<Arc<SsTable>> {
+        let others: Vec<Arc<SsTable>> = self.sstables.iter().filter(|s| !is_one_of(s, of)).cloned().collect();
+        let in_memory = self.memtables().map(|m| m.min_timestamp()).min().unwrap_or(i64::MAX);
+        fully_expired(of, &others, gc_before, in_memory)
     }
 }
 
@@ -862,17 +871,21 @@ impl Table {
             }
         };
         let opts = self.opts.read().clone();
-        let (st, now, gc_before, mt_min) = self.plan_inputs();
-        let is_input = |s: &Arc<SsTable>| task.inputs.iter().any(|i| i.uid == s.uid);
-        let others: Vec<Arc<SsTable>> = st.sstables.iter().filter(|s| !is_input(s)).cloned().collect();
-        let expired = if task.kind == TaskKind::Expired { task.inputs.clone() } else { fully_expired(&task.inputs, &others, gc_before, mt_min) };
-        let rest: Vec<Arc<SsTable>> = task.inputs.iter().filter(|s| !expired.iter().any(|e| e.uid == s.uid)).cloned().collect();
+        // The table as it is now that it's this compaction's turn.
+        let (st, now, gc_before, _) = self.plan_inputs();
+        let expired = st.expired_of(&task.inputs, gc_before);
+        drop(st);
+        let rest: Vec<Arc<SsTable>> = match task.kind {
+            TaskKind::Expired => Vec::new(),
+            _ => task.inputs.iter().filter(|s| !is_one_of(s, &expired)).cloned().collect(),
+        };
         let run = rand::random::<u64>();
         let mut outputs = Vec::new();
         if !rest.is_empty() {
             let me = self.self_arc().ok_or_else(|| anyhow::anyhow!("table is gone"))?;
             let rt = tokio::runtime::Handle::current();
-            let ctx = CompactCtx { inputs: rest.clone(), others, opts: opts.clone(), gc_before, now, max_output: task.max_output_bytes };
+            let going = task.inputs.iter().map(|s| s.uid).collect();
+            let ctx = CompactCtx { inputs: rest.clone(), going, opts: opts.clone(), gc_before, now, max_output: task.max_output_bytes };
             let written = match tokio::task::spawn_blocking(move || me.compact_blocking(ctx, &rt)).await? {
                 Ok(w) => w,
                 Err(e) if e.is::<Stopped>() => return Ok(()),
@@ -884,18 +897,25 @@ impl Table {
                 outputs.push(s);
             }
         }
-        {
+        let (expired, gone) = {
             let mut st = self.state.write();
-            if !task.inputs.iter().all(|i| st.sstables.iter().any(|s| s.uid == i.uid)) {
+            if !task.inputs.iter().all(|i| is_one_of(i, &st.sstables)) {
                 // Truncated meanwhile: the outputs are orphans for garbage collection.
                 return Ok(());
             }
+            // Chosen once more, by the table as it is at the end: one that no longer counts stays.
+            let expired = st.expired_of(&expired, gc_before);
+            let gone: Vec<Arc<SsTable>> = rest.into_iter().chain(expired.iter().cloned()).collect();
+            if gone.is_empty() {
+                return Ok(());
+            }
             let mut next = (**st).clone();
-            next.sstables.retain(|s| !is_input(s));
+            next.sstables.retain(|s| !is_one_of(s, &gone));
             next.sstables.extend(outputs);
             *st = Arc::new(next);
-        }
-        for s in &task.inputs {
+            (expired, gone)
+        };
+        for s in &gone {
             self.env.cache.forget(s.uid);
         }
         self.metrics.compactions.fetch_add(1, AO::Relaxed);
@@ -931,21 +951,26 @@ impl Table {
             }
             // The oldest data elsewhere that a tombstone of this partition could shadow: in
             // the other SSTables, and the partition's live data in the memtables (tombstones
-            // there shadow nothing compaction drops).
-            let mut max_purgeable = i64::MAX;
-            for o in &ctx.others {
-                if o.index.may_contain(&h.key) {
-                    max_purgeable = max_purgeable.min(o.stats().min_timestamp);
+            // there shadow nothing compaction drops). Both of one state, as the table is now: a
+            // flush moves rows from one to the other.
+            let (max_purgeable, max_purgeable_shadowable) = {
+                let st = self.state();
+                let mut oldest = i64::MAX;
+                for o in st.sstables.iter().filter(|o| !ctx.going.contains(&o.uid)) {
+                    if o.index.may_contain(&h.key) {
+                        oldest = oldest.min(o.stats().min_timestamp);
+                    }
                 }
-            }
-            let mut max_purgeable_shadowable = max_purgeable;
-            for mt in self.state().memtables() {
-                if let Some(p) = mt.partition(&h.key) {
-                    let (live, marker) = p.min_live_timestamps(ctx.now);
-                    max_purgeable = max_purgeable.min(live);
-                    max_purgeable_shadowable = max_purgeable_shadowable.min(marker);
+                let mut oldest_marker = oldest;
+                for mt in st.memtables() {
+                    if let Some(p) = mt.partition(&h.key) {
+                        let (live, marker) = p.min_live_timestamps(ctx.now);
+                        oldest = oldest.min(live);
+                        oldest_marker = oldest_marker.min(marker);
+                    }
                 }
-            }
+                (oldest, oldest_marker)
+            };
             let purger = GcPurger { gc_before: ctx.gc_before, max_purgeable, max_purgeable_shadowable, marker_dated_at_write: ctx.opts.reconcile == crate::Reconcile::Scylla };
             let deletion = if purger.should_purge_deletion(&h.deletion) { DeletionTime::LIVE } else { h.deletion };
             let static_row = h.static_row.and_then(|s| purge_row(s, &purger, ctx.now, false));
@@ -1130,9 +1155,14 @@ impl std::io::Write for Sink {
     }
 }
 
+fn is_one_of(s: &SsTable, of: &[Arc<SsTable>]) -> bool {
+    of.iter().any(|o| o.uid == s.uid)
+}
+
 struct CompactCtx {
     inputs: Vec<Arc<SsTable>>,
-    others: Vec<Arc<SsTable>>,
+    /// The tables that go with this compaction, read by it or not.
+    going: HashSet<u64>,
     opts: TableOptions,
     gc_before: i64,
     now: i64,
