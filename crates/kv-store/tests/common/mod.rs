@@ -61,3 +61,17 @@ pub async fn try_rows(tx: &Tx, range: KeyRange, options: ScanOptions) -> Result<
         out.extend(b.iter().map(|(k, v)| (Bytes::copy_from_slice(k), v.clone())));
     }
 }
+
+/// Waits until no tables are merged any more. How many there are in each level then, or None if that doesn't come.
+pub async fn merged(db: &Db) -> Option<Vec<usize>> {
+    for _ in 0..10_000 {
+        if let Some(shape) = db.shape() {
+            return Some(shape);
+        }
+        if let Err(Error::Gone(_)) = db.begin(TxOptions::default()) {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    None
+}

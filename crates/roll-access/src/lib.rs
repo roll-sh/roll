@@ -446,6 +446,8 @@ pub trait Resolver: Send + Sync + 'static {
 pub struct Resolved {
     /// The id the resource goes by in rules (a repo's `owner/name`, a Postgres project's id).
     pub id: String,
+    /// Another one that a rule may have for it ([`Resolvers::named_fn`]).
+    pub also_id: Option<String>,
     pub environment: Option<String>,
     /// The workspace projects it's in, when its resolver knows them, in place of the canvas's
     /// (the first is its project): what a product keeps beside its resources, as an apps
@@ -622,6 +624,12 @@ impl Resolvers {
     /// knows which resource it is, nor its project, and what a guardrail might refuse waits.
     pub fn look_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> std::result::Result<Option<String>, String> + Send + Sync + 'static) {
         self.by_kind.insert(kind, Arc::new(Fns(Box::new(f))));
+    }
+
+    /// Register a `kind` that rules name by its name or by its id: `f(either)` answers the one it goes by (the audit log, approvals and
+    /// new rules have that), and the other one if a rule with it is meant for this one.
+    pub fn named_fn(&mut self, kind: &'static str, f: impl Fn(&str) -> Option<(String, Option<String>)> + Send + Sync + 'static) {
+        self.by_kind.insert(kind, Arc::new(Named(Box::new(f))));
     }
 
     /// Register a `kind` whose answer may need another node ([`Resolvers::checks`]): `f(id)`,
@@ -961,6 +969,17 @@ impl MailGate {
 /// A resolver from a closure ([`Resolvers::by_fn`]).
 struct Fns(IdFn);
 
+/// [`Resolvers::named_fn`]'s.
+struct Named(NamedFn);
+
+type NamedFn = Box<dyn Fn(&str) -> Option<(String, Option<String>)> + Send + Sync>;
+
+impl Resolver for Named {
+    fn resolve(&self, _kind: &str, id: &str) -> Option<Resolved> {
+        (self.0)(id).map(|(id, also_id)| Resolved { id, also_id, ..Default::default() })
+    }
+}
+
 /// [`Resolvers::in_projects_fn`]'s.
 struct InProjects(InProjectsFn);
 
@@ -973,7 +992,7 @@ impl Resolver for InProjects {
     }
 
     fn look(&self, _kind: &str, id: &str) -> std::result::Result<Option<Resolved>, String> {
-        Ok((self.0)(id)?.map(|(id, projects)| Resolved { id, environment: None, projects: Some(projects) }))
+        Ok((self.0)(id)?.map(|(id, projects)| Resolved { id, projects: Some(projects), ..Default::default() }))
     }
 }
 
@@ -1290,6 +1309,7 @@ impl Access {
         let own = if product == "code" { known(self.repo_id(&id), &mut unread, "which repo it is", product, &id) } else { None };
         // Its account may be named in a rule too.
         let also_id = self.default_account.get().filter(|_| product == "storage" && !id.contains('/')).map(|account| format!("{account}/{id}"));
+        let also_id = also_id.or_else(|| resolved.as_ref().and_then(|r| r.also_id.clone()));
         let mut r = Resource { product: product.into(), id: Some(id), also_id, own, project, also_in: projects, environment: resolved.and_then(|r| r.environment), protected, unread, unplaced, unnamed, ..Default::default() };
         if self.guards_projects(product) {
             self.put_home(&mut r);

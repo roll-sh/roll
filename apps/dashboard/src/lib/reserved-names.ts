@@ -28,6 +28,8 @@ export const RESERVED_NAMES = [
   "api",
   "robots.txt",
   "sitemap.xml",
+  "llms.txt",
+  "apple-touch-icon.png",
   "manifest.json",
   "manifest.webmanifest",
   ".well-known",

@@ -44,7 +44,7 @@ pub struct VHostInfo {
     /// later makes another one. (None: from before there were any, for as long as it takes to give it one.)
     #[serde(default)]
     pub id: Option<String>,
-    /// Who made it: [`OPERATOR`], or nobody knows.
+    /// Who made it: [`OPERATOR`], [`PROJECT`] or [`OTHER`]. (None: a version before this one made it, and nobody knows.)
     #[serde(default)]
     pub made_by: Option<String>,
     /// In ms since 1970, if that's known.
@@ -64,6 +64,10 @@ impl VHostInfo {
 
 /// [`VHostInfo::made_by`]: a request with roll's own operator token.
 pub const OPERATOR: &str = "operator";
+/// One for a workspace project.
+pub const PROJECT: &str = "project";
+/// Any other: a narrower token, a client of the management API, a file with definitions, a preview.
+pub const OTHER: &str = "other";
 
 pub(crate) fn new_id() -> String {
     format!("vh_{:016x}{:04x}", crate::rand_u64(), crate::rand_u64() as u16)

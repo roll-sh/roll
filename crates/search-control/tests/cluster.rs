@@ -2000,7 +2000,7 @@ async fn a_half_made_branch_goes_and_its_name_is_free() {
 }
 
 /// A call about a cluster that comes while the cluster moves (its node is replaced, and a write still
-/// runs there) waits for the next owner and is done there, through either node.
+/// runs there) waits for the next owner and is done there, through either node. So does making a branch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_call_waits_while_its_cluster_moves() {
     use reqwest::Method;
@@ -2024,11 +2024,16 @@ async fn a_call_waits_while_its_cluster_moves() {
         let url = format!("{}/v1/search/clusters/{id}", n.api);
         tokio::spawn(async move { call(&reqwest::Client::new(), Method::PATCH, url, None, Some(json!({"browser_per_minute": per_minute}))).await })
     });
+    // Making a branch is a call to its parent's node, too.
+    let branches = [&a, &b].map(|n| {
+        let (url, body) = (format!("{}/v1/search/clusters", n.api), json!({"name": format!("{name}-{}", n.cluster.node_id()), "parent": id}));
+        tokio::spawn(async move { call(&reqwest::Client::new(), Method::POST, url, None, Some(body)).await })
+    });
     // Longer than a node asks again for by itself.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let early = calls.iter().filter(|c| c.is_finished()).count();
+    let early = calls.iter().chain(&branches).filter(|c| c.is_finished()).count();
     hold.go.notify_one();
-    for c in calls {
+    for c in calls.into_iter().chain(branches) {
         let (s, v) = tokio::time::timeout(Duration::from_secs(20), c).await.expect("the call ends").unwrap();
         assert_eq!((s, early), (200, 0), "{v}");
     }

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://roll.sh/</loc></url>
+  <url><loc>https://roll.sh/products</loc></url>
+  <url><loc>https://roll.sh/products/postgres</loc></url>
+  <url><loc>https://roll.sh/products/redis</loc></url>
+  <url><loc>https://roll.sh/products/nosql</loc></url>
+  <url><loc>https://roll.sh/products/search</loc></url>
+  <url><loc>https://roll.sh/products/storage</loc></url>
+  <url><loc>https://roll.sh/products/streams</loc></url>
+  <url><loc>https://roll.sh/products/queues</loc></url>
+  <url><loc>https://roll.sh/products/tasks</loc></url>
+  <url><loc>https://roll.sh/products/apps</loc></url>
+  <url><loc>https://roll.sh/products/previews</loc></url>
+  <url><loc>https://roll.sh/products/code</loc></url>
+  <url><loc>https://roll.sh/products/agents</loc></url>
+  <url><loc>https://roll.sh/products/secrets</loc></url>
+  <url><loc>https://roll.sh/products/access</loc></url>
+  <url><loc>https://roll.sh/products/gateway</loc></url>
+  <url><loc>https://roll.sh/download</loc></url>
+  <url><loc>https://roll.sh/brand</loc></url>
+  <url><loc>https://roll.sh/legal</loc></url>
+  <url><loc>https://roll.sh/legal/terms</loc></url>
+  <url><loc>https://roll.sh/legal/privacy</loc></url>
+  <url><loc>https://roll.sh/legal/data-processing</loc></url>
+  <url><loc>https://roll.sh/explore</loc></url>
+</urlset>

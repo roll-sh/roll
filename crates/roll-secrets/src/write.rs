@@ -1693,7 +1693,8 @@ impl Secrets {
             roll_workspace::Error::NotFound(_) => Error::Internal(e.to_string()),
             e => unread(&e),
         })?;
-        let Some(r) = p.resources.iter().find(|r| r.kind.as_str() == link.kind && r.r#ref == link.r#ref) else { return Ok(false) };
+        let refs = roll_workspace::Kind::parse(&link.kind).map_or_else(|_| vec![link.r#ref.clone()], |k| self.workspace.kept_as(k, &link.r#ref));
+        let Some(r) = p.resources.iter().find(|r| r.kind.as_str() == link.kind && refs.contains(&r.r#ref)) else { return Ok(false) };
         if self.workspace.trusts(&p, r.kind, &r.r#ref) {
             return Ok(true);
         }
@@ -1745,6 +1746,18 @@ impl Secrets {
     /// ([`roll_workspace::Workspace::trusts`]) and its own registrations: anyone may put any
     /// resource on their own canvas, and a link reaches a resource as the operator.
     pub(crate) fn members(&self, project: &str) -> Result<BTreeSet<(String, String)>> {
+        let mut out = self.members_as_kept(project)?;
+        // By every ref a link may have for it. And by none that means another one by now.
+        let queues: Vec<_> = out.iter().filter(|(kind, _)| kind == roll_workspace::Kind::Queue.as_str()).cloned().collect();
+        for (kind, kept) in queues {
+            out.remove(&(kind.clone(), kept.clone()));
+            out.extend(self.workspace.kept_as(roll_workspace::Kind::Queue, &kept).into_iter().map(|r| (kind.clone(), r)));
+        }
+        Ok(out)
+    }
+
+    /// [`Secrets::members`], each once, as the canvas or the registration has it.
+    pub(crate) fn members_as_kept(&self, project: &str) -> Result<BTreeSet<(String, String)>> {
         let p = self.workspace.get(roll_workspace::Scope::All, project).map_err(|e| Error::Internal(e.to_string()))?;
         let mut out: BTreeSet<(String, String)> = p.resources.iter().filter(|r| self.workspace.trusts(&p, r.kind, &r.r#ref)).map(|r| (r.kind.as_str().to_string(), r.r#ref.clone())).collect();
         out.extend(self.rotator_refs(project)?.into_iter().map(|(id, _)| (crate::rotators::KIND.to_string(), id)));
