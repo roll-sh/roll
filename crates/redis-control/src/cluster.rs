@@ -216,7 +216,7 @@ impl Front {
                 }
                 let r = async {
                     owner.write_all(&first).await?;
-                    tokio::io::copy_bidirectional(&mut stream, &mut owner).await
+                    roll_net::both_ways::both_ways(&mut stream, &mut owner).await
                 };
                 if let Err(e) = r.await {
                     tracing::debug!(error = %e, "redis: spliced connection ended");
@@ -267,7 +267,7 @@ impl Front {
             let next = Hop { hops: hop.hops + 1, ..hop.clone() };
             if let Some(mut owner) = self.hop_to_owner(&cluster, &key, next).await {
                 // What the first node read is still unread here: it flows on with the rest.
-                if let Err(e) = tokio::io::copy_bidirectional(&mut io, &mut owner).await {
+                if let Err(e) = roll_net::both_ways::both_ways(&mut io, &mut owner).await {
                     tracing::debug!(error = %e, "redis: spliced connection ended");
                 }
                 return;

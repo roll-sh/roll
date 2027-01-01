@@ -440,7 +440,7 @@ impl Upstream {
                 let upstream_side = hyper::upgrade::on(&mut resp);
                 tokio::spawn(async move {
                     if let (Ok(c), Ok(u)) = tokio::join!(client_side, upstream_side) {
-                        let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(c), &mut TokioIo::new(u)).await;
+                        let _ = roll_net::both_ways::both_ways(&mut TokioIo::new(c), &mut TokioIo::new(u)).await;
                     }
                 });
             }
