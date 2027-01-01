@@ -553,7 +553,7 @@ pub fn second_needs(least: u64, own: u64) -> u64 {
     least.max(own + BESIDE)
 }
 
-/// What another rolld of the supervisor's holds that runs beside this one: the next, or the one before.
+/// What another rolld of the supervisor's holds of its own that runs beside this one: the next, or the one before.
 #[cfg(unix)]
 pub fn another_holds() -> Option<usize> {
     let (me, parent) = (std::process::id(), std::os::unix::process::parent_id());
@@ -563,7 +563,7 @@ pub fn another_holds() -> Option<usize> {
     let threads = std::fs::read_dir(format!("/proc/{parent}/task")).into_iter().flatten().flatten();
     let children = threads.filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok());
     let other = children.flat_map(|c| c.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<u32>>()).find(|pid| *pid != me && own.is_some() && name(*pid) == own)?;
-    Some(rss_mb(other).map_or(0, |mb| (mb << 20) as usize))
+    Some(own_memory(other).unwrap_or(0) as usize)
 }
 
 #[cfg(not(unix))]
@@ -577,11 +577,6 @@ pub fn total_memory_mb() -> Option<u64> {
     let host = field(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemTotal").map(|kb| kb / 1024)?;
     let limits = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"];
     Some(limits.into_iter().filter_map(read_u64).map(|b| b >> 20).fold(host, u64::min))
-}
-
-/// MiB process `pid` holds (its resident set).
-fn rss_mb(pid: u32) -> Option<u64> {
-    field(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?, "VmRSS").map(|kb| kb / 1024)
 }
 
 /// `http://10.0.0.5:7070` with the port `port`.
