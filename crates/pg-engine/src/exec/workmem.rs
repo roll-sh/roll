@@ -28,6 +28,167 @@ pub fn work_mem(ctx: &super::ExecCtx) -> i64 {
     kb.max(64) * 1024
 }
 
+/// maintenance_work_mem in bytes.
+pub fn maintenance_work_mem(ctx: &super::ExecCtx) -> usize {
+    let s = ctx.sess.settings.borrow();
+    s.get_raw("maintenance_work_mem").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(65536) * 1024
+}
+
+thread_local! {
+    /// `rewrite_memory` on this thread (`with_rewrite_memory`; 0: as the server's memory and the settings have it).
+    static REWRITE_MEMORY_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f` with `rewrite_memory` at `bytes`, on this thread (so a test's small tables go the big ones' way).
+#[doc(hidden)]
+pub fn with_rewrite_memory<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
+    let _g = crate::scoped::set(&REWRITE_MEMORY_HERE, bytes, "workmem::REWRITE_MEMORY_HERE");
+    f()
+}
+
+/// What a command that writes a whole table (an ALTER's rewrite, REFRESH, CREATE TABLE AS) may hold of its rows, in bytes really held
+/// (`row_memory`), before it writes them as they come (`rewrite_limit`). Rows held are quicker, but a table's size knows no bound.
+pub fn rewrite_memory(ctx: &super::ExecCtx) -> usize {
+    match REWRITE_MEMORY_HERE.with(|m| m.get()) {
+        0 => rewrite_limit(ctx.sess.settings.borrow().given("maintenance_work_mem"), crate::configuration::server_memory()),
+        n => n,
+    }
+}
+
+/// What such a command's sort of its rows may take: maintenance_work_mem, but no more than it may hold of them; a quarter of that where
+/// nobody set it (`Held` doesn't count it: 64 MB from 2 GB on).
+pub fn rewrite_sort_memory(ctx: &super::ExecCtx) -> usize {
+    let hold = rewrite_memory(ctx);
+    let most = if ctx.sess.settings.borrow().given("maintenance_work_mem").is_some() { hold } else { hold / 4 };
+    maintenance_work_mem(ctx).min(most).max(64 << 10)
+}
+
+/// What the commands that write whole tables hold of their rows, all sessions together (`Held`).
+static TOGETHER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What one of them holds, in bytes: too much past `rewrite_memory`, or past an eighth of that where all sessions together hold more
+/// than an eighth of the server's memory. So a small table stays in memory whatever the others do, and many sessions with a big one
+/// each don't add up.
+pub struct Held {
+    bytes: usize,
+    /// What TOGETHER has of them (`STEP`).
+    counted: usize,
+    limit: usize,
+    together: usize,
+}
+
+impl Held {
+    /// TOGETHER follows in steps of this.
+    const STEP: usize = 64 << 10;
+
+    pub fn new(ctx: &super::ExecCtx) -> Held {
+        let limit = rewrite_memory(ctx);
+        let alone = REWRITE_MEMORY_HERE.with(|m| m.get()) != 0;
+        Held::of(limit, if alone { usize::MAX } else { limit.max((crate::configuration::server_memory() / 8) as usize) })
+    }
+
+    fn of(limit: usize, together: usize) -> Held {
+        Held { bytes: 0, counted: 0, limit, together }
+    }
+
+    /// So many bytes are held now: whether that's too much.
+    pub fn now(&mut self, bytes: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.bytes = bytes;
+        if bytes.abs_diff(self.counted) >= Self::STEP || bytes == 0 {
+            match bytes >= self.counted {
+                true => TOGETHER.fetch_add(bytes - self.counted, Relaxed),
+                false => TOGETHER.fetch_sub(self.counted - bytes, Relaxed),
+            };
+            self.counted = bytes;
+        }
+        bytes > self.limit || bytes > self.limit / 8 && TOGETHER.load(Relaxed) > self.together
+    }
+
+    /// `now`, with `more` than before.
+    pub fn add(&mut self, more: usize) -> bool {
+        self.now(self.bytes + more)
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.now(0);
+    }
+}
+
+/// 256 MB, or an eighth of the `server`'s memory if that is less; more where somebody set maintenance_work_mem higher (`given`, in kB):
+/// its default, 64 MB, is no reason to hold more on a small server.
+fn rewrite_limit(given: Option<&str>, server: u64) -> usize {
+    let given = given.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0) * 1024;
+    given.max((server / 8).min(256 << 20) as usize)
+}
+
+/// A block of `n` bytes as the allocator gives it: rounded up by an eighth at most, with an Arc's counts.
+fn block(n: usize) -> usize {
+    n + n / 8 + 24
+}
+
+/// The memory a held row takes, from above: its place in a list that doubles as it grows, its values, and what they have elsewhere.
+pub fn row_memory(row: &[Value]) -> usize {
+    2 * size_of::<super::Row>() + block(size_of_val(row)) + row.iter().map(value_memory).sum::<usize>()
+}
+
+fn numeric_memory(n: &crate::types::Numeric) -> usize {
+    let digits = if let crate::types::Numeric::Finite { int, .. } = n { int.outside() } else { 0 };
+    block(size_of_val(n) + digits)
+}
+
+/// What `v` has outside of itself, from above.
+fn value_memory(v: &Value) -> usize {
+    use crate::types::json::Jsonb;
+    let list = |l: &[Value]| block(size_of_val(l)) + l.iter().map(value_memory).sum::<usize>();
+    let range = |r: &crate::types::range::Range| size_of_val(r) + r.lower.iter().chain(&r.upper).map(value_memory).sum::<usize>();
+    match v {
+        Value::Text(s) | Value::Json(s) => block(s.len()),
+        Value::Bytea(b) | Value::Bits(_, b) | Value::Inet(b, _) | Value::Ext(_, b) => block(b.len()),
+        Value::Numeric(n) => numeric_memory(n),
+        Value::Array(a) => block(size_of_val(&**a)) + block(size_of_val(&a.dims[..])) + list(&a.items),
+        Value::Record(r) => 48 + list(r),
+        Value::Range(r) => block(range(r)),
+        Value::Multirange(r) => 48 + block(r.iter().map(range).sum()),
+        Value::Geo(g) => block(size_of_val(&**g)) + match &**g {
+            crate::types::geo::Geo::Path(p) => block(size_of_val(&p.p[..])),
+            crate::types::geo::Geo::Polygon(p) => block(size_of_val(&p.p[..])),
+            _ => 0,
+        },
+        Value::TsVector(t) => 48 + block(size_of_val(&t.lexemes[..])) + t.lexemes.iter().map(|l| block(l.word.len()) + block(size_of_val(&l.pos[..]))).sum::<usize>(),
+        // (Its operands' words are short.)
+        Value::TsQuery(q) => 48 + 2 * block(size_of_val(&q.items[..])),
+        Value::Snapshot(s) => 48 + block(size_of_val(&s.xip[..])),
+        // (A document nests as deep as its text: not by recursion.)
+        Value::Jsonb(j) => {
+            let (mut sum, mut left) = (block(size_of::<Jsonb>()), vec![&**j]);
+            while let Some(j) = left.pop() {
+                match j {
+                    Jsonb::Null | Jsonb::Bool(_) => {}
+                    Jsonb::Number(n) => sum += numeric_memory(n),
+                    Jsonb::String(s) => sum += block(s.len()),
+                    Jsonb::Array(l) => {
+                        sum += block(size_of_val(&l[..]));
+                        left.extend(l);
+                    }
+                    Jsonb::Object(l) => {
+                        sum += block(size_of_val(&l[..])) + l.iter().map(|(k, _)| block(k.len())).sum::<usize>();
+                        left.extend(l.iter().map(|(_, v)| v));
+                    }
+                }
+            }
+            sum
+        }
+        _ => 0,
+    }
+}
+
 /// GetMemoryChunkSpace of an aset.c chunk of `size` bytes: a power of two (at least 8)
 /// with its header, or the size itself past the chunk limit.
 pub fn aset_chunk(size: i64) -> i64 {
@@ -1157,6 +1318,31 @@ impl HashAggMem {
 #[cfg(test)]
 mod sort_mem_tests {
     use super::*;
+
+    /// Two sessions that hold much together: the second is told so past its eighth, until the first is done.
+    #[test]
+    fn what_sessions_hold_is_counted_together() {
+        let (limit, together) = (1 << 40, 3 << 39);
+        let (mut a, mut b) = (Held::of(limit, together), Held::of(limit, together));
+        assert!(!a.now(limit) && a.add(1) && !a.now(limit));
+        assert!(!b.now(limit / 8) && b.now(limit * 3 / 4));
+        drop(a);
+        assert!(!b.now(limit * 3 / 4) && b.now(limit + 1));
+    }
+
+    /// Only a value somebody set lifts what a rewrite may hold, not maintenance_work_mem's own 64 MB on a server too small for it.
+    #[test]
+    fn only_a_setting_given_lifts_a_rewrites_limit() {
+        let mut s = crate::session::settings::Settings::new();
+        let limit = |s: &crate::session::settings::Settings, mb: u64| rewrite_limit(s.given("maintenance_work_mem"), mb << 20) >> 20;
+        assert_eq!([256, 1024, 2048, 65536].map(|mb| limit(&s, mb)), [32, 128, 256, 256]);
+        s.set("maintenance_work_mem", Some("64MB"), false, false).unwrap();
+        assert_eq!([256, 1024].map(|mb| limit(&s, mb)), [64, 128]);
+        s.set("maintenance_work_mem", Some("1GB"), false, false).unwrap();
+        assert_eq!([256, 65536].map(|mb| limit(&s, mb)), [1024, 1024]);
+        s.set("maintenance_work_mem", None, false, false).unwrap();
+        assert_eq!(limit(&s, 256), 32);
+    }
 
     /// A bounded sort's first tuples at work_mem = 64 kB, as PostgreSQL 18.6 takes them
     /// (the golden a362_bounded_sort has its EXPLAIN ANALYZE lines). Tuples of two integers

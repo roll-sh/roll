@@ -108,7 +108,9 @@ fn opaque(p: &Plan, adds: Adds) -> bool {
         | Plan::Barrier { .. }
         | Plan::CteScan { .. }
         | Plan::WorkScan { .. }
-        | Plan::EnrScan { .. } => true,
+        | Plan::EnrScan { .. }
+        // (A SQL function's statement, a call: its tables aren't the level's.)
+        | Plan::Context { .. } => true,
         Plan::One
         | Plan::Empty { .. }
         | Plan::Scan(_)
@@ -117,7 +119,6 @@ fn opaque(p: &Plan, adds: Adds) -> bool {
         | Plan::ProjectSet { .. }
         | Plan::Sort { .. }
         | Plan::Limit { .. }
-        | Plan::Context { .. }
         | Plan::With { .. }
         | Plan::Append { inh: Some(_), .. }
         | Plan::Join { .. }
@@ -835,33 +836,6 @@ fn key(p: &Plan, adds: Adds) -> Option<Keyed> {
             let (i, map, keys) = key(input, adds)?;
             let pred = remap(pred, &map);
             (Plan::Filter { input: made(input, i), pred }, map, keys)
-        }
-        Plan::Context {
-            input,
-            frame,
-            perms,
-            volatile,
-            scan,
-            definer,
-            folds,
-            ..
-        } => {
-            let (i, map, keys) = key(input, adds)?;
-            (
-                // (Its rows now carry marks a plan bound again wouldn't: always this one.)
-                Plan::Context {
-                    input: made(input, i),
-                    frame: frame.clone(),
-                    perms: perms.clone(),
-                    volatile: *volatile,
-                    scan: *scan,
-                    custom: None,
-                    definer: *definer,
-                    folds: folds.clone(),
-                },
-                map,
-                keys,
-            )
         }
         Plan::Project { input, exprs } => {
             let (i, map, keys) = key(input, adds)?;

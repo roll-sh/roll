@@ -5668,3 +5668,48 @@ fn statement_timestamps_follow_the_messages() {
     }
     c.query("commit");
 }
+
+/// A function a session has called is the one that is there at its next call, whoever replaced, altered or dropped it.
+#[test]
+fn a_function_another_session_replaces() {
+    let s = server(AuthMethod::ScramSha256);
+    runtime().block_on(async {
+        let a = s.connect("postgres").await;
+        let b = s.connect("postgres").await;
+        let f = |says: &str| {
+            format!("CREATE OR REPLACE FUNCTION f(n int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int := n; BEGIN RETURN '{says} ' || x; END $$")
+        };
+        let run = async |c: &Client, sql: &str| c.batch_execute(sql).await.unwrap();
+        let call = async |c: &Client, sql: &str| match c.query_one(sql, &[]).await {
+            Ok(r) => r.get::<_, String>(0),
+            Err(e) => e.code().unwrap().code().to_string(),
+        };
+        run(&a, &f("one")).await;
+        run(&a, "PREPARE q AS SELECT f(1)").await;
+        for c in [&a, &b] {
+            assert_eq!(call(c, "SELECT f(1)").await, "one 1");
+        }
+        // Replaced, not committed: its own session's only.
+        run(&b, "BEGIN").await;
+        run(&b, &f("two")).await;
+        assert_eq!((call(&b, "SELECT f(1)").await, call(&a, "SELECT f(1)").await), ("two 1".into(), "one 1".into()));
+        run(&b, "ROLLBACK").await;
+        assert_eq!((call(&b, "SELECT f(1)").await, call(&a, "SELECT f(1)").await), ("one 1".into(), "one 1".into()));
+        // Committed, and in a prepared statement.
+        run(&b, &f("three")).await;
+        assert_eq!((call(&a, "SELECT f(1)").await, call(&a, "EXECUTE q").await), ("three 1".into(), "three 1".into()));
+        // Both replace it: one's is rolled back, the other's comes in its place.
+        run(&a, "BEGIN").await;
+        run(&a, &f("four")).await;
+        assert_eq!(call(&a, "SELECT f(1)").await, "four 1");
+        run(&a, "ROLLBACK").await;
+        run(&b, &f("five")).await;
+        assert_eq!((call(&a, "SELECT f(1)").await, call(&a, "EXECUTE q").await), ("five 1".into(), "five 1".into()));
+        run(&b, "ALTER FUNCTION f(int) STRICT").await;
+        assert_eq!(call(&a, "SELECT coalesce(f(NULL), 'null')").await, "null");
+        run(&b, "DROP FUNCTION f(int)").await;
+        assert_eq!((call(&a, "SELECT f(1)").await, call(&a, "EXECUTE q").await), ("42883".into(), "42883".into()));
+        run(&b, &f("six")).await;
+        assert_eq!((call(&a, "SELECT f(1)").await, call(&a, "EXECUTE q").await), ("six 1".into(), "six 1".into()));
+    });
+}

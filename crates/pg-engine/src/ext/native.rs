@@ -51,7 +51,7 @@ pub fn opclass_support(cat: &crate::catalog::Catalog, opclass: u32, number: i16)
         .values()
         .find(|m| m.func && m.family == oc.family && m.number == number && m.left == oc.intype)?;
     let f = cat.functions.get(&m.object)?;
-    Some((f.probin.clone()?, f.body.clone()))
+    Some((f.probin.clone()?, f.body.to_string()))
 }
 
 /// The options support function's number of an index access method (`amoptsprocnum`).
