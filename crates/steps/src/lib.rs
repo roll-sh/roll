@@ -48,9 +48,18 @@ impl Step {
         Step(Instant::now())
     }
 
+    pub fn began(&self) -> Instant {
+        self.0
+    }
+
     /// It is over: for so long it held its thread, without what came after it, or the step around it, went [`aside`].
     pub fn held(self) -> Duration {
-        HERE.get().1.unwrap_or_else(Instant::now).saturating_duration_since(self.0)
+        self.held_until(Instant::now())
+    }
+
+    /// The same for whoever has just looked at the clock.
+    pub fn held_until(self, now: Instant) -> Duration {
+        HERE.get().1.unwrap_or(now).saturating_duration_since(self.0)
     }
 }
 

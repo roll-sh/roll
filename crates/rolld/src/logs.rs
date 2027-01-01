@@ -499,8 +499,8 @@ pub struct DatabaseSignals {
     pub store_wait: Duration,
     /// Since when some garbage isn't collected (Unix ms).
     pub garbage_stopped_ms: Option<i64>,
-    /// Where roll mysql is on.
-    pub mysql: Option<mysql_control::engine::Signals>,
+    /// Where roll mysql is on, with the worst of its commands since the last line.
+    pub mysql: Option<(mysql_control::engine::Signals, mysql_server::Worst)>,
 }
 
 impl DatabaseSignals {
@@ -513,7 +513,7 @@ impl DatabaseSignals {
             ("StoreWait", "Milliseconds", self.store_wait.as_millis() as u64),
             ("GarbageStoppedHours", "Count", self.garbage_stopped_ms.map_or(0, |since| (now_ms - since).max(0) as u64 / 3_600_000)),
         ];
-        if let Some(m) = &self.mysql {
+        if let Some((m, worst)) = &self.mysql {
             all.extend([
                 ("MysqlNoPlace", "Count", m.told.no_place - told.no_place),
                 ("MysqlNoMemory", "Count", m.told.no_memory - told.no_memory),
@@ -521,6 +521,8 @@ impl DatabaseSignals {
                 ("MysqlMemory", "Percent", m.memory as u64),
                 ("MysqlUnflushed", "Percent", m.unflushed as u64),
                 ("MysqlOpen", "Count", m.open as u64),
+                ("MysqlHeld", "Milliseconds", worst.held_ms),
+                ("MysqlReady", "Milliseconds", worst.ready_ms),
             ]);
         }
         all.iter().for_each(|(name, _, n)| _ = f.insert((*name).into(), (*n).into()));
@@ -564,7 +566,7 @@ impl DatabaseMetrics {
         let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
         let signals = (self.read)();
         write_line(line("INFO", "metrics", "databases", signals.fields(&self.node, now_ms, *told)));
-        *told = signals.mysql.map_or_else(Default::default, |m| m.told);
+        *told = signals.mysql.map_or_else(Default::default, |(m, _)| m.told);
     }
 }
 
@@ -1122,9 +1124,9 @@ mod tests {
         assert_eq!((well["StoreWait"].as_u64(), well["GarbageStoppedHours"].as_i64(), well.get("MysqlNoMemory")), (Some(0), Some(0), None));
         // How many were refused since the last line, and how full it is now.
         let told = mysql_server::Told { no_place: 2, no_memory: 12, failed: 0 };
-        let full = l(DatabaseSignals { mysql: Some(mysql_control::engine::Signals { told, open: 3, memory: 97, unflushed: 40 }), ..Default::default() });
+        let full = l(DatabaseSignals { mysql: Some((mysql_control::engine::Signals { told, open: 3, memory: 97, unflushed: 40 }, mysql_server::Worst { held_ms: 120, ready_ms: 7 })), ..Default::default() });
         check_emf(&full);
-        assert_eq!(["MysqlNoPlace", "MysqlNoMemory", "MysqlFailed", "MysqlMemory", "MysqlUnflushed", "MysqlOpen"].map(|m| full[m].as_u64().unwrap()), [2, 7, 0, 97, 40, 3]);
+        assert_eq!(["MysqlNoPlace", "MysqlNoMemory", "MysqlFailed", "MysqlMemory", "MysqlUnflushed", "MysqlOpen", "MysqlHeld", "MysqlReady"].map(|m| full[m].as_u64().unwrap()), [2, 7, 0, 97, 40, 3, 120, 7]);
     }
 
     #[test]

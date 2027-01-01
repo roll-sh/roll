@@ -862,7 +862,7 @@ impl Session {
                 });
             }
             looks += 1;
-            self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(50)))).await?;
+            self.killer.wait(crate::MEMORY, std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(50)))).await?;
         };
         let statements = || self.engine.held.load(std::sync::atomic::Ordering::Relaxed);
         let line = &self.engine.turns.line;
@@ -889,7 +889,7 @@ impl Session {
                 }
             }
         };
-        let got = self.killer.wait("Waiting for memory", std::pin::pin!(got)).await?;
+        let got = self.killer.wait(crate::MEMORY, std::pin::pin!(got)).await?;
         place.has_waited(began.elapsed());
         place.keep(got.map_err(crate::kept::no_memory)?, &self.engine.held);
         Ok(())
