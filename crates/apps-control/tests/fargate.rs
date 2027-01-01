@@ -893,7 +893,7 @@ async fn a_task_kept_again_at_once_is_followed_on() {
     fargate.create(&spec).await.unwrap();
     fargate.start(&spec.name, log()).await.unwrap();
     fargate.release(&spec.name).await;
-    assert_eq!(fargate.list(Some("svc_back")).await, [spec.name.clone()]);
+    assert_eq!(fargate.list(Some("svc_back")).await, std::slice::from_ref(&spec.name));
     // Nobody can look at it now: it's kept as it was listed.
     w.fake.aws.lock().mute = true;
     assert!(fargate.adopt(&spec, log()).await.is_some(), "it runs: kept");
