@@ -3923,9 +3923,9 @@ impl<'c, 'a> Interp<'c, 'a> {
         Ok(())
     }
 
-    /// A variable's value as a statement or an expression gets it: in a trigger, one that was never set is NULL.
+    /// A variable's value as a statement or an expression gets it: a composite one that was never set is NULL (a record not instantiated).
     fn passed(&self, v: &Value) -> Value {
-        if self.ret == DataType::Trigger && self.never_set(v) { Value::Null } else { v.clone() }
+        if self.never_set(v) { Value::Null } else { v.clone() }
     }
 
     fn never_set(&self, v: &Value) -> bool {
@@ -3936,7 +3936,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         if v.is_null() || from == to || *to == DataType::Record {
             return Ok(v);
         }
-        if self.ret == DataType::Trigger && self.never_set(&v) {
+        if self.never_set(&v) {
             return Ok(Value::Null);
         }
         if let (DataType::Row(fields), Value::Record(items)) = (to, &v) {
