@@ -229,6 +229,15 @@ pub fn unavailable(retry_after: Duration) -> Response {
     r
 }
 
+/// `resp` is what a handler answered: whatever it says, the request ran, and isn't sent again. (Another
+/// node's [`unavailable`] can be in it, if the handler asked that node for something.) Whoever runs
+/// requests with [`Cluster::dispatch_waiting_with`] puts this around its handlers' answers, and not
+/// around an [`unavailable`] of its own, with which it says that nothing ran yet.
+pub fn ran(mut resp: Response) -> Response {
+    resp.headers_mut().remove(UNAVAILABLE_HEADER);
+    resp
+}
+
 /// Set on the `502` a node answers when a request it forwarded failed after it was sent (the
 /// owner died or the connection broke mid-way): whether it ran is unknown. Products turn it into
 /// their own protocol's "internal error, retry" answer.

@@ -402,6 +402,26 @@ impl Store {
         Ok((read, new))
     }
 
+    /// Before a walk asks [`Self::meta`] for `id`: with it those before it on its line, more at a time the longer the walk goes on
+    /// (`ahead`, 8 to begin with), for as long as they're new to it. 0: nothing's read ahead.
+    pub(crate) fn read_ahead(&self, repo: &str, id: &ChangesetId, ahead: &mut usize) -> anyhow::Result<()> {
+        if *ahead > 0 && !self.has_meta(repo, id) {
+            let (read, new) = self.read_line(repo, id, *ahead)?;
+            *ahead = if new * 2 > read { (*ahead * 2).min(256) } else { (*ahead / 2).max(1) };
+        }
+        Ok(())
+    }
+
+    /// `id`'s parents, for a walk down a history ([`Self::meta`] for each of them asks nothing more, but for a merge's others):
+    /// it keeps `ahead` from one to the next, 8 to begin with.
+    pub fn parents_ahead(&self, repo: &str, id: &ChangesetId, ahead: &mut usize) -> anyhow::Result<Vec<ChangesetId>> {
+        let parents = self.meta_or_404(repo, id)?.cs.parents.to_vec();
+        for p in &parents {
+            self.read_ahead(repo, p, ahead)?;
+        }
+        Ok(parents)
+    }
+
     /// How long the stored record of `id` is (0: there's none), without reading it.
     pub fn record_bytes(&self, repo: &str, id: &ChangesetId) -> anyhow::Result<usize> {
         let bytes = self.db.query_row("SELECT length(data) FROM changesets WHERE repo = ? AND id = ?", params![repo, &id.0[..]], |r| r.get::<_, i64>(0)).optional()?;

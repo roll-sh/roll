@@ -343,11 +343,13 @@ async fn rest_routes(State(control): State<Arc<Control>>, mut req: Request, next
     let Ok(forwarded) = format!("{REST_FORWARDED}{pq}").parse::<axum::http::Uri>() else { return next.run(req).await };
     *req.uri_mut() = forwarded.clone();
     req.extensions_mut().insert(axum::extract::OriginalUri(forwarded));
+    // (Whose token it is only the owner checks: until then anybody can have sent it.)
+    req.extensions_mut().insert(roll_cluster::Visitor);
     cluster
-        .dispatch(&key, req, |mut req, guard| async move {
+        .dispatch_waiting_with(&key, req, |mut req, guard| async move {
             *req.uri_mut() = original.clone();
             req.extensions_mut().insert(axum::extract::OriginalUri(original));
-            let r = next.run(req).await;
+            let r = roll_cluster::ran(next.run(req).await);
             drop(guard);
             r
         })
@@ -375,8 +377,8 @@ pub async fn owner_routes(State(control): State<Arc<Control>>, req: Request, nex
 async fn dispatch(control: &Control, key: Option<String>, req: Request, next: Next) -> Response {
     match (control.cluster(), key) {
         (Some(c), Some(key)) => {
-            c.dispatch(&key, req, |req, guard| async move {
-                let r = next.run(req).await;
+            c.dispatch_waiting_with(&key, req, |req, guard| async move {
+                let r = roll_cluster::ran(next.run(req).await);
                 drop(guard);
                 r
             })

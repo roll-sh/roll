@@ -7312,6 +7312,10 @@ async fn a_deployment_keeps_its_upload_when_its_client_is_gone() {
     let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "local", "source": {"kind": "upload"} }))).await;
     let env = format!("/v1/apps/services/{}/environments/production", svc["id"].as_str().unwrap());
     let stored = || std::fs::read_dir(w.apps.cfg.home.join("apps/uploads")).map(|d| d.count()).unwrap_or(0);
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("index.html"), "<h1>hi</h1>").unwrap();
+    let mut bundle = Vec::new();
+    roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
     // It takes a while to write one.
     let db = code_sql::Db::open_sqlite(&w._dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 256 }).unwrap();
     db.ensure_schema(
@@ -7321,7 +7325,7 @@ async fn a_deployment_keeps_its_upload_when_its_client_is_gone() {
     .unwrap();
     // Until one goes just then: before it nothing is written, and after it there's nothing to see.
     for wait in (0..40).map(|n| n * 25) {
-        let req = Request::post(format!("{env}/deploys")).header("content-type", "application/gzip").body(Body::from(vec![0u8; 1000])).unwrap();
+        let req = Request::post(format!("{env}/deploys")).header("content-type", "application/gzip").body(Body::from(bundle.clone())).unwrap();
         let client = tokio::spawn(w.api.clone().oneshot(req));
         tokio::time::sleep(Duration::from_millis(wait)).await;
         assert!(!client.is_finished(), "gone too late to be seen");
@@ -7332,8 +7336,11 @@ async fn a_deployment_keeps_its_upload_when_its_client_is_gone() {
         tokio::task::spawn_blocking(move || other.execute("DELETE FROM slow WHERE i = 0", code_sql::params![])).await.unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         let (_, all) = call(&w.api, "GET", &format!("{env}/deploys"), None).await;
-        if !all.as_array().unwrap().is_empty() {
+        if let Some(d) = all.as_array().unwrap().first() {
             assert_eq!(stored(), 1, "what it's built from is there");
+            // (Whoever would have woken its worker may be gone: the next minute's pass does.)
+            w.apps.wake_queued().await;
+            assert_eq!(settled(&w, svc["id"].as_str().unwrap(), "production", d["id"].as_str().unwrap()).await["status"], "active");
             return;
         }
         assert_eq!(stored(), 0, "nobody has it");

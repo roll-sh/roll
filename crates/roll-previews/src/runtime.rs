@@ -6020,10 +6020,11 @@ async fn held(rt: &Arc<Runtime>, preview: String, service: String, mut req: Requ
         return rt.proxy(&preview, &service, req, feedback).await;
     };
     req.extensions_mut().insert(roll_cluster::Mark(format!("{LET_IN} {preview} {service} {}", u8::from(feedback))));
+    req.extensions_mut().insert(roll_cluster::Visitor);
     let rt2 = rt.clone();
     cluster
-        .dispatch(&crate::engine::preview_key(&preview.clone()), req, move |req, guard| async move {
-            let resp = rt2.proxy(&preview, &service, req, feedback).await;
+        .dispatch_waiting_with(&crate::engine::preview_key(&preview.clone()), req, move |req, guard| async move {
+            let resp = roll_cluster::ran(rt2.proxy(&preview, &service, req, feedback).await);
             let resp = rt2.sending.lock().entry(preview).or_default().count(resp);
             // (A node that stops stays in the cluster until the answer is sent: another may be passing it on.)
             guard.let_go().until_sent(resp)
