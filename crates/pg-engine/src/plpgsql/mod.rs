@@ -2377,7 +2377,10 @@ fn run_trigger(
                         )));
                     }
                 }
-                it.check_fields(&row_ty, &Value::Record(r.clone()))?;
+                // (Of what a DELETE's trigger returns nothing is stored.)
+                if t.op != "DELETE" {
+                    it.check_fields(&row_ty, &Value::Record(r.clone()))?;
+                }
             }
             if n == width {
                 return Ok(Some(r.to_vec()));
