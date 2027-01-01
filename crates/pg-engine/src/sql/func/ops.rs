@@ -1633,6 +1633,15 @@ pub fn date_instant(d: i32) -> i64 {
     date_to_ts(d).unwrap_or(datetime::TS_POS_INF - 1)
 }
 
+/// How a date compares with a timestamp, or a timestamp with a date. None: they are something else.
+pub fn dated_cmp(a: &Value, b: &Value) -> Option<Ordering> {
+    match (a, b) {
+        (Value::Date(d), Value::Timestamp(t)) => Some(date_instant(*d).cmp(t)),
+        (Value::Timestamp(t), Value::Date(d)) => Some(t.cmp(&date_instant(*d))),
+        _ => None,
+    }
+}
+
 /// The test of the ordering `f` is when it is a date / timestamp comparison (`p_dt_*`:
 /// operands compared as `p_instant`s).
 pub fn dt_cmp(f: PureFn) -> Option<fn(Ordering) -> bool> {

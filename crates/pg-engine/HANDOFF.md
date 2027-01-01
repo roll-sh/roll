@@ -51779,3 +51779,8 @@ there goes with the old rows, as in 18.6. Tests: golden a364_rewrite_reads, `tes
 - PL/pgSQL statements: `PlPlans::literals`, per session, by function (a routine's text, which sessions and functions share, has nothing that was read by a setting; a trigger's by its table too, `Interp::fired_on`; a DO block's by its run), while the catalog's version and the path are those of then. `PLANS`, by the body's text, gets no plan with such a literal.
 - SQL functions that run statement by statement keep no reading: each call reads anew, where 18.6 reads once. **Open.**
 DISCARD PLANS and ALL forget all of them (`Session::reset_plans`), RESET none. Tests: golden a364_read_once, a364_do_literals, `a_text_prepared_twice_has_its_own_dates_each_time`.
+
+**A date, a timestamp and a timestamptz prune each other's partitions** (`partprune::comparable`, `partition::tz_converted`, a364, 2027-01-01). `at >= CURRENT_DATE` read every partition of a timestamptz key: bounds were only compared with values of their own type. Without a
+time zone between them (date beside timestamp) they compare as the plan is made (`ops::dated_cmp`), a CHECK's constant too (`refute`); beside a timestamptz as the execution starts, in the zone of then. For a timestamp or date key the value is put where its instant stands among
+the keys' instants. Where a clock has just skipped local times those aren't in the keys' order, and the clause prunes nothing: 18.6 does, and loses rows (Samoa's skipped day, 02:30 in New York in March). **Open:** a contradictory BETWEEN still reads the default partition; a hash key
+compared with another type is pruned here, not in 18.6. Tests: golden a364_prune_dates, `no_partition_with_a_matching_row_goes_around_a_clock_change`.
