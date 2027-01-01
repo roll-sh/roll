@@ -3,6 +3,8 @@ import type { ReactNode } from "react";
 import { expect, it, vi } from "vitest";
 import { api } from "@/test/api";
 import type { Collaborator } from "@/lib/code-api";
+import { resetOrgs } from "@/lib/org-scope";
+import type { Org } from "@/lib/orgs-api";
 import { ConfirmHost } from "../confirm-dialog";
 import { InvitationsStrip } from "./invitations";
 import { CollaboratorsPanel } from "./repo-settings";
@@ -29,6 +31,26 @@ it("invites a collaborator and accepts the invitation", async () => {
   await act(async () => void fireEvent.click(screen.getByRole("button", { name: "Accept" })));
   expect(api.acceptInvitation).toHaveBeenCalledWith("ana/notes", "bo");
   expect(screen.getByRole("link", { name: "ana/notes" })).toHaveAttribute("href", "/ana/notes");
+});
+
+/** Everybody in an organisation the admin is in (docs/code/collaborators.md, "With an organisation"), at once. */
+it("shares the repository with an organisation, and stops", async () => {
+  const acme: Org = { id: "org_1", name: "acme", display_name: "Acme", kind: "org", base_repo_permission: "read", base_project_role: "viewer", created_by: "usr_1", created_at: 0, role: "member", members: 3 };
+  resetOrgs({ status: "ready", orgs: [acme, { ...acme, id: "org_2", name: "ana" }] });
+  api.collaborators.mockResolvedValueOnce([]).mockResolvedValue([{ name: "acme", kind: "org", display_name: "Acme", permission: "write", state: "accepted", invited_by: "ana", created_at: 0, accepted_at: 0 }]);
+  api.inviteCollaborator.mockResolvedValue({ name: "acme", permission: "write", state: "accepted" });
+  api.removeCollaborator.mockResolvedValue(undefined);
+  render(<><CollaboratorsPanel repo="ana/notes" /><ConfirmHost /></>);
+  // (Never the one that owns it.)
+  expect(await screen.findAllByRole("button", { name: /^Everybody in/ })).toHaveLength(1);
+  await act(async () => void fireEvent.click(screen.getByRole("button", { name: "Everybody in Acme" })));
+  await act(async () => void fireEvent.click(screen.getByRole("button", { name: "Share" })));
+  expect(api.inviteCollaborator).toHaveBeenCalledWith("ana/notes", "acme", "write");
+  expect(screen.getByRole("listitem")).toHaveTextContent("everybody in it, since");
+  expect(screen.queryByRole("button", { name: "Everybody in Acme" })).toBeNull();
+  await act(async () => void fireEvent.click(screen.getByRole("button", { name: "Stop sharing" })));
+  await act(async () => void fireEvent.click(screen.getAllByRole("button", { name: "Stop sharing" }).at(-1)!));
+  expect(api.removeCollaborator).toHaveBeenCalledWith("ana/notes", "acme");
 });
 
 /** Somebody a project let in whose role there gives nothing now (docs/members.md, "The code with an invite"): never shown as if they had access. */

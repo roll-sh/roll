@@ -25,13 +25,32 @@ exactly one person who can write it, its owner). Ranked first among the gaps a G
 - Removing them (or their leaving) ends it at once: their next request is a 404 for a private
   repo, as for anyone.
 
+## With an organisation
+
+A repo is shared with an org as with a person: **Everybody in Acme** in the same section, read or
+write, one yes. It's for a repo that should stay where it is (a person's own, another org's) while
+a team works on it; a repo that should be the org's is transferred instead.
+
+- Everybody in the org has the level from their next request, whoever joins later too, whatever the
+  org's base permission is. Whoever leaves is out at once: membership is read on every request
+  (`grants_of`, with the caller's `Orgs`), nothing is copied per person. Somebody who is a
+  collaborator as well has the higher level of the two.
+- Nobody accepts it, because only someone who is in the org shares with it (403 otherwise): nobody
+  puts a repo in front of people they don't know.
+- The repo's admins stop it at any time, and the org's owners and admins take it out of their org.
+- A person who leaves the org takes their own repos along: an org holds nothing of somebody who
+  isn't in it (docs/orgs.md, as with projects). The workspace's `org.lost` tells roll code
+  (`Code::repo_shares_follow`), which asks whether they're still in it.
+- A repo transferred to the org it was shared with is the org's own: the share goes.
+- The org's bots don't get it, nor its tokens: a collaboration reaches people only.
+
 ## Where it's decided
 
 roll code decides its own callers (rolld's gate passes `/v1/code` and `/git` through:
 `crates/rolld/src/auth.rs`, `Access::Product`), so this is code-control's alone.
 
 - **Storage** (`code-sql`, one new module `collaborators.rs`):
-  `repo_collaborators (repo_id, owner_id /* a user owner */, permission /* read|write|admin */,
+  `repo_collaborators (repo_id, owner_id /* a user owner, or an org's */, permission /* read|write|admin */,
   state /* invited|accepted */, invited_by, created_at, accepted_at, PRIMARY KEY (repo_id,
   owner_id))`, an index on `(owner_id, state)`. A repo's delete, transfer and an owner's delete
   remove its rows (a transfer keeps them: the people stay the repo's).
@@ -79,7 +98,7 @@ matrix (`routes.rs`), and its section in docs/code/http-api.md with `code-api.ts
 ## Security notes
 
 - Granting, removing, accepting, declining and leaving are a person's in their own session
-  (`not_a_person` for any token: an owner token, an agent's, a bot's, the operator's; the
+  (one of roll's admins, signed in, acts as the person they are; `not_a_person` for any token: an owner token, an agent's, a bot's, the operator's; the
   catalogue's `refuses_without_person` too), and every one goes in the repo's audit log in the
   same write.
 - Invitations are bounded: 1,000 a repo, 50 waiting per person, 50 sent a day per person; a
@@ -91,7 +110,7 @@ matrix (`routes.rs`), and its section in docs/code/http-api.md with `code-api.ts
   collaborator list too.
 - Not yet: an open event or CI-log stream checks read access when it starts, so a removed
   collaborator keeps an open stream until it closes (as an org member who leaves does today).
-- A grant is to a person (a user owner), never an org or a bot.
+- A grant is to a person or an org (its people, below), never a bot.
 - Reads re-check on every request; nothing caches a grant.
 - `person_caller`'s re-checks (what a person made acts later only at their rights now: AGENTS.md)
   see removals at once.

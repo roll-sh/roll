@@ -1224,13 +1224,16 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             }
             // Someone out of an org (removed, gone, or the org deleted): its model gateway stops
             // taking their keys and pauses the accounts they connected (docs/code/gateway.md,
-            // "Leaving"). roll code asks whether they're still in it, so a demotion does nothing.
+            // "Leaving"), and their own repos aren't shared with it any more
+            // (docs/code/collaborators.md). roll code asks whether they're still in it, so a
+            // demotion does nothing.
             if let ("org.lost" | "org.remove" | "org.leave", Some(user)) = (e.action.as_str(), &e.subject)
                 && let Ok(org) = ws.org(roll_workspace::Scope::All, &e.project)
                 && let Some(org_owner) = org.code_owner
                 && let Some(person) = accounts.code_owner_id(user).map_err(|e| e.to_string())?
             {
                 code.gateway_person_left(&org_owner, &person).map_err(|e| e.to_string())?;
+                code.repo_shares_follow(&person).map_err(|e| e.to_string())?;
             }
             Ok(())
         }));

@@ -456,18 +456,20 @@ person given `read` or `write` (never admin: the repo's settings stay its owner'
 they accept its admins' invitation;
 it's carried by their signed-in session (never an owner token, a bot's or an agent's), looked up
 on every request, and taken back at once. It never reaches the owner (tokens, billing, bots,
-packages).
+packages). An organisation stands there too: everybody in it has the level while they're in it.
 
 ```
-GET    /collaborators → {name, display_name, permission, state: "invited" | "accepted", invited_by, created_at,
+GET    /collaborators → {name, kind: "user" | "org", display_name, permission, state: "invited" | "accepted", invited_by, created_at,
        accepted_at}[]    whoever writes the repo; an invitation a week old is left out
 PUT    /collaborators/{name} {permission?: "read" | "write" /* write */} → {name, permission, state}
-       the repo's admins in their own session (403 otherwise; `not_a_person` for any token); a person (400 for an
-       org, a bot, nobody, or its owner); invites them, or changes an accepted one's level; audited; 409
+       the repo's admins in their own session (403 otherwise; `not_a_person` for any token); a person or an org (400
+       for a bot, nobody, or its owner); invites them, or changes an accepted one's level; an org the caller is in
+       (403 for another) has it at once, `accepted`; audited; 409
        `recently_declined` (30 days), 422 past 1,000 a repo, 429 `too_many_invitations` (50 waiting for one person,
        50 sent a day)
-DELETE /collaborators/{name} → 204    an admin takes them (or the invitation) off, or the person leaves (their own
-       session; any miss is the 404 of a repo they can't see); audited
+DELETE /collaborators/{name} → 204    an admin takes them (or the invitation) off, or the person leaves, or an
+       owner or admin of the org takes it out of it (their own session; any miss is the 404 of a repo they can't
+       see); audited
 POST   /collaborators/{name}/accept → {repo, permission, state}    the invited person themselves (403 `not_a_person`
        for a token with no person, 404 for anyone else and for no invitation or one a week old)
 POST   /collaborators/{name}/decline → 204    the same; the repo doesn't ask them again for 30 days
