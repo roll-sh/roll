@@ -80,6 +80,8 @@ export interface Plan {
   checkout: boolean;
   quotas: Quotas;
   ci: CiLimits;
+  /** How many organisations may be affiliated with one on it (docs/orgs.md). */
+  affiliated_orgs: number;
 }
 
 /** An hour's list prices. */
@@ -110,11 +112,24 @@ export interface PlansAndPrices {
  */
 export type InternalWhy = "roll" | "admin" | "operator" | "marked";
 
+/** An org beside another's on a bill (docs/orgs.md, "Affiliated organisations"); nulls: ones the reader may not know of, together. */
+export interface BilledOrg {
+  account: string | null;
+  name: string | null;
+  display_name: string | null;
+}
+
 /** Where an account stands this month: what an org's members read. */
 export interface BillingSummary {
   /** `org_…`, or `usr_…` for a person's own. */
   account: string;
   kind: "org" | "person" | "other";
+  /** Another org pays for it: the plan is that one's, and only this one's usage is here. */
+  paid_for: boolean;
+  /** That one, when the reader may know of it. */
+  paid_by: BilledOrg | null;
+  /** What each org on its bill used: its own first. Empty when it pays for no other. */
+  orgs: (BilledOrg & { usage_usd: Usd })[];
   plan: PlanId;
   plan_name: string;
   price_usd: Usd;
@@ -167,6 +182,10 @@ export interface StatementLine {
   amount_usd: Usd;
   /** What was free of it (sleeping disk within the plan's), already off `amount_usd`. */
   free_usd: Usd;
+  /** Whose it is, when this account pays for another org's. */
+  org?: string | null;
+  /** Another org paid for it: in none of this account's totals. */
+  paid?: boolean;
 }
 
 /** A month's statement, exact to the nano-dollar. */
@@ -177,6 +196,10 @@ export interface Statement {
   /** `settled`: frozen an hour after the month ended, its overage invoiced. */
   state: "open" | "settled";
   lines: StatementLine[];
+  /** What each org on it used, as in the summary. */
+  orgs?: (BilledOrg & { usage_usd: Usd })[];
+  /** What others paid for, in no other total. */
+  paid_usd?: Usd;
   /** The plan's free sleeping disk that month, and what it took off the lines. */
   asleep_free_gb: number;
   asleep_free_usd: Usd;

@@ -31,6 +31,7 @@ const plan = (id: string, name: string, price: string, included: string, checkou
   checkout,
   quotas: { awake: 2, machines: 10 },
   ci: { free_minutes: 2000, vcpus: 16 },
+  affiliated_orgs: id === "free" ? 2 : 50,
 });
 const plans: PlansAndPrices = {
   plans: [
@@ -53,6 +54,9 @@ const plans: PlansAndPrices = {
 const summary = (p: "free" | "team", over: Partial<BillingSummary> = {}): BillingSummary => ({
   account: "org_1",
   kind: "org",
+  paid_for: false,
+  paid_by: null,
+  orgs: [],
   plan: p,
   plan_name: p === "free" ? "Free" : "Team",
   price_usd: p === "free" ? "0.000000000" : "100.000000000",
@@ -125,6 +129,29 @@ describe("an org's billing page", () => {
     billing.days.mockResolvedValue({ account: "org_1", start: 20_786, usd: Array(30).fill("0.000000000") });
     orgs.list.mockResolvedValue([org("admin")]);
     billing.statement.mockImplementation(async (_o: unknown, p: string) => (p === "2026-11" ? november : empty(p)));
+  });
+
+  it("says who pays for an org that's paid for, with nothing to buy or cap", async () => {
+    orgs.get.mockResolvedValue(org("owner"));
+    billing.summary.mockResolvedValue(summary("team", { paid_for: true, paid_by: { account: "org_9", name: "acme", display_name: "Acme" }, subscribed: false, cap_usd: null }));
+    show();
+    expect((await screen.findAllByText("Acme pays")).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: /Choose|Change the cap/ })).toBeNull();
+    expect(screen.queryByText("Spend cap")).toBeNull();
+  });
+
+  it("splits the month of an org that pays for others by who used it", async () => {
+    orgs.get.mockResolvedValue(org("owner"));
+    const used = [
+      { account: "org_1", name: "rollhq", display_name: "roll HQ", usage_usd: "30.000000000" },
+      { account: "org_2", name: "rocket", display_name: "Rocket", usage_usd: "12.120000000" },
+      { account: null, name: null, display_name: null, usage_usd: "0.003456789" },
+    ];
+    billing.summary.mockResolvedValue(summary("team", { orgs: used }));
+    show();
+    expect(await screen.findByRole("link", { name: /Rocket\s*\$12\.12/ })).toHaveAttribute("href", "/dashboard/orgs/rocket/billing");
+    // One they may not know of is counted, without a name or a way to it.
+    expect(screen.getByText("Others")).toBeInTheDocument();
   });
 
   it("sends an admin on free to Checkout for the plan they choose", async () => {
