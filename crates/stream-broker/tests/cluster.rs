@@ -1698,7 +1698,8 @@ async fn a_slow_client_has_its_answers_when_the_stream_moves() {
     });
     let mut slow = Conn::over(Box::new(near));
     let last = ask(&mut slow, 32 << 20).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let end = || a.broker.find_stream("test")?.topic("large")?.partition(0)?.loaded().map(|log| log.log_end());
+    eventually("its record", T, || end() == Some(25)).await;
     let hears = async {
         let (mut heard, mut bytes) = (0, 0);
         while let Some(frame) = slow.recv_frame().await {
