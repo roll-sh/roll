@@ -77,6 +77,8 @@ pub struct Hub {
     limits: Mutex<ConnLimits>,
     /// Bumped as the limits change, so connections can keep a copy.
     limits_gen: std::sync::atomic::AtomicU64,
+    /// What HELLO says from the settings.
+    pub names: Mutex<Names>,
     /// Clients closed for overcoming their output or query buffer limit (INFO).
     pub obuf_disconnections: std::sync::atomic::AtomicU64,
     pub qbuf_disconnections: std::sync::atomic::AtomicU64,
@@ -99,6 +101,19 @@ impl Encoded {
     }
 }
 
+/// What a server calls itself: its product and version, and `availability-zone`.
+#[derive(Clone, Default)]
+pub struct Names {
+    pub product: (&'static str, &'static str),
+    pub zone: String,
+}
+
+impl Names {
+    pub fn of(cfg: &crate::Config) -> Self {
+        Self { product: crate::commands::server::product(cfg), zone: crate::config::find("availability-zone").map(|p| p.get(cfg)).unwrap_or_default() }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Channel,
@@ -114,6 +129,7 @@ impl Hub {
     pub fn set_limits(&self, cfg: &crate::Config) {
         let mut l = self.limits.lock();
         *l = ConnLimits::of(cfg);
+        *self.names.lock() = Names::of(cfg);
         self.limits_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 

@@ -37,7 +37,7 @@ impl Detached {
             let mut blocked = None;
             let mut actions = Vec::new();
             {
-                let Some(mut eng) = self.db.engine_unless_busy(0) else {
+                let Some(mut eng) = self.db.engine_unless_busy_async(0).await else {
                     let args = it.next().unwrap();
                     out.push(redis_engine::commands::scripting::while_busy(&self.db.shard(0).scripts, &args));
                     continue;
@@ -92,7 +92,7 @@ impl Detached {
                     None => return Reply::Nil,
                 },
                 _ = timer, if deadline > 0 => {
-                    let mut eng = self.db.engine(0);
+                    let mut eng = self.db.engine_async(0).await;
                     if let Some(r) = eng.block_timeout(self.client.id) {
                         return r;
                     }
@@ -125,8 +125,6 @@ impl Detached {
 impl Drop for Detached {
     fn drop(&mut self) {
         self.db.hub.remove_client(self.client.id);
-        for shard in &self.db.shards {
-            shard.engine.lock().remove_client(self.client.id);
-        }
+        self.db.client_left(self.client.id);
     }
 }

@@ -538,11 +538,9 @@ impl Control {
         let cfg = engine_config(&d);
         for t in targets {
             if let Some(db) = self.node.get_loaded(&t) {
-                for s in &db.shards {
-                    let mut e = s.engine.lock();
-                    e.cfg.maxmemory = cfg.maxmemory;
-                    e.cfg.maxmemory_cap = cfg.maxmemory_cap;
-                    e.cfg.maxmemory_policy = cfg.maxmemory_policy;
+                let (max, cap, policy) = (cfg.maxmemory, cfg.maxmemory_cap, cfg.maxmemory_policy);
+                for i in 0..db.shards.len() {
+                    db.when_free(i, move |e| (e.cfg.maxmemory, e.cfg.maxmemory_cap, e.cfg.maxmemory_policy) = (max, cap, policy));
                 }
                 if t == d.id {
                     db.sync_writes.store(d.durability == "sync", Ordering::Relaxed);

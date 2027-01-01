@@ -34,7 +34,16 @@ pub struct Shard {
     /// Signalled as the engine lock is released, for connections waiting on it without
     /// blocking their thread.
     pub released: tokio::sync::Notify,
+    /// What whoever has the engine next does first, for others ([`Database::when_free`]).
+    later: Mutex<Vec<Later>>,
+    any_later: AtomicBool,
+    /// What's asked of it beside commands, as of the last time anybody let go or looked.
+    maxclients: AtomicU64,
+    memory: std::sync::atomic::AtomicUsize,
+    keys: std::sync::atomic::AtomicUsize,
 }
+
+type Later = Box<dyn FnOnce(&mut Engine) + Send>;
 
 /// Receives the database's write stream.
 pub trait FeedSink: Send + Sync {
@@ -69,6 +78,8 @@ pub struct Feed {
 
 pub struct Database {
     pub id: String,
+    /// How many logical databases it has.
+    pub databases: usize,
     /// The core its connections and cron run on ([`crate::cores`]).
     pub home: usize,
     /// While its home core is saturated, its connections spread over this many more cores for
@@ -111,6 +122,8 @@ pub struct Database {
     pub replid2: Mutex<Option<(String, u64)>>,
     /// The primary this database follows, when it is a replica.
     pub upstream: Mutex<Option<Upstream>>,
+    /// Held while a backlog is attached: there's one.
+    pub(crate) attaching: Mutex<()>,
     /// Held while whom it follows changes, and is stored ([`crate::repl::psync::switch`]): when that was
     /// last asked for.
     pub following: tokio::sync::Mutex<Option<tokio::time::Instant>>,
@@ -296,7 +309,12 @@ pub struct EngineGuard<'a> {
 }
 
 impl<'a> EngineGuard<'a> {
-    fn new(db: &'a Database, shard: usize, eng: MutexGuard<'a, Engine>) -> Self {
+    fn new(db: &'a Database, shard: usize, mut eng: MutexGuard<'a, Engine>) -> Self {
+        let own = &db.shards[shard];
+        if own.any_later.load(Ordering::SeqCst) && own.any_later.swap(false, Ordering::SeqCst) {
+            let work = std::mem::take(&mut *own.later.lock());
+            work.into_iter().for_each(|f| f(&mut eng));
+        }
         let commands = eng.stats.commands;
         Self { db, shard, eng: std::mem::ManuallyDrop::new(eng), since: redis_engine::util::mono_us(), commands }
     }
@@ -327,10 +345,14 @@ impl Drop for EngineGuard<'_> {
             self.db.publish(&self.eng.effects);
             self.eng.recycle_effects();
         }
+        let shard = &self.db.shards[self.shard];
+        shard.maxclients.store(self.eng.cfg.maxclients, Ordering::Relaxed);
         // Unlock first, then wake whoever waits for the engine.
         // SAFETY: `eng` is not used again; the field's own drop is skipped (ManuallyDrop).
         unsafe { std::mem::ManuallyDrop::drop(&mut self.eng) };
-        self.db.shards[self.shard].released.notify_waiters();
+        // (After that: whoever adds something and finds the engine taken counts on this look.)
+        self.db.do_later(self.shard);
+        shard.released.notify_waiters();
         self.db.wake_cron();
     }
 }
@@ -346,12 +368,23 @@ impl Database {
                 e.shard = i as u16;
                 e.acl = acl.clone();
                 let scripts = e.scripting.ctl.clone();
-                Shard { engine: Mutex::new(e), scripts, paused: AtomicBool::new(false), released: tokio::sync::Notify::new() }
+                Shard {
+                    engine: Mutex::new(e),
+                    scripts,
+                    paused: AtomicBool::new(false),
+                    released: tokio::sync::Notify::new(),
+                    later: Mutex::default(),
+                    any_later: AtomicBool::new(false),
+                    maxclients: AtomicU64::new(config.maxclients),
+                    memory: Default::default(),
+                    keys: Default::default(),
+                }
             })
             .collect();
         let replid = new_replid();
         let db = Arc::new(Self {
             id: id.into(),
+            databases: config.databases,
             home: crate::cores::pool().assign(),
             spread: std::sync::atomic::AtomicUsize::new(0),
             spreading: Mutex::new(Spreading::default()),
@@ -377,6 +410,7 @@ impl Database {
             replid2: Mutex::new(None),
             upstream: Mutex::new(None),
             following: Default::default(),
+            attaching: Mutex::new(()),
             copies: Default::default(),
             failover: Mutex::new(None),
             replicas_reset: tokio::sync::Notify::new(),
@@ -439,9 +473,55 @@ impl Database {
         &self.shards[i]
     }
 
-    /// Lock shard `i`'s engine.
+    /// Lock shard `i`'s engine, whatever that takes: a script may have it for as long as it likes. Not for a thread that others
+    /// need, which is a core's and the process's: there it's [`Database::engine_async`], [`Database::aside`] or
+    /// [`Database::when_free`].
     pub fn engine(&self, i: usize) -> EngineGuard<'_> {
-        EngineGuard::new(self, i, self.shards[i].engine.lock())
+        EngineGuard::new(self, i, self.locked(i))
+    }
+
+    fn locked(&self, i: usize) -> MutexGuard<'_, Engine> {
+        self.shards[i].engine.try_lock().unwrap_or_else(|| {
+            debug_assert!(crate::cores::current().is_none(), "a core's thread waits for a database");
+            self.shards[i].engine.lock()
+        })
+    }
+
+    /// `work` with shard `i`'s engine: now if nobody has it, else before anybody else does anything with it.
+    pub fn when_free(&self, i: usize, work: impl FnOnce(&mut Engine) + Send + 'static) {
+        if let Some(mut eng) = self.try_engine(i) {
+            return work(&mut eng);
+        }
+        let shard = &self.shards[i];
+        shard.later.lock().push(Box::new(work));
+        shard.any_later.store(true, Ordering::SeqCst);
+        // (What's read from here on is read after everybody can see that.)
+        std::sync::atomic::fence(Ordering::SeqCst);
+        // (It may have been let go of just before that.)
+        self.do_later(i);
+        // And should all else fail, the cron looks: it doesn't rest before that's done.
+        self.wake_cron();
+    }
+
+    fn do_later(&self, i: usize) {
+        while self.shards[i].any_later.load(Ordering::SeqCst) {
+            // (Taking it does it. Whoever has it now looks as it lets go.)
+            if self.try_engine(i).is_none() {
+                return;
+            }
+        }
+    }
+
+    /// Client `id` left: nothing waits for its answers or watches keys for it any more.
+    pub(crate) fn client_left(&self, id: u64) {
+        for i in 0..self.shards.len() {
+            self.when_free(i, move |eng| eng.remove_client(id));
+        }
+    }
+
+    /// `maxclients`, without asking the engine.
+    pub(crate) fn max_clients(&self) -> u64 {
+        self.shards[0].maxclients.load(Ordering::Relaxed)
     }
 
     /// Lock shard `i`'s engine, unless a script holding it runs past `busy-reply-threshold`:
@@ -490,6 +570,40 @@ impl Database {
             // Looked at again every 10ms for the busy flag a script's hook sets.
             let _ = tokio::time::timeout(Duration::from_millis(10), released).await;
         }
+    }
+
+    /// [`Database::engine_unless_busy_async`] that goes on waiting while a script runs.
+    pub async fn engine_async(&self, i: usize) -> EngineGuard<'_> {
+        loop {
+            if let Some(eng) = self.engine_unless_busy_async(i).await {
+                return eng;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// `work` with shard `i`'s engine on a thread of its own, as it takes long (the whole keyspace is read, say). The wait for the engine takes
+    /// no thread. `None` if somebody had it for all of `wait`: it isn't done then.
+    pub async fn aside<R: Send + 'static>(self: &Arc<Self>, i: usize, wait: Option<Duration>, work: impl FnOnce(&mut EngineGuard) -> R + Send + 'static) -> Option<R> {
+        let until = wait.map(|w| tokio::time::Instant::now() + w);
+        let mut work = Some(work);
+        while let Some(f) = work.take() {
+            drop(match until {
+                Some(until) => tokio::time::timeout_at(until, self.engine_async(i)).await.ok()?,
+                None => self.engine_async(i).await,
+            });
+            let db = self.clone();
+            // (Somebody else may be faster.)
+            let done = tokio::task::spawn_blocking(move || match db.shards[i].engine.try_lock_for(Duration::from_millis(10)) {
+                Some(eng) => Ok(f(&mut EngineGuard::new(&db, i, eng))),
+                None => Err(f),
+            });
+            match done.await.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())) {
+                Ok(r) => return Some(r),
+                Err(f) => work = Some(f),
+            }
+        }
+        None
     }
 
     /// The engine if nobody holds it now (the cron's ticks skip a busy engine).
@@ -549,6 +663,7 @@ impl Database {
             && self.upstream.lock().as_ref().is_none_or(|u| !u.user)
             && self.failover.lock().is_none()
             && self.backlog.lock().is_none()
+            && !self.shards.iter().any(|s| s.any_later.load(Ordering::SeqCst))
             && self.shards.iter().all(|s| s.engine.try_lock().is_some_and(|e| if clients { !e.cron_needed_with_clients() } else { !e.cron_busy() }))
     }
 
@@ -562,12 +677,26 @@ impl Database {
         (redis_engine::util::now_ms() as u64).saturating_sub(self.last_active.load(Ordering::Relaxed))
     }
 
+    /// While a script runs it's what was last seen (and so are the keys): whoever adds up all databases waits for none.
     pub fn used_memory(&self) -> usize {
-        self.shards.iter().map(|s| s.engine.lock().used_memory()).sum()
+        self.look();
+        self.shards.iter().map(|s| s.memory.load(Ordering::Relaxed)).sum()
     }
 
     pub fn total_keys(&self) -> usize {
-        self.shards.iter().map(|s| s.engine.lock().total_keys()).sum()
+        self.look();
+        self.shards.iter().map(|s| s.keys.load(Ordering::Relaxed)).sum()
+    }
+
+    fn look(&self) {
+        for (i, s) in self.shards.iter().enumerate() {
+            // (A moment: another command's end.)
+            if let Some(eng) = s.engine.try_lock_for(Duration::from_millis(1)) {
+                s.memory.store(eng.used_memory(), Ordering::Relaxed);
+                s.keys.store(eng.total_keys(), Ordering::Relaxed);
+            }
+            self.do_later(i);
+        }
     }
 
     /// Subscribe to the write stream. Returns the id (for [`Database::unsubscribe`]) and the
@@ -626,17 +755,42 @@ impl Database {
         (id, offset)
     }
 
-    /// FAILOVER's write pause on every shard (`PAUSE_DURING_FAILOVER`).
-    pub fn set_failover_pause(&self, on: bool) {
-        for i in 0..self.shards.len() {
-            self.engine(i).clients.failover_pause = on;
+    /// FAILOVER begins, with a write pause on every shard (`PAUSE_DURING_FAILOVER`): first that, as somebody may be writing now and the
+    /// cron hands over as soon as it's known. Or why not, as of its turn.
+    pub async fn begin_failover(&self, f: Failover) -> Result<(), &'static str> {
+        // (As any change of whom it follows. An abort before this is through with it.)
+        let _turn = self.following.lock().await;
+        if self.failover.lock().is_some() {
+            return Err("ERR FAILOVER already in progress.");
         }
+        if self.upstream.lock().is_some() {
+            return Err("ERR FAILOVER is not valid when server is a replica.");
+        }
+        // (Twice: what ended the one before may have lifted its pause in between.)
+        let mut f = Some(f);
+        for _ in 0..2 {
+            for i in 0..self.shards.len() {
+                self.engine_async(i).await.clients.failover_pause = true;
+            }
+            if let Some(f) = f.take() {
+                *self.failover.lock() = Some(f);
+            }
+        }
+        Ok(())
     }
 
     /// `clearFailoverState`: no failover, writes resume.
-    pub fn clear_failover(&self) {
+    pub fn clear_failover(self: &Arc<Self>) {
         *self.failover.lock() = None;
-        self.set_failover_pause(false);
+        for i in 0..self.shards.len() {
+            let me = Arc::downgrade(self);
+            self.when_free(i, move |eng| {
+                // (Unless the next one has begun by then.)
+                if me.upgrade().is_none_or(|db| db.failover.lock().is_none()) {
+                    eng.clients.failover_pause = false;
+                }
+            });
+        }
     }
 
     /// From now on the replication offset follows the stream (a promoted replica).
@@ -685,8 +839,9 @@ impl Database {
     /// It holds what somebody else's database holds from now on: read-only, and nothing goes or comes but
     /// with that one's stream.
     pub(crate) fn as_replica(&self) {
-        for s in &self.shards {
-            s.engine.lock().replica = true;
+        for i in 0..self.shards.len() {
+            self.locked(i).replica = true;
+            self.do_later(i);
         }
         self.follow_only(true);
     }
@@ -695,8 +850,9 @@ impl Database {
     pub(crate) fn as_primary(&self) {
         // (Before the first write is let in.)
         self.follow_only(false);
-        for s in &self.shards {
-            s.engine.lock().replica = false;
+        for i in 0..self.shards.len() {
+            self.locked(i).replica = false;
+            self.do_later(i);
         }
     }
 
@@ -862,7 +1018,7 @@ impl Database {
                 if ticks.is_multiple_of(crate::repl::psync::PING_PERIOD_S * 10) && db.io.redis_replicas.load(Ordering::Relaxed) > 0 {
                     db.publish_raw(&[b"PING"]);
                 }
-                crate::repl::psync::failover_cron(&db, redis_engine::util::now_ms());
+                crate::repl::psync::failover_cron(&db, redis_engine::util::now_ms()).await;
                 if ticks.is_multiple_of(10) {
                     let ttl = db.try_engine(0).and_then(|e| e.cfg.get(b"repl-backlog-ttl").first().and_then(|(_, v)| v.parse().ok()));
                     if let Some(ttl) = ttl {

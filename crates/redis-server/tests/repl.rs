@@ -208,7 +208,7 @@ async fn replication_offset_starts_with_the_backlog() {
 
     let conf = redis_engine::commands::replication::ReplicaConf::default();
     let args: Vec<Bytes> = ["PSYNC", "?", "-1"].iter().map(|s| Bytes::from_static(s.as_bytes())).collect();
-    let start = repl::psync::start(&db, &args, &conf).unwrap_or_else(|_| panic!("psync"));
+    let start = repl::psync::start(&db, &args, &conf).await.unwrap_or_else(|_| panic!("psync"));
     let preamble = String::from_utf8_lossy(&start.preamble).into_owned();
     let new_id = db.replid.lock().clone();
     assert_ne!(new_id, replid, "a backlog created from scratch starts a new history");
@@ -220,7 +220,7 @@ async fn replication_offset_starts_with_the_backlog() {
     assert_eq!(db.repl_offset(), grown);
     // A partial resync at a replication offset reads the backlog at the stream position.
     let args: Vec<Bytes> = vec![Bytes::from_static(b"PSYNC"), Bytes::from(new_id.clone()), Bytes::from("1")];
-    let start = repl::psync::start(&db, &args, &conf).unwrap_or_else(|_| panic!("psync"));
+    let start = repl::psync::start(&db, &args, &conf).await.unwrap_or_else(|_| panic!("psync"));
     assert!(String::from_utf8_lossy(&start.preamble).starts_with("+CONTINUE"));
     assert_eq!(start.offset, before);
 

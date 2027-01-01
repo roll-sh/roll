@@ -529,7 +529,7 @@ impl Follower {
         self.stop.notify_one();
     }
 
-    fn apply(&self, buf: &mut BytesMut, dbsel: &mut u16) -> anyhow::Result<()> {
+    async fn apply(&self, buf: &mut BytesMut, dbsel: &mut u16) -> anyhow::Result<()> {
         let mut effects = Vec::new();
         let mut consumed = 0usize;
         let limits = redis_proto::Limits::default();
@@ -556,7 +556,7 @@ impl Follower {
         }
         if consumed > 0 {
             if !effects.is_empty() {
-                self.db.engine(0).apply_all(&effects);
+                self.db.engine_async(0).await.apply_all(&effects);
             }
             let applied = self.applied.fetch_add(consumed as u64, Ordering::SeqCst) + consumed as u64;
             self.db.set_offset(applied);
@@ -570,7 +570,7 @@ impl Follower {
         let fresh = Database::new(primary_db, Default::default(), 1);
         // Reading only: the primary goes on writing its log.
         let m = persist::restore_at(objects, primary_db, &fresh, persist::Until::LATEST, self.codec.as_deref()).await?;
-        move_in(&mut self.db.engine(0), &mut fresh.engine(0))?;
+        self.db.aside(0, None, move |eng| move_in(eng, &mut fresh.engine(0))).await.expect("no end to the wait")?;
         self.applied.store(m.end, Ordering::SeqCst);
         self.db.set_offset(m.end);
         self.started_from(&m);
@@ -635,7 +635,7 @@ impl Follower {
         let (mut rd, mut wr) = sock.into_split();
         let mut dbsel = 0u16;
         // Stream bytes may have arrived together with the handshake line.
-        self.apply(&mut buf, &mut dbsel)?;
+        self.apply(&mut buf, &mut dbsel).await?;
         let mut ack = tokio::time::interval(Duration::from_millis(100));
         loop {
             tokio::select! {
@@ -645,7 +645,7 @@ impl Follower {
                         anyhow::bail!("primary closed the link");
                     }
                     self.db.io.repl_in.fetch_add(n as u64, Ordering::Relaxed);
-                    self.apply(&mut buf, &mut dbsel)?;
+                    self.apply(&mut buf, &mut dbsel).await?;
                 }
                 _ = ack.tick() => {
                     let mut out = BytesMut::new();
@@ -724,7 +724,7 @@ impl Follower {
                     anyhow::bail!("gap in the log at {applied}");
                 }
                 let mut buf = BytesMut::from(f.data);
-                self.apply(&mut buf, dbsel)?;
+                self.apply(&mut buf, dbsel).await?;
             }
             seen.insert(seg, ());
         }
