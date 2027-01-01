@@ -21,6 +21,8 @@ export interface Family {
   /** Its heading in `llms.txt`. */
   title: string;
   pages: Record<string, SitePage>;
+  /** What `llms.txt` has for it, where a line for each page would be too long. */
+  listing?: () => string;
   /** What schema.org has for one of them. */
   facts?: (path: string) => object | undefined;
 }
@@ -46,7 +48,7 @@ export const breadcrumbs = (trail: [name: string, path: string][]) => ({
 });
 
 /** Questions with their answers, which the page has to show too. */
-export const faqPage = (questions: { q: string; a: string }[]) => ({
+export const faqPage = (questions: readonly { q: string; a: string }[]) => ({
   "@type": "FAQPage",
   mainEntity: questions.map(({ q, a }) => ({ "@type": "Question", name: q, acceptedAnswer: { "@type": "Answer", text: a } })),
 });

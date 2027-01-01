@@ -1,0 +1,72 @@
+/* A receipt's teeth are cut out of it, so whatever it lies on shows through. */
+.tl-receipt {
+  min-width: 0;
+  filter: drop-shadow(0 14px 22px rgb(0 0 0 / 0.28));
+}
+.tl-receipt-paper {
+  --tooth: 9px;
+  padding: 1.35rem 1.15rem 1.9rem;
+  background: var(--tl-paper);
+  color: var(--tl-print);
+  font: 12.5px/1.45 var(--font-mono);
+  mask:
+    linear-gradient(#000 0 0) 0 0 / 100% calc(100% - var(--tooth)) no-repeat,
+    conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) bottom center / calc(var(--tooth) * 2) var(--tooth) repeat-x;
+}
+.tl-receipt-head {
+  font: 600 19px/1.15 var(--font-sans);
+  letter-spacing: -0.035em;
+}
+.tl-receipt-sub {
+  margin-top: 0.2rem;
+  color: var(--tl-fade);
+  font: 13px var(--font-sans);
+}
+.tl-receipt-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin-top: 0.7rem;
+}
+.tl-receipt-sub + .tl-receipt-row {
+  margin-top: 1.15rem;
+}
+.tl-receipt-row > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tl-receipt-row small {
+  display: block;
+  color: var(--tl-fade);
+  font-size: 11.5px;
+}
+.tl-receipt-row > i {
+  flex: 1;
+  min-width: 0.75rem;
+  border-bottom: 1.5px dotted var(--tl-fold);
+  transform: translateY(-3px);
+}
+.tl-receipt-row > b {
+  font-weight: 500;
+  white-space: nowrap;
+}
+.tl-receipt-row[data-strong] {
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1.5px dashed var(--tl-fold);
+  font: 600 15px/1.2 var(--font-sans);
+}
+.tl-receipt-row[data-strong] > i {
+  border: 0;
+}
+.tl-receipt-row[data-strong] > b {
+  font-size: 27px;
+  font-weight: 600;
+  letter-spacing: -0.045em;
+  font-variant-numeric: tabular-nums;
+}
+.tl-receipt-foot {
+  margin-top: 0.85rem;
+  color: var(--tl-fade);
+  font: 12.5px/1.5 var(--font-sans);
+}

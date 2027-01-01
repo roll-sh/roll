@@ -53,6 +53,9 @@ const plans: PlansAndPrices = {
 const summary = (p: "free" | "team", over: Partial<BillingSummary> = {}): BillingSummary => ({
   account: "org_1",
   kind: "org",
+  paid_for: false,
+  paid_by: null,
+  orgs: [],
   plan: p,
   plan_name: p === "free" ? "Free" : "Team",
   price_usd: p === "free" ? "0.000000000" : "100.000000000",
@@ -65,9 +68,12 @@ const summary = (p: "free" | "team", over: Partial<BillingSummary> = {}): Billin
   cap_usd: p === "free" ? "0.000000000" : "200.000000000",
   cap_default: true,
   capped: false,
+  charged_usd: "0.000000000",
+  charged_every_usd: p === "free" ? null : "100.000000000",
   subscribed: p !== "free",
   past_due_since: null,
   on_free_limits: false,
+  starts: null,
   big_vms: false,
   custom: false,
   internal: null,
@@ -107,7 +113,8 @@ const november: Statement = {
   capped: false,
   overage_due_usd: "27.330000000",
   total_due_usd: "127.330000000",
-  invoice: { state: "sent", stripe_item: "ii_1" },
+  charged_usd: "27.330000000",
+  invoice: { state: "charged" },
 };
 const empty = (period: string): Statement => ({ ...november, period, state: "open", lines: [], asleep_free_usd: "0", usage_usd: "0", overage_usd: "0", overage_due_usd: "0", total_due_usd: "0" });
 
@@ -125,6 +132,29 @@ describe("an org's billing page", () => {
     billing.days.mockResolvedValue({ account: "org_1", start: 20_786, usd: Array(30).fill("0.000000000") });
     orgs.list.mockResolvedValue([org("admin")]);
     billing.statement.mockImplementation(async (_o: unknown, p: string) => (p === "2026-11" ? november : empty(p)));
+  });
+
+  it("says who pays for an org that's paid for, with nothing to buy or cap", async () => {
+    orgs.get.mockResolvedValue(org("owner"));
+    billing.summary.mockResolvedValue(summary("team", { paid_for: true, paid_by: { account: "org_9", name: "acme", display_name: "Acme" }, subscribed: false, cap_usd: null }));
+    show();
+    expect((await screen.findAllByText("Acme pays")).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: /Choose|Change the cap/ })).toBeNull();
+    expect(screen.queryByText("Spend cap")).toBeNull();
+  });
+
+  it("splits the month of an org that pays for others by who used it", async () => {
+    orgs.get.mockResolvedValue(org("owner"));
+    const used = [
+      { account: "org_1", name: "rollhq", display_name: "roll HQ", usage_usd: "30.000000000" },
+      { account: "org_2", name: "rocket", display_name: "Rocket", usage_usd: "12.120000000" },
+      { account: null, name: null, display_name: null, usage_usd: "0.003456789" },
+    ];
+    billing.summary.mockResolvedValue(summary("team", { orgs: used }));
+    show();
+    expect(await screen.findByRole("link", { name: /Rocket\s*\$12\.12/ })).toHaveAttribute("href", "/dashboard/orgs/rocket/billing");
+    // One they may not know of is counted, without a name or a way to it.
+    expect(screen.getByText("Others")).toBeInTheDocument();
   });
 
   it("sends an admin on free to Checkout for the plan they choose", async () => {
@@ -190,6 +220,15 @@ describe("an org's billing page", () => {
     expect(screen.queryByText("Raise the cap")).toBeNull();
     // What its free CI minutes have left, beside the plan's other limits.
     expect(screen.getByText("1,240 of 2,000")).toBeInTheDocument();
+  });
+
+  it("says a payment failed and how to pay it, not that a cap was reached", async () => {
+    orgs.get.mockResolvedValue(org("admin"));
+    billing.summary.mockResolvedValue(summary("team", { past_due_since: Date.now(), on_free_limits: true, capped: true }));
+    show();
+    expect(await screen.findByText(/^A payment failed/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Pay in the portal/ })).toBeInTheDocument();
+    expect(screen.queryByText(/^At the spend cap/)).toBeNull();
   });
 
   // roll's own (plan `internal`): free, its usage shown with $0 due; nothing to buy, pay or cap.

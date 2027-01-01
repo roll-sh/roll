@@ -81,6 +81,18 @@ fn local_cas_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// `dir` and what it is in. With `fsync` the new ones are on the disk too: the store itself sees only to those within it.
+fn create_dir(dir: &std::path::Path, fsync: bool) -> std::io::Result<()> {
+    let dir = std::path::absolute(dir)?;
+    let new = dir.ancestors().take_while(|d| !d.exists()).count();
+    std::fs::create_dir_all(&dir)?;
+    if fsync && cfg!(unix) {
+        // Each is an entry of the one it is in.
+        dir.ancestors().skip(1).take(new).try_for_each(|d| std::fs::File::open(d)?.sync_all())?;
+    }
+    Ok(())
+}
+
 /// An S3 Express One Zone directory bucket: AWS reserves the suffix for them.
 fn express(bucket: &str) -> bool {
     bucket.ends_with("--x-s3")
@@ -178,8 +190,8 @@ impl Drop for Ending {
 }
 
 impl Objects {
-    /// A store over `config`. A local directory doesn't fsync: a blob can be lost on a crash or
-    /// power loss after its write returned. See [`Objects::new_durable`].
+    /// A store over `config` whose writes to a local directory aren't fsynced: for tests, and for what is only read.
+    /// Everything a product keeps goes to one of [`Objects::new_durable`] (rolld's `local_storage.rs` has the exceptions).
     pub fn new(config: &StorageConfig) -> anyhow::Result<Self> {
         Self::open(config, false)
     }
@@ -223,7 +235,7 @@ impl Objects {
     fn open(config: &StorageConfig, fsync: bool) -> anyhow::Result<Self> {
         Ok(match config {
             StorageConfig::Local(dir) => {
-                std::fs::create_dir_all(dir)?;
+                create_dir(dir, fsync)?;
                 let store = LocalFileSystem::new_with_prefix(dir)?.with_automatic_cleanup(true).with_fsync(fsync);
                 Self { store: Arc::new(store), signer: None, description: format!("file://{}", dir.display()), durable: fsync, local: true, seeks: false }
             }

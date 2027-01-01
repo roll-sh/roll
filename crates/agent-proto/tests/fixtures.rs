@@ -1498,7 +1498,8 @@ fn move_left() -> Vec<MoveLeft> {
 }
 
 fn gateway_moves() -> Vec<GatewayMove> {
-    vec![GatewayMove { to: MachineId::from_suffix("00000000000000bb") }]
+    let to = MachineId::from_suffix("00000000000000bb");
+    vec![GatewayMove { to: to.clone(), org: None }, GatewayMove { to, org: Some("acme".into()) }]
 }
 
 fn gateway_moved() -> Vec<GatewayMoved> {

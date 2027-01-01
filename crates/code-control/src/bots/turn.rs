@@ -1323,9 +1323,8 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         return Ok(StepOutcome::Wait { after: BUDGET_RETRY });
     }
     // On the owner's model gateway (§6.1): a member who asked runs it under the members' limits
-    // and in their own day; then its host now, an account for the bot's provider, and the bot's
-    // key for them on this home.
-    let mut gateway = None;
+    // and in their own day.
+    let mut gateway_person = None;
     if on_gateway {
         let person = super::gateway::limited_asker(code, &bot, &t).map_err(retry)?;
         if let Some(p) = &person
@@ -1333,14 +1332,7 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         {
             return refused(code, &t, reason, text);
         }
-        match super::gateway::dispatch(code, &bot, &t.id, &m, person.as_deref().unwrap_or_default()).await.map_err(retry)? {
-            super::gateway::OnGateway::Run(g) => gateway = Some(g),
-            super::gateway::OnGateway::Hold { reason, text, after } => {
-                code.hold_turn(&t, &s, reason, &text).map_err(retry)?;
-                return Ok(StepOutcome::Wait { after });
-            }
-            super::gateway::OnGateway::Again(after) => return Ok(StepOutcome::Wait { after }),
-        }
+        gateway_person = Some(person.unwrap_or_default());
     }
     // roll's platform for the turn (docs/code/bots.md §5.14), decided before its prompt says so.
     let mut platform = super::platform::plan(code, &bot, &t, rights.planning_only(), repo.as_ref()).map_err(retry)?;
@@ -1371,9 +1363,6 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         }
     }
     let no_full = !super::home_update::takes_full_access(&m);
-    if t.state == "held" {
-        code.db.sql().execute("UPDATE bot_turns SET state = 'dispatching', reason = NULL, reason_text = NULL, resume_at = NULL WHERE id = ? AND state = 'held'", [t.id.as_str()]).map_err(retry)?;
-    }
     // 4. Planning a goal gets no checkout. A manager in a person's chat works like any other bot.
     // An agent that can't leave the checkout's own settings and hooks out gets none either (§7.1).
     let mut checkout = repo.as_ref().filter(|_| !rights.planning_only() && ProviderId(bot.provider.clone()).leaves_checkout_config());
@@ -1390,6 +1379,21 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
             HomeProject::Unavailable(reason) => return failed(code, &t, "clone_failed", reason),
         },
     };
+    // On the gateway: its host now, an account for the bot's provider, and the bot's key for its
+    // asker on this home. Last of what may wait: a new key comes sealed once, and a wait after it
+    // would start the turn with a key its home was never given.
+    let mut gateway = None;
+    if let Some(person) = &gateway_person {
+        match super::gateway::dispatch(code, &bot, &t.id, &m, person).await.map_err(retry)? {
+            super::gateway::OnGateway::Run(g) => gateway = Some(g),
+            super::gateway::OnGateway::Hold { reason, text, after } => {
+                code.hold_turn(&t, &s, reason, &text).map_err(retry)?;
+                return Ok(StepOutcome::Wait { after });
+            }
+            super::gateway::OnGateway::Again(after) => return Ok(StepOutcome::Wait { after }),
+        }
+    }
+    release(code, &t).map_err(retry)?;
     // The conversation goes on where the last turn left it, or starts again, with a recap of the
     // chat when it couldn't go on (a new home, provider or repo, the thread gone).
     // (Read once, and first: a fresh start that comes from here on is the next turn's.)
@@ -1903,6 +1907,14 @@ enum HomeProject {
     Unavailable(String),
 }
 
+/// A held turn goes on: nothing holds it now.
+fn release(code: &Code, t: &TurnRow) -> code_sql::Result<()> {
+    if t.state == "held" {
+        code.db.sql().execute("UPDATE bot_turns SET state = 'dispatching', reason = NULL, reason_text = NULL, resume_at = NULL WHERE id = ? AND state = 'held'", [t.id.as_str()])?;
+    }
+    Ok(())
+}
+
 /// The project for `repo` on the home, cloned there the first time with the bot's read grant.
 async fn project_on(code: &Code, ctx: &mut StepContext, m: &MachineRow, repo: &RepoRow, caller: &Caller, t: &TurnRow) -> Step<HomeProject> {
     let (owner, name) = repo.full_name().split_once('/').map(|(o, n)| (o.to_string(), n.to_string())).unwrap_or_default();
@@ -1917,6 +1929,8 @@ async fn project_on(code: &Code, ctx: &mut StepContext, m: &MachineRow, repo: &R
         return Ok(if now() - at < 30 { HomeProject::Waiting } else { HomeProject::Unavailable(format!("{} didn't appear on the home after cloning.", repo.full_name())) });
     }
     let cmd = Command::ProjectAdd { background: false, path: String::new(), name: None, clone: Some(RepoRef { owner, repo: name }) };
+    // Cloning can take a while: what the turn was held for is over.
+    release(code, t).map_err(retry)?;
     let grant = match crate::agents::grant_for(code, caller, m, &cmd).await {
         Ok(g) => g.map(|(g, _)| g),
         Err(e) => return Ok(HomeProject::Unavailable(format!("{} can't be cloned on the home: {e}", repo.full_name()))),

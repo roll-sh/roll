@@ -4,6 +4,7 @@ import viteReact from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 import { cardCode } from "./card-code.ts";
 import { chunkNames, homeFiles, styleOrder } from "./chunks.ts";
+import { docsFront } from "./docs-front.ts";
 
 /**
  * Hostnames allowed to load the dev server besides localhost (`ROLL_DEV_ORIGINS`, comma separated,
@@ -30,6 +31,7 @@ export default defineConfig({
   },
   plugins: [
     cardCode(),
+    docsFront(),
     styleOrder(),
     homeFiles(),
     tanstackStart({

@@ -1289,6 +1289,7 @@ impl Control {
         let _ = hooks.control.set(Arc::downgrade(&control));
         links.set(Arc::downgrade(&control));
         grants.set(Arc::downgrade(&control));
+        control.data.on_change(Box::new(move |cluster, index| grants.changed(cluster, index)));
         let _ = control.me.set(Arc::downgrade(&control));
         // A node window or maximum raised since the catalog last saw them: clusters whose window
         // grows keep history only from now less the window they had (plus, on a fleet, the time

@@ -157,11 +157,9 @@ impl Control {
             Some((target, options)) => Store::open(target, options.clone())?,
             None => Store::on(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(config.home.join("state.db")), "postgres")?)?,
         };
-        // (An engine's commits are only as safe as a write to a local directory here is.)
-        let objects = match config.engine {
-            Some(_) => Objects::new_durable(&config.storage)?,
-            None => Objects::new(&config.storage)?,
-        };
+        // (An engine's commits are only as safe as a write to a local directory here is. And without one a branch that is idle
+        // has its data nowhere else: [`Control::evict_branch`].)
+        let objects = Objects::new_durable(&config.storage)?;
         let driver = match &config.engine {
             Some(bin) => Driver::Engine(EngineDriver::new(bin, &config.home, objects.clone())?),
             None => Driver::Docker(DockerDriver::new(&config.home, crate::compute::WalRoute::new(&config.home, &config.internal_url)?, config.compute_networks).await?),

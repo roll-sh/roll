@@ -69,7 +69,7 @@ pub mod trackers;
 pub mod webhooks;
 
 pub use ext::{About, AppsReach, Asker, Billing, JobEnd, Warmth, Cause, CredentialValue, FlowPolicy, FoundLeak, GrantReach, Marked, Platform, PreviewBackend, PreviewKeys, ProfileSecrets, TurnGrant, PushScan, Ran, RanOn, Refused, Reread, Revealed, RunOutcome, Runner, SecretEnv, SecretsAsker, Stage, StoreCredential, StoreTarget, StoredCredential, Timings, Tree};
-pub use orgs::{MadeOrg, OrgAccess, OrgPeople, OrgPerson, OrgReach, OrgRefusal, Orgs, PublicOrg, RepoPermission};
+pub use orgs::{AffiliatedOrg, Affiliations, MadeOrg, OrgAccess, OrgPeople, OrgPerson, OrgReach, OrgRefusal, Orgs, PublicOrg, RepoPermission};
 pub use service::{FileWrite, LandOutcome, WriteFiles};
 /// A bot's turn's platform grant's rules (docs/code/bots.md §5.14), for tests that mint one as roll code would.
 pub use bots::platform::rules as turn_rules;
@@ -668,6 +668,8 @@ pub struct Code {
     /// walk's limits are the config's. Review status, the push scan and the secrets check ask
     /// again for every read of a change. A [`Cache`]: it forgets everything when full, not the oldest.
     pub(crate) merge_bases: Cache<(String, ChangesetId, ChangesetId), review::MergeBase>,
+    /// Whether a bot wrote one of a head's own changesets, by repo and head.
+    pub(crate) bot_walks: Cache<(String, ChangesetId), bots::authority::Walked>,
     /// Where a compare's two revisions meet and head's line to it (`reads::CompareLine`), by the ids.
     pub(crate) compare_lines: Cache<(String, ChangesetId, ChangesetId), Arc<reads::CompareLine>>,
     /// A release's `previous` by repo, tag, its changeset and the published tags' fingerprint (the
@@ -921,6 +923,7 @@ impl Code {
             auto_landing: Mutex::new(Default::default()),
             blames: Cache::new(512),
             merge_bases: Cache::new(4096),
+            bot_walks: Cache::new(4096),
             compare_lines: Cache::new(1024),
             release_previous: Cache::new(4096),
             trending: Default::default(),
@@ -1292,10 +1295,11 @@ impl Code {
         Ok(n)
     }
 
-    /// Whether `name` could be a new owner's name: valid, not reserved, not taken.
+    /// Whether `name` could be a new owner's name: valid, not reserved, not taken, and not an org's
+    /// until lately.
     pub fn owner_name_free(&self, name: &str) -> Result<bool> {
         Ok(match names::owner(name) {
-            Ok(n) => self.db.owner(&n)?.is_none(),
+            Ok(n) => self.db.owner(&n)?.is_none() && self.name_kept(&n, None)?.is_none(),
             Err(_) => false,
         })
     }

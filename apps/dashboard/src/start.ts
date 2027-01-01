@@ -37,12 +37,15 @@ const headers = createMiddleware().server(async ({ next }) => {
   return result;
 });
 
-/** What may be asked for as text (lib/site-text.ts): a page's `.md`, `/llms-full.txt`, or a page by an agent that would rather read Markdown. */
+/** Files for agents and tools that are made when they're asked for, and no page. */
+const MADE = ["/llms-full.txt", "/docs/llms.txt", "/docs/apps-openapi.json", "/.well-known/api-catalog"];
+
+/** What may be asked for as text (lib/site-text.ts): a page's `.md`, one of `MADE`, or a page by an agent that would rather read Markdown. */
 const pagesAsText = createMiddleware().server(async ({ request, next }) => {
   const accept = request.headers.get("accept");
   const { pathname } = new URL(request.url);
   if (request.method !== "GET" && request.method !== "HEAD") return next();
-  if (!pathname.endsWith(".md") && pathname !== "/llms-full.txt" && !accept?.includes("text/markdown")) return next();
+  if (!pathname.endsWith(".md") && !MADE.includes(pathname) && !accept?.includes("text/markdown")) return next();
   return (await import("@/lib/site-text")).textAnswer(pathname, accept) ?? next();
 });
 

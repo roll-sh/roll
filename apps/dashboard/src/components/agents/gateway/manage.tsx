@@ -11,6 +11,10 @@
  *   another), a finished move with what it left to do (a sign-in to make again, the old machine
  *   forgetting it later).
  *
+ * - **To an organization** (`MoveToOrg`, the popup's Organizations): a move to a new sandbox of an
+ *   organization its person runs, which has it from then on. It asks first: the person's own space
+ *   and every other organization stop using it.
+ *
  * - **Updating it** (`UpdateGatewayLine`, `UpdateGateway`): a gateway whose roll can't sign in to
  *   every provider says so in one quiet line. On a sandbox, "Update the gateway" is a move to a new
  *   sandbox (the current roll), saying first what else runs on the old one (only the gateway
@@ -24,13 +28,14 @@
  */
 
 import { groupByRole } from "@/lib/machine-roles";
-import { ArrowRightLeft, Check, ClipboardCopy, MoreHorizontal, Play, RotateCw, Settings2, Square, Trash2 } from "lucide-react";
+import { ArrowRightLeft, Building2, Check, ClipboardCopy, MoreHorizontal, Play, RotateCw, Settings2, Square, Trash2 } from "lucide-react";
 import { useState, useSyncExternalStore } from "react";
 import { reachable, type GatewayPlan, type Machine, type MachineId } from "@/lib/agents-api";
 import { accessChanged } from "@/lib/agents-access";
 import { gatewayOn } from "@/lib/agents-gateway";
+import type { GatewayShares } from "@/lib/agents-gateway-api";
 import { copyPlain } from "@/lib/clipboard";
-import { deleteOldQuestion, moveGateway, movedNotes, moveTargets, moveWords, otherWork, removeModelAccess, removeQuestion, rentedForIt, updateQuestion, updateRoute, type MoveDeps } from "@/lib/gateway-move";
+import { deleteOldQuestion, handOverQuestion, moveGateway, movedNotes, moveTargets, moveWords, otherWork, removeModelAccess, removeQuestion, rentedForIt, updateQuestion, updateRoute, type MoveDeps } from "@/lib/gateway-move";
 import { useInstallLine } from "@/lib/install-line";
 import { gatewayBehind, ONE_CLICK_LINE } from "@/lib/model-access";
 import { sandboxUpdateNote, sandboxUpdateStatus } from "@/lib/sandboxes-api";
@@ -39,10 +44,10 @@ import { Menu, type MenuItem } from "../menu";
 import { openSettings } from "../provider-setup";
 import { cn } from "../ui";
 import { useAgents } from "../use-agents";
-import { message, primaryBtn } from "./shared";
+import { message, primaryBtn, smallBtn } from "./shared";
 import { openGatewayPopup } from "./popup-state";
 
-export type ManageAct = { kind: "move"; to?: MachineId; rented?: MachineId; /** "Update the gateway": a move to a new sandbox for its roll. */ update?: boolean } | { kind: "restart" } | { kind: "serve"; on: boolean } | { kind: "remove" };
+export type ManageAct = { kind: "move"; to?: MachineId; rented?: MachineId; /** "Update the gateway": a move to a new sandbox for its roll. */ update?: boolean; /** To this organization, which has it from then on; `others` use it until then. */ org?: string; others?: string[]; /** Said yes to already. */ asked?: boolean } | { kind: "restart" } | { kind: "serve"; on: boolean } | { kind: "remove" };
 
 export type ManageState =
   | { phase: "idle" }
@@ -92,6 +97,10 @@ export function useGatewayManage() {
     // Only the gateway moves: what else runs on the old sandbox is said first (not again on a retry).
     const work = act.kind === "move" && act.update && host ? otherWork(host, client.data.threads.values()) : null;
     if (work && act.kind === "move" && !act.rented && !(await confirmAction(updateQuestion(host!, work), { action: "Update", keep: "Not now" }))) return;
+    if (act.kind === "move" && act.org && !act.asked) {
+      if (!(await confirmAction(handOverQuestion(act.org, act.others ?? []), { action: "Move it", keep: "Keep it here" }))) return;
+      act = { ...act, asked: true };
+    }
     stopped = false;
     const gen = ++runs;
     const mine = () => gen === runs;
@@ -99,11 +108,14 @@ export function useGatewayManage() {
     set(at);
     try {
       if (act.kind === "move") {
+        const { org } = act;
+        const api = gw.shares;
+        if (org && !api) throw new Error("This roll server can't move it to an organization.");
         const deps: MoveDeps = {
-          list: () => services.sandboxes.list(owner),
-          create: (req) => services.sandboxes.create(owner, req),
-          machines: () => Promise.resolve(machines()),
-          move: (to) => gw.move(owner, to),
+          list: () => services.sandboxes.list(org ?? owner),
+          create: (req) => services.sandboxes.create(org ?? owner, req),
+          machines: () => (org ? api!.machines(org) : Promise.resolve(machines())),
+          move: (to) => (org ? api!.move(owner, org, to) : gw.move(owner, to)),
           sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
           now: () => Date.now(),
         };
@@ -121,9 +133,10 @@ export function useGatewayManage() {
           () => stopped || !mine(),
         );
         const to = machines().find((m) => m.id === moved.plan.host)?.name ?? "its new machine";
-        if (mine()) set({ phase: "done", title: act.update ? `The gateway is up to date, on ${to}.` : `The gateway runs on ${to} now.`, notes: movedNotes(moved, from) });
+        if (mine()) set({ phase: "done", title: org ? `${org} has its own model access now: yours moved there.` : act.update ? `The gateway is up to date, on ${to}.` : `The gateway runs on ${to} now.`, notes: movedNotes(moved, from) });
         accessChanged();
         if (act.update && host?.sandbox) await offerSandbox(host, deleteOldQuestion(host, work));
+        if (org && rentedForIt(host)) await offerSandbox(host!, `Delete the sandbox ${host!.name} here too? It was rented for the gateway; deleting it stops what it costs.`);
         return;
       }
       if (act.kind === "remove") {
@@ -165,6 +178,8 @@ export function useGatewayManage() {
     state: now,
     /** To `to`, or to a new sandbox. */
     move: (to?: MachineId) => void run({ kind: "move", ...(to ? { to } : {}) }),
+    /** To a new sandbox of `org`, which has it from then on; `others`: the organizations that stop using it. */
+    handOver: (org: string, others: string[]) => void run({ kind: "move", org, others }),
     /** To a new sandbox, for the current roll. */
     update: () => void run({ kind: "move", update: true }),
     restart: () => void run({ kind: "restart" }),
@@ -179,6 +194,32 @@ export function useGatewayManage() {
     },
     dismiss: () => set({ phase: "idle" }),
   };
+}
+
+/** Handing it to one of the organizations its person runs, for good: the other way to use it there. */
+export function MoveToOrg({ all }: { all: GatewayShares | null }) {
+  const m = useGatewayManage();
+  const on = (all?.shares ?? []).map((s) => s.org.name);
+  const orgs = [...on, ...(all?.orgs ?? []).filter((o) => !o.uses).map((o) => o.name)].sort((a, b) => a.localeCompare(b));
+  if (!orgs.length) return null;
+  return (
+    <section aria-label="Move it to an organization" className="mx-4 flex flex-wrap items-center gap-3 border-t border-line py-4 sm:mx-6">
+      <div className="min-w-48 flex-1">
+        <h3 className="text-[13px] font-medium">Move it to an organization</h3>
+        <p className="mt-1 max-w-[56ch] text-[12.5px] leading-relaxed text-muted">It becomes the organization’s own, with its accounts, and your space no longer has it.</p>
+      </div>
+      <Menu
+        label="Move it to an organization"
+        triggerClassName={smallBtn}
+        trigger={
+          <>
+            <ArrowRightLeft className="size-3.5" /> Move to…
+          </>
+        }
+        items={orgs.map((org) => ({ label: org, icon: <Building2 />, disabled: m.state.phase === "busy", onSelect: () => m.handOver(org, on.filter((o) => o !== org)) }))}
+      />
+    </section>
+  );
 }
 
 /** What's going on with the gateway, in one line (nothing while idle). */

@@ -8,6 +8,7 @@ use crate::stack::{Found, Mem, Run, Stack, State, Warm, replay};
 use crate::{Error, MAX_PAGES, PAGE, Pages, Result, Store, Version};
 use bytes::Bytes;
 use futures::StreamExt;
+use futures::stream::BoxStream;
 use futures::future::try_join_all;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -139,30 +140,14 @@ impl Db {
         // What the first reads need is on its way while the log still takes the database over.
         let mut early = None;
         let mut opened = store.log.open_claiming(id, claim, |state| early = Some((state.clone(), begin(&store, state)))).await?;
-        let Begun { mut stack, tasks, ready } = match early {
+        let Begun { stack, tasks, ready } = match early {
             Some((state, begun)) if state == opened.state => begun?,
             // Its last owner stored another one at that very moment.
             _ => begin(&store, &opened.state)?,
         };
 
-        let mut head = stack.covered();
-        let mut count = stack.runs.first().and_then(Run::layer).map_or(stack.base_count, |l| l.meta.ceil);
-        while let Some(f) = opened.replay.next().await {
-            let f = f?;
-            if f.lsn != head + 1 {
-                return Err(Error::Corrupt(format!("the log goes on with commit {} after {head}", f.lsn)));
-            }
-            count = replay(&mut stack, f.lsn, count, frame::decode(&f.payload)?)?;
-            head = f.lsn;
-        }
-        if stack.runs.first().is_none_or(|r| r.mem().is_none()) {
-            stack.runs.insert(0, Run::Mem(Arc::default()));
-        }
-        // Its last owner died in the middle of a large commit, or its client went away and nothing was stored since.
-        let named = {
-            let has: HashSet<&String> = stack.layers().map(|l| &l.meta.key).collect();
-            opened.state.refs.iter().any(|k| !has.contains(k))
-        };
+        let head = stack.covered();
+        let count = stack.runs.first().and_then(Run::layer).map_or(stack.base_count, |l| l.meta.ceil);
         let core = Arc::new(Core {
             id: id.into(),
             uid: store.next.fetch_add(1, Relaxed),
@@ -176,7 +161,7 @@ impl Db {
                 durable_count: count,
                 waiting: VecDeque::new(),
                 pending: Vec::new(),
-                named,
+                named: false,
                 published: opened.state.covered,
             }),
             turn: Arc::new(Semaphore::new(1)),
@@ -199,10 +184,13 @@ impl Db {
             stored: Mutex::default(),
             store,
         });
-        let _ = ready.send(core.clone());
+        // (If this ends before it's open, dropping it ends what runs for it.)
+        let db = Db(Arc::new(Handle { core: core.clone() }));
         let watched = core.clone();
         core.spawn(async move { watched.watch().await });
-        Ok(Db(Arc::new(Handle { core })))
+        core.replay(&mut opened.replay, &opened.state.refs).await?;
+        let _ = ready.send(core);
+        Ok(db)
     }
 
     pub fn id(&self) -> &str {
@@ -470,6 +458,48 @@ impl Core {
         });
         self.relief.notify_waiters();
         e
+    }
+
+    fn in_memory(&self) -> usize {
+        self.inner.lock().stack.in_memory()
+    }
+
+    /// Lay what the log has after the stored state over it. Of much, as when an earlier moment is opened, only so much is in memory at a
+    /// time: the rest goes to layers on the way. `refs`: what that state names.
+    async fn replay(self: &Arc<Self>, frames: &mut BoxStream<'static, tenant_log::Result<tenant_log::Frame>>, refs: &[String]) -> Result<()> {
+        let mut wrote = false;
+        while let Some(f) = frames.next().await {
+            let f = f?;
+            let frame = frame::decode(&f.payload)?;
+            {
+                let i = &mut *self.inner.lock();
+                if f.lsn != i.head + 1 {
+                    return Err(Error::Corrupt(format!("the log goes on with commit {} after {}", f.lsn, i.head)));
+                }
+                let count = replay(Arc::make_mut(&mut i.stack), f.lsn, i.count, frame)?;
+                (i.head, i.count, i.durable, i.durable_count) = (f.lsn, count, f.lsn, count);
+            }
+            // (Each time only what lies below the next large commit's layers.)
+            while self.in_memory() > merge::LEFT * self.store.cfg.flush_bytes {
+                merge::write_out(self).await?;
+                wrote = true;
+            }
+        }
+        {
+            let i = &mut *self.inner.lock();
+            let stack = Arc::make_mut(&mut i.stack);
+            if stack.runs.first().is_none_or(|r| r.mem().is_none()) {
+                stack.runs.insert(0, Run::Mem(Arc::default()));
+            }
+            // Its last owner died in the middle of a large commit, or its client went away and nothing was stored since.
+            let has: HashSet<&String> = stack.layers().map(|l| &l.meta.key).collect();
+            i.named = refs.iter().any(|k| !has.contains(k));
+        }
+        if wrote {
+            // Once, and not before: which of the names in the stored state are a commit's layers is known when all of them are replayed.
+            self.publish(&Stack::clone).await?;
+        }
+        Ok(())
     }
 
     async fn watch(&self) {

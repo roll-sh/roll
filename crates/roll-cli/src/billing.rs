@@ -88,8 +88,7 @@ fn amount(a: &str) -> Value {
 fn print_summary(v: &Value) {
     let past_due = match (&v["past_due_since"], v["on_free_limits"].as_bool()) {
         (Value::Null, _) => String::new(),
-        (_, Some(true)) => "  past due: on free's limits until it's paid".into(),
-        _ => "  past due: pay in the portal within 7 days".into(),
+        _ => "  unpaid invoice: on free's limits until it's paid (roll billing portal)".into(),
     };
     if v["internal"].is_string() {
         println!("{}  {} · free (roll's own: {}): never charged, no plan limits", s(&v["account"]), s(&v["plan_name"]), s(&v["internal"]));

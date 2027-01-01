@@ -1,0 +1,150 @@
+> CREATE FUNCTION a364_see() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) || ' ' || sum(id) || ' ' || min(x) FROM a364_r); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a364_next(i int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT x FROM a364_r WHERE id = i + 1); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a364_imm(i int) RETURNS text IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN RETURN i || ' of ' || (SELECT count(*) FROM a364_r); END $$
+-- CREATE FUNCTION
+
+> CREATE TABLE a364_r (id int PRIMARY KEY, x text)
+-- CREATE TABLE
+
+> INSERT INTO a364_r SELECT g, 'r' || g FROM generate_series(1, 4) g
+-- INSERT 0 4
+
+> ALTER TABLE a364_r ADD a text DEFAULT a364_see()
+-- ALTER TABLE
+
+> ALTER TABLE a364_r ALTER a TYPE varchar USING a364_next(id)
+-- ALTER TABLE
+
+> ALTER TABLE a364_r ADD b text GENERATED ALWAYS AS (a364_imm(id)) STORED
+-- ALTER TABLE
+
+> SELECT * FROM a364_r ORDER BY id
+id:int4 | x:text | a:varchar | b:text
+1 | r1 | r2 | 1 of 4
+2 | r2 | r3 | 2 of 4
+3 | r3 | r4 | 3 of 4
+4 | r4 | NULL | 4 of 4
+-- SELECT 4
+
+> SET enable_seqscan = off
+-- SET
+
+> ALTER TABLE a364_r ALTER a TYPE text USING a364_next(id - 1)
+-- ALTER TABLE
+
+> RESET enable_seqscan
+-- RESET
+
+> SELECT id, a FROM a364_r ORDER BY id
+id:int4 | a:text
+1 | r1
+2 | r2
+3 | r3
+4 | r4
+-- SELECT 4
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM a364_r WHERE id = 2
+-- DELETE 1
+
+> INSERT INTO a364_r VALUES (50, 'new')
+-- INSERT 0 1
+
+> SAVEPOINT a
+-- SAVEPOINT
+
+> ALTER TABLE a364_r ADD c text DEFAULT a364_see()
+-- ALTER TABLE
+
+> ALTER TABLE a364_r ADD d text DEFAULT a364_see()
+-- ALTER TABLE
+
+> SELECT id, c, d FROM a364_r ORDER BY id
+id:int4 | c:text | d:text
+1 | 4 58 new | 4 58 new
+3 | 4 58 new | 4 58 new
+4 | 4 58 new | 4 58 new
+50 | 4 58 new | 4 58 new
+-- SELECT 4
+
+> ROLLBACK TO a
+-- ROLLBACK
+
+> ALTER TABLE a364_r ADD c text DEFAULT a364_see()
+-- ALTER TABLE
+
+> COMMIT
+-- COMMIT
+
+> SELECT id, c FROM a364_r ORDER BY id
+id:int4 | c:text
+1 | 4 58 new
+3 | 4 58 new
+4 | 4 58 new
+50 | 4 58 new
+-- SELECT 4
+
+> CREATE FUNCTION a364_write(i int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN INSERT INTO a364_r VALUES (-i, 'put'); RETURN (SELECT count(*) FROM a364_r); END $$
+-- CREATE FUNCTION
+
+> ALTER TABLE a364_r ALTER a TYPE varchar USING a364_write(id)
+-- ALTER TABLE
+
+> SELECT id, a FROM a364_r ORDER BY id
+id:int4 | a:varchar
+1 | 5
+3 | 6
+4 | 7
+50 | 8
+-- SELECT 4
+
+> CREATE FUNCTION a364_fail(i int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN IF i = 4 THEN RAISE EXCEPTION 'at 4, of %', (SELECT count(*) FROM a364_r); END IF; RETURN i; END $$
+-- CREATE FUNCTION
+
+> ALTER TABLE a364_r ALTER a TYPE text USING a364_fail(id)
+ERROR P0001: at 4, of 4
+CONTEXT: PL/pgSQL function a364_fail(integer) line 1 at RAISE
+
+> SELECT count(*) FROM a364_r
+count:int8
+4
+-- SELECT 1
+
+> ALTER TABLE a364_r RENAME TO a364_old
+-- ALTER TABLE
+
+> CREATE TABLE a364_r (id int, x text) PARTITION BY RANGE (id)
+-- CREATE TABLE
+
+> CREATE TABLE a364_r1 PARTITION OF a364_r FOR VALUES FROM (0) TO (3)
+-- CREATE TABLE
+
+> CREATE TABLE a364_r2 PARTITION OF a364_r FOR VALUES FROM (3) TO (9)
+-- CREATE TABLE
+
+> INSERT INTO a364_r SELECT g, 'r' || g FROM generate_series(1, 4) g
+-- INSERT 0 4
+
+> ALTER TABLE a364_r ADD c text DEFAULT a364_see()
+-- ALTER TABLE
+
+> SELECT * FROM a364_r ORDER BY id
+id:int4 | x:text | c:text
+1 | r1 | 4 10 r1
+2 | r2 | 4 10 r1
+3 | r3 | 4 10 r1
+4 | r4 | 4 10 r1
+-- SELECT 4
+
+> DROP TABLE a364_r, a364_old
+-- DROP TABLE
+
+> DROP FUNCTION a364_see(), a364_next(int), a364_imm(int), a364_write(int), a364_fail(int)
+-- DROP FUNCTION
+

@@ -89,7 +89,7 @@ export function SidebarBots() {
         </SectionHead>
         {ready && open && !bots.length && (desk.id === NEW || team.bots.length > 0) && <p className="px-2 py-1 text-[12px] text-subtle">{desk.id === NEW ? "None picked yet" : "None in this space"}</p>}
         {ready && open && !team.bots.length && desk.id !== NEW && (
-          <button type="button" onClick={() => openNewBot()} className="block w-full rounded-lg border border-dashed border-line-2 px-2.5 py-2.5 text-left text-[12.5px] font-medium text-fg/90 transition-colors hover:border-line-3 hover:text-fg">
+          <button type="button" data-wide onClick={() => openNewBot()} className="block w-full rounded-lg border border-dashed border-line-2 px-2.5 py-2.5 text-left text-[12.5px] font-medium text-fg/90 transition-colors hover:border-line-3 hover:text-fg">
             Make your first bot
             <span className="mt-0.5 block text-[11px] font-normal text-subtle">Tell it what you need. It does the work.</span>
           </button>

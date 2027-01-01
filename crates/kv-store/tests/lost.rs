@@ -1,6 +1,6 @@
 //! A write lands, and storage's answer is lost, that to every retry too. Whoever wrote doesn't know it, and what that write
-//! let go of may be deleted at once: the tables that a branch has of a database deleted long ago. Nothing that was
-//! acknowledged may be lost by that. (These tests move the clock of the process: a file of their own.)
+//! let go of may be deleted at once: the tables that a branch has of a database deleted long ago, by a node of a release that did so
+//! (`Play::collect`). Nothing that was acknowledged may be lost by that. (These tests move the clock of the process: a file of their own.)
 
 mod common;
 
@@ -198,6 +198,7 @@ struct Play {
     known: Rows,
     /// The parent's tables that the branch began with.
     theirs: BTreeSet<String>,
+    deleted: bool,
     dir: tempfile::TempDir,
 }
 
@@ -218,7 +219,7 @@ impl Play {
         a.flush().await.unwrap();
         a.close().await.unwrap();
         one.branch("mysql/a", "mysql/b", At::Now, Duration::ZERO).await.unwrap();
-        let mut p = Play { way, plain, one, two, known, theirs: BTreeSet::new(), dir };
+        let mut p = Play { way, plain, one, two, known, theirs: BTreeSet::new(), deleted, dir };
         p.theirs = p.tables_of(PARENT).await;
         assert!(!p.theirs.is_empty());
         if deleted {
@@ -240,6 +241,19 @@ impl Play {
         self.theirs.iter().filter(|k| m.contains(k.as_str())).cloned().collect()
     }
 
+    /// A collection leaves what the branch let go of a moment ago. One of an earlier release, which may have its turn while nodes are
+    /// replaced, deletes what it has of a deleted parent's.
+    async fn collect(&self) {
+        let before = self.tables_of(PARENT).await;
+        self.one.collect_garbage().await.unwrap();
+        assert_eq!(self.tables_of(PARENT).await, before);
+        if self.deleted {
+            for key in self.theirs.difference(&self.named().await) {
+                self.plain.delete(key).await.unwrap();
+            }
+        }
+    }
+
     /// If an answer was lost by now, everybody has given up by then: what isn't needed any more is deleted, and storage is
     /// heard again. Whether that was so.
     async fn collected(&self) -> bool {
@@ -253,7 +267,7 @@ impl Play {
             tokio::time::sleep(MS * 5).await;
         }
         tokio::time::sleep(MS * 50).await;
-        self.one.collect_garbage().await.unwrap();
+        self.collect().await;
         self.way.heard_again();
         true
     }
@@ -383,7 +397,7 @@ async fn a_state_that_waited(large: bool) {
     tokio::time::sleep(MS * 20).await;
     assert!(!waits.is_finished() && p.way.1.lock().refused < TRIES);
     let lost = number().await;
-    p.one.collect_garbage().await.unwrap();
+    p.collect().await;
     assert!(!p.tables_of(PARENT).await.contains(&first), "the parent's table is there");
     while p.way.1.lock().refused < TRIES {
         tokio::time::sleep(MS).await;

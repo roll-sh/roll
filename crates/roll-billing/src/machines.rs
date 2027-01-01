@@ -365,7 +365,14 @@ fn ms_of(rfc3339: &str) -> Option<i64> {
         .map(|t| t.timestamp_millis())
 }
 
-/// An interval as line items, one per calendar month it falls in (UTC): priced at list, per
+/// A size and state as an item's key says it: a few letters that stay the same.
+fn short(description: &str) -> String {
+    description.chars().filter(|c| c.is_ascii_alphanumeric()).take(60).collect()
+}
+
+/// An interval as line items, one per calendar month it falls in (UTC). A machine that goes on is
+/// cut into short ones, so what differs only in when it was has one key a day, and adds up
+/// ([`Feed::adds`]). Priced at list, per
 /// millisecond. Running, or reserved in any state, pays compute and disk; asleep or stopped pays
 /// the disk alone, which a plan has some of for free ([`asleep_free`], taken off each month's
 /// statement). A running VM of 64 GB or more that isn't reserved adds to its run's 10-minute
@@ -415,7 +422,7 @@ pub fn price(prices: &Prices, i: &Interval) -> Result<Vec<Usage>, String> {
         let until = end.min(next);
         let ms = until - at;
         out.push(Usage {
-            key: format!("machines:{}:{period}", i.cursor),
+            key: format!("machines:{}:{}:{}:{}:{}", i.machine, i.run, at.div_euclid(crate::DAY_MS), i.account, short(&description)),
             account: i.account.clone(),
             product: "machines".into(),
             resource: i.machine.clone(),
@@ -452,6 +459,10 @@ pub struct MachinesFeed {
 impl Feed for MachinesFeed {
     fn product(&self) -> &'static str {
         "machines"
+    }
+
+    fn adds(&self) -> bool {
+        true
     }
 
     async fn page(&self, after: &str) -> Result<FeedPage, String> {

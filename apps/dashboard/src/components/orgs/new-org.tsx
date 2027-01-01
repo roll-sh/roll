@@ -1,11 +1,14 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { validOwnerName } from "@/lib/code-api";
-import { addOrg } from "@/lib/org-scope";
-import { orgsApi, type Org } from "@/lib/orgs-api";
+import { addOrg, useOrgs } from "@/lib/org-scope";
+import { managesOrg, orgsApi, type Org } from "@/lib/orgs-api";
 import { useSiteHost } from "@/lib/site";
+import { AnimatedHeight } from "../agents/animated-height";
+import { Select } from "../agents/ui/select";
 import { NameHint, useOwnerName } from "../code/names";
 import { Portrait } from "../repo/avatar";
 import { ErrorNote } from "../ui";
+import { AffiliateTermsForm, NEW_ORG } from "./affiliate-terms";
 
 const field = "h-10 w-full rounded-lg border border-line-2 bg-canvas px-3 text-[14px] outline-none transition-colors placeholder:text-subtle focus:border-accent/60 max-sm:h-11 max-sm:text-[16px]";
 /** "Acme, Inc." is at acme-inc. */
@@ -19,13 +22,46 @@ const addressOf = (name: string) =>
     .slice(0, 39)
     .replace(/^-+|-+$/g, "");
 
+const LOOKED_AT = 12;
+
+/** The orgs they manage that can have others affiliated: not one that's affiliated with another itself. */
+function useParents(): Org[] {
+  const { orgs } = useOrgs();
+  const [found, setFound] = useState<Org[]>([]);
+  const managed = orgs.filter((o) => managesOrg(o.role)).slice(0, LOOKED_AT);
+  const key = managed.map((o) => o.id).join();
+  useEffect(() => {
+    let live = true;
+    void Promise.all(
+      managed.map((org) =>
+        orgsApi.affiliated(org.id).then(
+          (a): Org[] => (a.parent ? [] : [org]),
+          (): Org[] => [],
+        ),
+      ),
+    ).then((all) => live && setFound(all.flat()));
+    return () => {
+      live = false;
+    };
+    // The orgs by their ids: the list itself is new on every read.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  return found;
+}
+
 /**
  * Making an organisation asks for its name and nothing else. Its address comes from the name, in the
  * one namespace of handles and owners, checked as it's typed; it's theirs to change, and asked for
- * where the name's own is taken. Whoever makes it is its owner.
+ * where the name's own is taken. Whoever makes it is its owner. Somebody who manages another may
+ * affiliate it with that one (docs/orgs.md, "Affiliated organisations"); `under`: it's that one's.
  */
-export function NewOrg({ onMade }: { onMade: (org: Org) => void }) {
+export function NewOrg({ onMade, under }: { onMade: (org: Org) => void; under?: Org }) {
   const site = useSiteHost();
+  const parents = useParents();
+  const [belongs, setBelongs] = useState(under?.id ?? "");
+  const [terms, setTerms] = useState(NEW_ORG);
+  const parent = under ?? parents.find((o) => o.id === belongs);
+  const parentName = parent ? parent.display_name || parent.name : "";
   const [name, setName] = useState("");
   /** Typed by hand; null: the name's. */
   const [own, setOwn] = useState<string | null>(null);
@@ -42,7 +78,7 @@ export function NewOrg({ onMade }: { onMade: (org: Org) => void }) {
     setBusy(true);
     setError(null);
     try {
-      const org = await orgsApi.create(address, name.trim());
+      const org = parent ? await orgsApi.createAffiliated(parent.id, address, name.trim(), terms) : await orgsApi.create(address, name.trim());
       addOrg(org);
       onMade(org);
     } catch (e) {
@@ -66,7 +102,7 @@ export function NewOrg({ onMade }: { onMade: (org: Org) => void }) {
           value={name}
           maxLength={100}
           onChange={(e) => setName(e.target.value)}
-          placeholder="Your team or company's name"
+          placeholder={parent ? "Its name" : "Your team or company's name"}
           autoComplete="off"
           aria-label="Organisation name"
           className={field}
@@ -96,10 +132,33 @@ export function NewOrg({ onMade }: { onMade: (org: Org) => void }) {
           </button>
         )}
       </div>
+      {!under && parents.length > 0 && (
+        // Not a <label>: a press on its text would open the list and close it again.
+        <div className="rise mt-4 flex items-center justify-between gap-4 border-t border-line pt-3">
+          <span className="text-[13px]">Affiliated with</span>
+          <Select
+            label="Affiliated with"
+            value={belongs}
+            onChange={setBelongs}
+            options={[
+              { value: "", label: "Nobody" },
+              ...parents.map((o) => ({ value: o.id, label: o.display_name || o.name, icon: <Portrait name={o.name} size={16} org /> })),
+            ]}
+            className="h-8 w-52 max-w-full"
+          />
+        </div>
+      )}
+      <AnimatedHeight>
+        {parent && (
+          <div className={under ? "mt-4 border-t border-line pt-1" : "mt-1"}>
+            <AffiliateTermsForm parent={parentName} child={name.trim() || "the new one"} value={terms} onChange={(t) => setTerms({ ...terms, ...t })} />
+          </div>
+        )}
+      </AnimatedHeight>
       <ErrorNote error={error} />
       <div className="mt-5 flex items-center justify-between gap-3">
-        <p className="text-[12px] text-subtle">You&apos;ll be its owner.</p>
-        <button type="submit" disabled={!ready} className="h-9 rounded-lg bg-fg px-4 text-[13px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
+        <p className="text-[12px] text-subtle">{parent && terms.access !== "none" ? `${parentName}'s owners will be its owners.` : "You'll be its owner."}</p>
+        <button type="submit" disabled={!ready} className="h-9 shrink-0 rounded-lg bg-fg px-4 text-[13px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
           {busy ? <span className="shimmer">Making it…</span> : "Make organisation"}
         </button>
       </div>

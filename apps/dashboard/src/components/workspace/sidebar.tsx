@@ -93,9 +93,11 @@ export function Sidebar({ inside = null, slim = false }: { /** What's opened, wh
       )}
       <DeskMarks />
 
-      <BillingTrouble />
-      <ElevationOfferNote />
-      <ActiveElevations />
+      <div data-wide className="shrink-0">
+        <BillingTrouble />
+        <ElevationOfferNote />
+        <ActiveElevations />
+      </div>
       <AccountMenu />
     </div>
   );
@@ -321,6 +323,7 @@ function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
         {open && ws.status === "ready" && !rows.length && (desk.id === NEW || ws.projects.length > 0) && <p className="px-2 py-1 text-[12px] text-subtle">{desk.id === NEW ? "None picked yet" : "None in this space"}</p>}
         {open && ws.status === "ready" && !ws.projects.length && desk.id !== NEW && (
           <button
+            data-wide
             onClick={openNewProject}
             className="rounded-lg border border-dashed border-line-2 px-2 py-2 text-left text-[12px] text-muted transition-colors hover:border-line-3 hover:text-fg"
           >

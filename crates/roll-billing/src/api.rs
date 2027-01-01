@@ -218,8 +218,10 @@ async fn me_portal(State(b): S, p: Me) -> R {
     Ok(Json(b.portal(&a, &page).await?))
 }
 
-async fn org(State(b): S, Path(org): Path<String>) -> R {
-    Ok(Json(b.summary(&b.org_account(&org)?)?))
+async fn org(State(b): S, p: Me, g: Option<Extension<roll_auth::Grant>>, Path(org): Path<String>) -> R {
+    // A token's person, as in their session; the operator's reads everything.
+    let viewer = p.map(|Extension(p)| p.user).or_else(|| g.and_then(|Extension(g)| g.user.map(|u| u.to_string())));
+    Ok(Json(b.summary_for(&b.org_account(&org)?, viewer.as_deref())?))
 }
 
 async fn org_days(State(b): S, Path(org): Path<String>) -> R {

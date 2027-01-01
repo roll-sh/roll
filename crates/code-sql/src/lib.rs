@@ -41,7 +41,7 @@ mod away;
 mod value;
 
 pub use away::{Patience, away_so_far, set_patience};
-pub use pg::{ConnectionLimit, Opened, Turns, blocking, ends_alone, in_recovery, in_turn, limit_connections, lock, longest_waits, opened_so_far, pg_config, read_only_server, set_each, started, starting};
+pub use pg::{ConnectionLimit, Ended, Opened, Turns, blocking, ended_so_far, ends_alone, in_recovery, in_turn, limit_connections, lock, longest_waits, opened_so_far, pg_config, read_only_server, set_each, started, starting};
 pub use sqlite::uncounted_allocations;
 pub use value::{FromValue, Params, ToValue, Value, ValueRef};
 

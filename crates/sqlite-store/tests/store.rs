@@ -566,3 +566,79 @@ async fn uploads_in_parts_that_fail_lose_nothing() {
     assert_eq!(keys.len(), n, "a key was used twice");
     drop(store);
 }
+
+/// Nothing that a compressor makes small: what's small is kept in the manifest, and is no object of its own.
+fn noise() -> Bytes {
+    let mut b: Vec<u8> = (0..PAGE).map(|_| rand::random()).collect();
+    b[0] = 13;
+    b.into()
+}
+
+/// A layer that storage doesn't take for a long while: writers go on up to a point, then wait, and hear that it's busy. Whoever reads
+/// notices nothing, and once the layer is stored all goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writers_wait_for_a_layer_that_takes_very_long() {
+    const FLUSH: usize = 32 << 10;
+    let s3 = S3::new(Duration::ZERO);
+    let (_store, db) = fresh(&s3, "long", StoreConfig { flush_bytes: FLUSH, ..Default::default() }).await;
+    s3.stuck.lock().push(("sqlite/a/o/", u64::MAX));
+    let mut count = 0;
+    let most = 40 * FLUSH / PAGE;
+    while count < most as u32 {
+        match db.write(None, Duration::from_millis(200)).await {
+            Ok(w) => drop(w),
+            Err(Error::Busy) => break,
+            Err(e) => panic!("{e}"),
+        }
+        commit(&db, [(count + 1, noise()), (count + 2, noise())], count + 2).await;
+        count += 2;
+    }
+    let times = count as usize * PAGE / FLUSH;
+    // (Sixteen at most, and a commit. Already from four on if the flush that hangs took that much by itself.)
+    assert!((4..=17).contains(&times), "{times} times what a layer takes is in memory");
+    let all: Vec<u32> = (1..=count).collect();
+    assert_eq!(db.snapshot().unwrap().read(&all).await.unwrap().len(), all.len());
+    // One who waits when it's stored goes on then.
+    let waits = tokio::spawn({
+        let db = db.clone();
+        async move { db.write(None, SOON).await.map(drop) }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waits.is_finished());
+    s3.stuck.lock().clear();
+    waits.await.unwrap().unwrap();
+    commit(&db, [(1, image(200))], count).await;
+    db.settled().await;
+    assert_eq!(db.snapshot().unwrap().read(&[1]).await.unwrap()[0], image(200));
+    db.close().await.unwrap();
+}
+
+/// Storage that refuses layers isn't asked again and again by writers that wait for one. And a close waits for no pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_layer_that_is_refused_is_tried_again_after_a_while() {
+    const FLUSH: usize = 32 << 10;
+    let s3 = S3::new(Duration::ZERO);
+    let (_store, db) = fresh(&s3, "refused", StoreConfig { flush_bytes: FLUSH, ..Default::default() }).await;
+    *s3.away.lock() = Some("sqlite/a/o/");
+    let mut count = 0;
+    while let Ok(w) = db.write(None, Duration::from_millis(50)).await {
+        drop(w);
+        commit(&db, [(count + 1, noise()), (count + 2, noise())], count + 2).await;
+        count += 2;
+        assert!(count < 400, "writers wait at some point");
+    }
+    let before = s3.refused.load(std::sync::atomic::Ordering::Relaxed);
+    let waits = (0..8).map(|_| {
+        let db = db.clone();
+        tokio::spawn(async move { db.write(None, Duration::from_secs(2)).await.map(drop) })
+    });
+    for w in waits.collect::<Vec<_>>() {
+        assert!(matches!(w.await.unwrap(), Err(Error::Busy)));
+    }
+    let asked = s3.refused.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!(asked <= 30, "asked {asked} times in two seconds");
+    *s3.away.lock() = None;
+    commit(&db, [(1, image(200))], count).await;
+    db.settled().await;
+    db.close().await.unwrap();
+}

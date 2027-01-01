@@ -453,8 +453,8 @@ async fn a_push_of_a_long_history_holds_nobody_up() {
     .unwrap();
 
     // Beside the push somebody has a little to do, again and again. What their thread computed between two turns of theirs is what they
-    // waited for. (Its own time: how busy the machine is doesn't count, nor what only waits. A stretch at whose end they're on another
-    // thread isn't seen.)
+    // waited for. (Its own time, so what only waits doesn't count. gVisor counts some of a busy machine's too: half a second was seen there,
+    // and it takes many when the thread does the work. A stretch at whose end they're on another thread isn't seen.)
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let over = done.clone();
     let beside = tokio::spawn(async move {
@@ -475,7 +475,7 @@ async fn a_push_of_a_long_history_holds_nobody_up() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     done.store(true, std::sync::atomic::Ordering::Relaxed);
     let (longest, turns) = beside.await.unwrap();
-    assert!(longest < std::time::Duration::from_millis(500) && turns > 100, "{longest:?} without a break, {turns} turns");
+    assert!(longest < std::time::Duration::from_secs(2) && turns > 100, "{longest:?} without a break, {turns} turns");
     // And it landed as it was.
     let head = git(&r.home, &w, &["rev-parse", "long"]).trim().to_string();
     assert_eq!(r.a.ok("GET", "/v1/code/repos/acme/web", None).await["head_git"], head);

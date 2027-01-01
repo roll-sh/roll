@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use roll_cluster::{Cluster, ClusterConfig, Error, Ownership, Route, placement};
+use roll_cluster::{Cluster, ClusterConfig, Error, LeaseState, Ownership, Route, placement};
 use std::collections::HashMap;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
@@ -29,6 +29,7 @@ on_every_backend!(
     a_pinned_node_id_waits_for_its_previous_incarnation,
     a_number_is_higher_than_all_before_whatever_the_record_says,
     a_lease_without_a_number_costs_no_other,
+    a_leases_state_says_whether_it_holds,
 );
 
 fn rt() -> tokio::runtime::Runtime {
@@ -362,4 +363,22 @@ fn a_lease_without_a_number_costs_no_other(kind: Kind) {
     std::thread::sleep(b.config().lease_ttl * 2);
     assert!(b.owns("good") && b.is_healthy() && !b.owns("bad"));
     assert!(b.acquire("other").unwrap().is_some());
+}
+
+/// Who remembers a lease's state can tell that it changed hands, was let go, or that its holder died.
+fn a_leases_state_says_whether_it_holds(kind: Kind) {
+    let Some(env) = Env::new(kind, "state") else { return };
+    let a = quiet(&env, "a");
+    let b = env.join_with(ClusterConfig { held: true, ..env.config("b") });
+    assert_eq!(b.lease_state("k").unwrap(), None);
+    let first = a.acquire("k").unwrap().unwrap();
+    let held = |epoch| Some(LeaseState { node: "a".into(), epoch, runs: true });
+    assert_eq!((a.lease_state("k").unwrap(), b.lease_state("k").unwrap()), (held(first), held(first)));
+    assert!(a.retire("k"));
+    assert!(eventually(Duration::from_secs(10), || b.lease_state("k").unwrap().is_none()), "given up for good");
+    let second = a.acquire("k").unwrap().unwrap();
+    assert!(second > first);
+    assert_eq!(b.lease_state("k").unwrap(), held(second));
+    a.fault_kill();
+    assert!(eventually(Duration::from_secs(15), || b.lease_state("k").unwrap().is_some_and(|s| !s.runs && s.epoch == second)), "it ran out");
 }

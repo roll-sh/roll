@@ -187,7 +187,10 @@ impl roll_billing::stripe::Stripe for Nobody {
     async fn portal(&self, _: &str, _: &str) -> Result<String, roll_billing::stripe::StripeError> {
         unreachable!()
     }
-    async fn invoice_item(&self, _: &roll_billing::stripe::InvoiceItem) -> Result<String, roll_billing::stripe::StripeError> {
+    async fn charge(&self, _: &roll_billing::stripe::Charge) -> Result<roll_billing::stripe::Charged, roll_billing::stripe::StripeError> {
+        unreachable!()
+    }
+    async fn customer_of(&self, _: &str) -> Result<Option<String>, roll_billing::stripe::StripeError> {
         unreachable!()
     }
 }

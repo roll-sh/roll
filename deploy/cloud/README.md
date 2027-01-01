@@ -436,6 +436,10 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
   its signing secret in `roll-cloud/slack-signing-secret`. Its OAuth redirect is
   `https://api.<Domain>/v1/code/chat/slack/oauth` (the edge sets `ROLL_CODE_PUBLIC_URL` to
   `https://api.<Domain>`).
+- Paid plans ([docs/billing.md](../../docs/billing.md#turning-it-on), "Turning it on") are off until
+  `StripePricePro` is set: first put Stripe's restricted key in `roll-cloud/stripe-key` and the
+  webhook's signing secret in `roll-cloud/stripe-webhook-secret`. `scripts/stripe-setup.mjs` makes
+  the plans, the portal and the webhook at Stripe and prints the template's parameters.
 
 Read the outputs:
 

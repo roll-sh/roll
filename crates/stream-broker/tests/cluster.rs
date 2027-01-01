@@ -1697,7 +1697,8 @@ async fn a_slow_client_has_its_answers_when_the_stream_moves() {
     });
     let mut slow = Conn::over(Box::new(near));
     let last = ask(&mut slow, 32 << 20).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let end = || a.broker.find_stream("test")?.topic("large")?.partition(0)?.loaded().map(|log| log.log_end());
+    eventually("its record", T, || end() == Some(25)).await;
     let hears = async {
         let (mut heard, mut bytes) = (0, 0);
         while let Some(frame) = slow.recv_frame().await {
@@ -1791,5 +1792,177 @@ async fn a_wrong_key_opens_no_stream() {
         let one = serde_json::json!({ "key": null, "value": "eA==", "headers": [], "timeout_ms": 10_000 });
         let r = reqwest::Client::new().post(format!("{}{path}", n.http)).headers(signed).json(&one).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 204);
+    }
+}
+
+// ── what a log's end and the catalog say of each other ──
+
+/// The aborted transactions the catalog has of `topic`'s only partition: `(first, last)`.
+fn aborted(n: &TestNode, stream: &str, topic: &str) -> Vec<(i64, i64)> {
+    let t = n.broker.store.topics_of(stream).unwrap().into_iter().find(|t| t.name == topic).unwrap();
+    n.broker.store.aborted(&t.id, 0).unwrap().iter().map(|a| (a.first_offset, a.last_offset)).collect()
+}
+
+type Opened = (Arc<stream_broker::broker::Stream>, Arc<stream_broker::broker::Topic>, Arc<stream_broker::broker::Partition>, Arc<stream_log::Log>);
+
+fn opened(n: &TestNode, stream: &str, topic: &str) -> Opened {
+    let s = n.broker.stream(stream).unwrap();
+    let t = s.topic(topic).unwrap();
+    let p = t.partition(0).unwrap();
+    let log = n.broker.log(&t, &p).unwrap();
+    (s, t, p, log)
+}
+
+/// A transaction with one record, which is stored, and its end begun: five records of others and its
+/// marker are after it, and the catalog has its range, but the write-ahead log doesn't have them yet.
+async fn ending_unstored(owner: &TestNode, via: &TestNode, id: &str) -> JoinHandle<BaseProducer> {
+    create_topic(via, "out", serde_json::json!({})).await;
+    let addr = via.kafka.clone();
+    let tx = blocking(move || {
+        let tx: BaseProducer = client(&addr).set("transactional.id", "ends").set("linger.ms", "2").create().unwrap();
+        tx.init_transactions(T).unwrap();
+        tx.begin_transaction().unwrap();
+        tx.send(BaseRecord::to("out").key("k").payload("100")).map_err(|(e, _)| e).unwrap();
+        tx.flush(T).unwrap();
+        tx
+    })
+    .await;
+    uploaded(owner, id, "out", 0).await;
+    let (_, _, _, log) = opened(owner, id, "out");
+    for i in 0..5 {
+        let one = batch::build(&[NewRecord { value: Some(Bytes::from(i.to_string())), ..Default::default() }], BatchOptions::default(), stream_broker::ids::now_ms());
+        log.append(&[one], stream_log::AppendOptions::at(stream_broker::ids::now_ms())).unwrap();
+    }
+    let ending = tokio::task::spawn_blocking(move || {
+        tx.abort_transaction(T).unwrap();
+        tx
+    });
+    eventually("the transaction's range", T, || !aborted(owner, id, "out").is_empty()).await;
+    assert_eq!((aborted(owner, id, "out"), log.high_watermark()), (vec![(0, 6)], 1), "none of it is stored");
+    ending
+}
+
+/// The owner dies there. The next one's log is shorter, and the marker is written again, lower: that's
+/// where the transaction ends, and the same producer's next one is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn an_aborted_transaction_ends_where_its_marker_is() {
+    let mut f = Fleet::new(Kind::Memory, "marker-again").unwrap();
+    f.linger = Duration::from_secs(2);
+    let nodes = f.nodes(&["a", "b", "c"]).await;
+    let (owner, via) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    let ending = ending_unstored(owner, via, &id).await;
+    owner.broker.halt().await;
+    f.kill(owner);
+    eventually("a takeover", T, || nodes.iter().any(|n| n.id != owner.id && serving(n, &id))).await;
+    let tx = ending.await.unwrap();
+    let addr = via.kafka.clone();
+    let read = blocking(move || {
+        tx.begin_transaction().unwrap();
+        tx.send(BaseRecord::to("out").key("k").payload("7")).map_err(|(e, _)| e).unwrap();
+        tx.commit_transaction(T).unwrap();
+        // (A reader that comes after the marker is told of every range that reaches so far.)
+        let c = consumer(&addr);
+        let mut tpl = rdkafka::TopicPartitionList::new();
+        tpl.add_partition_offset("out", 0, rdkafka::Offset::Offset(2)).unwrap();
+        c.assign(&tpl).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if let Some(Ok(m)) = c.poll(Duration::from_millis(100)) {
+                return Some(String::from_utf8(m.payload().unwrap().to_vec()).unwrap());
+            }
+        }
+        None
+    })
+    .await;
+    let now = nodes.iter().find(|n| n.id != owner.id && serving(n, &id)).unwrap();
+    assert_eq!((read.as_deref(), aborted(now, &id, "out")), (Some("7"), vec![(0, 1)]));
+}
+
+/// A branch taken there ends before the marker. What was aborted stays so in it, whoever takes it over,
+/// also if its range goes past its end, as branches had it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_branch_keeps_what_its_parent_aborted() {
+    let mut f = Fleet::new(Kind::Memory, "branch-aborted").unwrap();
+    f.linger = Duration::from_secs(2);
+    let nodes = f.nodes(&["a", "b"]).await;
+    let (owner, via) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    let ending = ending_unstored(owner, via, &id).await;
+    let parent = owner.broker.stream(&id).unwrap();
+    let (one, _, _) = owner.broker.branch_stream(&parent, "one").await.unwrap();
+    let (two, _, _) = owner.broker.branch_stream(&parent, "two").await.unwrap();
+    assert_eq!(aborted(owner, &one.id, "out"), [(0, 1)]);
+    let (db, topic) = (f.db.clone(), owner.broker.store.topics_of(&two.id).unwrap()[0].id.to_string());
+    blocking(move || db.write(|c| -> code_sql::Result<()> { c.execute("UPDATE aborted_txns SET last = 6 WHERE topic_id = ?1", [&topic]).map(drop) }).unwrap()).await;
+    for b in [&one.id, &two.id] {
+        assert_eq!(http_records(&via.http, b, "out").await, [], "{b}");
+        let r = reqwest::Client::new().post(format!("{}/v1/streams/{b}/topics/out/records", via.http)).json(&serde_json::json!({ "value": "1" })).send().await.unwrap();
+        assert!(r.status().is_success());
+        assert_eq!(http_records(&via.http, b, "out").await, [(1, "1".to_string())], "{b}");
+        assert_eq!(aborted(via, b, "out"), [(0, 1)], "{b}");
+    }
+    ending.await.unwrap();
+    assert_eq!(aborted(owner, &id, "out"), [(0, 6)], "the parent's marker got there");
+}
+
+/// The catalog refuses a compaction, or takes it and the answer is lost. Whatever the passes after it do,
+/// it has every offset once, and the next owner reads what there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_compaction_counts_once_the_catalog_has_it() {
+    for lost in [false, true] {
+        let mut f = Fleet::new(Kind::Memory, "compaction-refused").unwrap();
+        f.clean_interval_ms = 3_600_000;
+        let a = f.nodes(&["a"]).await.remove(0);
+        let id = stream_id(&a);
+        create_topic(&a, "state", serde_json::json!({ "cleanup.policy": "compact", "segment.bytes": "1024", "min.cleanable.dirty.ratio": "0", "min.compaction.lag.ms": "0" })).await;
+        for i in 0..4 {
+            append(&a, "state", &[(&format!("k{i}"), Some(&i.to_string()))]).await;
+            uploaded(&a, &id, "state", i).await;
+        }
+        next_tenure(&a, &id).await;
+        let (s, t, p, log) = opened(&a, &id, "state");
+        let sql = |q: &'static str| {
+            let db = f.db.clone();
+            blocking(move || db.write(|c| -> code_sql::Result<()> { c.execute(q, ()).map(drop) }).unwrap())
+        };
+        sql("CREATE TRIGGER refuse BEFORE INSERT ON chunks WHEN NEW.key LIKE '%.c%' BEGIN SELECT RAISE(ABORT, 'refused'); END").await;
+        let was = chunks(&a, &id, "state");
+        assert!(a.broker.compact_partition(&s, &t, &p, &log).await.is_err());
+        sql("DROP TRIGGER refuse").await;
+        assert_eq!(chunks(&a, &id, "state"), was);
+        let all = a.broker.objects.list(&format!("streams/{id}/")).await.unwrap();
+        let (first, bytes) = all.into_iter().find(|(k, _)| k.contains(".c")).expect("the compacted chunk");
+        if lost {
+            let key = first.clone();
+            let (db, topic) = (f.db.clone(), t.id.to_string());
+            blocking(move || {
+                db.write(|c| -> code_sql::Result<()> {
+                    c.execute("DELETE FROM chunks WHERE topic_id = ?1 AND first < 4", [&topic])?;
+                    c.execute("INSERT INTO chunks (topic_id, partition, first, last, max_ts, bytes, key, created_at) VALUES (?1, 0, 0, 3, 1, ?2, ?3, 1)", code_sql::params![topic, bytes as i64, key]).map(drop)
+                })
+                .unwrap()
+            })
+            .await;
+        }
+        // (Each fills a segment: the one before it can be compacted.)
+        let big = |n: usize| format!("{n:01000}");
+        for i in 4..7 {
+            append(&a, "state", &[(&format!("k{i}"), Some(&big(i)))]).await;
+            uploaded(&a, &id, "state", i as i64).await;
+        }
+        let mut passes = 0;
+        for _ in 0..3 {
+            passes += usize::from(a.broker.compact_partition(&s, &t, &p, &log).await.unwrap().is_some());
+        }
+        assert!(passes > 0, "lost: {lost}");
+        let now = chunks(&a, &id, "state");
+        assert!(now[0].first == 0 && now.windows(2).all(|w| w[1].first == w[0].last + 1) && now.last().unwrap().last == 6, "lost: {lost}: {now:?}");
+        assert_eq!(log.chunks(), now, "lost: {lost}");
+        let there = a.broker.objects.list(&format!("streams/{id}/")).await.unwrap();
+        assert!(there.iter().any(|(k, _)| *k == first) == lost, "lost: {lost}: an object nobody has stays");
+        let b = replace(&f, a, "b", &id).await;
+        assert_eq!(append(&b, "state", &[("k7", Some("7"))]).await, 7);
+        assert_eq!(consume(&b, "state", 8).await, (0..8).collect::<Vec<_>>(), "lost: {lost}");
     }
 }

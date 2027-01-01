@@ -39,7 +39,10 @@ export const SETUP: SetupLine[] = [
 /** The footer's last column: what isn't a product. */
 export const FOOTER: { title: string; href: string; external?: boolean }[] = [
   { title: "All products", href: "/products" },
-  { title: "Sandbox pricing", href: "/#pricing" },
+  { title: "Docs", href: "/docs" },
+  { title: "Pricing", href: "/pricing" },
+  { title: "Compare", href: "/compare" },
+  { title: "Free tools", href: "/tools" },
   { title: "Desktop app", href: "/download" },
   { title: "Brand", href: "/brand" },
   { title: "Source", href: SOURCE },

@@ -325,7 +325,10 @@ fn credential_json(code: &Code, bot: &BotRow, mode: &str, by: &str, endpoint: Op
             Some(e) => format!("the key '{}'", endpoint_name(code, &bot.owner_id, e).unwrap_or_else(|| e.to_string())),
             None => "a key".into(),
         },
-        "gateway" => "the model gateway".into(),
+        "gateway" => match super::gateway::running(code, &bot.owner_id) {
+            Some(g) if g.shared => format!("@{}'s model access", code.owner_name_of(&g.owner_id)),
+            _ => "the model gateway".into(),
+        },
         _ => "the org's pool".into(),
     };
     json!({ "mode": mode, "decided_by": by, "label": label, "provider": bot.provider, "endpoint_id": endpoint, "plan_of": plan_name, "pool_account": null })

@@ -22,6 +22,7 @@ import { MembersList } from "./members";
 import { RoutesList } from "./routes";
 import { gatewayEntries, ManageLine, UpdateGatewayLine, useGatewayManage } from "./manage";
 import { Menu } from "../menu";
+import { OrgModelAccess, useSharing } from "./sharing";
 import { message, Problem, RunState, smallBtn, useGatewayPlan, usePoll, useVisible } from "./shared";
 import { UpstreamEditor, UpstreamItem } from "./upstreams";
 import { UsageCharts } from "./usage";
@@ -61,6 +62,8 @@ const RETENTION = [30, 90, 180, 400, 730, 1825];
 
 export function GatewaySection() {
   const g = useGatewayPlan();
+  const { services, owner } = useAgents();
+  const { sharing, reload: readSharing } = useSharing(services?.gateway, owner, g.plan === null);
   // "Set up": model access in one click, quietly (`useOneClick`); `host` to set it up again where it was.
   const one = useOneClick();
   const going = one.state.phase !== "idle";
@@ -84,14 +87,15 @@ export function GatewaySection() {
           shownFor={GATEWAY_SETTING_IDS}
           note={<Network className="size-3 text-subtle" aria-hidden />}
           control={
-            !going && (
+            !going && !sharing?.shared && (
               <button type="button" onClick={() => one.start()} className={smallBtn}>
                 Set up model access
               </button>
             )
           }
         >
-          {going ? <OneClickLine className="mt-2" /> : <p className="mt-1.5 text-[11.5px] leading-snug text-subtle">{ONE_CLICK_LINE}</p>}
+          {services?.gateway && <OrgModelAccess gw={services.gateway} owner={owner} sharing={sharing} onChanged={readSharing} className="mt-2.5" />}
+          {going ? <OneClickLine className="mt-2" /> : sharing?.shared ? null : <p className="mt-1.5 text-[11.5px] leading-snug text-subtle">{ONE_CLICK_LINE}</p>}
           {g.error && (
             <div className="mt-2">
               <Problem>{g.error}</Problem>

@@ -9547,6 +9547,36 @@ impl Binder<'_, '_> {
         matches!(&**input, Plan::One) && exprs.iter().all(|e| (!fdef.strict || e.calls_only_strict()) && frozen(e))
     }
 
+    /// evaluate_function: whether a call of `fdef` gives NULL without being called, one of its arguments being a constant NULL; and
+    /// whether all of them could be simplified, which comes first (`Some(false)`: the statement fails with the one that couldn't).
+    pub(crate) fn over_null(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Option<bool> {
+        let null = fdef.strict && !fdef.returns_set && !self.unplanned && args.iter().any(|a| matches!(a, Expr::Const(Value::Null, _)));
+        null.then(|| !(self.folds_failed() && args.iter().any(|a| super::fold::fails(a, self.ctx, self.fold_err.as_deref().unwrap_or(&[])))))
+    }
+
+    /// Whether `plan`, the body of `fdef` bound over `args`, may stand for its call as far as STRICT goes: it gives NULL for a NULL
+    /// argument, as it was written too, where something of it was computed as it was bound (`lo($1 + NULL)` is a constant by now).
+    pub(crate) fn null_for_null(&mut self, fdef: &crate::catalog::Function, args: &[Expr], plan: &Plan) -> bool {
+        use crate::sql::expr::{body_reads, body_strict};
+        if !fdef.strict {
+            return true;
+        }
+        if !body_strict(plan) {
+            return false;
+        }
+        if body_reads(plan, args.len(), &|_| false) {
+            return true;
+        }
+        let known = |i: usize| matches!(&args[i], Expr::Const(v, _) if !v.is_null());
+        if !body_reads(plan, args.len(), &known) {
+            return false;
+        }
+        let kept = (self.fn_perms.take(), self.fn_folds.take(), self.hidden_rtes);
+        let lets = self.lets_inline(fdef, args);
+        (self.fn_perms, self.fn_folds, self.hidden_rtes) = kept;
+        lets
+    }
+
     /// `f` as a statement: what a function's body returns becomes its declared type by the casts there are when it is
     /// called (check_sql_fn_retval). The definition that calls it has no part in that: the function may have another body by now.
     pub(crate) fn beside_the_caller<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -10250,25 +10280,19 @@ impl Binder<'_, '_> {
         // evaluate_function: a strict call with a NULL constant argument is NULL, whatever
         // its volatility or other arguments (it would never be called), before any inlining.
         // (Not of a domain, whose constant would lose it.)
-        if fdef.strict
-            && !self.unplanned
-            && fdef.ret_domain.is_none()
-            && coerced.iter().any(|a| matches!(a, Expr::Const(Value::Null, _)))
+        if fdef.ret_domain.is_none()
+            && let Some(simplified) = self.over_null(&fdef, &coerced)
         {
-            // (Its arguments were simplified first: one that failed to stays, and fails what the call is in.)
-            if self.folds_failed() && coerced.iter().any(|a| super::fold::fails(a, self.ctx, self.fold_err.as_deref().unwrap_or(&[]))) {
-                return Ok(Expr::Call(func::display_def(&self.cat, &fdef), coerced, ret));
-            }
-            return Ok(Expr::Const(Value::Null, ret));
+            // (An argument that failed to simplify stays, and fails what the call is in.)
+            return Ok(if simplified { Expr::Const(Value::Null, ret) } else { Expr::Call(func::display_def(&self.cat, &fdef), coerced, ret) });
         }
         let mut at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
-        let a_call = |c: SqlFnCall| SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c };
         // (In a CHECK: a constant of the body that raises is the row's to meet, if the call is reached and runs.)
         if self.in_check
             && let Some(c) = at.filter(|c| matches!(c.at, SqlFnAt::Inlining))
             && !self.lets_inline(&fdef, &coerced)
         {
-            at = Some(a_call(c));
+            at = Some(c.kept());
         }
         let hidden_rtes = self.hidden_rtes;
         // (A body the planner runs (evaluate_function) is planned when it runs: the
@@ -10300,9 +10324,8 @@ impl Binder<'_, '_> {
         // found once it is inlined.)
         let truthful = fdef.volatility != 'i' || mutable_default || crate::sql::expr::body_immutable(&plan) != Some(false);
         // (Nor is a STRICT one merged whose body gives something for a NULL: `$1 || $2` of an array and an element.)
-        let strict = !fdef.strict || crate::sql::expr::body_strict(&plan);
         let at = match at {
-            Some(c) if !(truthful && strict) && matches!(c.at, SqlFnAt::Inlining) => Some(a_call(c)),
+            Some(c) if matches!(c.at, SqlFnAt::Inlining) && !(truthful && self.null_for_null(&fdef, &coerced, &plan)) => Some(c.kept()),
             at => at,
         };
         // (What the body of a call that stays one calls is planned when it runs.)
@@ -11069,6 +11092,21 @@ pub(crate) struct SqlFnCall {
     /// What its errors while the body is analyzed say: the planner tries to inline a scalar
     /// call (analyzing the body) before it finds the body can't be inlined.
     analyze: SqlFnAt,
+}
+
+impl SqlFnCall {
+    /// A call whose body isn't merged after all: run as the statement it is.
+    pub(crate) fn kept(self) -> SqlFnCall {
+        SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..self }
+    }
+
+    /// `kept` where its body was to be merged and `may` not be.
+    pub(crate) fn merged_if(self, may: bool) -> SqlFnCall {
+        match self.at {
+            SqlFnAt::Inlining if !may => self.kept(),
+            _ => self,
+        }
+    }
 }
 
 /// The frame of SQL function `f` doing `at`.

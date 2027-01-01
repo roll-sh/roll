@@ -1,9 +1,14 @@
+import { compareFamily } from "./compare/pages";
 import { COMPANY, LEGAL, legalHref, legalPage } from "./company";
+import { DOCS_FAMILY } from "./docs";
 import { CARD, pageHead, titled } from "./head";
 import { AGENT_PROMPT, MCP_URL, PRODUCTS, productHref } from "./marketing";
 import { GITHUB_REPO } from "./own-stars";
+import { planOffers } from "./plans";
+import { PRICING } from "./pricing";
 import { QUESTIONS, WHAT_IS_ROLL } from "./questions";
 import { breadcrumbs, faqPage, HOME_PICTURE, organization, SITE, textHref, type Family, type SitePage } from "./site-family";
+import { TOOLS_FAMILY } from "./tools/tools";
 
 /**
  * What the public pages say about themselves to search engines, AI assistants and whoever gets a
@@ -14,7 +19,7 @@ import { breadcrumbs, faqPage, HOME_PICTURE, organization, SITE, textHref, type 
 export { SITE };
 
 /** The families of pages beside the products. A new one adds its pages here and its text to `TEXTS` (lib/site-text.ts). */
-export const FAMILIES: Family[] = [];
+export const FAMILIES: Family[] = [PRICING, DOCS_FAMILY, compareFamily, TOOLS_FAMILY];
 
 /** A product's title and description, without "not open yet": that comes from its `status`. */
 const ABOUT: Record<string, { title: string; description: string; alt: string }> = {
@@ -142,8 +147,7 @@ function facts(path: string, page: SitePage): object | undefined {
           description: WHAT_IS_ROLL,
           ...developer,
           publisher: { "@id": organization["@id"] },
-          // docs/billing.md, "Plans".
-          offers: [["Free", 0], ["Pro", 20], ["Team", 100], ["Scale", 500]].map(([name, price]) => ({ "@type": "Offer", name, price, priceCurrency: "USD", description: "a month" })),
+          offers: planOffers(),
         },
         faqPage([{ q: "What is roll?", a: WHAT_IS_ROLL }, ...QUESTIONS]),
       ],
@@ -206,7 +210,7 @@ export function llms(): string {
     products(true),
     "## Products that aren't open yet",
     products(false),
-    ...FAMILIES.flatMap((f) => [`## ${f.title}`, Object.keys(f.pages).map(line).join("\n")]),
+    ...FAMILIES.flatMap((f) => [`## ${f.title}`, f.listing?.() ?? Object.keys(f.pages).map(line).join("\n")]),
     "## More",
     ["/products", "/download", ...LEGAL.map((l) => legalHref(l.slug))].map(line).join("\n"),
   ].join("\n\n") + "\n";

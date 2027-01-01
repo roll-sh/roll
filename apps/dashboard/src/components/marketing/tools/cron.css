@@ -1,0 +1,132 @@
+/* The cron tool: the expression as big as the page lets it be, each field in its own colour. */
+.tl-cron {
+  padding-bottom: 3.5rem;
+}
+.tl-cron-top {
+  padding-top: clamp(1.5rem, 4svh, 3rem);
+  text-align: center;
+}
+.tl-cron-type {
+  position: relative;
+  display: inline-grid;
+  max-width: 100%;
+  padding-bottom: 1.9rem;
+  font-family: var(--font-mono);
+  font-size: clamp(1rem, calc((100vw - 2.5rem) / var(--n) / 0.602), 5rem);
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: 0;
+}
+.tl-cron-type > :is(.tl-cron-paint, input) {
+  grid-area: 1 / 1;
+  text-align: left;
+  white-space: pre;
+}
+.tl-cron-paint {
+  min-width: 1ch;
+  padding-right: 1ch;
+}
+/* As wide as what’s typed: an input’s own width would push it off the middle. */
+.tl-cron-type input {
+  width: 0;
+  min-width: 100%;
+  background: none;
+  color: transparent;
+  caret-color: var(--fg);
+  outline: none;
+}
+.tl-cron-type::after {
+  content: "";
+  position: absolute;
+  inset: auto 1ch 1.9rem 0;
+  height: 1px;
+  background: var(--line-2);
+}
+.tl-cron-type:focus-within::after {
+  background: var(--subtle);
+}
+.tl-cron-names > span {
+  position: absolute;
+  bottom: 1.5rem;
+  height: 0.5rem;
+  border: 1.5px solid var(--ink);
+  border-top: 0;
+  border-radius: 0 0 4px 4px;
+}
+.tl-cron-names > span[data-bad] {
+  border-color: var(--danger);
+}
+.tl-cron-names i {
+  position: absolute;
+  top: 0.7rem;
+  left: 50%;
+  color: var(--ink);
+  font: normal 500 clamp(9.5px, 2.5vw, 13px) / 1 var(--font-sans);
+  transform: translateX(-50%);
+}
+.tl-cron-says {
+  max-width: 46rem;
+  margin: 1.1rem auto 0;
+  font-size: clamp(1.15rem, 4.4vw, 1.65rem);
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+}
+.tl-cron-chip {
+  height: 2.25rem;
+  padding: 0 0.7rem;
+  border-radius: 8px;
+  color: var(--muted);
+  font: 12.5px var(--font-mono);
+  transition: color 150ms, background 150ms;
+}
+.tl-cron-chip:hover,
+.tl-cron-chip[aria-pressed="true"] {
+  background: var(--panel-2);
+  color: var(--fg);
+}
+
+.tl-cron-under {
+  display: grid;
+  gap: 2.5rem 3.5rem;
+  align-items: start;
+  margin-top: clamp(1.75rem, 4svh, 3rem);
+}
+@media (min-width: 48rem) {
+  .tl-cron-under {
+    grid-template-columns: minmax(14rem, 18rem) 1fr;
+  }
+}
+@media (min-width: 75rem) {
+  .tl-cron-under {
+    grid-template-columns: 21rem 1fr 21rem;
+  }
+}
+
+.tl-cron-runs {
+  margin-top: 0.75rem;
+  font-size: 14px;
+}
+.tl-cron-runs li {
+  display: grid;
+  grid-template-columns: 6.25rem 4rem 1fr;
+  gap: 0.5rem;
+  align-items: baseline;
+  padding: 0.38rem 0;
+  color: var(--muted);
+}
+.tl-cron-runs li[data-day] {
+  border-top: 1px solid var(--line);
+}
+.tl-cron-runs li:first-child {
+  border: 0;
+}
+.tl-cron-runs b {
+  color: var(--fg);
+  font: 500 14px var(--font-mono);
+}
+.tl-cron-runs li > :last-child {
+  font-size: 13px;
+  text-align: right;
+}

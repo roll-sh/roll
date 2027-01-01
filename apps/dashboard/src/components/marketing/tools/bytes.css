@@ -1,0 +1,13 @@
+.tl-bytes {
+  display: block;
+  width: 100%;
+}
+.tl-bytes-data {
+  fill: var(--tl);
+}
+.tl-bytes-kept {
+  fill: color-mix(in oklab, var(--tl) 42%, var(--panel));
+}
+.tl-bytes-round {
+  fill: color-mix(in oklab, var(--fg) 17%, var(--panel));
+}
