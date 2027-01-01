@@ -1,0 +1,189 @@
+/* roll.sh/docs (docs/marketing.md, "The docs"): `.markdown` at a size for reading, and what only the docs have. */
+
+.docs-rail {
+  position: sticky;
+  top: 4rem;
+  height: calc(100dvh - 4rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 3rem 0.25rem 4rem;
+  margin-inline: -0.25rem;
+  scrollbar-width: none;
+  mask-image: linear-gradient(transparent, black 2rem, black calc(100% - 2rem), transparent);
+}
+
+.markdown.docs {
+  --markdown-top: 7.5rem;
+  font-size: 15px;
+  line-height: 1.7;
+  color: var(--muted);
+  @media (min-width: 64rem) {
+    --markdown-top: 5.5rem;
+  }
+}
+.markdown.docs :is(h2, h3) {
+  padding: 0;
+  border: 0;
+}
+.markdown.docs h2 {
+  margin: 2.6em 0 0.7em;
+  font-size: 1.4rem;
+}
+.markdown.docs h2:first-child {
+  margin-top: 0;
+}
+.markdown.docs h3 {
+  margin: 2.2em 0 0.6em;
+  font-size: 1.05rem;
+}
+.markdown.docs .docs-anchor {
+  color: inherit;
+  text-decoration: none;
+}
+.markdown.docs .docs-anchor::after {
+  content: " #";
+  color: var(--subtle);
+  font-weight: 400;
+  opacity: 0;
+  transition: opacity 150ms ease-out;
+}
+.markdown.docs .docs-anchor:is(:hover, :focus-visible)::after {
+  opacity: 1;
+}
+.markdown.docs :is(p, li, td) a:not(.docs-anchor) {
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--line-2);
+  text-underline-offset: 3px;
+  transition: text-decoration-color 150ms ease-out;
+  &:hover {
+    text-decoration-color: var(--fg);
+  }
+}
+.markdown.docs strong {
+  font-weight: 500;
+}
+.markdown.docs :not(pre) > code {
+  color: var(--fg);
+  &.docs-short {
+    white-space: nowrap;
+  }
+}
+.markdown.docs li + li {
+  margin-top: 0.45em;
+}
+.markdown.docs li::marker {
+  color: var(--subtle);
+}
+.markdown.docs pre {
+  /* Room for the copy button past a long line's end. */
+  padding-right: 3rem;
+  font-size: 13px;
+  background: var(--panel);
+  color: var(--fg);
+}
+.markdown.docs .md-code {
+  margin: 0 0 1.25em;
+  & > pre {
+    margin: 0;
+  }
+}
+
+.docs-note {
+  margin: 0 0 1.25em;
+  padding: 0.1em 0 0.1em 1.1rem;
+  border-left: 2px solid var(--line-2);
+  color: var(--fg);
+  & > :last-child {
+    margin-bottom: 0;
+  }
+}
+
+.docs-table {
+  margin: 0 0 1.5em;
+  overflow-x: auto;
+  border-radius: 4px;
+  & table {
+    display: table;
+    width: 100%;
+    margin: 0;
+    border-collapse: collapse;
+    font-size: 14px;
+    line-height: 1.55;
+  }
+  & :is(th, td) {
+    padding: 0.65em 1.25em 0.65em 0;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    background: none;
+    text-align: left;
+    vertical-align: top;
+    overflow-wrap: normal;
+  }
+  & th {
+    color: var(--subtle);
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  & td {
+    min-width: 9rem;
+  }
+  & td:first-child {
+    color: var(--fg);
+  }
+  & td:last-child {
+    min-width: 12rem;
+  }
+}
+
+/* Native dialogs: the focus stays in them and Escape closes them by itself. */
+.docs-find,
+.docs-sheet {
+  border: 0;
+  padding: 0;
+  color: var(--fg);
+  &::backdrop {
+    background: color-mix(in srgb, var(--bg) 62%, transparent);
+  }
+}
+.docs-find {
+  width: min(40rem, calc(100vw - 2rem));
+  margin: min(14vh, 8rem) auto auto;
+  border-radius: 14px;
+  overflow: hidden;
+  animation: docs-find 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.docs-sheet {
+  width: min(20rem, calc(100vw - 3rem));
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
+  background: var(--popover);
+  box-shadow: var(--pop-shadow);
+  &[open] {
+    animation: docs-sheet 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+}
+html:has(:is(.docs-find, .docs-sheet)[open]) {
+  overflow: hidden;
+}
+@keyframes docs-find {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.98);
+  }
+}
+@keyframes docs-sheet {
+  from {
+    opacity: 0;
+    transform: translateX(-24px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .docs-find,
+  .docs-sheet[open] {
+    animation: none;
+  }
+}

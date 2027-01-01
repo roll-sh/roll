@@ -1,4 +1,5 @@
 import { COMPANY, LEGAL, legalHref, legalPage } from "./company";
+import { DOCS_FAMILY } from "./docs";
 import { CARD, pageHead, titled } from "./head";
 import { AGENT_PROMPT, MCP_URL, PRODUCTS, productHref } from "./marketing";
 import { GITHUB_REPO } from "./own-stars";
@@ -14,7 +15,7 @@ import { breadcrumbs, faqPage, HOME_PICTURE, organization, SITE, textHref, type 
 export { SITE };
 
 /** The families of pages beside the products. A new one adds its pages here and its text to `TEXTS` (lib/site-text.ts). */
-export const FAMILIES: Family[] = [];
+export const FAMILIES: Family[] = [DOCS_FAMILY];
 
 /** A product's title and description, without "not open yet": that comes from its `status`. */
 const ABOUT: Record<string, { title: string; description: string; alt: string }> = {
@@ -206,7 +207,7 @@ export function llms(): string {
     products(true),
     "## Products that aren't open yet",
     products(false),
-    ...FAMILIES.flatMap((f) => [`## ${f.title}`, Object.keys(f.pages).map(line).join("\n")]),
+    ...FAMILIES.flatMap((f) => [`## ${f.title}`, f.listing?.() ?? Object.keys(f.pages).map(line).join("\n")]),
     "## More",
     ["/products", "/download", ...LEGAL.map((l) => legalHref(l.slug))].map(line).join("\n"),
   ].join("\n\n") + "\n";

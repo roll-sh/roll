@@ -1,9 +1,9 @@
 // The pictures a link to a marketing page is shown with in a chat or a post (`og:image`, lib/site-pages.ts):
 // the home page's crew at work, the All products page's shelves, and every product's own drawing from
-// its card on the home page with what the card says. Run it again after changing one of those, and look at each
+// its card on the home page with what the card says. The documentation's is a command of its own. Run it again after changing one of those, and look at each
 // at 400 px wide, which is how Discord shows it:
 //
-//   NODE_PATH=/tmp/roll-pw/node_modules DASH_URL=http://localhost:3000 node apps/dashboard/scripts/marketing-shots/link-cards.mjs [home products redis …]
+//   NODE_PATH=/tmp/roll-pw/node_modules DASH_URL=http://localhost:3000 node apps/dashboard/scripts/marketing-shots/link-cards.mjs [home products docs redis …]
 //
 // Chats keep a picture by its address: to replace one that was shared already, give it another name there.
 
@@ -108,6 +108,22 @@ if (wanted("products")) {
     stage.style.transform = `translateY(${630 + 25 - stage.offsetHeight * scale}px) scale(${scale})`;
   });
   await save(page, "products");
+}
+if (wanted("docs")) {
+  const page = await open("/docs");
+  await words(page, { name: "Docs", text: "How to do it,\nstep by step.", size: 104, ground: "#000" });
+  await page.evaluate(() => {
+    const sheet = document.querySelector(".og").appendChild(document.createElement("div"));
+    sheet.style.cssText = "position:absolute;left:56px;right:-40px;top:372px;bottom:-40px;padding:38px 44px;border:1px solid #2a2a2a;border-radius:20px;background:#0a0a0a;font:500 38px/1.75 var(--font-mono),monospace;letter-spacing:-.03em;white-space:pre";
+    const line = (text, color, mark = "") => {
+      const p = sheet.appendChild(Object.assign(document.createElement("div"), { textContent: mark + text }));
+      p.style.color = color;
+    };
+    line("roll up", "#ededed", "$ ");
+    line("https://lampshop.up.roll.site", "#4c8dff");
+    line("roll logs -f", "#ededed", "$ ");
+  });
+  await save(page, "docs");
 }
 const slugs = Object.keys(PRODUCTS).filter(wanted);
 if (slugs.length) {
