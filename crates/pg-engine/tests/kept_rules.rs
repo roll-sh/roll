@@ -22,7 +22,11 @@ fn rules_of_common_tables_are_kept() {
          CREATE FUNCTION ok(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1 < lim(0)';
          CREATE FUNCTION fine(text) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN length($1) < 50; END';
          CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.b := NEW.b || ''!''; RETURN NEW; END';
-         CREATE DOMAIN pos AS int CHECK (VALUE >= 0); CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1)",
+         CREATE DOMAIN pos AS int CHECK (VALUE >= 0); CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TABLE p (id int PRIMARY KEY); INSERT INTO p VALUES (1);
+         CREATE TYPE pt AS (x int, y text); CREATE FUNCTION first_pl(anyelement, anyelement) RETURNS anyelement LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN coalesce($1, $2); END';
+         CREATE FUNCTION first_sql(anyelement, anyelement) RETURNS anyelement LANGUAGE sql IMMUTABLE AS 'SELECT coalesce($1, $2)'; CREATE FUNCTION both_of(anyelement, anyelement) RETURNS anyarray LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN ARRAY[$1, $2]; END';
+         CREATE OPERATOR ?! (LEFTARG = anyelement, RIGHTARG = anyelement, FUNCTION = first_pl); CREATE OPERATOR ?? (LEFTARG = anyelement, RIGHTARG = anyelement, FUNCTION = first_sql);
+         CREATE OPERATOR ?+ (LEFTARG = anyelement, RIGHTARG = anyelement, FUNCTION = both_of)",
     )
     .unwrap();
     let tables = [
@@ -36,6 +40,10 @@ fn rules_of_common_tables_are_kept() {
         ("a domain", "a pos, b text"),
         ("a generated column", "a int, b text, c int GENERATED ALWAYS AS (a * 2) STORED"),
         ("a foreign key", "a int, b text, p int DEFAULT 1 REFERENCES p"),
+        (
+            "operators that give the type of their operands",
+            "a int, b text, c int GENERATED ALWAYS AS (a ?! -1) STORED, d pt DEFAULT ROW(1, 'y')::pt, e int[] DEFAULT (random()::int ?+ 4), CHECK ((a ?? 1) >= 0), CHECK ((d ?! NULL::pt).x = 1), CHECK ((a ?+ 2)[2] = 2)",
+        ),
         ("arrays", "a int, b text, c int[] DEFAULT '{1,2}', d text[] DEFAULT ARRAY['x']"),
     ];
     let mut not = Vec::new();
