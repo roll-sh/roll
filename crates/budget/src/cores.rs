@@ -89,9 +89,10 @@ const PIECE: (f64, f64) = (7_000.0, 150_000.0);
 const REST: Duration = Duration::from_millis(50);
 /// Less than this is nothing.
 const NOTHING: f32 = 100.0;
-/// Who was passed by for so many rounds is next. With 100 owners, two places and turns of 5 ms and [`ROUND`] that's 2.8 s. (With less somebody whose
-/// pieces are long would get much more than their share by this.)
-const PATIENCE: u64 = 8;
+/// Who was passed by for so many rounds is next. With 100 owners, two places and turns of 5 ms and [`ROUND`] that's 2.1 s. By this somebody gets more
+/// than their share whose single pieces are longer than so many turns: beside nine others 15 % and not 10 with pieces of 50 ms, and 35 with
+/// 150. So with less it would be too easy, and what computes for long has to ask in between ([`Runs::go_on`]).
+const PATIENCE: u64 = 6;
 
 /// What a command does in so much is counted by the clock on the wall: the processor's takes longer to read.
 const EXACT: Duration = Duration::from_millis(1);
@@ -826,13 +827,19 @@ impl State {
 
     /// A place for whoever's turn it is of those who wait.
     fn grant(&mut self, turn: Instant, now: Instant) {
-        let Some([(name, _), (database, _)]) = self.first(now) else { return };
+        let Some([(name, o_overdue), (database, d_overdue)]) = self.first(now) else { return };
         let Some(ask) = self.owners.get_mut(&name).and_then(|o| o.databases.get_mut(&database)).and_then(|d| d.waiting.pop_front()) else { return };
-        // (Only here: whoever takes a free place may have had much more than those who come next.)
+        // (Only here: whoever takes a free place may have had much more than those who come next. And so has who waited for too long: if
+        // the others began there after a rest, they'd stand behind all who never rest.)
         if let Some((at, of_database)) = self.goes(&name, &database, now)
             && let Some(o) = self.owners.get_mut(&name)
         {
-            (self.last, o.last) = (self.last.max(at), o.last.max(of_database));
+            if !o_overdue {
+                self.last = self.last.max(at);
+            }
+            if !d_overdue {
+                o.last = o.last.max(of_database);
+            }
         }
         self.had_a_turn(&name, &database);
         self.one_less(&name, &database, now);
@@ -1290,13 +1297,7 @@ impl Runs {
             }
         }
         if now.ends {
-            if let Some(ask) = now.ask.take() {
-                self.cores.forget(&self.who, &ask);
-            }
-            // (It never had one, and waited for it all the same.)
-            if let Some(asked) = now.asked.take() {
-                now.took.place += asked.elapsed();
-            }
+            self.waits_no_more(&mut now);
             return true;
         }
         // It does nothing but wait for a place beside, or take the one that it was given.
@@ -1312,6 +1313,16 @@ impl Runs {
             Err(ask) => (now.ask, now.asked) = (Some(ask), Some(Instant::now())),
         }
         now.place.is_some()
+    }
+
+    /// It is to end, and wants no place any more. (It never had one, and waited for it all the same.)
+    fn waits_no_more(&self, now: &mut Now) {
+        if let Some(ask) = now.ask.take() {
+            self.cores.forget(&self.who, &ask);
+        }
+        if let Some(asked) = now.asked.take() {
+            now.took.place += asked.elapsed();
+        }
     }
 
     /// In the middle of work without a pause, on a thread that nobody else needs: go on if it's still its turn, or wait
@@ -1340,9 +1351,7 @@ impl Runs {
                 return if ended { ends() } else { Ok(()) };
             }
             if let Err(e) = ends() {
-                if let Some(ask) = self.now.lock().ask.take() {
-                    self.cores.forget(&self.who, &ask);
-                }
+                self.waits_no_more(&mut self.now.lock());
                 return Err(e);
             }
             std::thread::park_timeout(Duration::from_millis(5));
@@ -2551,6 +2560,109 @@ mod tests {
         assert!(longest[OTHERS] <= 2 * middle, "{longest:?}");
     }
 
+    /// `runs` had a place for so long, and somebody of `waits` has it then: who.
+    fn gives_to_the_next(runs: &Runs, piece: Duration, place: Place, waits: &mut VecDeque<(usize, Arc<Ask>)>) -> (usize, Place) {
+        let now = Instant::now();
+        runs.add(piece, now);
+        let mut state = runs.cores.state.lock();
+        state.held -= 1;
+        state.counted(&runs.who, place.counted, None);
+        state.grant(now, now);
+        drop(state);
+        let at = waits.iter().position(|(_, a)| matches!(&*a.0.lock(), Asked::Has(_))).expect("somebody is next");
+        let (next, ask) = waits.remove(at).unwrap();
+        let Asked::Has(place) = *ask.0.lock() else { unreachable!() };
+        (next, place)
+    }
+
+    /// Whoever rests between small commands waits no longer because somebody else had a turn after they were passed by for too long: that one stands
+    /// far ahead of all others, and nobody begins there. The same for the databases of one owner.
+    #[test]
+    fn who_rests_doesnt_begin_where_the_overdue_stand() {
+        const BUSY: usize = 30;
+        // How long the one who rests waited at most, in turns of others, and how many turns the one had who is counted `more` at each turn.
+        let waits_for = |more: Duration, of_one: bool| {
+            let cores = Cores::new(1);
+            let whos: Vec<Who> = (0..BUSY + 2).map(|i| if of_one { who("one", &format!("d{i}")) } else { who(&format!("o{i}"), "d") }).collect();
+            let (much, rests) = (BUSY, BUSY + 1);
+            let runs: Vec<_> = whos.iter().map(|w| cores.runs(w)).collect();
+            let asks = |k: usize| cores.enter(&whos[k], Some(Instant::now()), || Waker::noop().clone());
+            let (mut waits, mut has) = (VecDeque::new(), None);
+            for k in 0..=much {
+                match asks(k) {
+                    Ok(place) => has = Some((k, place)),
+                    Err(ask) => waits.push_back((k, ask)),
+                }
+            }
+            let (mut since, mut longest, mut turns) = (None, 0, 0);
+            for n in 0..3_000 {
+                let (k, place): (usize, Place) = has.take().unwrap();
+                runs[much].add(more, Instant::now());
+                // It comes every twenty turns, if it doesn't wait yet, and hasn't had anything for a while then.
+                if n % 20 == 0 && since.is_none() && k != rests {
+                    let mut state = cores.state.lock();
+                    let owner = state.owners.get_mut(&whos[rests].owner).unwrap();
+                    owner.databases.get_mut(&whos[rests].database).unwrap().line.let_in = None;
+                    if !of_one {
+                        owner.line.let_in = None;
+                    }
+                    drop(state);
+                    waits.push_back((rests, asks(rests).err().expect("it is taken")));
+                    since = Some(n);
+                }
+                let (next, place) = gives_to_the_next(&runs[k], 5 * MS, place, &mut waits);
+                has = Some((next, place));
+                turns += usize::from(next == much);
+                longest = longest.max(since.map_or(0, |s| n - s));
+                if next == rests {
+                    since = None;
+                }
+                if k != rests {
+                    waits.push_back((k, asks(k).err().expect("it is taken")));
+                }
+            }
+            (longest, turns)
+        };
+        for of_one in [false, true] {
+            let ((without, _), (with, turns)) = (waits_for(Duration::ZERO, of_one), waits_for(20 * MS, of_one));
+            println!("who rests waits for {without} turns at most, and for {with} beside one who had {turns} because they were passed by for too long");
+            assert!(turns >= 2_500 / (PATIENCE as usize * (BUSY + 2)), "{turns}");
+            assert!(with <= without + 3, "{with} turns, and {without} without");
+        }
+    }
+
+    /// To be let in after so many rounds is no way to more than one's share, if the single pieces aren't much longer than a turn: of ten owners one
+    /// has pieces of 30 ms, and the others of five.
+    #[test]
+    fn long_pieces_get_no_more_by_waiting() {
+        const OWNERS: usize = 10;
+        let share = |long: u64| {
+            let cores = Cores::new(1);
+            let whos: Vec<Who> = (0..OWNERS).map(|i| who(&format!("o{i}"), "d")).collect();
+            let runs: Vec<_> = whos.iter().map(|w| cores.runs(w)).collect();
+            let asks = |k: usize| cores.enter(&whos[k], Some(Instant::now()), || Waker::noop().clone());
+            let (mut waits, mut has) = (VecDeque::new(), None);
+            for k in 0..OWNERS {
+                match asks(k) {
+                    Ok(place) => has = Some((k, place)),
+                    Err(ask) => waits.push_back((k, ask)),
+                }
+            }
+            let mut had = [0; OWNERS];
+            for _ in 0..10_000 {
+                let (k, place): (usize, Place) = has.take().unwrap();
+                let piece = if k == 0 { long } else { 5 };
+                had[k] += piece;
+                has = Some(gives_to_the_next(&runs[k], piece as u32 * MS, place, &mut waits));
+                waits.push_back((k, asks(k).err().expect("it is taken")));
+            }
+            had[0] as f64 / had.iter().sum::<u64>() as f64
+        };
+        let of: Vec<(u64, f64)> = [5, 20, 30, 40, 50, 150].map(|long| (long, share(long))).to_vec();
+        println!("the part of one of ten owners by the length of its pieces in ms: {of:.3?}");
+        assert!(of[2].1 <= 0.115, "{of:?}");
+    }
+
     /// Nobody waits without end, whatever they had and however it's counted: of 100 owners on two places one is counted far more than it does, and of its ten
     /// databases one more still. Each owner has a turn within [`PATIENCE`] rounds of all who wait, and in them each database and each statement.
     #[test]
@@ -2572,22 +2684,15 @@ mod tests {
         let (mut last, mut longest, mut of) = (0, 0, vec![0; DATABASES]);
         for n in 1..=100_000 {
             let (k, place): (usize, Place) = has.pop_front().unwrap();
-            let now = Instant::now();
-            runs[k].add(5 * MS, now);
             // (Of its databases the first is counted so much at each turn, and its owner with it.)
-            runs[OWNERS - 1].add(20 * MS, now);
-            cores.state.lock().held -= 1;
-            cores.state.lock().counted(&whos[k], place.counted, None);
-            cores.state.lock().grant(now, now);
-            let at = waits.iter().position(|(_, a): &(usize, Arc<Ask>)| matches!(&*a.0.lock(), Asked::Has(_))).expect("somebody is next");
-            let (next, ask) = waits.remove(at).unwrap();
-            let Asked::Has(place) = *ask.0.lock() else { unreachable!() };
+            runs[OWNERS - 1].add(20 * MS, Instant::now());
+            let (next, place) = gives_to_the_next(&runs[k], 5 * MS, place, &mut waits);
             has.push_back((next, place));
             if next >= OWNERS - 1 {
                 (longest, last) = (longest.max(n - last), n);
                 of[(next - (OWNERS - 1)) % DATABASES] += 1;
             }
-            let Err(ask) = cores.enter(&whos[k], Some(now), || Waker::noop().clone()) else { panic!("both are taken") };
+            let Err(ask) = cores.enter(&whos[k], Some(Instant::now()), || Waker::noop().clone()) else { panic!("both are taken") };
             waits.push_back((k, ask));
         }
         println!("the longest wait of an owner who is counted much, in turns of others: {longest}; its databases' turns: {of:?}");
