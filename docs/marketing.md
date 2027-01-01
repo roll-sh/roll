@@ -225,6 +225,31 @@ one thing you remember from its page: the gelato shop, the building, the plug, t
 - A new product needs a drawing in `THINGS`, a place in `ORDER` (count the headline's "Fifteen"), its few words in `FOR`, its
   `WORDS`, and a phrase in `SAID`. Every class starts with `al-`.
 
+## The free tools
+
+`/tools` and ten pages under it (`routes/tools/`, `components/marketing/tools/`, `lib/tools/`) each do one small
+job somebody searches for: MCP configs, the price of a GitHub Actions workflow, cron, a `.env` check, secrets,
+JWTs, AI crawlers, `llms.txt`, Dockerfiles and Redis memory. They're free and need no account.
+
+What has to stay true:
+
+- **Nothing leaves the browser.** A tool makes no request, and the page says so. What's in the address (`hash.ts`) is
+  settings only: never a token, a key, a `.env` or a header's value. MCP's `inLink` leaves the server out as soon as
+  any of it could be a secret.
+- A tool opens with an example in it and its answer in the server's HTML, so it reads without JavaScript.
+- A page loads its own tool and no other. `/tools` gets its ten answers from `lib/tools/bench.ts` in the loader, and the
+  drawings both use (`dial`, `receipt`, `bytes`, `heads`) know nothing about the tools. A tool's route holds only its name (`toolRoute`): every page of the site downloads the routes.
+- The page and its Markdown say the same: the words are `lib/tools/words/<slug>.ts`, and `lib/tools/text.ts` adds what the
+  tool answers for its example.
+- Other companies' facts (prices, crawlers' names, where a client keeps its file) have the page they were read on and the
+  day beside them. Read them again before changing the day.
+- Redis memory is a model checked against real servers: `memory.measured.json` is what Redis 7.2 and Valkey 9.2 said, and
+  the test holds the model to it. Redis 7.4 and later is never read for it.
+- One quiet line about roll a page, only where roll does that job, and only about what customers can have.
+
+`/tools` is a bench the tools lie on, never a grid of cards, and each page is laid out for its own job. Every class starts with
+`tl-`. A new tool needs its entry in `TOOLS`, its words, its text, its route, and its own thing on the bench (and the headline's "Ten").
+
 ## The agents page
 
 `/products/agents` (`routes/products/agents.tsx`, `components/marketing/building/`) isn't made of those

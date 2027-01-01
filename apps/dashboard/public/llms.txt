@@ -74,6 +74,20 @@ What each page is about: https://roll.sh/docs/llms.txt
 - Reference: [HTTP API](https://roll.sh/docs/reference/http-api), [Limits](https://roll.sh/docs/reference/limits), [Problems](https://roll.sh/docs/reference/problems)
 - Command line: [roll: install, sign in and help](https://roll.sh/docs/cli/basics), [roll up, roll logs and roll apps](https://roll.sh/docs/cli/apps), [roll sandbox and roll agent](https://roll.sh/docs/cli/sandboxes), [roll redis](https://roll.sh/docs/cli/redis), [roll search](https://roll.sh/docs/cli/search), [roll run and roll secrets](https://roll.sh/docs/cli/secrets), [roll secrets: rotation, syncs, backups](https://roll.sh/docs/cli/secrets-rotation), [roll preview](https://roll.sh/docs/cli/previews), [roll clone, push, land and roll code](https://roll.sh/docs/cli/code), [roll ci](https://roll.sh/docs/cli/ci), [roll token, roll mcp and roll access](https://roll.sh/docs/cli/access), [roll projects, org and invites](https://roll.sh/docs/cli/projects)
 
+## Free tools
+
+- [Free tools for developers, in your browser · roll](https://roll.sh/tools): MCP configs, GitHub Actions bills, cron, .env files, secrets, JWTs, robots.txt for AI crawlers, llms.txt, Dockerfiles and Redis memory. Free, no account.
+- [MCP config generator for every client · roll](https://roll.sh/tools/mcp-config): Write the MCP config for Claude Code, Claude Desktop, Cursor, VS Code, Codex, Windsurf or Zed, with the file it goes in. Paste one client’s config to get another’s.
+- [GitHub Actions cost calculator · roll](https://roll.sh/tools/github-actions-cost): Paste a workflow and see the month’s bill: every job rounded up to a minute, the matrix counted, and your plan’s included usage taken off.
+- [Cron expression explainer and generator · roll](https://roll.sh/tools/cron): Read a cron expression in plain words, with its next ten runs in any time zone and what happens when the clocks change. Or write one from a sentence.
+- [.env file checker and .env.example maker · roll](https://roll.sh/tools/env-checker): Finds duplicates, broken quotes, missing values and live keys in a .env file, and writes a safe .env.example. It runs in your browser and sends nothing.
+- [Secret key, password and UUID generator · roll](https://roll.sh/tools/secret-generator): Make passwords, hex and base64 keys, and UUIDs v4 and v7 in your browser, each with how strong it is and the command that makes one in a terminal.
+- [JWT decoder and signature checker · roll](https://roll.sh/tools/jwt-decoder): Decode a JSON Web Token, see what each claim means and when it expires, and check its signature with a secret or a public key. The token stays in your browser.
+- [robots.txt for AI crawlers: check and write · roll](https://roll.sh/tools/ai-crawlers): See which AI crawlers your robots.txt lets in, and write one that allows search and answers, training, or neither. Each crawler as its owner describes it.
+- [llms.txt generator and checker · roll](https://roll.sh/tools/llms-txt): Write an llms.txt for your site from a few fields, or paste the one you have and check it line by line against llmstxt.org, version 2.1.
+- [Dockerfile generator: Node, Python, Go and more · roll](https://roll.sh/tools/dockerfile): A small Dockerfile that doesn’t run as root, for Node, Next.js, Python, Go, Rust, Ruby, PHP or a static site, with its .dockerignore and every line explained.
+- [Redis memory calculator · roll](https://roll.sh/tools/redis-memory): How much memory your Redis keys take, overhead included, for strings, hashes, lists, sets and sorted sets. Checked against Redis 7.2 and Valkey 9.2.
+
 ## More
 
 - [All products: hosting, databases and agents · roll](https://roll.sh/products): Everything roll has: app hosting, databases, files, search, git, coding agents, secrets and more. See what each one is for, or say what you need.

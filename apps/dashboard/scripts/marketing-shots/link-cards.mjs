@@ -1,9 +1,9 @@
 // The pictures a link to a marketing page is shown with in a chat or a post (`og:image`, lib/site-pages.ts):
-// the home page's crew at work, the All products page's shelves, and every product's own drawing from
+// the home page's crew at work, the All products page's shelves, three things off the free tools' bench, and every product's own drawing from
 // its card on the home page with what the card says. The documentation's is a command of its own. Run it again after changing one of those, and look at each
 // at 400 px wide, which is how Discord shows it:
 //
-//   NODE_PATH=/tmp/roll-pw/node_modules DASH_URL=http://localhost:3000 node apps/dashboard/scripts/marketing-shots/link-cards.mjs [home products docs redis …]
+//   NODE_PATH=/tmp/roll-pw/node_modules DASH_URL=http://localhost:3000 node apps/dashboard/scripts/marketing-shots/link-cards.mjs [home products docs tools redis …]
 //
 // Chats keep a picture by its address: to replace one that was shared already, give it another name there.
 
@@ -124,6 +124,24 @@ if (wanted("docs")) {
     line("roll logs -f", "#ededed", "$ ");
   });
   await save(page, "docs");
+}
+if (wanted("tools")) {
+  const page = await open("/tools");
+  await words(page, { text: "Ten small\ntools, free.", size: 104, ground: "#0c0c0c radial-gradient(circle, #ededed33 1.2px, #0000 1.7px) 50% 0 / 22px 22px" });
+  await page.evaluate(() => {
+    const over = document.querySelector(".og");
+    for (const [slug, at] of [["cron", "left:556px;top:56px;width:272px"], ["github-actions-cost", "left:1010px;top:50px;width:350px;rotate:2.5deg;zoom:.85"], ["ai-crawlers", "left:56px;top:412px;width:1088px"]]) {
+      // The list around it has its colour and its paper.
+      const thing = document.querySelector(`[data-tool="${slug}"]`).cloneNode(true);
+      thing.querySelectorAll("h2, h2 + p").forEach((e) => e.remove());
+      thing.style.cssText += `;position:absolute;margin:0;${at}`;
+      const bench = over.appendChild(Object.assign(document.createElement("div"), { className: "tl-bench" }));
+      bench.style.cssText = "position:static;background:none;box-shadow:none;overflow:visible";
+      bench.append(thing);
+    }
+  });
+  await page.addStyleTag({ content: ".og .tl-bench::before, .og .tl-bench::after { display: none } .og .tl-thing-art { rotate: none !important; transform: none !important } .og .tl-bench p { position: static; letter-spacing: normal; line-height: inherit; white-space: normal }" });
+  await save(page, "tools");
 }
 const slugs = Object.keys(PRODUCTS).filter(wanted);
 if (slugs.length) {

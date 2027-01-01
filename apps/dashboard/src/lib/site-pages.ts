@@ -5,6 +5,7 @@ import { AGENT_PROMPT, MCP_URL, PRODUCTS, productHref } from "./marketing";
 import { GITHUB_REPO } from "./own-stars";
 import { QUESTIONS, WHAT_IS_ROLL } from "./questions";
 import { breadcrumbs, faqPage, HOME_PICTURE, organization, SITE, textHref, type Family, type SitePage } from "./site-family";
+import { TOOLS_FAMILY } from "./tools/tools";
 
 /**
  * What the public pages say about themselves to search engines, AI assistants and whoever gets a
@@ -15,7 +16,7 @@ import { breadcrumbs, faqPage, HOME_PICTURE, organization, SITE, textHref, type 
 export { SITE };
 
 /** The families of pages beside the products. A new one adds its pages here and its text to `TEXTS` (lib/site-text.ts). */
-export const FAMILIES: Family[] = [DOCS_FAMILY];
+export const FAMILIES: Family[] = [DOCS_FAMILY, TOOLS_FAMILY];
 
 /** A product's title and description, without "not open yet": that comes from its `status`. */
 const ABOUT: Record<string, { title: string; description: string; alt: string }> = {

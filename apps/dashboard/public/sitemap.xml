@@ -77,5 +77,16 @@
   <url><loc>https://roll.sh/docs/cli/ci</loc></url>
   <url><loc>https://roll.sh/docs/cli/access</loc></url>
   <url><loc>https://roll.sh/docs/cli/projects</loc></url>
+  <url><loc>https://roll.sh/tools</loc></url>
+  <url><loc>https://roll.sh/tools/mcp-config</loc></url>
+  <url><loc>https://roll.sh/tools/github-actions-cost</loc></url>
+  <url><loc>https://roll.sh/tools/cron</loc></url>
+  <url><loc>https://roll.sh/tools/env-checker</loc></url>
+  <url><loc>https://roll.sh/tools/secret-generator</loc></url>
+  <url><loc>https://roll.sh/tools/jwt-decoder</loc></url>
+  <url><loc>https://roll.sh/tools/ai-crawlers</loc></url>
+  <url><loc>https://roll.sh/tools/llms-txt</loc></url>
+  <url><loc>https://roll.sh/tools/dockerfile</loc></url>
+  <url><loc>https://roll.sh/tools/redis-memory</loc></url>
   <url><loc>https://roll.sh/explore</loc></url>
 </urlset>
