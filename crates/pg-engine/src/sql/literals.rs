@@ -652,11 +652,17 @@ pub fn note_read(r: impl FnOnce() -> SizeRead) {
     });
 }
 
-/// `f`, and what it read (`note_read`).
+/// `f`, and what it read (`note_read`). A literal read by the clock ('now') is as good as rows: the next query of the same text, or the
+/// next Parse, reads it again.
 pub fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<SizeRead>) {
+    use crate::types::datetime::read_by_clock;
     let outer = READS.with(|x| x.borrow_mut().replace(Vec::new()));
+    let clock = read_by_clock();
     let r = f();
-    let reads = READS.with(|x| std::mem::replace(&mut *x.borrow_mut(), outer)).unwrap_or_default();
+    let mut reads = READS.with(|x| std::mem::replace(&mut *x.borrow_mut(), outer)).unwrap_or_default();
+    if read_by_clock() != clock {
+        reads.push(SizeRead::Data);
+    }
     (r, reads)
 }
 

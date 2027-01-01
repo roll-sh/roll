@@ -51714,3 +51714,7 @@ After a wait, an IN over a function in FROM that takes the row's own column, `v 
 **A string for a column of any plain type is a parameter of a kept plan** (`litplan::string_literals`, a364, 2027-01-01; text columns only before). It is read as the column's type, with its length, before the plan is used (`LitStmt::param_value`: the
 binder's own steps, `parse_value_ex` then `cast_value`), under the statement's settings and clock. One that can't be read has no kept plan: the usual way says what is wrong, where and in which order. `same_plan` still compares with the statement's own
 plan before one is kept. Not for arrays, enums, ranges, composites, reg* types and domains (but over text). Test: `kept_plans_serve_strings_of_other_types`.
+
+**A literal whose input reads the clock is in no plan kept by its text** (a364, 2027-01-01; found by rv-a368-4). 'now', 'today' and a time that takes today's date were bound into the plan kept for a simple query's template or a Parse's text, so the
+next statements of a session stored the first one's time. `datetime::read_by_clock` says whether an input read it (not which word was written), and `literals::recording` counts that as rows read: nothing of it is kept. Test:
+`a_literal_read_by_the_clock_is_in_no_kept_plan`. **Open:** a statement that is prepared (by a name, PREPARE, a PL/pgSQL function's, a SQL function's) has its literals read again by each custom plan, where 18.6 reads them once, until it analyzes again.

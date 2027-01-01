@@ -724,6 +724,7 @@ fn cast_value_here(
         (Value::Time(t), T::Interval(_)) => Value::Interval(super::Interval::new(0, 0, *t)),
         (Value::Time(t), T::Timetz(_)) => {
             // time_timetz: the session zone's offset today at that time of day.
+            datetime::note_read_by_clock();
             let (mut tm, _) = datetime::timestamp2tm(ctx.clock.now, Some(&ctx.tz)).unwrap_or_default();
             let (h, mi, sec, _) = datetime::dt2time(*t);
             tm.hour = h;

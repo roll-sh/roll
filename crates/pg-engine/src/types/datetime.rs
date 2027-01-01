@@ -1308,8 +1308,23 @@ pub struct DtCtx<'a> {
     pub abbrevs: &'a str,
 }
 
+thread_local! {
+    /// How often this thread read a value from its text by the clock: 'now', 'today', a time that takes today's date.
+    static READ_BY_CLOCK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// It goes up where what was read in between isn't a constant of its text.
+pub fn read_by_clock() -> u64 {
+    READ_BY_CLOCK.with(|r| r.get())
+}
+
+pub(super) fn note_read_by_clock() {
+    READ_BY_CLOCK.with(|r| r.set(r.get() + 1));
+}
+
 /// The session's fields at now() (GetCurrentTimeUsec): (tm, fsec, tz west).
 fn current_time_usec(cx: &DtCtx) -> (Tm, i32, i32) {
+    note_read_by_clock();
     match timestamp2tm(cx.now, Some(cx.tz)) {
         Some((tm, fsec)) => {
             let tz = -tm.gmtoff as i32;

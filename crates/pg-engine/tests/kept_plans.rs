@@ -118,6 +118,38 @@ fn kept_plans_serve_strings_of_other_types() {
     assert_eq!(one(&mut s, "SELECT count(*) FROM c WHERE id = 50 AND d = make_date(2026, 1, 2)"), Some(Value::Int8(1)));
 }
 
+/// 'now' and its like are read by the clock: by each simple statement and each Parse, however often its text comes.
+#[test]
+fn a_literal_read_by_the_clock_is_in_no_kept_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "kept");
+    s.query("CREATE DOMAIN dt AS timestamptz; CREATE TABLE c (at timestamptz, k int, a timestamptz[], r tstzrange, d dt)").unwrap();
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(2));
+    let mut times = |s: &mut pg_engine::session::Session, what: &str, want: i64, run: &mut dyn FnMut(&mut pg_engine::session::Session, usize)| {
+        s.query("TRUNCATE c").unwrap();
+        for i in 0..12 {
+            run(s, i);
+            wait();
+        }
+        let n = one(s, "SELECT count(DISTINCT coalesce(at, a[1], lower(r), d)) FROM c");
+        assert_eq!(n, Some(Value::Int8(want)), "{what}");
+    };
+    let values = [
+        ("at", "'now'"), ("at", "'now'::timestamptz"), ("at", "CAST(' NOW ' AS timestamptz)"), ("at", "timestamptz 'now'"), ("a", "'{now}'"), ("a", "'{now}'::timestamptz[]"),
+        ("r", "'[now,]'"), ("d", "'now'"), ("d", "'now'::dt"),
+    ];
+    for (col, v) in values {
+        times(&mut s, &format!("simple, {v}"), 12, &mut |s, i| drop(s.query(&format!("INSERT INTO c (k, {col}) VALUES ({i}, {v})")).unwrap()));
+        let sql = format!("INSERT INTO c (k, {col}) VALUES ($1, {v})");
+        times(&mut s, &format!("each Parse, {v}"), 12, &mut |s, i| drop(ext(s, "", &sql, &[Some(&i.to_string())]).unwrap()));
+    }
+    s.query("INSERT INTO c (k) VALUES (1)").unwrap();
+    times(&mut s, "UPDATE", 12, &mut |s, i| {
+        s.query(&format!("INSERT INTO c (k) VALUES ({i})")).unwrap();
+        s.query(&format!("UPDATE c SET at = 'now'::timestamptz WHERE k = {i}")).unwrap();
+    });
+}
+
 /// A text that differs in every query makes few plans to keep, not one each; a text that comes again finds its plan again soon, and
 /// one that comes in between keeps its own.
 #[test]

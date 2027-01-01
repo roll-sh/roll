@@ -702,6 +702,7 @@ impl Session {
         // (An analysis that raised a notice, folding a constant, isn't kept: PostgreSQL
         // raises it each time it plans the query. Its notices were the query's already.)
         let notices = self.notices.len();
+        let clock = crate::types::datetime::read_by_clock();
         let a = crate::exec::collected_notices(|| {
             self.with_ctx_path(&[], Some(env.path.clone()), |ctx| {
                 let mut b = Binder::new(ctx, types);
@@ -711,6 +712,10 @@ impl Session {
         });
         if self.notices.len() > notices {
             self.notices.truncate(notices);
+            return None;
+        }
+        // (Nor one with a literal read by the clock.)
+        if crate::types::datetime::read_by_clock() != clock {
             return None;
         }
         let a = a.ok()?;
