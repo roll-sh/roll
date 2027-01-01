@@ -1,0 +1,416 @@
+> CREATE TABLE a368_be (id int PRIMARY KEY, i int, d date, n int, s text) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a368_be SELECT g, g % 500, date '2024-01-01' + g % 90, CASE WHEN g % 7 > 0 THEN g % 40 END, 'row ' || g FROM generate_series(1, 6000) g
+-- INSERT 0 6000
+
+> CREATE INDEX a368_be_i ON a368_be (i)
+-- CREATE INDEX
+
+> CREATE INDEX a368_be_dn ON a368_be (d, n DESC)
+-- CREATE INDEX
+
+> UPDATE a368_be SET s = s || '!' WHERE id % 5 = 0
+-- UPDATE 1200
+
+> VACUUM ANALYZE a368_be
+-- VACUUM
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_indexscan = off
+-- SET
+
+> SET enable_indexonlyscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT sum(i) FROM a368_be WHERE id BETWEEN 100 AND 4000
+QUERY PLAN:text
+Aggregate
+  ->  Bitmap Heap Scan on a368_be
+        Recheck Cond: ((id >= 100) AND (id <= 4000))
+        ->  Bitmap Index Scan on a368_be_pkey
+              Index Cond: ((id >= 100) AND (id <= 4000))
+-- EXPLAIN
+
+> SELECT count(*), sum(i), sum(id), min(s), max(s) FROM a368_be WHERE id BETWEEN 100 AND 4000
+count:int8 | sum:int8 | sum:int8 | min:text | max:text
+3901 | 993050 | 7997050 | row 100! | row 999
+-- SELECT 1
+
+> SELECT sum(i) FROM a368_be WHERE id BETWEEN 100 AND 4000
+sum:int8
+993050
+-- SELECT 1
+
+> SELECT id, s FROM a368_be WHERE i IN (3, 77) AND id < 2000
+id:int4 | s:text
+1003 | row 1003
+1077 | row 1077
+1503 | row 1503
+1577 | row 1577
+3 | row 3
+503 | row 503
+577 | row 577
+77 | row 77
+-- SELECT 8
+
+> SELECT count(*), sum(id) FROM a368_be WHERE d >= date '2024-02-01' AND d < timestamp '2024-02-10 12:00' AND n > 30
+count:int8 | sum:int8
+131 | 380783
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_be WHERE d = date '2024-02-05' AND n IS NULL
+count:int8 | sum:int8
+10 | 28700
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_be WHERE i = 5 OR id BETWEEN 40 AND 60 OR d = date '2024-01-03'
+count:int8 | sum:int8
+100 | 233234
+-- SELECT 1
+
+> SELECT md5(string_agg(id::text, ',')) FROM a368_be WHERE id BETWEEN 100 AND 4000
+md5:text
+88e5ac58b28a3de7faad9d37f483a56d
+-- SELECT 1
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM a368_be WHERE id BETWEEN 100 AND 4000 AND i > 250
+QUERY PLAN:text
+Bitmap Heap Scan on a368_be (actual rows=1992.00 loops=1)
+  Recheck Cond: (i > 250)
+  Filter: ((id >= 100) AND (id <= 4000))
+  Rows Removed by Filter: 996
+  Heap Blocks: exact=42
+  ->  Bitmap Index Scan on a368_be_i (actual rows=2988.00 loops=1)
+        Index Cond: (i > 250)
+        Index Searches: 1
+-- EXPLAIN
+
+> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM a368_be WHERE i < 50
+QUERY PLAN:text
+Bitmap Heap Scan on a368_be (actual rows=600.00 loops=1)
+  Recheck Cond: (i < 50)
+  Heap Blocks: exact=26
+  ->  Bitmap Index Scan on a368_be_i (actual rows=600.00 loops=1)
+        Index Cond: (i < 50)
+        Index Searches: 1
+-- EXPLAIN
+
+> SELECT pg_stat_force_next_flush()
+pg_stat_force_next_flush:void
+
+-- SELECT 1
+
+> SELECT indexrelname, idx_scan > 0, idx_tup_read, idx_tup_fetch FROM pg_stat_user_indexes WHERE relname = 'a368_be' ORDER BY 1
+indexrelname:name | ?column?:bool | idx_tup_read:int8 | idx_tup_fetch:int8
+a368_be_dn | t | 208 | 0
+a368_be_i | t | 3625 | 0
+a368_be_pkey | t | 11725 | 0
+-- SELECT 3
+
+> BEGIN
+-- BEGIN
+
+> DECLARE before CURSOR FOR SELECT id, i FROM a368_be WHERE i BETWEEN 100 AND 101
+-- DECLARE CURSOR
+
+> UPDATE a368_be SET i = 100 WHERE id IN (1, 2, 3)
+-- UPDATE 3
+
+> UPDATE a368_be SET i = 900 WHERE i = 101 AND id < 1700
+-- UPDATE 4
+
+> DECLARE after CURSOR FOR SELECT id, i FROM a368_be WHERE i BETWEEN 100 AND 101
+-- DECLARE CURSOR
+
+> SAVEPOINT a
+-- SAVEPOINT
+
+> UPDATE a368_be SET i = 101 WHERE id IN (4, 5)
+-- UPDATE 2
+
+> DELETE FROM a368_be WHERE i = 100
+-- DELETE 15
+
+> SELECT id, i FROM a368_be WHERE i BETWEEN 100 AND 101
+id:int4 | i:int4
+2101 | 101
+2601 | 101
+3101 | 101
+3601 | 101
+4 | 101
+4101 | 101
+4601 | 101
+5 | 101
+5101 | 101
+5601 | 101
+-- SELECT 10
+
+> ROLLBACK TO a
+-- ROLLBACK
+
+> SELECT id, i FROM a368_be WHERE i BETWEEN 100 AND 101
+id:int4 | i:int4
+1 | 100
+100 | 100
+1100 | 100
+1600 | 100
+2 | 100
+2100 | 100
+2101 | 101
+2600 | 100
+2601 | 101
+3 | 100
+3100 | 100
+3101 | 101
+3600 | 100
+3601 | 101
+4100 | 100
+4101 | 101
+4600 | 100
+4601 | 101
+5100 | 100
+5101 | 101
+5600 | 100
+5601 | 101
+600 | 100
+-- SELECT 23
+
+> FETCH ALL FROM before
+id:int4 | i:int4
+100 | 100
+101 | 101
+1100 | 100
+1101 | 101
+1600 | 100
+1601 | 101
+2100 | 100
+2101 | 101
+2600 | 100
+2601 | 101
+3100 | 100
+3101 | 101
+3600 | 100
+3601 | 101
+4100 | 100
+4101 | 101
+4600 | 100
+4601 | 101
+5100 | 100
+5101 | 101
+5600 | 100
+5601 | 101
+600 | 100
+601 | 101
+-- FETCH 24
+
+> FETCH ALL FROM after
+id:int4 | i:int4
+1 | 100
+100 | 100
+1100 | 100
+1600 | 100
+2 | 100
+2100 | 100
+2101 | 101
+2600 | 100
+2601 | 101
+3 | 100
+3100 | 100
+3101 | 101
+3600 | 100
+3601 | 101
+4100 | 100
+4101 | 101
+4600 | 100
+4601 | 101
+5100 | 100
+5101 | 101
+5600 | 100
+5601 | 101
+600 | 100
+-- FETCH 23
+
+> UPDATE a368_be SET id = id + 100000 WHERE id BETWEEN 200 AND 203
+-- UPDATE 4
+
+> SELECT id, i FROM a368_be WHERE id BETWEEN 198 AND 205
+id:int4 | i:int4
+198 | 198
+199 | 199
+204 | 204
+205 | 205
+-- SELECT 4
+
+> SELECT id, i FROM a368_be WHERE id > 100000
+id:int4 | i:int4
+100200 | 200
+100201 | 201
+100202 | 202
+100203 | 203
+-- SELECT 4
+
+> COMMIT
+-- COMMIT
+
+> SELECT id, i FROM a368_be WHERE id BETWEEN 198 AND 205 OR id > 100000
+id:int4 | i:int4
+100200 | 200
+100201 | 201
+100202 | 202
+100203 | 203
+198 | 198
+199 | 199
+204 | 204
+205 | 205
+-- SELECT 8
+
+> DELETE FROM a368_be WHERE id % 3 = 0
+-- DELETE 2001
+
+> SELECT count(*), sum(id) FROM a368_be WHERE id BETWEEN 100 AND 4000
+count:int8 | sum:int8
+2598 | 5330795
+-- SELECT 1
+
+> SELECT count(*), sum(i), max(s) FROM a368_be WHERE id BETWEEN 100 AND 400
+count:int8 | sum:int8 | max:text
+198 | 50394 | row 400!
+-- SELECT 1
+
+> SELECT count(*) FROM a368_be WHERE id BETWEEN 10 AND 20 AND 10 / (i - 11) > 0
+ERROR 22012: division by zero
+
+> DROP TABLE a368_be
+-- DROP TABLE
+
+> CREATE TABLE a368_bf (id int, a int, b bigint, d date, ts timestamp, z timestamptz, u uuid) WITH (autovacuum_enabled = off)
+-- CREATE TABLE
+
+> INSERT INTO a368_bf SELECT g, g / 5000, CASE WHEN g % 11 > 0 THEN g % 5000 END, date '2024-01-01' + g / 40, timestamp '2024-01-01' + g * interval '1 minute', timestamptz '2024-01-01 00:00+00' + g * interval '1 minute', md5(g::text)::uuid FROM generate_series(1, 20000) g
+-- INSERT 0 20000
+
+> CREATE INDEX a368_bf_ab ON a368_bf (a, b)
+-- CREATE INDEX
+
+> CREATE INDEX a368_bf_ba ON a368_bf (b DESC, a)
+-- CREATE INDEX
+
+> CREATE INDEX a368_bf_d ON a368_bf (d)
+-- CREATE INDEX
+
+> CREATE INDEX a368_bf_ts ON a368_bf (ts DESC NULLS LAST)
+-- CREATE INDEX
+
+> CREATE INDEX a368_bf_z ON a368_bf (z)
+-- CREATE INDEX
+
+> CREATE INDEX a368_bf_u ON a368_bf (u)
+-- CREATE INDEX
+
+> VACUUM ANALYZE a368_bf
+-- VACUUM
+
+> SELECT count(*), sum(id) FROM a368_bf WHERE a = 1 AND b > 100
+count:int8 | sum:int8
+4453 | 33619481
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bf WHERE a >= 1 AND b > 2500
+count:int8 | sum:int8
+6814 | 93692500
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bf WHERE a BETWEEN 0 AND 2 AND b < 2500 AND b >= 7
+count:int8 | sum:int8
+6799 | 42513807
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bf WHERE b > 1000 AND a < 2
+count:int8 | sum:int8
+7270 | 39985000
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bf WHERE b <= 3000.5 AND b > 12.25
+count:int8 | sum:int8
+10866 | 97859901
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bf WHERE d > timestamp '2024-02-01 12:00' AND d <= date '2025-02-01'
+count:int8 | sum:int8
+14640 | 125896680
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bf WHERE ts >= date '2024-01-03' AND ts < timestamp '2024-01-09 03:04'
+count:int8 | sum:int8
+8824 | 64340196
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bf WHERE z > timestamptz '2024-01-02 01:00+00' AND z <= timestamptz '2024-01-11 05:00+00'
+count:int8 | sum:int8
+13200 | 106926600
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bf WHERE u > '20000000-0000-0000-0000-000000000000' AND u < 'd0000000-0000-0000-0000-000000000000'
+count:int8 | sum:int8
+13706 | 137691134
+-- SELECT 1
+
+> PREPARE a368_p(int, bigint) AS SELECT count(*), sum(id) FROM a368_bf WHERE a = $1 AND b BETWEEN $2 AND 4000
+-- PREPARE
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> EXECUTE a368_p(1, 200)
+count:int8 | sum:int8
+3455 | 24530327
+-- SELECT 1
+
+> EXECUTE a368_p(2, 3999)
+count:int8 | sum:int8
+2 | 27999
+-- SELECT 1
+
+> EXECUTE a368_p(3, NULL)
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> EXECUTE a368_p(NULL, 5)
+count:int8 | sum:int8
+0 | NULL
+-- SELECT 1
+
+> DELETE FROM a368_bf WHERE id % 7 = 0
+-- DELETE 2857
+
+> BEGIN
+-- BEGIN
+
+> UPDATE a368_bf SET b = 9000 WHERE id BETWEEN 6000 AND 6100
+-- UPDATE 87
+
+> SELECT count(*), sum(id) FROM a368_bf WHERE a = 1 AND b BETWEEN 100 AND 4900
+count:int8 | sum:int8
+3660 | 27565280
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM a368_bf WHERE a = 1 AND b > 100
+count:int8 | sum:int8
+3823 | 28852590
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*), sum(id) FROM a368_bf WHERE a = 1 AND b BETWEEN 100 AND 4900
+count:int8 | sum:int8
+3740 | 28049248
+-- SELECT 1
+
+> DROP TABLE a368_bf
+-- DROP TABLE
+
