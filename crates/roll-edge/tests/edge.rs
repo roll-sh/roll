@@ -384,8 +384,10 @@ async fn serving_seen(api: axum::Router, observe: Option<Arc<dyn roll_edge::http
 /// got its answer isn't, nor one whose handler panicked.
 #[tokio::test]
 async fn a_client_that_leaves_before_its_answer_is_told_of() {
+    /// The method, the route, how long it waited, and whether the node was stopping.
+    type Seen = (String, Option<String>, Duration, bool);
     #[derive(Default)]
-    struct Left(std::sync::Mutex<Vec<(String, Option<String>, Duration, bool)>>);
+    struct Left(std::sync::Mutex<Vec<Seen>>);
     impl roll_edge::http::Observe for Left {
         fn name(&self, _: &Host) -> &'static str {
             "api"
