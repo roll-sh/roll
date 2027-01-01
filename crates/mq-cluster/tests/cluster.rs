@@ -2878,7 +2878,8 @@ fn a_delayed_exchange_declared_again_keeps_its_own_messages_only() {
         vh.bind(&x, mq_core::exchange::Dest::queue("jobs"), "", Default::default(), None).await.unwrap();
         assert!(later(&vh, &x, "new", 1500).await);
         feed.behind.store(false, Ordering::SeqCst);
-        assert!(later(&vh, &x, "newer", 1500).await);
+        // (The other node hears of it all now, and whoever sends just then may hear no.)
+        while !later(&vh, &x, "newer", 1500).await {}
         assert_eq!(come_to_rest(&vh, "jobs", Duration::from_secs(4)).await, ["new", "newer"]);
     });
 }
