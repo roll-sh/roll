@@ -759,7 +759,7 @@ else has asked for anything in the last ten seconds: then many short statements 
 in use for 2 ms stays empty until its thread has done whatever else was ready, so a point read waits for the statements
 that compute, not for those that want to. Where the node is full, all that was ready takes long, and then the places have as long
 in a row, up to 50 ms, one slice of 5 ms after the other: what needs a place has up to about half of a full node's
-time, and less the longer everything else takes (by reckoning a third at 40 ms and a fifth at 80), but not only what is left of it. If that thread is in a long call meanwhile, another one that sleeps is asked after
+time, and less the longer everything else takes (about a quarter where that is 40 ms), but not only what is left of it. If that thread is in a long call meanwhile, another one that sleeps is asked after
 20 ms, and after 200 ms the next has the place whatever the threads do. (A thread of its own sees to that. It begins with the
 first place that somebody waits for, stays, and sleeps without a timer while none is on its way.) (That is for a place on its way. Whoever has one keeps it for as
 long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not

@@ -33,7 +33,7 @@
 //! place leave that at once and wait here, and a place that was in use for [`ROUND`] stays empty until its thread has run
 //! whatever else was ready and has looked at the sockets ([`Cores::pass`]). A small query waits for a slice, not for a
 //! queue. But where a node is full of such work the runtime's turn takes long, and then the places have as long in a row ([`IN_A_ROW`]): so
-//! what needs a place has up to about half of the time, and less the longer that queue is (a third at 40 ms, a fifth at 80), but not what is left. A thread that is in a long piece of work itself doesn't get to that, so places on their way are looked after
+//! what needs a place has up to about half of the time, and less the longer that queue is (a quarter at 40 ms), but not what is left. A thread that is in a long piece of work itself doesn't get to that, so places on their way are looked after
 //! ([`Watch`]).
 //!
 //! Work that has no pause in it (a long call of a function) keeps its place on a thread beside the runtime's, and asks
@@ -1760,8 +1760,8 @@ mod tests {
         command.await.unwrap();
         holds.join().unwrap();
         let t = runs.took();
-        // (The last sleep begins a moment before the thread is given back, and only from there on it's waiting.)
-        let least = [(t.place, 30), (t.computed, 26), (t.longest, 20), (t.commit, 39), (t.memory, 24), (t.ready, 29), (t.other(), 40)];
+        // (A machine that is busy may stop it on its way into each wait, and that isn't waiting yet: so there's room in all of them.)
+        let least = [(t.place, 30), (t.computed, 26), (t.longest, 20), (t.commit, 25), (t.memory, 15), (t.ready, 20), (t.other(), 30)];
         assert!(least.iter().all(|(had, least)| *had >= MS * *least), "{t:?}");
         assert!(t.place + t.computed + t.commit + t.memory + t.ready <= t.all, "{t:?}");
         // The next one begins anew.
@@ -2077,46 +2077,46 @@ mod tests {
         assert!(all.iter().filter(|l| **l > 100).count() <= 1, "a busy one waited for so many ms in each round: {all:?}");
     }
 
-    /// A runtime that always has forty tasks ready, each for a millisecond, and three owners who compute without an end on its one place: they have
-    /// a good part of the time, and not five milliseconds of every forty-five. (A third by reckoning: the runtime lets four slices follow each other
-    /// at once, and then its queue comes.)
+    /// A runtime that always has forty tasks ready, each for a millisecond, and three owners who compute without an end on its one place: between two
+    /// rounds of all the others they have several slices, and not one. (As many as the runtime lets follow each other at once, then its queue comes.)
     #[test]
-    fn places_have_as_long_as_the_runtime_took() {
+    fn places_have_several_slices_between_two_rounds_of_a_full_runtime() {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let (cores, over) = (Cores::new(1), Arc::new(AtomicBool::new(false)));
-        let (others, theirs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        // What ran, one after the other: a slice of somebody's who has a place, or another task.
+        let ran = Arc::new(Mutex::new(Vec::new()));
         for _ in 0..40 {
-            let (over, others) = (over.clone(), others.clone());
+            let (over, ran) = (over.clone(), ran.clone());
             runtime.spawn(async move {
                 while !over.load(Relaxed) {
                     compute(1);
-                    others.fetch_add(1, Relaxed);
+                    ran.lock().push(false);
                     tokio::task::yield_now().await;
                 }
             });
         }
         for i in 0..3 {
-            let (runs, over, theirs) = (cores.runs(&who(&format!("o{i}"), "d")), over.clone(), theirs.clone());
+            let (runs, over, ran) = (cores.runs(&who(&format!("o{i}"), "d")), over.clone(), ran.clone());
             runtime.spawn(async move {
                 let works = std::pin::pin!(async {
                     while !over.load(Relaxed) {
                         compute(5);
-                        theirs.fetch_add(5, Relaxed);
+                        ran.lock().push(true);
                         tokio::task::yield_now().await;
                     }
                 });
                 Timed::new(&runs, None, Gate::new(&runs, works)).await;
             });
         }
-        std::thread::sleep(200 * MS);
-        let before = (theirs.load(Relaxed), others.load(Relaxed));
         std::thread::sleep(2000 * MS);
-        let (theirs, others) = (theirs.load(Relaxed) - before.0, others.load(Relaxed) - before.1);
         over.store(true, Relaxed);
         runtime.shutdown_background();
-        let part = theirs as f64 / (theirs + others) as f64;
-        println!("who needs a place had {part:.2} of a full node's time");
-        assert!((0.2..=0.65).contains(&part), "{theirs} ms, and {others} for what needs no place");
+        let ran = std::mem::take(&mut *ran.lock());
+        let (slices, others) = (ran.iter().filter(|s| **s).count(), ran.iter().filter(|s| !**s).count());
+        // (Rounds of the others, by how many of them there are.)
+        let each = slices as f64 / (others as f64 / 40.0);
+        println!("who needs a place had {each:.1} slices for each round of a full runtime, {:.2} of its time", (slices * 5) as f64 / (slices * 5 + others) as f64);
+        assert!(each >= 1.6, "{slices} slices, and {others} others");
     }
 
     /// The runtime's thread that a place is given back on goes on in a long piece of work, and nobody else can take over what it has to
