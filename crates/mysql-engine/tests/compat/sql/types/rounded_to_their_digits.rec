@@ -1,0 +1,88 @@
+>>> 5e8c6a68 s1 CREATE TABLE t (id INT PRIMARY KEY, a FLOAT(7,2), b DOUBLE(9,2), c DOUBLE(20,0), d FLOAT(9,3), e DOU
+  ok 0
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+  warning 1681 Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+>>> a7b97058 s1 INSERT INTO t (id, a, b) VALUES (1, 2.675, 2.675), (2, 1.005, 1.005), (3, 1.115, 1.115), (4, 0.125, 
+  ok 9 Records: 9  Duplicates: 0  Warnings: 0
+>>> 5c7b7eb7 s1 INSERT INTO t (id, c) VALUES (11, 0.5), (12, 1.5), (13, 2.5), (14, 3.5), (15, -0.5), (16, -0.3), (17
+  ok 9 Records: 9  Duplicates: 0  Warnings: 0
+>>> cc6415eb s1 INSERT INTO t (id, d, e) VALUES (21, 1.0005, 1.0000005), (22, 2.0015, 2.0000015), (23, 123.4565, 123
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> cc5e6b35 s1 UPDATE t SET b = b + 0.005 WHERE id < 5
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 66dc0da8 s1 SELECT * FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# a float(7,2) charset 63 from test.t
+# b double(9,2) charset 63 from test.t
+# c double(20) charset 63 from test.t
+# d float(9,3) charset 63 from test.t
+# e double(16,6) charset 63 from test.t
+  = id | a | b | c | d | e
+  1 | 2.67 | 2.67 | \N | \N | \N
+  2 | 1.00 | 1.00 | \N | \N | \N
+  3 | 1.12 | 1.12 | \N | \N | \N
+  4 | 0.12 | 0.12 | \N | \N | \N
+  5 | 0.14 | 0.14 | \N | \N | \N
+  6 | -2.67 | -2.67 | \N | \N | \N
+  7 | 1234.57 | 1234.57 | \N | \N | \N
+  8 | 100.00 | 100.00 | \N | \N | \N
+  9 | 2.67 | 2.67 | \N | \N | \N
+  11 | \N | \N | 0 | \N | \N
+  12 | \N | \N | 1 | \N | \N
+  13 | \N | \N | 2 | \N | \N
+  14 | \N | \N | 3 | \N | \N
+  15 | \N | \N | -1 | \N | \N
+  16 | \N | \N | 0 | \N | \N
+  17 | \N | \N | -3 | \N | \N
+  18 | \N | \N | 1000000000000000 | \N | \N
+  19 | \N | \N | 9007199254740992 | \N | \N
+  21 | \N | \N | \N | 1.000 | 1.000001
+  22 | \N | \N | \N | 2.002 | 2.000002
+  23 | \N | \N | \N | 123.457 | 123.456789
+  24 | \N | \N | \N | 0.000 | 0.000000
+  25 | \N | \N | \N | 8.123 | 8.123456
+  rows 23
+>>> 1431787c s1 SELECT id FROM t WHERE c = 1 OR b = 2.67 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  9
+  12
+  rows 3
+>>> 1990afd3 s1 CREATE TABLE f (id INT PRIMARY KEY, f DOUBLE)
+  ok 0
+>>> a2a1f81d s1 INSERT INTO f VALUES (1, 0.5), (2, 1.5), (3, 2.5), (4, -0.5), (5, 0.7), (6, 99.5), (7, 1001.35), (8,
+  ok 14 Records: 14  Duplicates: 0  Warnings: 0
+>>> 66c5bf6c s1 CREATE TABLE w (id INT, a VARCHAR(40), b VARCHAR(40), c VARCHAR(40))
+  ok 0
+>>> 709ec5ad s1 SET @n = 0
+  ok 0
+>>> e00c1863 s1 INSERT INTO w SELECT id, @n := f, CONCAT('<', @n, '>'), LPAD(@n, 6, '*') FROM f ORDER BY id
+  ok 14 Records: 14  Duplicates: 0  Warnings: 1
+  warning 1287 Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+>>> e0f5381d s1 SELECT * FROM w ORDER BY id
+# id long(11) charset 63 from test.w
+# a var_string(160) charset 255 from test.w
+# b var_string(160) charset 255 from test.w
+# c var_string(160) charset 255 from test.w
+  = id | a | b | c
+  1 | 0.5 | <0.> | ****0.
+  2 | 1.5 | <2> | *****2
+  3 | 2.5 | <2> | *****2
+  4 | -0.5 | <-0.> | ***-0.
+  5 | 0.7 | <1> | *****1
+  6 | 99.5 | <100> | ***100
+  7 | 1001.35 | <1001> | **1001
+  8 | 0 | <0> | *****0
+  9 | 0.000000001 | <0.> | ****0.
+  10 | -0.000000001 | <-0.> | ***-0.
+  11 | 1e20 | <100000000000000000000> | 100000
+  12 | 1.2345678901234568e17 | <123456789012345680> | 123456
+  13 | \N | \N | \N
+  14 | -1.5 | <-2> | ****-2
+  rows 14
+>>> fa2c375e s1 DROP TABLE t, f, w
+  ok 0

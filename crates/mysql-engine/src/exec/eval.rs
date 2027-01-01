@@ -167,7 +167,8 @@ impl Scope<'_> {
                 }
                 let v = self.keep(v);
                 self.shows = true;
-                self.user_vars.insert(name.clone(), (v.clone(), value.ty.clone()))?;
+                let kept = crate::statement::kept_type(v.clone(), value.ty.clone(), self.env);
+                self.user_vars.insert(name.clone(), kept)?;
                 v
             }
             // NULL unless one side decides. A side that decides ends it: the rest isn't evaluated.
@@ -286,6 +287,7 @@ impl Scope<'_> {
                 return self.or_null(otherwise, &e.ty, row);
             }
             // (To its own type: with the digits that shows, `digits::as_shown`.)
+            ExprKind::Cast(a) if matches!(a.kind, ExprKind::UserVar(_)) => return self.variable_as(a, &e.ty, row),
             ExprKind::Cast(a) => {
                 let mut v = self.eval_as(a, &e.ty, row)?;
                 super::stored(&mut v, &e.ty);
@@ -486,6 +488,26 @@ impl Scope<'_> {
         Ok(truth(if null { None } else { Some(!ends) }))
     }
 
+    /// A user variable as this type: as its own, the one that it had when the statement began (`typing::variable`), or as another.
+    /// (Apart: every other cast passes here.)
+    #[inline(never)]
+    fn variable_as(&mut self, e: &Expr, ty: &Type, row: &[Value]) -> Out {
+        let v = self.eval(e, row)?;
+        Ok(match &v {
+            Value::Null => v,
+            _ if e.ty == *ty => mysql_types::cast::as_begun(v, ty, self.env)?,
+            // (Of one that never had a value, taken for an integer: a double is cut, and a text is the number that it begins with.)
+            Value::Real(_) | Value::Bytes(_) if ty.is_integer() => mysql_types::cast::as_begun(v, ty, self.env)?,
+            // (An exact number with the digits that it has.)
+            _ if ty.is_widest() => Value::Decimal(mysql_types::cast::to_decimal(&v, &e.ty, self.env)?),
+            _ => {
+                let mut v = mysql_types::cast::cast_of_a_row(&v, &e.ty, ty, self.env)?;
+                super::stored(&mut v, ty);
+                v
+            }
+        })
+    }
+
     fn eval_as(&mut self, e: &Expr, ty: &Type, row: &[Value]) -> Out {
         let v = self.eval(e, row)?;
         if v.is_null() || e.ty == *ty {
@@ -502,7 +524,7 @@ impl Scope<'_> {
         };
         if let (Value::Json(_), Value::Bytes(b), Some(name)) = (&v, &made, made_by) && b.len() > self.env.max_allowed_packet {
             let max = self.env.max_allowed_packet;
-            self.env.warn(1301, format!("Result of {name}() was larger than max_allowed_packet ({max}) - truncated"));
+            self.env.strict(1301, format!("Result of {name}() was larger than max_allowed_packet ({max}) - truncated"))?;
             return Ok(Value::Null);
         }
         Ok(made)

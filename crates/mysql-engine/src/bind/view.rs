@@ -328,7 +328,7 @@ impl Binder<'_> {
                 self.copied = before;
             }
             sizes.push(size);
-            let mut o = Output { name: name.clone(), ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None, origin: Origin::Computed };
+            let mut o = Output { name: name.clone(), ty: e.ty.clone().given_out(), strength: e.strength, nullable: e.nullable, source: None, origin: Origin::Computed };
             if let ast::ExprKind::Column(c) = &i.ast.kind {
                 o.source = self.source(c);
             }

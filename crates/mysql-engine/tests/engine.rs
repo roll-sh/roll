@@ -133,6 +133,109 @@ async fn a_session_sleeps_and_wakes_as_it_was() {
     assert_eq!(out.lines, ["7|5"]);
 }
 
+/// What a variable has that a statement gives a value and reads is stored for a few shapes only. Of any other MySQL's own answer hangs on
+/// its plan: a DELETE would take other rows.
+#[tokio::test]
+async fn only_what_numbers_one_table_stores_what_a_variable_has() {
+    let s = Server::start().await;
+    let mut a = s.connect(Some("test")).await;
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT); INSERT INTO t VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7); CREATE TABLE w (id INT, a INT, b INT); CREATE VIEW v AS SELECT * FROM t; CREATE TABLE k (id INT PRIMARY KEY, g INT, KEY (g)); INSERT INTO k VALUES (1, 2), (2, 1); CREATE TABLE h (id INT PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 3; SET @n = 0, @l = 0, @p = NULL").await;
+    for q in [
+        // In conditions, groups, windows, an order, and what is sorted by it.
+        "SELECT id, @n := @n + 1, 0 FROM t WHERE @n < 2", "SELECT id, @n, 0 FROM t WHERE (@n := @n + 1) < 3", "SELECT id, @n := @n + 1 AS r, 0 FROM t HAVING r < 3", "SELECT g, @n := @n + SUM(x), 0 FROM t GROUP BY g",
+        "SELECT g, SUM(@n := x), @n FROM t GROUP BY g", "SELECT id, @n := SUM(x) OVER (ORDER BY id), @n FROM t", "SELECT id, @n, 0 FROM t ORDER BY (@n := x)", "SELECT id, @n := @n + 1 AS r, 0 FROM t ORDER BY r DESC", "SELECT DISTINCT g, @n := @n + 1, 0 FROM t",
+        // Over more than one table, and a query around the one that gives the value.
+        "SELECT t.id, @n := @n + 1, 0 FROM t JOIN t u ON u.g = t.g", "SELECT t.id, @n := @n + 1, 0 FROM t LEFT JOIN w ON w.id = t.id", "SELECT id, @n := @n + 1, 0 FROM (SELECT t.id FROM t JOIN t u ON u.g = t.g) v", "SELECT id, @n := @n + 1, 0 FROM v",
+        "SELECT id, r, @n FROM (SELECT id, @n := @n + 1 r FROM t) v", "SELECT id, @n := @n + 1, 0 FROM t UNION ALL SELECT id, @n, 1 FROM t", "SELECT id, (SELECT @n := @n + 1), 0 FROM t", "SELECT id, 0, 0 FROM t WHERE (@n := id) AND EXISTS (SELECT 1 FROM w WHERE w.id = @n)",
+        "SELECT * FROM (SELECT g, @n := @n + SUM(x) s, 0 FROM t GROUP BY g) v",
+        // And where another index could give the rows in another order.
+        "SELECT id, @n := @n + 1, 0 FROM k WHERE g > 0", "SELECT id, @n := @n + 1, 0 FROM h", "SELECT id, @n := @n + 1, 0 FROM t WHERE id IN (SELECT g FROM k) ORDER BY id",
+        "SELECT id, @n := @n + 1, 0 FROM (SELECT * FROM t WHERE id IN (SELECT g FROM k) ORDER BY id) v",
+        // And where it may not be given one, as a NULL stands before it.
+        "SELECT id, IF(x > 5 AND (@n := x) > 0, 1, 0), @n FROM t", "SELECT id, x * (@n := x), @n FROM t", "SELECT id, x IN (1, @n := x), @n FROM t", "SELECT id, x BETWEEN 1 AND (@n := x), @n FROM t", "SELECT id, LEAST(@n := @n + 1, 5), @n FROM t",
+        // What starts a variable is joined otherwise than row by row, and an order that is none.
+        "SELECT id, @n := @n + 1, 0 FROM t LEFT JOIN (SELECT @n := 0) i ON 1 = 1 ORDER BY id DESC", "SELECT id, @n := @n + 1, 0 FROM t STRAIGHT_JOIN (SELECT @n := 0) i ORDER BY id DESC", "SELECT id, @n := @n + 1, 0 FROM k ORDER BY NULL",
+    ] {
+        for how in ["INSERT INTO w", "REPLACE INTO w", "CREATE TABLE c"] {
+            let said = a.run(&format!("{how} {}", if how.starts_with("CREATE") { format!("SELECT * FROM ({q}) q (id, a, b)") } else { q.into() })).await;
+            assert!(said.starts_with("1235 ") && said.contains("@n given a value and read"), "{how} {q}: {said}");
+        }
+        assert!(!a.run(q).await.contains("1235 "), "{q} may be shown");
+    }
+    for q in [
+        "DELETE FROM t WHERE (@n := @n + 1) > 2", "DELETE FROM t WHERE (@n := @n + 1) > 2 ORDER BY id DESC", "DELETE FROM t ORDER BY (@n := @n + 1) DESC LIMIT 1", "DELETE FROM t WHERE (SELECT @n := @n + 1) > 2", "DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE (@n := @n + 1) > 2) q)",
+        "UPDATE t SET x = (@n := @n + 1) WHERE @n < 2", "UPDATE k SET g = (@n := @n + 1) WHERE g > 0", "UPDATE k SET g = (@n := @n + 1) WHERE g > 0 ORDER BY 1 + 1", "UPDATE k SET g = (@n := @n + 1) ORDER BY NULL", "UPDATE t SET x = @n WHERE (@n := id) > 1", "UPDATE t JOIN t u ON u.g = t.g SET t.x = (@n := @n + 1)", "UPDATE t JOIN (SELECT g, @n := @n + SUM(x) s FROM t GROUP BY g) v USING (g) SET t.x = v.s",
+        "INSERT INTO w VALUES (1, (SELECT MAX(s) FROM (SELECT @n := @n + SUM(x) s FROM t GROUP BY g) v), 0)", "INSERT INTO w SELECT id, @n := @n + 1, 0 FROM t ON DUPLICATE KEY UPDATE a = @n",
+    ] {
+        assert!(a.run(q).await.starts_with("1235 "), "{q}");
+    }
+    assert_eq!(a.run("SELECT COUNT(*) FROM w; SHOW TABLES LIKE 'c'; SELECT COUNT(*), SUM(x) FROM t").await, "0\n3|18");
+    // The shapes, and what only gives a variable a value or only reads it.
+    a.run("SET @n = 0, @one = 1").await;
+    for (q, left) in [
+        ("INSERT INTO w SELECT id, @n := @n + 1, x FROM t ORDER BY x DESC", "1|3|5\n2|2|6\n3|1|7"), ("INSERT INTO w SELECT g, s, @m := @m + s FROM (SELECT g, SUM(x) s FROM t GROUP BY g) v, (SELECT @m := 0) i ORDER BY g", "1|11|11\n2|7|18"),
+        ("INSERT INTO w SELECT v.id, v.r, 0 FROM t JOIN (SELECT id, @k := @k + 1 r FROM t, (SELECT @k := 0) i ORDER BY x DESC) v USING (id)", "1|3|0\n2|2|0\n3|1|0"), ("INSERT INTO w WITH v AS (SELECT id, @c := IFNULL(@c, 0) + 1 r FROM t ORDER BY id) SELECT id, r, 0 FROM v", "1|1|0\n2|2|0\n3|3|0"),
+        ("INSERT INTO w SELECT id, @o := IFNULL(@o, 0) + 1, 0 FROM k WHERE g > 0 ORDER BY g", "1|2|0\n2|1|0"), ("INSERT INTO w VALUES (1, @q := 5, @q), (2, @q := @q + 1, @q)", "1|5|5\n2|6|6"), ("INSERT INTO w SELECT id, CONCAT('1', LPAD(@r := IFNULL(@r, 0) + 1, 3, '0')), @r FROM t ORDER BY id", "1|1001|1\n2|1002|2\n3|1003|3"), ("INSERT INTO w SELECT g, @l := SUM(x), 0 FROM t GROUP BY g", "1|11|0\n2|7|0"), ("INSERT INTO w SELECT id, 0, 0 FROM t WHERE (@seen := id) > @one", "2|0|0\n3|0|0"),
+    ] {
+        assert!(a.run(q).await.starts_with("ok"), "{q}");
+        assert_eq!(a.run("SELECT * FROM w ORDER BY id").await, left, "{q}");
+        a.run("DELETE FROM w").await;
+    }
+    // A table that is numbered in a condition is numbered once, and not for each row that is asked about.
+    a.run("SET @n = 0").await;
+    assert_eq!(a.run("DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id, @n := @n + 1 r FROM t ORDER BY id DESC) q WHERE r > 2); SELECT id FROM t ORDER BY id; SELECT @n").await, "ok 1\n2\n3\n3");
+    assert_eq!(a.run("SET @n = 10; UPDATE t SET x = (@n := @n + 1) ORDER BY id DESC; SELECT id, x FROM t ORDER BY id").await, "ok 0\nok 2\n2|12\n3|11");
+}
+
+/// What a function or a trigger does with a variable counts where it is called, also through another program, and a view isn't changed with `:=`.
+#[tokio::test]
+async fn what_programs_do_with_a_variable_counts_too() {
+    let s = Server::start().await;
+    let mut a = s.connect(Some("test")).await;
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, x INT); INSERT INTO t VALUES (1, 5), (2, 6), (3, 7); CREATE TABLE w (id INT, a INT, b INT); CREATE TABLE tr (id INT, a INT); CREATE VIEW v AS SELECT * FROM t; SET @n = 0").await;
+    a.run("CREATE FUNCTION up(a INT) RETURNS INT NO SQL BEGIN SET @n = IFNULL(@n, 0) + a; RETURN @n; END; CREATE FUNCTION far(a INT) RETURNS INT NO SQL RETURN `up`(a) + 0; CREATE FUNCTION plain(a INT) RETURNS INT NO SQL RETURN a + @one /* @n = 1 */").await;
+    a.run("CREATE TRIGGER g BEFORE INSERT ON tr FOR EACH ROW SET @n = @n + 1").await;
+    a.run("CREATE PROCEDURE one_more() SET @n = @n + 1; CREATE TABLE tc LIKE tr; CREATE TRIGGER c BEFORE INSERT ON tc FOR EACH ROW CALL /* not seen in the trigger */ `test`.one_more").await;
+    a.run("CREATE VIEW numbered AS SELECT up(1) r, id, x FROM t; CREATE VIEW vtr AS SELECT * FROM tr; CREATE TABLE td LIKE tr; CREATE TRIGGER d AFTER INSERT ON td FOR EACH ROW INSERT INTO tr VALUES (NEW.id, 0); CREATE TABLE tv LIKE tr; CREATE TRIGGER e AFTER INSERT ON tv FOR EACH ROW INSERT INTO `vtr` (id, a) VALUES (NEW.id, 0)").await;
+    a.run("SET sql_mode = 'ANSI_QUOTES'; CREATE TABLE ta LIKE tr; CREATE TRIGGER h AFTER INSERT ON ta FOR EACH ROW INSERT INTO \"tr\" VALUES (NEW.id, 0); SET sql_mode = DEFAULT").await;
+    for q in [
+        "DELETE FROM t WHERE up(1) > 2", "DELETE FROM t WHERE far(1) > 2 ORDER BY id DESC", "DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE up(1) > 2) q)", "UPDATE t SET x = @n WHERE up(1) > 1", "UPDATE t SET x = up(1) WHERE @n < 2",
+        "INSERT INTO w SELECT id, @n, up(1) FROM t WHERE up(0) < 20", "INSERT INTO w SELECT t.id, far(1), 0 FROM t JOIN t u ON u.x >= t.x", "INSERT INTO tr SELECT id, x FROM t WHERE @n < 2", "INSERT INTO tc SELECT id, x FROM t WHERE @n < 2", "INSERT INTO tr SELECT id, @n := @n + 1 FROM t WHERE @n < 9",
+        // A view or a derived table may be taken into the query around it, and the function is called then for the rows that stay.
+        "INSERT INTO w SELECT id, r, 0 FROM numbered WHERE x > 5", "INSERT INTO w SELECT id, r, 0 FROM (SELECT up(1) r, id, x FROM t ORDER BY x DESC) q WHERE x > 5", "INSERT INTO w WITH q AS (SELECT up(1) r, id FROM t) SELECT id, r, r FROM q",
+        "DELETE FROM t WHERE id IN (SELECT id FROM (SELECT id, r FROM numbered) q WHERE r > 1)",
+        // What only a program gives is compared once for all rows, if it's NULL before the first.
+        "INSERT INTO w SELECT id, up(1), IF(@n = id, 1, 0) FROM t ORDER BY id", "INSERT INTO tr SELECT id, @n > 2 FROM t ORDER BY id",
+        // A trigger that sets off another one, also through a view; and a table that is filled from itself.
+        "INSERT INTO td SELECT id, a FROM (SELECT id, @n a FROM t ORDER BY id) q", "INSERT INTO tv SELECT id, MAX(@n) FROM t GROUP BY id", "INSERT INTO ta SELECT id, MAX(@n) FROM t GROUP BY id", "INSERT INTO tr SELECT id + 9, @n := @n + 1 FROM tr ORDER BY id",
+    ] {
+        assert!(a.run(q).await.starts_with("1235 @n given") || a.run(q).await.contains("@n given a value and read"), "{q}");
+    }
+    for (q, verb) in [("UPDATE v SET x = (@n := @n + 1)", "UPDATE"), ("UPDATE v SET x = 1 WHERE (@last := id) = 1", "UPDATE"), ("DELETE FROM v WHERE (@last := id) = 1", "DELETE")] {
+        assert_eq!(a.run(q).await, format!("1288 The target table v of the {verb} is not updatable"), "{q}");
+    }
+    assert_eq!(a.run("SELECT COUNT(*), SUM(x) FROM t; SELECT COUNT(*) FROM w; SELECT COUNT(*) FROM tr").await, "3|18\n0\n0");
+    a.run("SET @n = 0, @one = 1").await;
+    assert_eq!(a.run("INSERT INTO w SELECT id, up(1), @n FROM t ORDER BY id DESC; SELECT * FROM w ORDER BY id; UPDATE t SET x = far(1) ORDER BY id; SELECT x FROM t ORDER BY id").await, "ok 3\n1|3|3\n2|2|2\n3|1|1\nok 3\n4\n5\n6");
+    assert_eq!(a.run("DELETE FROM t WHERE plain(id) > 3; UPDATE v SET x = 9 WHERE id = @one; INSERT INTO tr SELECT id, @n FROM t; SELECT * FROM tr ORDER BY id").await, "ok 1\nok 1\nok 2\n1|6\n2|7");
+}
+
+/// What sleeps doesn't say of which type a variable is that was set to NULL, or that a prepared statement takes as what it was then.
+#[tokio::test]
+async fn a_session_sleeps_when_its_prepared_statements_need_no_more_than_their_text() {
+    let s = Server::start().await;
+    let mut a = s.connect(Some("test")).await;
+    a.run("CREATE TABLE t (id INT PRIMARY KEY, x DECIMAL(5,2)); INSERT INTO t VALUES (1, 2.50), (2, 1.00); SET @l = 0; PREPARE p FROM 'SELECT id, @l, @l := x FROM t ORDER BY id'").await;
+    let asleep = a.0.sleep().ok().unwrap();
+    let mut a = support::Client(s.engine.wake(asleep, Access::Full).await.unwrap());
+    assert_eq!(a.run("EXECUTE p").await, "1|0|2.50\n2|3|1.00");
+    let (why, session) = *a.0.sleep().err().unwrap();
+    assert_eq!(why, Awake::VariableType);
+    a.0 = session;
+    assert_eq!(a.run("DEALLOCATE PREPARE p; SET @l = 1; SET @l = NULL").await, "ok 0\nok 0\nok 0");
+    assert_eq!(a.0.sleep().err().unwrap().0, Awake::VariableType);
+}
+
 #[tokio::test]
 async fn a_reader_only_reads() {
     let s = Server::start().await;
@@ -2009,7 +2112,7 @@ async fn a_trigger_changes_the_variable_a_statement_reads() {
     c.run("CREATE TRIGGER i BEFORE INSERT ON t FOR EACH ROW BEGIN DECLARE x INT; SET x = bump(); END").await;
     let rows = "INSERT INTO t VALUES (1, 1, 0), (2, 2, 0), (3, 3, 0)";
     for (q, left) in [
-        ("UPDATE t SET d = @a WHERE n >= @a ORDER BY id", "1|1\n2|2\n3|3"), ("UPDATE v SET d = @a ORDER BY id", "1|1\n2|2\n3|3"), ("INSERT INTO t VALUES (4, 4, @a), (5, 5, @a)", "1|0\n2|0\n3|0\n4|1\n5|2"),
+        ("UPDATE t SET d = @a ORDER BY id", "1|1\n2|2\n3|3"), ("UPDATE v SET d = @a ORDER BY id", "1|1\n2|2\n3|3"), ("INSERT INTO t VALUES (4, 4, @a), (5, 5, @a)", "1|0\n2|0\n3|0\n4|1\n5|2"),
         ("REPLACE INTO t VALUES (1, 1, @a), (2, 2, @a)", "1|1\n2|2\n3|0"),
     ] {
         c.run(&format!("DELETE FROM t; {rows}")).await;
@@ -2128,23 +2231,7 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
         ("u", "SELECT id, @a FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
         ("u", "SELECT id, @a FROM t ORDER BY n", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
         ("u", "SELECT id, @a FROM t ORDER BY n LIMIT 3", "5/1/1 4/11/11 3/21/21|31"),
-        ("u", "SELECT id, @a FROM t ORDER BY @a, id DESC", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
-        ("u", "SELECT n, @a + 1 FROM t WHERE id > @a / 10", "5/2/1 4/12/11 3/22/21 2/32/31 1/42/41|51"),
-        ("u", "SELECT id, @a FROM t WHERE @a < 25 ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
-        ("u", "SELECT id, @a FROM t WHERE @a < 25 ORDER BY n", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
-        ("u", "SELECT g, @a FROM t GROUP BY g", "1/1/1 2/11/11 3/21/21|31"),
-        ("u", "SELECT g, SUM(n) + @a FROM t GROUP BY g", "1/10/1 2/16/11 3/22/21|31"),
-        ("u", "SELECT g, SUM(n + @a) FROM t GROUP BY g", "1/11/1 2/7/11 3/2/21|31"),
-        ("u", "SELECT g, MAX(n) FROM t GROUP BY g HAVING @a < 15", "1/5/1 2/3/11 3/1/21|31"),
-        ("u", "SELECT DISTINCT g, @a FROM t", "1/1/1 2/11/11 3/21/21|31"),
-        ("u", "SELECT id, @a FROM t WHERE id < 3 UNION ALL SELECT id, @a FROM t WHERE id > 3", "1/1/1 2/1/11 4/1/21 5/1/31|41"),
-        ("u", "SELECT id, @a FROM t WHERE id < 3 UNION SELECT id, @a FROM t WHERE id > 3", "1/1/1 2/1/11 4/1/21 5/1/31|41"),
-        ("u", "SELECT id, x FROM (SELECT id, @a AS x FROM t LIMIT 10) d", "1/1/1 2/1/11 3/1/21 4/1/31 5/1/41|51"),
         ("u", "SELECT id, @a FROM (SELECT id FROM t LIMIT 10) d", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
-        ("u", "SELECT id, ROW_NUMBER() OVER (ORDER BY id) + @a FROM t", "1/2/1 2/13/11 3/24/21 4/35/31 5/46/41|51"),
-        ("u", "SELECT id, (SELECT @a) FROM t", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
-        ("u", "SELECT id, (SELECT @a + x.n FROM t x WHERE x.id = t.id) FROM t", "1/6/1 2/15/11 3/24/21 4/33/31 5/42/41|51"),
-        ("u", "SELECT id, @a FROM w ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
         ("u", "SELECT id, f(1) FROM t ORDER BY id", "1/2/2 2/13/13 3/24/24 4/35/35 5/46/46|56"),
         ("u", "SELECT id, r() FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
         ("u", "SELECT id, r() FROM t ORDER BY n", "5/1/1 4/11/11 3/21/21 2/31/31 1/41/41|51"),
@@ -2152,11 +2239,6 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
         ("u", "SELECT id, c() FROM t ORDER BY n", "5/0/1 4/1/11 3/2/21 2/3/31 1/4/41|51"),
         ("u", "SELECT id, @a := id FROM t ORDER BY id", "1/1/1 2/2/2 3/3/3 4/4/4 5/5/5|15"),
         ("u", "SELECT id, @a := @a + 1 FROM t ORDER BY n", "5/2/2 4/13/13 3/24/24 2/35/35 1/46/46|56"),
-        ("u", "SELECT t.id, @a FROM t JOIN t y ON y.id = t.id ORDER BY t.id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
-        ("u", "SELECT t.id, @a FROM t JOIN t y ON y.n = t.n ORDER BY t.id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
-        ("u", "SELECT k + 5, @a FROM u ORDER BY k", "7/0 8/10 6/1/1 7/11/11|21"),
-        ("u", "SELECT k, @a FROM u ORDER BY a", "7/0 8/10 1/1/1 2/11/11|21"),
-        ("u", "SELECT id, IF(@a > 20, 1, 0) FROM t ORDER BY id", "1/0/1 2/0/11 3/1/21 4/1/31 5/1/41|51"),
         ("u", "SELECT id, CONCAT(@a, '') FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
         ("u", "SELECT SQL_BUFFER_RESULT id, @a FROM t ORDER BY id", "1/1/1 2/11/11 3/21/21 4/31/31 5/41/41|51"),
         ("plain", "SELECT id, @a FROM t", "1/1 2/1 3/1 4/1 5/1|1"),
@@ -2166,9 +2248,6 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
         ("plain", "SELECT id, @a := @a + 1 FROM t ORDER BY n", "5/2 4/3 3/4 2/5 1/6|6"),
     ] {
         c.run("TRUNCATE u; TRUNCATE plain; SET @a = 0").await;
-        if q.contains("FROM u") {
-            c.run("INSERT INTO u (a) VALUES (7), (8)").await;
-        }
         c.run("SET @a = 1").await;
         let said = c.run(&format!("INSERT INTO {into} (a, b) {q}")).await;
         let is = c.run(&format!("SELECT GROUP_CONCAT(CONCAT_WS('/', a, b, seen) ORDER BY k SEPARATOR ' '), @a FROM {into}")).await;
@@ -2178,7 +2257,6 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
     }
     let all = "SELECT GROUP_CONCAT(CONCAT_WS('/', k, IFNULL(a, '-'), IFNULL(b, '-'), IFNULL(seen, '-')) ORDER BY k SEPARATOR ' '), @a FROM u";
     for (q, left) in [
-        ("INSERT INTO u (k, a) SELECT id, @a FROM t ORDER BY id ON DUPLICATE KEY UPDATE b = @a, seen = VALUES(a)", "1/1/11/1 2/2/21/11 3/3/31/21 4/31/-/31 5/41/-/41|51"),
         ("REPLACE INTO u (k, a) SELECT id, @a FROM t ORDER BY id", "1/1/-/1 2/11/-/11 3/21/-/21 4/31/-/31 5/41/-/41|51"),
     ] {
         c.run("TRUNCATE u; INSERT INTO u (k, a) VALUES (1, 1), (2, 2), (3, 3); SET @a = 1").await;
@@ -2189,6 +2267,27 @@ async fn an_insert_evaluates_its_select_list_row_by_row() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+    // What the trigger changes is read in a condition, an order, beside groups or over a join, or the table is filled from itself: that hangs on the plan, and isn't stored.
+    for q in [
+        "SELECT id, IF(@a > 20, 1, 0) FROM t ORDER BY id",
+        "SELECT k + 5, @a FROM u ORDER BY k",
+        "SELECT k, @a FROM u ORDER BY a",
+        "SELECT id, @a FROM t WHERE id < 3 UNION ALL SELECT id, @a FROM t WHERE id > 3",
+        "SELECT id, @a FROM t WHERE id < 3 UNION SELECT id, @a FROM t WHERE id > 3",
+        "SELECT g, @a FROM t GROUP BY g",
+        "SELECT g, SUM(n) + @a FROM t GROUP BY g",
+        "SELECT g, SUM(n + @a) FROM t GROUP BY g",
+        "SELECT DISTINCT g, @a FROM t",
+        "SELECT id, x FROM (SELECT id, @a AS x FROM t LIMIT 10) d",
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY id) + @a FROM t",
+        "SELECT id, (SELECT @a) FROM t",
+        "SELECT id, (SELECT @a + x.n FROM t x WHERE x.id = t.id) FROM t",
+        "SELECT id, @a FROM w ORDER BY id",
+        "SELECT t.id, @a FROM t JOIN t y ON y.id = t.id ORDER BY t.id",
+        "SELECT t.id, @a FROM t JOIN t y ON y.n = t.n ORDER BY t.id",
+        "SELECT id, @a FROM t ORDER BY @a, id DESC", "SELECT n, @a + 1 FROM t WHERE id > @a / 10", "SELECT id, @a FROM t WHERE @a < 25 ORDER BY id", "SELECT id, @a FROM t WHERE @a < 25 ORDER BY n", "SELECT g, MAX(n) FROM t GROUP BY g HAVING @a < 15"] {
+        assert!(c.run(&format!("INSERT INTO u (a, b) {q}")).await.starts_with("1235 "), "{q}");
+    }
 }
 
 /// An expression makes a text of an ENUM and a SET: it sorts, compares and is stored as one. (MIN and MAX in groups
@@ -2388,9 +2487,9 @@ async fn a_parameter_has_the_type_of_what_stands_beside_it() {
     c.run("CREATE TRIGGER au BEFORE UPDATE ON a FOR EACH ROW BEGIN SET @seen = CONCAT_WS('/', NEW.b, NEW.m, NEW.s); SET @p = @p + 1; END").await;
     for (q, v, seen) in [
         ("b = ?", "'2.5'", "3/12345678901234567.8800/3"), ("b = b + ?", "'9007199254740993'", "18014398509481986/12345678901234567.8800/3"), ("b = fb(?)", "'9007199254740993'", "9007199254740994/12345678901234567.8800/3"),
-        ("m = m + ? WHERE @p >= 1", "'2.5'", "9007199254740993/12345678901234570.3800/3"), ("m = m + ? * @p", "'2.5'", "9007199254740993/12345678901234570.3800/3"), ("s = ?", "'9007199254740993'", "9007199254740993/12345678901234567.8800/9007199254740993"),
+        ("m = m + ? WHERE @q >= 1", "'2.5'", "9007199254740993/12345678901234570.3800/3"), ("m = m + ? * @p", "'2.5'", "9007199254740993/12345678901234570.3800/3"), ("s = ?", "'9007199254740993'", "9007199254740993/12345678901234567.8800/9007199254740993"),
     ] {
-        c.run(&format!("SET @v = {v}, @p = 1; PREPARE s FROM 'UPDATE a SET {q}'; BEGIN")).await;
+        c.run(&format!("SET @v = {v}, @p = 1, @q = 1; PREPARE s FROM 'UPDATE a SET {q}'; BEGIN")).await;
         let said = c.run("EXECUTE s USING @v").await;
         c.run("ROLLBACK").await;
         assert_eq!(c.run("SELECT @seen").await, seen, "{q} with {v}: {said}");

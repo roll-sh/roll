@@ -115,7 +115,7 @@ impl Binder<'_> {
             if !query.1.is_empty() {
                 return Err(Error::unsupported("a common table expression that reads an outer query").into());
             }
-            let query = Query { free: (self.varying, self.varying_ctes) == before, ..renamed(query.0, &t.columns)? };
+            let query = Query { free: self.assigns || (self.varying, self.varying_ctes) == before, ..renamed(query.0, &t.columns)? };
             // Read twice it is made once, and has no reader's condition in it.
             let twice = query.apart && query.columns.iter().any(|c| c.ty.kind == Kind::Decimal) && of.is_some_and(|q| walk::named(q, &t.name.name) > 1);
             let query = Query { takes: query.takes && !twice, ..query };
@@ -274,7 +274,17 @@ impl Binder<'_> {
             out = self.select_in(s, order, limit, locking, true);
             b = self.blocks.pop().unwrap();
         }
-        out.map(|(root, columns, plain)| (Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, otherwise: b.otherwise, rules: b.rules, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
+        out.map(|(mut root, columns, plain)| {
+            // (Most statements give no variable a value, and stay as they are.)
+            if self.assigns {
+                root.row_by_row(&|name| self.given_vars.contains_key(name));
+            }
+            let q = Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, otherwise: b.otherwise, rules: b.rules, ..Query::new(root, b.width, columns, b.subqueries.into()) };
+            if !self.assigns {
+                return (q, b.reads);
+            }
+            (q.evaluated_last(), b.reads)
+        })
     }
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking], grouped: bool) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
@@ -297,6 +307,21 @@ impl Binder<'_> {
         from.filter.append(&mut self.block().filter);
         self.lock_items(locking, &mut from.items)?;
 
+        // (MySQL binds the select list before WHERE.)
+        let given = self.given_vars.clone();
+        if s.filter.is_some() && self.opened {
+            let mut listed = |e: &ast::Expr| {
+                if let ast::ExprKind::AssignUserVar { name, .. } = &e.kind {
+                    self.given_vars.entry(name.name.to_lowercase()).or_insert(self.types.env.collation);
+                }
+                false
+            };
+            for i in &s.items {
+                if let SelectItem::Expr { expr, .. } = i {
+                    walk::any(expr, &mut listed);
+                }
+            }
+        }
         if let Some(f) = &s.filter {
             let e = self.during("where clause", Phase::Input, |b| {
                 b.stands = Stands::Itself;
@@ -319,6 +344,7 @@ impl Binder<'_> {
             self.block().aliases = items.iter().map(|i| (i.name.clone(), i.ast.clone().into_owned())).collect();
         }
 
+        let given = std::mem::replace(&mut self.given_vars, given);
         self.block().window_names = s.windows.clone();
         let groups = grouped || !s.group_by.is_empty()
             || items.iter().any(|i| self.groups(&i.ast))
@@ -384,6 +410,7 @@ impl Binder<'_> {
             exprs.push(e);
         }
         self.hands_out = false;
+        self.given_vars.extend(given);
         let mut columns = Vec::with_capacity(items.len());
         for (i, e) in items.iter().zip(&exprs) {
             let mut o = Output { origin: origin(&i.ast), ..Output::plain(i.name.clone(), e) };
@@ -901,8 +928,14 @@ impl Binder<'_> {
         let its_name = alias.clone();
         let slots = self.add(None, alias, columns)?;
         let me = self.blocks.len() - 1;
-        let lateral = reads.contains(&me);
+        let (lateral, outer) = (reads.contains(&me), !reads.is_empty());
         self.block().reads.extend(reads.into_iter().filter(|r| *r != me));
+        // (One with `:=` is made once in a statement, as MySQL makes it, also where a subquery is asked for each row.)
+        let mut q = q;
+        if self.assigns {
+            q.free = !outer;
+            self.lateral |= outer;
+        }
         let shown = q.apart || lateral || self.keeps_tables() || self.is_unmerged(&its_name);
         Ok(self.item(items, Item::Derived { slots, query: Arc::new(q), lateral, shown }))
     }
@@ -1193,7 +1226,7 @@ impl Column {
 
 impl Output {
     pub(crate) fn plain(name: String, e: &Expr) -> Output {
-        Output { name, ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None, origin: Origin::Computed }
+        Output { name, ty: e.ty.clone().given_out(), strength: e.strength, nullable: e.nullable, source: None, origin: Origin::Computed }
     }
 }
 

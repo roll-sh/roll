@@ -542,7 +542,7 @@ fn under(n: &Node, on: &Expr) -> Option<Node> {
             }
             return Some(planner::filter(n.clone(), vec![on.clone()]));
         }
-        Op::Filter { input, on: before } => Op::Filter { input: input.clone(), on: before.iter().chain([on]).cloned().collect() },
+        Op::Filter { input, on: before, single } => Op::Filter { input: input.clone(), on: before.iter().chain([on]).cloned().collect(), single: *single },
         Op::Sort { input, by, top: None } => Op::Sort { input: Arc::new(under(input, on)?), by: by.clone(), top: None },
         Op::Distinct { input, columns } => Op::Distinct { input: Arc::new(under(input, on)?), columns: *columns },
         Op::Set { first, rest } if rest.iter().all(|(op, _, _)| *op == SetOp::Union) => {
@@ -556,7 +556,7 @@ fn under(n: &Node, on: &Expr) -> Option<Node> {
 
 fn through(n: &Node, on: &Expr) -> Option<Node> {
     let op = match &n.op {
-        Op::Filter { input, on: before } => Op::Filter { input: Arc::new(through(input, on)?), on: before.clone() },
+        Op::Filter { input, on: before, single } => Op::Filter { input: Arc::new(through(input, on)?), on: before.clone(), single: *single },
         Op::Derived { slots, query, lateral, shown: true } => Op::Derived { slots: slots.clone(), query: Arc::new(into(query, on, slots)?), lateral: *lateral, shown: true },
         _ => return None,
     };

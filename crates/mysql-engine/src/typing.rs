@@ -197,6 +197,41 @@ fn is_extreme(name: &str) -> bool {
     matches!(name, "least" | "greatest")
 }
 
+/// A user variable that the statement may give another value. Its type is the one it had when the statement began, and whoever takes it as
+/// it stands gets a value of that type: 2.50 in a variable that was an integer is 3, and so it's stored. That is this cast to its own type.
+pub fn variable(name: String, ty: Type) -> Expr {
+    let it = of(ExprKind::UserVar(name), ty, true);
+    Expr { kind: ExprKind::Cast(Box::new(it.clone())), ..it }
+}
+
+fn is_variable(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Cast(its) if matches!(its.kind, ExprKind::UserVar(_)) && its.ty == e.ty)
+}
+
+/// A variable for whom takes it as another type: made of the value that it has now, and not of what that is in the variable's type.
+fn as_it_is(e: Expr) -> Expr {
+    match e.kind {
+        ExprKind::Cast(its) if matches!(its.kind, ExprKind::UserVar(_)) && its.ty == e.ty => *its,
+        kind => Expr { kind, ..e },
+    }
+}
+
+/// Whether both are integers, exact numbers, doubles or texts.
+fn alike(a: &Type, b: &Type) -> bool {
+    let sort = |t: &Type| match t.kind {
+        _ if t.is_integer() => 0,
+        Kind::Decimal => 1,
+        _ if t.is_real() => 2,
+        _ => 3,
+    };
+    sort(a) == sort(b)
+}
+
+/// A variable that is compared with these.
+fn compared(e: Expr, with: &[&Expr]) -> Expr {
+    if is_variable(&e) && !with.iter().all(|w| alike(&w.ty, &e.ty)) { as_it_is(e) } else { e }
+}
+
 /// The first argument whose digits a function hands on, if it does.
 pub fn hands_on_from(name: &str) -> Option<usize> {
     match name {
@@ -216,7 +251,8 @@ fn hands_on(e: &mut Expr) -> bool {
     };
     match &mut e.kind {
         // (A constant may have been calculated here already: `Typing::kept`. A slot has what somebody else calculated.)
-        ExprKind::Const(_) | ExprKind::Slot(_) | ExprKind::Outer(..) => {}
+        ExprKind::Const(_) | ExprKind::Slot(_) | ExprKind::Outer(..) | ExprKind::Scalar(_) => {}
+        ExprKind::AssignUserVar(_, its) => of(its),
         ExprKind::Call { function, args } => {
             let Some(from) = hands_on_from(function.0.name()) else { return false };
             Arc::make_mut(&mut function.0).kept = true;
@@ -266,9 +302,39 @@ impl Typing<'_> {
                 _ => {}
             }
         }
+        if args.iter().any(is_variable) {
+            args = self.taken(&bound, args)?;
+        }
         // (Two that were collected have room for four, and a long sum is made of such pairs.)
         args.shrink_to_fit();
         Ok(Expr { kind: ExprKind::Call { function: Function::new(bound), args }, ty, nullable, strength })
+    }
+
+    /// The variables among a function's arguments, as it takes them. What hands a value on as it is, or makes days or a document of it,
+    /// takes one as its type, and so does what calculates in integers. Everything else takes the value that it has now: `@n + 0.5`
+    /// counts with 2.50 where `@n + 1` counts with 3, in a variable that was an integer.
+    fn taken(self, of: &func::Call, args: Vec<Expr>) -> Result<Vec<Expr>> {
+        let name = of.name();
+        let calculates = matches!(name, "+" | "-" | "*" | "/" | "%" | "mod" | "div" | "neg" | "abs" | "round" | "truncate" | "ceil" | "ceiling" | "floor");
+        let hands_on = calculates || hands_on_from(name).is_some();
+        let days = match name {
+            // (How many days it adds isn't one.)
+            "date_add" | "date_sub" | "adddate" | "subdate" => 1,
+            _ if func::takes_days(name) => usize::MAX,
+            _ => 0,
+        };
+        let all = args.iter().all(|a| alike(&a.ty, &of.ty));
+        args.into_iter().enumerate().map(|(n, a)| Ok(match &a.ty {
+            _ if !is_variable(&a) => a,
+            ty if ty.is_numeric() => {
+                let its = n < days || name.starts_with("json_") || hands_on && alike(ty, &of.ty) && (all || !calculates || !of.ty.is_integer());
+                if its { a } else { as_it_is(a) }
+            }
+            // A text's number is that of the value too, not of the 15 digits that a double has as a text.
+            _ if calculates && of.ty.is_real() => self.cast(a, Type::double())?,
+            _ if calculates || matches!(name, "&" | "|" | "^" | "<<" | ">>" | "~") || days == 1 && n > 0 => as_it_is(a),
+            _ => a,
+        })).collect()
     }
 
     /// What an aggregate found: of a DECIMAL(65, 30) with the zeros of its type, unless its digits count.
@@ -450,6 +516,8 @@ impl Typing<'_> {
             }
         }
         let upto = if below_it { Compare::Lt } else { Compare::Le };
+        let x = compared(x, &[&low, &high]);
+        let (low, high) = (compared(low, &[&x]), compared(high, &[&x]));
         if !x.is_light() && !crate::bounds::doubles() {
             let nullable = x.nullable || low.nullable || high.nullable;
             let mut both = vec![(Compare::Ge, low, By(above)), (upto, high, By(below))];
@@ -487,6 +555,8 @@ impl Typing<'_> {
         let b = self.fit(b, &a);
         let a = self.fit(a, &b);
         let by = self.by(&a, &b, op.sql())?;
+        let a = compared(a, &[&b]);
+        let b = compared(b, &[&a]);
         let nullable = op != Compare::NullSafeEq && (a.nullable || b.nullable);
         Ok(truth(ExprKind::Compare(op, Box::new(a), Box::new(b), by), nullable))
     }
@@ -955,6 +1025,7 @@ impl Typing<'_> {
             (b, by)
         }).collect();
         let values = self.values(&a, &list)?;
+        let a = if is_variable(&a) { compared(a, &list.iter().map(|(e, _)| e).collect::<Vec<_>>()) } else { a };
         Ok(truth(ExprKind::In(Box::new(a), Arc::new(list), values), nullable))
     }
 
@@ -1001,10 +1072,13 @@ impl Typing<'_> {
 
     pub fn case(self, operand: Option<Expr>, whens: Vec<(Expr, Expr)>, otherwise: Option<Expr>) -> Result<Expr> {
         let results = || whens.iter().map(|(_, r)| r).chain(&otherwise);
-        let ty = self.unify(results(), "case")?.computed();
+        // (What was taken has the text that it had.)
+        let ty = Type { calculated: results().any(|r| r.ty.calculated), ..self.unify(results(), "case")?.computed() };
         let nullable = otherwise.is_none() || results().any(|r| r.nullable);
         let strength = results().map(|r| r.strength).min().unwrap_or(Coercibility::Ignorable);
-        let otherwise = otherwise.map(Box::new);
+        let its = |r: Expr| if alike(&r.ty, &ty) { r } else { as_it_is(r) };
+        let whens: Vec<_> = whens.into_iter().map(|(w, r)| (w, its(r))).collect();
+        let otherwise = otherwise.map(|r| Box::new(its(r)));
         let kind = match operand {
             None => ExprKind::Case { whens, otherwise },
             Some(o) => {
@@ -1052,6 +1126,7 @@ impl Typing<'_> {
         if e.ty == ty {
             return Ok(e);
         }
+        let e = if alike(&e.ty, &ty) { e } else { as_it_is(e) };
         let strength = Arg::of(ty.clone()).coercibility;
         // A text that is no date casts to NULL.
         let nullable = e.nullable || ty.is_temporal() || ty.kind == Kind::Json;

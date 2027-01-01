@@ -29,7 +29,8 @@ use crate::access::rights::Rights;
 use crate::api::Killer;
 use crate::catalog::programs::Kind;
 use crate::catalog::shelf::Compiled;
-use crate::catalog::{Made, Routine, Table, same_name};
+use crate::bind::numbering::{Behind, Mentioned, Named};
+use crate::catalog::{Made, Relation, Routine, Table, same_name};
 use crate::error::from_parser;
 use crate::exec::Cx;
 use crate::family::name_of;
@@ -584,6 +585,58 @@ impl Session {
         Ok(found)
     }
 
+    /// What the functions and triggers that a statement has met do with user variables, and whatever they call.
+    pub(crate) async fn look_behind(&self, behind: &mut Behind, functions: &Functions, relations: &crate::bind::Relations) -> Result<()> {
+        for (key, routine) in functions {
+            if let (Some(r), false) = (routine, behind.functions.contains_key(key)) {
+                let all = self.mentioned(&r.schema, [r.program.named(&r.body)]).await?;
+                if !all.is_empty() {
+                    behind.functions.insert(key.clone(), all);
+                }
+            }
+        }
+        for (called, relation) in relations {
+            if let Some(Relation::Table(t)) = relation.as_deref() && !t.triggers.is_empty() && !behind.triggers.contains_key(&t.id) {
+                let all = self.mentioned(&called.name.schema, t.triggers.iter().map(|t| t.program.named(&t.body))).await?;
+                if !all.is_empty() {
+                    behind.triggers.insert(t.id, all);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn mentioned(&self, schema: &str, bodies: impl IntoIterator<Item = Arc<Named>>) -> Result<Mentioned> {
+        let (mut all, mut met, mut changed) = (Mentioned::default(), std::collections::HashSet::new(), std::collections::HashSet::new());
+        let mut next: Vec<(String, Arc<Named>)> = bodies.into_iter().map(|b| (schema.to_string(), b)).collect();
+        while let Some((schema, named)) = next.pop() {
+            self.killer.check()?;
+            all.add(&named.variables);
+            for (kind, calls) in [(Kind::Function, &named.functions), (Kind::Procedure, &named.procedures)] {
+                for (its, name) in calls {
+                    let key = kind.name(its.as_deref().unwrap_or(&schema), name);
+                    if met.insert(key.clone()) && let Some(r) = self.engine.catalog.routine(&key).await? {
+                        next.push((r.schema.clone(), r.program.named(&r.body)));
+                    }
+                }
+            }
+            // What it changes has triggers of its own.
+            for (its, name) in &named.changed {
+                let key = (its.as_ref().unwrap_or(&schema).clone(), name.clone());
+                if changed.contains(&key) {
+                    continue;
+                }
+                match self.engine.catalog.relation(&key.0, &key.1).await?.as_deref() {
+                    Some(Relation::Table(t)) => next.extend(t.triggers.iter().map(|t| (key.0.clone(), t.program.named(&t.body)))),
+                    Some(Relation::View(v)) => next.push((v.schema.clone(), Arc::new(Named::of_view(&v.query)))),
+                    _ => {}
+                }
+                changed.insert(key);
+            }
+        }
+        Ok(all)
+    }
+
     pub(crate) fn fresh_warnings(&self) -> Warnings {
         Warnings { max: self.vars.number("max_error_count") as usize, ..Warnings::default() }
     }
@@ -597,7 +650,9 @@ impl Session {
     fn converted(&mut self, v: &Value, from: &Type, to: &Type, name: &str) -> Result<Value> {
         let mut env = self.env();
         env.writing = true;
-        let out = cast::store(v, from, to, name, &mut env);
+        // (An exact number goes into a text with the digits that it has, as into a column: `typing::with_its_digits`.)
+        let its = (to.is_string() && from.kind == mysql_types::Kind::Decimal).then(|| Type { scale: mysql_types::types::NOT_FIXED, ..from.clone() });
+        let out = cast::store(v, its.as_ref().unwrap_or(from), to, name, &mut env);
         self.keep_env(env);
         out
     }
