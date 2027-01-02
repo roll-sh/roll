@@ -324,6 +324,9 @@ pub(crate) async fn put_legal_hold(ctx: &mut Ctx, bucket: &Bucket, body: Body) -
     Ok(r)
 }
 
+/// How long it's asked for one key after the other whether they may be deleted, until others get a turn.
+const A_TURN: std::time::Duration = std::time::Duration::from_millis(5);
+
 /// DeleteObjects, with a `VersionId` per key.
 pub(crate) async fn delete_objects(ctx: &mut Ctx, bucket: &Bucket, body: Body) -> Reply {
     let bypass = bypass(ctx)?;
@@ -334,7 +337,13 @@ pub(crate) async fn delete_objects(ctx: &mut Ctx, bucket: &Bucket, body: Body) -
     let mut errors = Vec::new();
     let mut denied = 0;
     let mut items = Vec::with_capacity(req.keys.len());
+    let mut began = std::time::Instant::now();
     for (key, vid) in req.keys.into_iter().zip(req.version_ids) {
+        // (A thousand keys and a long policy take a while: others get their turns in between.)
+        if began.elapsed() > A_TURN {
+            tokio::task::yield_now().await;
+            began = std::time::Instant::now();
+        }
         match vid {
             Some(id) if !valid_version_id(&id) => errors.push(v::DeleteFailure { key, version_id: Some(id), code: Code::InvalidArgument, message: "Invalid version id specified".into() }),
             vid => {
