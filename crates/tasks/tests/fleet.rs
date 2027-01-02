@@ -75,11 +75,12 @@ fn bucket() -> (Arc<dyn ObjectStore>, String) {
     }
 }
 
-/// Counts who asks for a log entry that isn't there: what a standby does.
-#[derive(Debug)]
+/// Counts who asks for a log entry: a standby does, and nobody else while a leader leads. While `held` they wait.
+#[derive(Debug, Default)]
 struct Asked {
     inner: InMemory,
     next: AtomicU64,
+    held: tokio::sync::watch::Sender<bool>,
 }
 
 impl std::fmt::Display for Asked {
@@ -99,6 +100,7 @@ impl ObjectStore for Asked {
     async fn get_opts(&self, from: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
         if from.as_ref().contains("/wal/") {
             self.next.fetch_add(1, Ordering::Relaxed);
+            let _ = self.held.subscribe().wait_for(|held| !held).await;
         }
         self.inner.get_opts(from, opts).await
     }
@@ -261,6 +263,12 @@ impl Fleet {
     fn non_leader(&self, except: &[usize]) -> usize {
         let l = self.leader();
         (0..self.nodes.len()).find(|i| Some(*i) != l && !except.contains(i)).expect("a node that doesn't lead")
+    }
+
+    /// The folder of a node's copy of the cell. Each copy has one of its own, and there's one at a time.
+    fn copy_of(&self, node: usize) -> Option<std::path::PathBuf> {
+        let dirs = std::fs::read_dir(self.dir.path().join(format!("node-{node}"))).ok()?;
+        dirs.flatten().map(|d| d.path()).filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("copy-"))).max()
     }
 
     fn tenures(&self) -> Vec<u64> {
@@ -619,7 +627,7 @@ async fn a_server_exists_while_its_data_does() {
 /// With nothing to follow a standby looks less and less often; with the first new entry it's as often as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_standby_looks_less_often_while_nothing_comes() {
-    let objects = Arc::new(Asked { inner: InMemory::new(), next: Default::default() });
+    let objects = Arc::new(Asked::default());
     let mut f = Fleet::start_on(objects.clone(), "tasks".into(), Leases::Memory(MemoryStore::new())).await;
     f.add().await;
     f.add().await;
@@ -648,15 +656,13 @@ async fn a_standby_looks_less_often_while_nothing_comes() {
     assert!(quiet().await <= 7);
 }
 
-/// While a standby waits longest, so much comes that the log is pruned past its copy. It notices at its next look, not only at the next
-/// of its occasional checks, and copies the cell again.
+/// Before a standby looks again, so much comes that the log is pruned past its copy. It notices soon, not only at the next of its
+/// occasional checks, and copies the cell again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_standby_that_the_log_was_pruned_past_copies_it_again() {
-    let (objects, prefix) = bucket();
-    let mut f = Fleet::start_on(objects, prefix, Leases::Memory(MemoryStore::new())).await;
+    let objects = Arc::new(Asked::default());
+    let mut f = Fleet::start_on(objects.clone(), "tasks".into(), Leases::Memory(MemoryStore::new())).await;
     f.tune = |cfg| {
-        cfg.follow_every = Duration::from_millis(500);
-        cfg.follow_most = Duration::from_secs(5);
         cfg.check_every = Duration::from_secs(3600);
         cfg.log.snapshot_bytes = 200_000;
     };
@@ -664,23 +670,27 @@ async fn a_standby_that_the_log_was_pruned_past_copies_it_again() {
     f.add().await;
     f.settle().await;
     f.standby_caught_up().await;
-    tokio::time::sleep(Duration::from_secs(9)).await;
     let leader = f.leader().unwrap();
     let standby = 1 - leader;
     let recv = Receiver::start().await;
-    let began = f.nodes[standby].tasks.status().following.unwrap();
-    // Until what it needs next is gone. (Its next look may come before that: then it's the one after the next.)
+    let began = f.copy_of(standby).expect("it has a copy");
+    objects.held.send_replace(true);
     let until = Instant::now() + Duration::from_secs(60);
     loop {
-        for _ in 0..20 {
-            publish(&f.nodes[leader].base, json!({"url": recv.url("/much"), "body": "x".repeat(20_000), "delay": "1h"})).await;
-        }
         let (pruned, follows) = (f.nodes[leader].tasks.log_stats().unwrap().pruned, f.nodes[standby].tasks.status().following);
         if follows.is_some_and(|s| pruned > s) {
             break;
         }
-        assert!(Instant::now() < until, "the log was never pruned past the standby: {pruned}, {follows:?}, from {began} on");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(Instant::now() < until, "the log was never pruned past the standby: {pruned}, {follows:?}");
+        for _ in 0..20 {
+            publish(&f.nodes[leader].base, json!({"url": recv.url("/much"), "body": "x".repeat(20_000), "delay": "1h"})).await;
+        }
+    }
+    objects.held.send_replace(false);
+    let until = Instant::now() + Duration::from_secs(30);
+    while f.copy_of(standby).is_none_or(|now| now == began) {
+        assert!(Instant::now() < until, "it follows nothing any more: {:?}", f.nodes[standby].tasks.status());
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     f.standby_caught_up().await;
 }
