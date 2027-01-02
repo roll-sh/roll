@@ -27,8 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-/// So many annotations an outcome may bring.
+/// So many annotations an outcome may bring, and so much they may take for all messages it's for together.
 const ANNOTATIONS: usize = 1_000;
+const COPIES: usize = 16 << 20;
 /// Our session incoming window (transfer frames), refreshed when half used.
 const IN_WINDOW: u32 = 8192;
 const OUT_WINDOW: u32 = u32::MAX;
@@ -1178,6 +1179,10 @@ impl Session {
             Some(DeliveryState::Modified { delivery_failed, undeliverable_here, message_annotations: Some(Value::Map(anns)) }) => {
                 let mut annotations = mq_core::FieldTable::new();
                 annotations.insert_all(anns.iter().filter_map(|(k, v)| Some((k.as_str().filter(|k| k.starts_with("x-opt-"))?, message::to_091(v)?))));
+                // (Nothing is settled yet: the messages stay with the client, and go back as its session ends.)
+                if annotations.weighs(|_| true).saturating_mul(ids.len()) > COPIES {
+                    return self.fail(out, AmqpErr::new("amqp:not-allowed", format!("an outcome's annotations take more than {COPIES} bytes for its {} messages", ids.len())));
+                }
                 (!annotations.is_empty()).then_some(Modification { annotations, delivery_failed: *delivery_failed, undeliverable_here: *undeliverable_here })
             }
             _ => None,

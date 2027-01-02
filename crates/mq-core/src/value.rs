@@ -47,7 +47,35 @@ const MAX_DEPTH: usize = 64;
 
 pub type DecodeResult<T> = Result<T, DecodeError>;
 
+impl FieldTable {
+    /// What it takes of memory beside itself. (On the wire an entry may be a few bytes.)
+    pub fn takes(&self) -> usize {
+        self.0.capacity() * size_of::<(String, FieldValue)>() + self.0.iter().map(|(k, v)| k.capacity() + v.takes()).sum::<usize>()
+    }
+
+    /// What a copy of those entries takes, here and as it's stored.
+    pub fn weighs(&self, which: impl Fn(&str) -> bool) -> usize {
+        let mut stored = BytesMut::new();
+        let here = self.0.iter().filter(|(k, _)| which(k)).map(|(k, v)| {
+            put_shortstr(&mut stored, k);
+            v.encode(&mut stored);
+            size_of::<(String, FieldValue)>() + k.len() + v.takes()
+        });
+        here.sum::<usize>() + stored.len()
+    }
+}
+
 impl FieldValue {
+    fn takes(&self) -> usize {
+        match self {
+            FieldValue::ShortStr(s) => s.capacity(),
+            FieldValue::Table(t) => t.takes(),
+            FieldValue::Array(a) => a.capacity() * size_of::<FieldValue>() + a.iter().map(FieldValue::takes).sum::<usize>(),
+            // (A part of what was read.)
+            _ => 0,
+        }
+    }
+
     pub fn str(s: impl Into<String>) -> Self {
         FieldValue::LongStr(Bytes::from(s.into()))
     }
@@ -497,6 +525,15 @@ mod tests {
         let large = |from: i64| -> FieldTable { (0..100).map(|i| (i.to_string(), FieldValue::I64(i + from))).collect() };
         let turned = FieldTable(large(0).0.into_iter().rev().collect());
         assert!(large(0).equivalent(&turned) && !large(0).equivalent(&large(1)));
+    }
+
+    #[test]
+    fn what_a_copy_takes() {
+        let long = FieldTable::from_iter([("x-opt-a", FieldValue::LongStr(Bytes::from(vec![7; 1000])))]);
+        assert!((1000..1200).contains(&long.weighs(|_| true)) && long.weighs(|k| k != "x-opt-a") == 0);
+        // (A byte or two each on the wire.)
+        let many = FieldTable::from_iter([("x-opt-a", FieldValue::Array(vec![FieldValue::Void; 1000]))]);
+        assert!(many.weighs(|_| true) > 1000 * size_of::<FieldValue>());
     }
 
     /// A table with `depth` more, or arrays, in each other, as bytes. (Built from the inside: nothing here goes that deep.)

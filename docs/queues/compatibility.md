@@ -270,3 +270,6 @@ says otherwise.
 - **MQTT QoS 2** is downgraded to QoS 1, as in RabbitMQ (`qos2_downgraded`).
 - **An MQTT 5 packet** may have 1,000 user properties, and a will as many. With more the connection
   ends with reason code 0x97 (quota exceeded).
+- **An AMQP 1.0 `modified` outcome** may bring 1,000 annotations, and they may take 16 MB for all the
+  messages it's for together; with more the session ends with `amqp:not-allowed`. A message whose
+  `x-opt-*` annotations would take more than 64 KB afterwards keeps those it has.
