@@ -50,8 +50,12 @@ pub struct Asker {
 
 impl Asker {
     pub(crate) fn of(caller: &Caller, parts: &axum::http::request::Parts) -> Asker {
-        let ip = roll_cluster::client_in(&parts.extensions).and_then(|a| a.parse::<IpAddr>().ok());
-        let visitor = || parts.headers.get(VISITOR)?.to_str().ok()?.trim().parse::<IpAddr>().ok();
+        Asker::by(caller, &parts.extensions, &parts.headers)
+    }
+
+    pub(crate) fn by(caller: &Caller, ext: &axum::http::Extensions, headers: &axum::http::HeaderMap) -> Asker {
+        let ip = roll_cluster::client_in(ext).and_then(|a| a.parse::<IpAddr>().ok());
+        let visitor = || headers.get(VISITOR)?.to_str().ok()?.trim().parse::<IpAddr>().ok();
         Asker::at(caller, if ip.is_some_and(|ip| ip.to_canonical().is_loopback()) { visitor().or(ip) } else { ip })
     }
 

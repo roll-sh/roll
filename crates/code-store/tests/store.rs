@@ -465,3 +465,35 @@ async fn a_page_of_history_is_read_at_once() {
     }
     assert!(asked.iter().all(|n| *n == asked[0]), "reads for 5, 50, all and hers: {asked:?}");
 }
+
+/// What one walk finds `b` to have alone is what asking for each of its commits finds, on histories with merges either way.
+#[tokio::test]
+async fn what_one_has_alone_is_found_at_once() {
+    for start in 0..6u64 {
+        let (_d, store, root) = setup().await;
+        let mut dice = start.wrapping_mul(0x9e37_79b9) + 1;
+        let mut up_to = |n: usize| {
+            dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (dice >> 33) as usize % n
+        };
+        let (mut a, mut b) = (root, root);
+        for n in 0..40 {
+            let (tip, other) = if up_to(2) == 0 { (&mut a, b) } else { (&mut b, a) };
+            let merges = if up_to(6) == 0 && *tip != other { vec![other] } else { vec![] };
+            let new = NewChangeset { base: Some(*tip), other_parents: merges, author: sig(), committer: None, message: format!("{n}"), edits: vec![write(&format!("f{}", n % 5), &format!("{n}\n"))] };
+            *tip = store.create_changeset(REPO, new).await.unwrap();
+            let met = store.meet(REPO, &a, &b, 1000, 10_000).unwrap();
+            let mut alone: Vec<ChangesetId> = met.of_b_alone().copied().collect();
+            alone.sort();
+            // All of b's history, asked one by one.
+            let (mut seen, mut next) = (std::collections::BTreeSet::new(), vec![b]);
+            while let Some(id) = next.pop() {
+                if seen.insert(id) {
+                    next.extend(store.meta(REPO, &id).unwrap().unwrap().cs.parents.iter().copied());
+                }
+            }
+            let lacks: Vec<ChangesetId> = seen.into_iter().filter(|id| !store.is_ancestor(REPO, id, &a).unwrap()).collect();
+            assert_eq!(alone, lacks, "history {start}, step {n}");
+        }
+    }
+}

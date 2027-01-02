@@ -32,6 +32,7 @@ pub mod github;
 pub mod hosts;
 pub mod inbox;
 mod files_room;
+mod apart;
 pub mod places;
 mod intake;
 mod mcp_room;
@@ -697,6 +698,8 @@ pub struct Code {
     pub(crate) intake: intake::Intake,
     /// What files take while they're read and sent.
     pub(crate) files: Arc<files_room::Files>,
+    /// What revisions have that the default branch lacks.
+    pub(crate) aparts: apart::Aparts,
     /// Places to look through a repo's history and folders.
     pub(crate) looks: places::Places,
     /// What `/v1/code/mcp`'s requests take.
@@ -938,6 +941,7 @@ impl Code {
             compare_lines: Cache::new(1024),
             release_previous: Cache::new(4096),
             trending: Default::default(),
+            aparts: apart::Aparts::new(),
             looks: places::Places::new("The server is busy looking through repositories just now: try again in a moment"),
             previews: RwLock::new(None),
             runner: RwLock::new(None),

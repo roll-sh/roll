@@ -17,7 +17,7 @@ use std::sync::Arc;
 const LAST_CHANGE_SCAN: usize = 5_000;
 /// So much of a history is read for anybody: a page of it that nothing is left out of is no more. What goes on from there has a place
 /// ([`crate::places`]), and looks after every so many whether anybody still waits for it.
-const LOOK_FREE: usize = 1_000;
+pub(crate) const LOOK_FREE: usize = 1_000;
 const LOOK_STEP: usize = 1_000;
 /// So long a blame goes back at most.
 const BLAME_TIME: std::time::Duration = std::time::Duration::from_secs(8);
@@ -365,45 +365,48 @@ impl Code {
     /// untrusted change's writes, a queue tip built on one), and it hasn't landed since (a writer
     /// let it onto the default branch). One indexed lookup; a team's own branches and changes
     /// aren't in it. A failed lookup counts as outside.
-    pub(crate) fn outside_at(&self, r: &RepoRow, cs: &ChangesetId) -> bool {
+    pub(crate) async fn outside_at(&self, asker: &Asker, r: &RepoRow, cs: &ChangesetId) -> Result<bool> {
         match self.db.outside_of(&r.id, &[cs_id(cs)]) {
-            Ok(set) => !set.is_empty() && !self.on_default(r, cs),
-            Err(_) => true,
+            Ok(set) if set.is_empty() => Ok(false),
+            Ok(_) => Ok(self.apart(asker, r, cs).await?.lacks(cs)),
+            Err(_) => Ok(true),
         }
     }
 
-    /// Whether `cs` is on the default branch (landed, so a writer let it in).
-    pub(crate) fn on_default(&self, r: &RepoRow, cs: &ChangesetId) -> bool {
-        self.head(r).ok().flatten().is_some_and(|h| self.store.is_ancestor(&r.id, cs, &h).unwrap_or(false))
+    /// `outside_at` for a revision an answer names (`cs_…`), marking the answer and its `lists`. Whether it marked.
+    pub(crate) async fn mark_at(&self, asker: &Asker, r: &RepoRow, rev: Option<&str>, v: &mut Value, lists: &[&str]) -> Result<bool> {
+        let Some(cs) = rev.and_then(|rev| self.store.resolve(&r.id, rev).ok().flatten()) else { return Ok(false) };
+        let outside = self.outside_at(asker, r, &cs).await?;
+        if outside {
+            mark_outside(v, lists);
+        }
+        Ok(outside)
     }
 
-    /// `outside_at` for a revision an answer names (`cs_…`), marking the answer and its `lists`;
-    /// `changesets` lists items named by changeset (`key`), marked only when off the default
-    /// branch (a fork's chain runs into landed history). Whether it marked.
-    pub(crate) fn mark_at(&self, r: &RepoRow, rev: Option<&str>, v: &mut Value, lists: &[&str], changesets: Option<(&str, &str)>) -> bool {
-        let Some(cs) = rev.and_then(|rev| self.store.resolve(&r.id, rev).ok().flatten()) else { return false };
-        if !self.outside_at(r, &cs) {
-            return false;
+    /// Marks the items of `list` that name (`key`) a changeset of a fork's, all in the history of `rev`: only
+    /// those off the default branch (a fork's chain runs into landed history).
+    pub(crate) async fn mark_listed(&self, asker: &Asker, r: &RepoRow, rev: Option<&str>, v: &mut Value, (list, key): (&str, &str)) -> Result<()> {
+        let ids: Vec<String> = v[list].as_array().into_iter().flatten().filter_map(|i| i[key].as_str().map(str::to_string)).collect();
+        // One lookup for the list; only a fork's own changesets are checked against the default branch, all at once.
+        let theirs = self.db.outside_of(&r.id, &ids).unwrap_or_else(|_| ids.iter().cloned().collect());
+        if theirs.is_empty() {
+            return Ok(());
         }
-        mark_outside(v, lists);
-        if let Some((list, key)) = changesets {
-            // One lookup for the list; only a fork's own changesets are checked against the default
-            // branch (each once).
-            let ids: Vec<String> = v[list].as_array().into_iter().flatten().filter_map(|i| i[key].as_str().map(str::to_string)).collect();
-            let theirs = self.db.outside_of(&r.id, &ids).unwrap_or_else(|_| ids.iter().cloned().collect());
-            let mut landed: HashMap<String, bool> = HashMap::new();
-            for item in v[list].as_array_mut().into_iter().flatten() {
-                let Some(id) = item[key].as_str().map(str::to_string) else { continue };
-                if !theirs.contains(&id) {
-                    continue;
-                }
-                let on = *landed.entry(id.clone()).or_insert_with(|| self.store.resolve(&r.id, &id).ok().flatten().is_some_and(|c| self.on_default(r, &c)));
-                if !on {
-                    item["outside"] = json!(true);
-                }
+        let apart = match rev.and_then(|rev| self.store.resolve(&r.id, rev).ok().flatten()) {
+            Some(tip) => Some(self.apart(asker, r, &tip).await?),
+            None => None,
+        };
+        for item in v[list].as_array_mut().into_iter().flatten() {
+            let Some(id) = item[key].as_str().filter(|id| theirs.contains(*id)) else { continue };
+            let lacks = match (&apart, parse_cs_id(id)) {
+                (Some(a), Some(cs)) => a.lacks(&cs),
+                _ => true,
+            };
+            if lacks {
+                item["outside"] = json!(true);
             }
         }
-        true
+        Ok(())
     }
     pub(crate) fn resolve_rev(&self, r: &RepoRow, rev: &str) -> Result<ChangesetId> {
         self.store.resolve(&r.id, rev.trim())?.ok_or_else(|| Error::NotFound(format!("revision {rev}")))
@@ -1173,7 +1176,7 @@ fn ref_json(i: &code_store::RefInfo) -> Value {
 }
 
 /// A full `cs_…` id (64 hex) as the changeset it names; anything else is none.
-fn parse_cs_id(id: &str) -> Option<ChangesetId> {
+pub(crate) fn parse_cs_id(id: &str) -> Option<ChangesetId> {
     let hex = id.strip_prefix("cs_")?;
     if hex.len() != 64 {
         return None;

@@ -346,10 +346,10 @@ impl Code {
 
     /// One change or work item as a document: its title, its whole text, its URL and what else
     /// says what it is.
-    pub async fn document(&self, caller: &Caller, id: &str) -> Result<Value> {
+    pub async fn document(&self, caller: &Caller, asker: &Asker, id: &str) -> Result<Value> {
         let missing = || Error::NotFound(format!("document {id}"));
         if id.starts_with("f.") {
-            return self.file_document(caller, id).await;
+            return self.file_document(caller, asker, id).await;
         }
         // Not found stays not found (whatever was missing); anything else (the database) is itself.
         let hide = |e: Error| if matches!(e, Error::NotFound(_)) { missing() } else { e };
@@ -384,7 +384,7 @@ impl Code {
 
     /// A file match as a document: the lines around it at the revision searched (up to
     /// [`FILE_LINES`]), on the repo's owner (the id names the repo).
-    async fn file_document(&self, caller: &Caller, id: &str) -> Result<Value> {
+    async fn file_document(&self, caller: &Caller, asker: &Asker, id: &str) -> Result<Value> {
         let missing = || Error::NotFound(format!("document {id}"));
         let (repo_id, rev, path, line) = parse_file_id(id).ok_or_else(missing)?;
         let r = self.db.repo_by_id(&repo_id)?.ok_or_else(missing)?;
@@ -402,7 +402,7 @@ impl Code {
         // Text at a fork's change's revision is an outsider's: marked so, lockdown withholds it,
         // as every read at a revision does (`Code::outside_at`); a team's own branches read as
         // they are.
-        let outside = self.outside_at(&r, &cs);
+        let outside = self.outside_at(asker, &r, &cs).await?;
         Ok(json!({
             "id": id,
             "title": format!("{}: {path}", r.full_name()),

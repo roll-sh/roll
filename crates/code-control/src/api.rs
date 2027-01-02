@@ -669,8 +669,8 @@ async fn search_documents(State(code): S, caller: Caller, parts: Parts, Q(q): Q<
 
 /// One change (`chg_…`) or work item (`wi_…`) of the caller's own repos as a document: the
 /// `fetch` tool's route.
-async fn get_document(State(code): S, caller: Caller, Path(id): Path<String>) -> Result<Json<Value>> {
-    Ok(Json(code.document(&caller, &id).await?))
+async fn get_document(State(code): S, caller: Caller, parts: Parts, Path(id): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(code.document(&caller, &Asker::of(&caller, &parts), &id).await?))
 }
 
 #[derive(Deserialize)]
@@ -784,7 +784,7 @@ async fn tree_at(code: Arc<Code>, caller: Caller, parts: Parts, owner: String, r
     let mut v = code.tree_view(&Asker::of(&caller, &parts), &r, &rev, &path, matches!(q.fold.as_deref(), Some("1" | "true"))).await?;
     // A fork's tree names its own files (MCP's lockdown), the root's too.
     let cs = v["changeset"].as_str().map(str::to_string);
-    let outside = code.mark_at(&r, cs.as_deref(), &mut v, &["entries"], None);
+    let outside = code.mark_at(&Asker::of(&caller, &parts), &r, cs.as_deref(), &mut v, &["entries"]).await?;
     if room.is_none() {
         return Ok(Json(v).into_response());
     }
@@ -849,7 +849,7 @@ async fn blob(
         return Ok(resp);
     }
     let (cs, file, room) = code.blob(&r, &rev, &path, &caller, client_ip(&ext)).await?;
-    let outside = code.outside_at(&r, &cs);
+    let outside = code.outside_at(&Asker::by(&caller, &ext, &headers), &r, &cs).await?;
     needs_no_repo(&ext);
     // A range of it (a video seeking, Safari's player asks for nothing else): RFC 9110's, the
     // whole file when an `If-Range` names another version.
@@ -938,7 +938,9 @@ async fn blame(
     let mut v = code.blame_view(&Asker::of(&caller, &parts), &r, &rev, &path).await?;
     // A fork's lines and its changesets' messages are its author's (MCP's lockdown).
     let cs = v["changeset"].as_str().map(str::to_string);
-    code.mark_at(&r, cs.as_deref(), &mut v, &[], Some(("ranges", "changeset")));
+    if code.mark_at(&Asker::of(&caller, &parts), &r, cs.as_deref(), &mut v, &[]).await? {
+        code.mark_listed(&Asker::of(&caller, &parts), &r, cs.as_deref(), &mut v, ("ranges", "changeset")).await?;
+    }
     code.name_authors(&r, &mut v).await;
     Ok(Json(v))
 }
@@ -1016,13 +1018,13 @@ async fn redeliver_webhook(
     Ok(Json(code.redeliver_webhook(&caller, &r, &id, &did)?))
 }
 
-async fn statuses(State(code): S, caller: Caller, Path((owner, repo, rev)): Path<(String, String, String)>) -> Result<Json<Value>> {
+async fn statuses(State(code): S, caller: Caller, parts: Parts, Path((owner, repo, rev)): Path<(String, String, String)>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     let mut v = code.get_statuses(&r, &rev)?;
     // At a fork's revision, CI running its code (or its own workflow on GitHub) wrote these
     // statuses' descriptions (MCP's lockdown).
     let cs = v["changeset"].as_str().map(str::to_string);
-    code.mark_at(&r, cs.as_deref(), &mut v, &["statuses"], None);
+    code.mark_at(&Asker::of(&caller, &parts), &r, cs.as_deref(), &mut v, &["statuses"]).await?;
     Ok(Json(v))
 }
 
@@ -1087,19 +1089,34 @@ async fn log(State(code): S, caller: Caller, parts: Parts, Path((owner, repo)): 
         None => Vec::new(),
     };
     let filter = code_store::LogQuery { author: q.author.clone(), author_emails, text: q.q.clone(), since: q.since, until: q.until, follow, ..Default::default() };
-    let mut v = code.log_view(&Asker::of(&caller, &parts), &r, q.rev.as_deref(), q.path.as_deref(), q.limit.unwrap_or(0), q.cursor.as_deref(), filter).await?;
+    // (Once for all of it, wherever a branch is by the end.)
+    let at = |rev: Option<&str>| rev.filter(|rev| !rev.trim().is_empty()).map(|rev| code.resolve_rev(&r, rev)).transpose().map(|cs| cs.as_ref().map(cs_id));
+    let (rev, cursor) = (at(q.rev.as_deref())?, at(q.cursor.as_deref())?);
+    let mut v = code.log_view(&Asker::of(&caller, &parts), &r, rev.as_deref(), q.path.as_deref(), q.limit.unwrap_or(0), cursor.as_deref(), filter).await?;
     // A fork's own changesets' messages are its author's (MCP's lockdown); landed ones aren't.
-    code.mark_at(&r, q.rev.as_deref(), &mut v, &[], Some(("items", "id")));
+    let asker = Asker::of(&caller, &parts);
+    let mut outside = code.mark_at(&asker, &r, rev.as_deref(), &mut v, &[]).await?;
+    // A page that goes on is what lies before its cursor, whichever history that's in.
+    let mut tip = rev.as_deref();
+    if let Some(c) = &cursor
+        && !(outside && code.is_of(&asker, &r, rev.as_deref().unwrap_or_default(), c).await?)
+    {
+        tip = Some(c);
+        outside |= code.mark_at(&asker, &r, tip, &mut v, &[]).await?;
+    }
+    if outside || cursor.is_some() {
+        code.mark_listed(&asker, &r, tip, &mut v, ("items", "id")).await?;
+    }
     code.name_authors(&r, &mut v).await;
     Ok(Json(v))
 }
 
-async fn changeset(State(code): S, caller: Caller, Path((owner, repo, id)): Path<(String, String, String)>) -> Result<Json<Value>> {
+async fn changeset(State(code): S, caller: Caller, parts: Parts, Path((owner, repo, id)): Path<(String, String, String)>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     let mut v = code.changeset_view(&r, &id).await?;
     // A fork's changeset: its message and its patches are its author's (MCP's lockdown).
     let cs = v["id"].as_str().map(str::to_string);
-    code.mark_at(&r, cs.as_deref(), &mut v, &["files"], None);
+    code.mark_at(&Asker::of(&caller, &parts), &r, cs.as_deref(), &mut v, &["files"]).await?;
     code.name_authors(&r, &mut v).await;
     Ok(Json(v))
 }
@@ -1127,7 +1144,11 @@ async fn compare(
     // A fork's head: its patches and its own changesets' messages are its author's (MCP's lockdown).
     // Either side: a fork's head, or a fork's revision as the base (its lines come back removed).
     let (to, from) = (v["head"].as_str().map(str::to_string), v["base"].as_str().map(str::to_string));
-    let outside = code.mark_at(&r, to.as_deref(), &mut v, &["files"], Some(("changesets", "id"))) || code.mark_at(&r, from.as_deref(), &mut v, &["files"], Some(("changesets", "id")));
+    let asker = Asker::of(&caller, &parts);
+    let outside = code.mark_at(&asker, &r, to.as_deref(), &mut v, &["files"]).await? || code.mark_at(&asker, &r, from.as_deref(), &mut v, &["files"]).await?;
+    if outside {
+        code.mark_listed(&asker, &r, to.as_deref(), &mut v, ("changesets", "id")).await?;
+    }
     match q.format.as_deref() {
         None | Some("json") => {
             code.name_authors(&r, &mut v).await;
