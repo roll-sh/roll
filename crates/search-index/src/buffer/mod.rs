@@ -760,6 +760,10 @@ impl Buffer {
         }
         // Stopped only with `err` set.
         let _ = r?;
+        // A pattern that was told to end half way gave other terms than the text has.
+        if let Some(o) = thread_time::over() {
+            return Err(o.into());
+        }
         // State after the values: Lucene adds the final increment (0 here), the final offset
         // and the gap after each value.
         let gap = analyzer.position_increment_gap() as i64;

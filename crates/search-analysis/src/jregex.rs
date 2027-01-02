@@ -440,6 +440,9 @@ impl JavaRegex {
         let mut bt = Backtracker::new(text, self.groups, start, &mut caps.scratch);
         let mut s = start;
         let found = loop {
+            if thread_time::spend(1).is_err() {
+                break false;
+            }
             bt.reset();
             let found = bt.run(&self.root, s, &mut |_, p| Some(p));
             if let Some(end) = found {
@@ -915,7 +918,9 @@ fn render(n: &Node, out: &mut String) {
 /// Recursion budget of one match attempt (Java overflows its stack instead). The stack itself
 /// is also measured ([`crate::stack::Depth`]): frames are much larger in unoptimized builds.
 const MAX_DEPTH: u32 = 3000;
-/// Work budget of one search (pathological patterns).
+/// Work budget of one search (pathological patterns). All of a request's together have its time
+/// ([`thread_time`]): what a search cut short by that found isn't what the pattern means, and
+/// whoever set the time asks ([`thread_time::over`]) before using it.
 const MAX_STEPS: u64 = 50_000_000;
 
 type K<'k> = &'k mut dyn FnMut(&mut Backtracker<'_>, usize) -> Option<usize>;
@@ -991,6 +996,13 @@ impl<'t> Backtracker<'t> {
         self.depth = 0;
     }
 
+    /// One step: whether another may follow.
+    #[inline]
+    fn step(&mut self) -> bool {
+        self.steps += 1;
+        self.steps <= MAX_STEPS && (!self.steps.is_multiple_of(64) || thread_time::spend(1).is_ok())
+    }
+
     /// Pushes a copy of the groups; returns its mark for [`Self::restore`]/[`Self::release`].
     #[inline]
     fn save(&mut self) -> usize {
@@ -1012,8 +1024,7 @@ impl<'t> Backtracker<'t> {
 
     /// Matches `n` at `pos` and then the continuation; returns the continuation's result.
     fn run(&mut self, n: &Node, pos: usize, k: K<'_>) -> Option<usize> {
-        self.steps += 1;
-        if self.steps > MAX_STEPS
+        if !self.step()
             || self.depth > MAX_DEPTH
             || self.stack.exceeded(crate::stack::MATCH_STACK_BUDGET)
         {
@@ -1306,8 +1317,7 @@ impl<'t> Backtracker<'t> {
                 }
                 p = step(self.text, p)?;
                 count += 1;
-                self.steps += 1;
-                if self.steps > MAX_STEPS {
+                if !self.step() {
                     return None;
                 }
             }
@@ -1340,8 +1350,7 @@ impl<'t> Backtracker<'t> {
                 Node::Str(s) => s.len(),
                 _ => char_before(self.text, p).map_or(1, char::len_utf8),
             };
-            self.steps += 1;
-            if self.steps > MAX_STEPS {
+            if !self.step() {
                 return None;
             }
         }
