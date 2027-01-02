@@ -47,7 +47,7 @@ async fn a_link_asks_for_rabbitmqs_defaults() {
     let a = Node::start("a").await;
     let uri = format!("amqp://guest:guest@{}/%2f", l.local_addr().unwrap());
     let def = json!({ "src-uri": uri, "src-queue": "src", "dest-uri": "amqp://", "dest-queue": "dst" });
-    a.broker.put_parameter("shovel", "/", "asks", def).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "asks", def).await.unwrap();
     let asks = tokio::time::timeout(Duration::from_secs(20), asks(&l)).await.unwrap();
     assert_eq!(asks, (2047, 128 << 10, 60));
 }

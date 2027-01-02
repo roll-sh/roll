@@ -150,3 +150,13 @@ async fn rows_are_asked_for_together() {
         assert_eq!((said.len(), &said), (len, &m.history("queue", k).await.unwrap()));
     }
 }
+
+/// A row is written only for the vhost that whoever writes means.
+#[tokio::test]
+async fn a_row_goes_into_the_vhost_that_is_meant() {
+    let Ok(url) = std::env::var("ROLL_CODE_TEST_DATABASE") else { return };
+    let m = PgMeta::connect(&url).await.unwrap();
+    let vhost = format!("meant-{}", std::process::id());
+    mq_core::meta::tests_of_stores::rows_of_a_vhost(&*m, &vhost).await;
+    m.delete(mq_core::meta::kind::VHOST, &vhost).await.unwrap();
+}

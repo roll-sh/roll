@@ -16,7 +16,7 @@
 
 use anyhow::Context;
 use async_trait::async_trait;
-use mq_core::meta::{Change, MetaStore};
+use mq_core::meta::{Change, MetaStore, Of, Wrote};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -114,7 +114,10 @@ impl PgMeta {
 
     async fn write(&self, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Option<i64>> {
         let mut c = self.client().await?;
-        self.answer(WORKS_WITHIN, Self::write_on(&mut c, kind, key, value, expected)).await
+        Ok(match self.answer(WORKS_WITHIN, Self::write_on(&mut c, None, kind, key, value, expected)).await? {
+            Wrote::At(v) => Some(v),
+            Wrote::Not | Wrote::Another => None,
+        })
     }
 
     async fn delete_queue_on(c: &mut Client, vhost: &str, name: &str, version: i64) -> anyhow::Result<bool> {
@@ -148,22 +151,29 @@ impl PgMeta {
     }
 
     /// Write `value` (or delete) inside a transaction that takes the next version.
-    async fn write_on(c: &mut Client, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Option<i64>> {
+    async fn write_on(c: &mut Client, of: Option<&Of>, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Wrote> {
         let tx = c.transaction().await?;
         // Writes take turns from here on, so what they find is still so when they write. (A row that
         // isn't there yet can't be locked.)
         let v: i64 = tx.query_one("UPDATE mq.mq_meta_version SET version = version + 1 WHERE id = 1 RETURNING version", &[]).await?.get(0);
+        if let Some(of) = of {
+            let row: Option<Value> = tx.query_opt("SELECT value FROM mq.mq_meta WHERE kind = $1 AND key = $2", &[&mq_core::meta::kind::VHOST, &of.vhost]).await?.map(|r| r.get(0));
+            if !of.is(row.as_ref()) {
+                tx.rollback().await?;
+                return Ok(Wrote::Another);
+            }
+        }
         if let Some(exp) = expected {
             let cur: Option<i64> = tx.query_opt("SELECT version FROM mq.mq_meta WHERE kind = $1 AND key = $2", &[&kind, &key]).await?.map(|r| r.get(0));
-            if cur != exp {
+            if cur != exp || value.is_none() && cur.is_none() {
                 tx.rollback().await?;
-                return Ok(None);
+                return Ok(Wrote::Not);
             }
         } else if value.is_none() {
             let exists = tx.query_opt("SELECT 1 FROM mq.mq_meta WHERE kind = $1 AND key = $2", &[&kind, &key]).await?.is_some();
             if !exists {
                 tx.rollback().await?;
-                return Ok(None);
+                return Ok(Wrote::Not);
             }
         }
         match value {
@@ -186,7 +196,7 @@ impl PgMeta {
         // Delivered to every listening node when the transaction commits, never before.
         tx.batch_execute(&format!("NOTIFY {CHANNEL}")).await?;
         tx.commit().await?;
-        Ok(Some(v))
+        Ok(Wrote::At(v))
     }
 }
 
@@ -333,6 +343,11 @@ impl MetaStore for PgMeta {
 
     async fn delete_at(&self, kind: &str, key: &str, version: i64) -> anyhow::Result<bool> {
         Ok(self.write(kind, key, None, Some(Some(version))).await?.is_some())
+    }
+
+    async fn write_of(&self, of: &Of, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Wrote> {
+        let mut c = self.client().await?;
+        self.answer(WORKS_WITHIN, Self::write_on(&mut c, Some(of), kind, key, value, expected)).await
     }
 
     async fn delete_queue(&self, vhost: &str, name: &str, version: i64) -> anyhow::Result<bool> {

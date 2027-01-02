@@ -126,7 +126,7 @@ async fn migrate_shovel_and_federate_with_rabbitmq() {
     declare(&ch, "outbound").await;
     publish_n(&ch, "", "outbound", "back", 100).await;
     roll.broker
-        .put_parameter("shovel", "/", "back", json!({"src-uri": "amqp://", "src-queue": "outbound", "dest-uri": rabbit_url, "dest-queue": "from-roll"}))
+        .put_parameter("shovel", &roll.broker.of("/").unwrap(), "back", json!({"src-uri": "amqp://", "src-queue": "outbound", "dest-uri": rabbit_url, "dest-queue": "from-roll"}))
         .await
         .unwrap();
     until(30, "100 messages in RabbitMQ", async || {
@@ -149,7 +149,7 @@ async fn migrate_shovel_and_federate_with_rabbitmq() {
         .unwrap();
     declare(&ch, "fed.q").await;
     ch.queue_bind("fed.q".into(), "fed.x".into(), "metrics.#".into(), QueueBindOptions::default(), FieldTable::default()).await.unwrap();
-    roll.broker.put_parameter("federation-upstream", "/", "rabbit", json!({"uri": rabbit_url, "max-hops": 1})).await.unwrap();
+    roll.broker.put_parameter("federation-upstream", &roll.broker.of("/").unwrap(), "rabbit", json!({"uri": rabbit_url, "max-hops": 1})).await.unwrap();
     let policy = Policy {
         vhost: "/".into(),
         name: "federate".into(),
@@ -158,7 +158,7 @@ async fn migrate_shovel_and_federate_with_rabbitmq() {
         definition: json!({"federation-upstream-set": "all"}),
         priority: 0,
     };
-    roll.broker.put_policy(policy, false).await.unwrap();
+    roll.broker.put_policy(&roll.broker.of("/").unwrap(), policy, false).await.unwrap();
     until(30, "federation link running", async || roll.shovels.federation_status().first().is_some_and(|l| l["status"] == "running")).await;
     for i in 0..10 {
         rch.basic_publish("fed.x".into(), "metrics.cpu".into(), BasicPublishOptions::default(), format!("f{i}").as_bytes(), BasicProperties::default())

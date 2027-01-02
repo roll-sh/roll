@@ -115,6 +115,32 @@ pub fn same_queue(history: &[Option<Value>], generation: &str) -> bool {
     history.iter().all(Option::is_some) || generations(history).iter().any(|g| g == generation)
 }
 
+/// The vhost that a row belongs to, as whoever writes the row knows it: another may have its name by now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Of {
+    pub vhost: String,
+    /// `None`: it has none yet, as it's from before there were ids. (The next one of its name has one.)
+    pub id: Option<String>,
+}
+
+impl Of {
+    /// Whether `row` is that vhost's, and nobody is deleting it.
+    pub fn is(&self, row: Option<&Value>) -> bool {
+        row.is_some_and(|r| r["id"].as_str() == self.id.as_deref() && r["deleting"].is_null())
+    }
+}
+
+/// What became of a write that had to find something ([`MetaStore::write_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrote {
+    /// The row's version.
+    At(i64),
+    /// The row isn't at the version that was expected, or there is none to delete.
+    Not,
+    /// The vhost is gone, or is being deleted, or another has its name.
+    Another,
+}
+
 #[async_trait]
 pub trait MetaStore: Send + Sync {
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<Value>>;
@@ -139,6 +165,9 @@ pub trait MetaStore: Send + Sync {
         self.delete(kind, key).await?;
         Ok(true)
     }
+    /// Write (`None`: delete) a row of a vhost, if `of` is still the one that has the name, and if the row is at `expected` where that's
+    /// asked for. Both are looked at in the same step as the write: nobody can delete the vhost or make the next one in between.
+    async fn write_of(&self, of: &Of, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Wrote>;
     /// Delete a queue's row if it's at `version`, and its bindings' rows with it: from then on another
     /// node may declare it anew and bind that one. Whether it was.
     async fn delete_queue(&self, vhost: &str, name: &str, version: i64) -> anyhow::Result<bool> {
@@ -250,6 +279,24 @@ impl MetaStore for MemMeta {
         i.log.push(Change { version: v, kind: row.0, key: row.1, value: None });
         Ok(true)
     }
+    async fn write_of(&self, of: &Of, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Wrote> {
+        let (mut i, row) = (self.inner.lock(), (kind.to_string(), key.to_string()));
+        if !of.is(i.rows.get(&(kind::VHOST.into(), of.vhost.clone())).map(|(v, _)| v)) {
+            return Ok(Wrote::Another);
+        }
+        let cur = i.rows.get(&row).map(|(_, v)| *v);
+        if expected.is_some_and(|e| e != cur) || value.is_none() && cur.is_none() {
+            return Ok(Wrote::Not);
+        }
+        i.version += 1;
+        let v = i.version;
+        match value {
+            Some(value) => _ = i.rows.insert(row.clone(), (value.clone(), v)),
+            None => _ = i.rows.remove(&row),
+        }
+        i.log.push(Change { version: v, kind: row.0, key: row.1, value: value.cloned() });
+        Ok(Wrote::At(v))
+    }
     async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(Value, i64)>> {
         Ok(self.inner.lock().rows.get(&(kind.into(), key.into())).cloned())
     }
@@ -317,14 +364,29 @@ impl SqliteMeta {
     /// Write (`None`: delete) a row if it's at `expected`, if that's asked for. Its version then, or `None`: it isn't at that one, or
     /// there's none to delete. Not on a thread that others need: it waits for the disk.
     async fn write(&self, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Option<i64>> {
+        Ok(match self.write_if(None, kind, key, value, expected).await? {
+            Wrote::At(v) => Some(v),
+            Wrote::Not | Wrote::Another => None,
+        })
+    }
+
+    async fn write_if(&self, of: Option<&Of>, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Wrote> {
         let (db, kind, key, text) = (self.db.clone(), kind.to_string(), key.to_string(), value.map(Value::to_string));
+        let of = of.cloned();
         tokio::task::spawn_blocking(move || {
             let mut db = db.lock();
             db.pragma_update(None, "synchronous", if BY_THE_WAY.contains(&&*kind) { "NORMAL" } else { "FULL" })?;
             let tx = db.transaction()?;
+            if let Some(of) = &of {
+                let row: Option<String> = tx.query_row("SELECT value FROM meta WHERE kind = ?1 AND key = ?2", params![self::kind::VHOST, of.vhost], |r| r.get(0)).optional()?;
+                let row: Option<Value> = row.map(|r| serde_json::from_str(&r)).transpose()?;
+                if !of.is(row.as_ref()) {
+                    return Ok(Wrote::Another);
+                }
+            }
             let cur: Option<i64> = tx.query_row("SELECT version FROM meta WHERE kind = ?1 AND key = ?2", params![kind, key], |r| r.get(0)).optional()?;
             if expected.is_some_and(|e| e != cur) || text.is_none() && cur.is_none() {
-                return Ok(None);
+                return Ok(Wrote::Not);
             }
             let v = Self::bump(&tx, &kind, &key, text.as_deref())?;
             match text {
@@ -336,7 +398,7 @@ impl SqliteMeta {
                 None => tx.execute("DELETE FROM meta WHERE kind = ?1 AND key = ?2", params![kind, key])?,
             };
             tx.commit()?;
-            Ok(Some(v))
+            Ok(Wrote::At(v))
         })
         .await?
     }
@@ -382,6 +444,9 @@ impl MetaStore for SqliteMeta {
     async fn delete_at(&self, kind: &str, key: &str, version: i64) -> anyhow::Result<bool> {
         Ok(self.write(kind, key, None, Some(Some(version))).await?.is_some())
     }
+    async fn write_of(&self, of: &Of, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Wrote> {
+        self.write_if(Some(of), kind, key, value, expected).await
+    }
     async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(Value, i64)>> {
         let db = self.db.lock();
         let row: Option<(String, i64)> = db
@@ -409,10 +474,58 @@ impl MetaStore for SqliteMeta {
     }
 }
 
+/// What every store has to do alike, for the tests of those in other crates too.
+#[doc(hidden)]
+pub mod tests_of_stores {
+    use super::*;
+    use serde_json::json;
+
+    /// [`MetaStore::write_of`]: a row is written only for the vhost that whoever writes means.
+    pub async fn rows_of_a_vhost(m: &dyn MetaStore, shop: &str) {
+        let [old, new, none] = [Some("vh_old"), Some("vh_new"), None].map(|id| Of { vhost: shop.into(), id: id.map(String::from) });
+        let (old, new, none) = (&old, &new, &none);
+        let row = key(&[shop, "ann"]);
+        let write = async |of, value: Option<&Value>, expected| m.write_of(of, kind::PERMISSION, &row, value, expected).await.unwrap();
+        let has = async || m.get_versioned(kind::PERMISSION, &row).await.unwrap();
+        assert_eq!(write(old, Some(&json!(1)), None).await, Wrote::Another, "there is no such vhost");
+        m.put(kind::VHOST, shop, &json!({ "name": shop, "id": "vh_old" })).await.unwrap();
+        let Wrote::At(at) = write(old, Some(&json!(1)), None).await else { panic!("it's that vhost's") };
+        assert_eq!(has().await, Some((json!(1), at)));
+        assert!(m.changes_since(at - 1).await.unwrap().0.iter().any(|c| (c.version, &c.key, &c.value) == (at, &row, &Some(json!(1)))), "others hear of it");
+        // As it was expected, or not.
+        assert_eq!((write(old, Some(&json!(2)), Some(None)).await, write(old, Some(&json!(2)), Some(Some(at - 1))).await), (Wrote::Not, Wrote::Not));
+        let Wrote::At(at) = write(old, Some(&json!(2)), Some(Some(at))).await else { panic!("it was at that version") };
+        // It's being deleted.
+        m.put(kind::VHOST, shop, &json!({ "name": shop, "id": "vh_old", "deleting": 5 })).await.unwrap();
+        assert_eq!((write(old, Some(&json!(3)), None).await, write(old, None, None).await), (Wrote::Another, Wrote::Another));
+        // The next one of its name, with a row of the same key.
+        m.put(kind::VHOST, shop, &json!({ "name": shop, "id": "vh_new" })).await.unwrap();
+        assert_eq!((write(old, Some(&json!(3)), None).await, write(old, None, None).await, write(old, None, Some(Some(at))).await), (Wrote::Another, Wrote::Another, Wrote::Another));
+        assert_eq!(has().await, Some((json!(2), at)), "it's as it was");
+        // One from before there were ids, for who knows it as that, and for who knows another.
+        m.put(kind::VHOST, shop, &json!({ "name": shop })).await.unwrap();
+        assert_eq!(write(new, None, None).await, Wrote::Another);
+        let Wrote::At(at) = write(none, Some(&json!(2)), None).await else { panic!("neither has an id") };
+        m.put(kind::VHOST, shop, &json!({ "name": shop, "id": "vh_new", "deleting": null })).await.unwrap();
+        assert_eq!(write(none, None, None).await, Wrote::Another);
+        assert!(matches!(write(new, None, Some(Some(at))).await, Wrote::At(_)));
+        assert_eq!((has().await, write(new, None, None).await), (None, Wrote::Not));
+        // At the same moment as the next one is made: before it or not at all.
+        for _ in 0..50 {
+            m.put(kind::VHOST, shop, &json!({ "name": shop, "id": "vh_old" })).await.unwrap();
+            let (row, next) = (json!(4), json!({ "name": shop, "id": "vh_new" }));
+            let (wrote, made) = tokio::join!(write(old, Some(&row), None), m.put(kind::VHOST, shop, &next));
+            assert!(matches!(wrote, Wrote::Another) || matches!(wrote, Wrote::At(v) if v < made.unwrap()), "{wrote:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    use super::tests_of_stores::rows_of_a_vhost;
 
     async fn exercise(m: &dyn MetaStore) {
         m.put("q", "a", &json!({"x": 1})).await.unwrap();
@@ -439,6 +552,7 @@ mod tests {
         assert_eq!(keys(m.list_vhost("e", "v").await.unwrap()), [key(&["v", "x"]), key(&["v", "y", "z"])]);
         assert_eq!(keys(m.list_vhost("e", "").await.unwrap()), [key(&["", "x"])]);
         assert!(m.list_vhost("q", "v").await.unwrap().is_empty());
+        rows_of_a_vhost(m, "shop").await;
     }
 
     #[test]

@@ -1235,6 +1235,38 @@ impl Brancher for Stream {
 
 pub struct Queue(pub Api);
 
+impl Queue {
+    async fn vhosts(&self) -> anyhow::Result<Vec<Value>> {
+        Ok(self.0.get("/v1/queues/vhosts").await?.as_array().cloned().unwrap_or_default())
+    }
+
+    /// A vhost by what was kept of it: its id, or its name where that can't be somebody else's by now (one from before ids).
+    async fn kept(&self, r#ref: &str) -> anyhow::Result<Option<Value>> {
+        let all = self.vhosts().await?;
+        let by_name = |v: &&Value| v["name"] == r#ref && v["goes_by_name"] == true;
+        Ok(all.iter().find(|v| v["id"] == r#ref).or_else(|| all.iter().find(by_name)).cloned())
+    }
+
+    /// The copy named `name`, if there's one that nobody recorded (a crash), to go on with it. Not another vhost of that name.
+    async fn unrecorded(&self, name: &str) -> anyhow::Result<Option<Value>> {
+        match self.vhosts().await?.into_iter().find(|v| v["name"] == name) {
+            Some(v) if !made_by_previews(&v) => anyhow::bail!("there is a vhost {name} that roll previews didn't make"),
+            v => Ok(v),
+        }
+    }
+}
+
+/// That a vhost has a copy's name isn't enough: anybody can guess it and make one. Its row has to say that previews made it, which
+/// those from before it could don't ("other").
+fn made_by_previews(v: &Value) -> bool {
+    v["made_by"] == "preview" || v["made_by"] == "other" && v["goes_by_name"] == true
+}
+
+/// A vhost's id.
+fn vhost_id(v: &Value) -> anyhow::Result<String> {
+    s(&v["id"]).ok_or_else(|| anyhow::anyhow!("roll queues says no id of vhost {}", v["name"]))
+}
+
 #[async_trait]
 impl Brancher for Queue {
     fn kind(&self) -> Kind {
@@ -1242,26 +1274,30 @@ impl Brancher for Queue {
     }
 
     async fn find(&self, _parent: &str, name: &str) -> anyhow::Result<Option<String>> {
-        let vhosts = self.0.get("/v1/queues/vhosts").await?;
-        Ok(vhosts.as_array().is_some_and(|a| a.iter().any(|v| v["name"] == name)).then(|| name.to_string()))
+        // (If somebody else's vhost has the name there's no copy. Else a preview could never be taken down.)
+        let copy = self.vhosts().await?.into_iter().find(|v| v["name"] == name && made_by_previews(v));
+        copy.map(|v| vhost_id(&v)).transpose()
     }
 
     async fn branch(&self, parent: &str, name: &str, _mode: Mode) -> anyhow::Result<Branched> {
-        let vhosts = self.0.get("/v1/queues/vhosts").await?;
-        let one = |by: &str| vhosts.as_array().and_then(|a| a.iter().find(|v| v[by] == parent).cloned());
-        let parent_v = one("id").or_else(|| one("name")).ok_or_else(|| anyhow::anyhow!("no vhost {parent}"))?;
-        let parent = parent_v["name"].as_str().unwrap_or(parent);
-        let exists = vhosts.as_array().is_some_and(|a| a.iter().any(|v| v["name"] == name));
-        if !exists {
-            let body = json!({ "name": name, "description": format!("roll preview of {parent}"), "default_queue_type": parent_v["default_queue_type"], "preview": true });
-            match self.0.post("/v1/queues/vhosts", body).await {
-                Ok(_) => {}
-                Err(e) if conflict_is_ours(&e) => {}
-                Err(e) => return Err(e),
+        let of = self.kept(parent).await?.ok_or_else(|| anyhow::anyhow!("no vhost {parent}"))?;
+        let parent = of["name"].as_str().unwrap_or(parent);
+        let made = match self.unrecorded(name).await? {
+            Some(v) => v,
+            None => {
+                let body = json!({ "name": name, "description": format!("roll preview of {parent}"), "default_queue_type": of["default_queue_type"], "preview": true });
+                match self.0.post("/v1/queues/vhosts", body).await {
+                    Ok(v) => v,
+                    Err(e) if conflict_is_ours(&e) => self.unrecorded(name).await?.ok_or(e)?,
+                    Err(e) => return Err(e),
+                }
             }
-        }
+        };
+        // From here on it's that one, whatever has its name.
+        let id = vhost_id(&made)?;
         // The parent's exchanges, queues, bindings, policies and parameters, moved to the branch.
         let defs = self.0.get("/v1/queues/definitions").await?;
+        anyhow::ensure!(self.kept(&vhost_id(&of)?).await?.is_some(), "the vhost {parent} was deleted meanwhile");
         let mut copy = json!({});
         for key in ["exchanges", "queues", "bindings", "policies", "parameters"] {
             let items: Vec<Value> = defs[key]
@@ -1274,7 +1310,7 @@ impl Brancher for Queue {
                 .filter(|i| !(key == "parameters" && i["component"].as_str().is_some_and(|c| c.starts_with("shovel") || c.starts_with("federation"))))
                 .map(|i| {
                     let mut i = i.clone();
-                    i["vhost"] = json!(name);
+                    i["vhost"] = json!(id);
                     if key == "policies"
                         && let Some(def) = i["definition"].as_object_mut()
                     {
@@ -1286,8 +1322,8 @@ impl Brancher for Queue {
             copy[key] = json!(items);
         }
         self.0.post("/v1/queues/definitions", copy).await?;
-        let c = self.0.post(&format!("/v1/queues/vhosts/{}/credentials", seg(name)), json!({})).await?;
-        Ok(Branched { r#ref: name.to_string(), kept: Some(json!({ "AMQP_URL": c["urls"]["amqp"] }).to_string()) })
+        let c = self.0.post(&format!("/v1/queues/vhosts/{}/credentials", seg(&id)), json!({})).await?;
+        Ok(Branched { r#ref: id, kept: Some(json!({ "AMQP_URL": c["urls"]["amqp"] }).to_string()) })
     }
 
     async fn reset(&self, parent: &str, branch: &str, _kept: Option<&str>, name: &str, mode: Mode) -> anyhow::Result<Branched> {
@@ -1296,8 +1332,10 @@ impl Brancher for Queue {
     }
 
     async fn delete(&self, parent: &str, branch: &str, name: &str) -> anyhow::Result<()> {
-        anyhow::ensure!(branch == name && branch != parent, "refusing to delete vhost {branch}: it isn't the preview's vhost {name}");
-        self.0.delete(&format!("/v1/queues/vhosts/{}", seg(branch))).await
+        let Some(copy) = self.kept(branch).await? else { return Ok(()) };
+        let id = vhost_id(&copy)?;
+        anyhow::ensure!(copy["name"] == name && name != parent && id != parent, "refusing to delete vhost {branch}: it isn't the preview's vhost {name}");
+        self.0.delete(&format!("/v1/queues/vhosts/{}", seg(&id))).await
     }
 
     async fn connect(&self, _parent: &str, branch: &str, kept: Option<&str>) -> anyhow::Result<Vec<(String, String)>> {
@@ -1306,8 +1344,7 @@ impl Brancher for Queue {
     }
 
     async fn usage(&self, _parent: &str, branch: &str) -> anyhow::Result<Usage> {
-        let vhosts = self.0.get("/v1/queues/vhosts").await?;
-        let bytes = vhosts.as_array().and_then(|a| a.iter().find(|v| v["name"] == branch)).and_then(|v| v["stored_bytes"].as_i64()).unwrap_or(0);
+        let bytes = self.kept(branch).await?.and_then(|v| v["stored_bytes"].as_i64()).unwrap_or(0);
         Ok(Usage { bytes, storage_usd_month: gb(bytes) * 0.023, active_usd_hour: 0.0, month_to_date_usd: 0.0 })
     }
 }
@@ -2028,6 +2065,48 @@ mod tests {
         assert_eq!(now, json!({ "id": "pr-7", "name": "pr-7", "kept": null }));
         assert_eq!((renewed(false, &now.to_string()).unwrap(), renewed(false, r#"{"name":"pr-7"}"#).unwrap()), (None, None));
         assert!(renewed(true, "no record").is_err());
+    }
+
+    /// A queue's copy is the vhost that was made for it, and no other that has its name: another is neither taken, nor filled, nor deleted.
+    #[tokio::test]
+    async fn a_queues_copy_is_the_vhost_that_was_made_for_it() {
+        use roll_previews::Mode;
+        use roll_previews::ports::Brancher as _;
+        use serde_json::json;
+        let broker = mq_core::Broker::start(mq_core::BrokerConfig::default(), mq_core::meta::MemMeta::new(), mq_core::log::MemStore::new()).await.unwrap();
+        let control = mq_control::QueuesControl::with_config(broker.clone(), Default::default(), Default::default()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        // (The gate says it's the operator.)
+        let app = mq_control::api::router(control).layer(axum::Extension(roll_auth::Operator));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = super::super::Api::new(at);
+        api.post("/v1/queues/vhosts", json!({ "name": "orders" })).await.unwrap();
+        api.post("/v1/queues/vhosts/orders/queues", json!({ "name": "jobs" })).await.unwrap();
+        let parent = broker.of("orders").unwrap().id.unwrap();
+        let q = super::Queue(api.clone());
+        let queues = |name: &str| broker.vhost(name).map(|vh| vh.queue_count());
+
+        let copy = q.branch(&parent, "pv-1", Mode::Branch).await.unwrap();
+        assert_eq!((Some(&copy.r#ref), queues("pv-1")), (broker.of("pv-1").unwrap().id.as_ref(), Some(1)));
+        // Made, and the recording got lost: it's found again, and it's the same.
+        assert_eq!(q.find(&parent, "pv-1").await.unwrap(), Some(copy.r#ref.clone()));
+        assert_eq!(q.branch(&parent, "pv-1", Mode::Branch).await.unwrap().r#ref, copy.r#ref);
+
+        // It's deleted, and somebody makes a vhost of that name.
+        broker.delete_vhost("pv-1").await.unwrap();
+        let info = mq_core::vhost::VHostInfo { name: "pv-1".into(), ..Default::default() };
+        broker.make_vhost(info, Some(mq_core::vhost::PROJECT)).await.unwrap();
+        q.delete(&parent, &copy.r#ref, "pv-1").await.unwrap();
+        assert!(q.find(&parent, "pv-1").await.unwrap().is_none() && q.branch(&parent, "pv-1", Mode::Branch).await.is_err());
+        assert!(q.reset(&parent, &copy.r#ref, None, "pv-1", Mode::Branch).await.is_err());
+        assert_eq!((q.usage(&parent, &copy.r#ref).await.unwrap().bytes, queues("pv-1")), (0, Some(0)), "it's as it was");
+
+        // The parent itself, and what isn't the copy of that name, are never deleted.
+        assert!(q.delete(&parent, &parent, "orders").await.is_err() && q.delete(&parent, &broker.of("pv-1").unwrap().id.unwrap(), "pv-2").await.is_err());
+        let copy = q.branch(&parent, "pv-2", Mode::Branch).await.unwrap();
+        q.delete(&parent, &copy.r#ref, "pv-2").await.unwrap();
+        assert_eq!((queues("pv-2"), queues("orders")), (None, Some(1)));
     }
 
     /// A NoSQL branch left by a crash is taken over only if it holds what's asked for now: never

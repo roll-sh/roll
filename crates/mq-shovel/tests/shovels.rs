@@ -25,7 +25,7 @@ async fn shovel_local_to_remote() {
     publish_n(&cha, "", "src", "m", 200).await;
 
     let def = json!({"src-uri": "amqp://", "src-queue": "src", "dest-uri": b.url, "dest-queue": "dst", "src-prefetch-count": 25});
-    a.broker.put_parameter("shovel", "/", "to-b", def).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "to-b", def).await.unwrap();
     until(20, "200 messages on b", async || b.queue_len("dst") == 200).await;
     until(5, "source drained", async || a.queue_len("src") == 0).await;
 
@@ -48,7 +48,7 @@ async fn shovel_local_to_remote() {
     // Live: new messages keep flowing; deleting the parameter stops the shovel.
     publish_n(&cha, "", "src", "late", 5).await;
     until(10, "late messages", async || b.queue_len("dst") == 5).await;
-    a.broker.delete_parameter("shovel", "/", "to-b").await.unwrap();
+    a.broker.delete_parameter("shovel", &a.broker.of("/").unwrap(), "to-b").await.unwrap();
     until(5, "shovel removed", async || a.shovels.status().is_empty()).await;
 }
 
@@ -74,7 +74,7 @@ async fn shovel_remote_to_local_exchange_with_headers() {
         "dest-publish-properties": {"app_id": "shovelled"},
         "ack-mode": "on-publish",
     });
-    a.broker.put_parameter("shovel", "/", "from-b", def).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "from-b", def).await.unwrap();
     until(20, "50 messages landed", async || a.queue_len("landing") == 50).await;
     until(5, "remote source drained", async || b.queue_len("remote-src") == 0).await;
 
@@ -105,7 +105,7 @@ async fn on_confirm_loses_nothing_when_destination_restarts() {
 
     let def = json!({"src-uri": "amqp://", "src-queue": "src", "dest-uri": b.url, "dest-queue": "dst",
                      "ack-mode": "on-confirm", "src-prefetch-count": 50, "reconnect-delay": 0.2});
-    a.broker.put_parameter("shovel", "/", "durable", def).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "durable", def).await.unwrap();
     until(20, "transfer under way", async || b.queue_len("dst") > 0).await;
     let moved_before = b.queue_len("dst");
     assert!(moved_before < N as u64, "restart must happen mid-transfer");
@@ -128,7 +128,7 @@ async fn delete_after_queue_length() {
 
     let def = json!({"src-uri": "amqp://", "src-queue": "batch", "src-delete-after": "queue-length",
                      "dest-uri": "amqp://", "dest-queue": "batch-out"});
-    a.broker.put_parameter("shovel", "/", "once", def).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "once", def).await.unwrap();
     until(20, "30 messages moved", async || a.queue_len("batch-out") == 30).await;
     until(10, "shovel deleted itself", async || a.broker.parameter("shovel", "/", "once").is_none()).await;
     until(5, "status cleared", async || a.shovels.status().is_empty()).await;
@@ -142,9 +142,9 @@ async fn delete_after_queue_length() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invalid_and_unsupported_shovels_report_terminated() {
     let a = Node::start("a").await;
-    a.broker.put_parameter("shovel", "/", "bad", json!({"src-uri": "amqp://", "dest-uri": "amqp://"})).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "bad", json!({"src-uri": "amqp://", "dest-uri": "amqp://"})).await.unwrap();
     a.broker
-        .put_parameter("shovel", "/", "amqp10", json!({"src-protocol": "amqp10", "src-uri": "amqp://", "src-address": "q", "dest-uri": "amqp://", "dest-queue": "x"}))
+        .put_parameter("shovel", &a.broker.of("/").unwrap(), "amqp10", json!({"src-protocol": "amqp10", "src-uri": "amqp://", "src-address": "q", "dest-uri": "amqp://", "dest-queue": "x"}))
         .await
         .unwrap();
     until(5, "terminated", async || {
@@ -159,7 +159,7 @@ async fn invalid_and_unsupported_shovels_report_terminated() {
 async fn federate(node: &Node, upstream: &str, uri: &str, extra: serde_json::Value, pattern: &str, apply_to: &str) {
     let mut def = json!({"uri": uri, "reconnect-delay": 0.2});
     def.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-    node.broker.put_parameter("federation-upstream", "/", upstream, def).await.unwrap();
+    node.broker.put_parameter("federation-upstream", &node.broker.of("/").unwrap(), upstream, def).await.unwrap();
     let policy = Policy {
         vhost: "/".into(),
         name: format!("fed-{upstream}"),
@@ -168,7 +168,7 @@ async fn federate(node: &Node, upstream: &str, uri: &str, extra: serde_json::Val
         definition: json!({"federation-upstream-set": "all"}),
         priority: 0,
     };
-    node.broker.put_policy(policy, false).await.unwrap();
+    node.broker.put_policy(&node.broker.of("/").unwrap(), policy, false).await.unwrap();
 }
 
 async fn link_running(node: &Node, n: usize) {

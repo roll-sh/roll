@@ -301,18 +301,18 @@ pub(super) fn parameter(m: &Mgmt, req: &Req, component: &str, vhost: &str, name:
 
 pub(super) async fn put_parameter(m: &Mgmt, req: &Req, component: &str, vhost: &str, name: &str) -> ApiResult {
     require_policymaker(req)?;
-    check_vhost(m, req, vhost)?;
+    let of = check_vhost(m, req, vhost)?;
     let body = req.json()?;
     let value = body.get("value").cloned().filter(|v| !v.is_null()).ok_or_else(|| ApiError::bad_request("key_missing: value"))?;
     let created = m.broker.parameter(component, vhost, name).is_none();
-    m.broker.put_parameter(component, vhost, name, value).await?;
+    m.broker.put_parameter(component, &of, name, value).await?;
     Ok(created_or_updated(created))
 }
 
 pub(super) async fn delete_parameter(m: &Mgmt, req: &Req, component: &str, vhost: &str, name: &str) -> ApiResult {
     require_policymaker(req)?;
-    check_vhost(m, req, vhost)?;
-    if m.broker.delete_parameter(component, vhost, name).await? { Ok(no_content()) } else { Err(ApiError::not_found()) }
+    let of = check_vhost(m, req, vhost)?;
+    if m.broker.delete_parameter(component, &of, name).await? { Ok(no_content()) } else { Err(ApiError::not_found()) }
 }
 
 pub(super) fn global_parameters(m: &Mgmt, req: &Req) -> ApiResult {
@@ -377,7 +377,7 @@ const APPLY_TO: &[&str] = &["all", "exchanges", "queues", "classic_queues", "quo
 
 pub(super) async fn put_policy(m: &Mgmt, req: &Req, vhost: &str, name: &str, operator: bool) -> ApiResult {
     require_policy_access(req, operator)?;
-    check_vhost(m, req, vhost)?;
+    let of = check_vhost(m, req, vhost)?;
     let body = req.json()?;
     let pattern = body_str(&body, "pattern").ok_or_else(|| ApiError::bad_request("key_missing: pattern"))?.to_string();
     let definition = match body.get("definition") {
@@ -392,14 +392,14 @@ pub(super) async fn put_policy(m: &Mgmt, req: &Req, vhost: &str, name: &str, ope
     let priority = body_i64(&body, "priority")?.unwrap_or(0);
     let created = !policy_list(m, operator).iter().any(|p| p.vhost == vhost && p.name == name);
     let p = Policy { vhost: vhost.to_string(), name: name.to_string(), pattern, apply_to, definition, priority };
-    m.broker.put_policy(p, operator).await?;
+    m.broker.put_policy(&of, p, operator).await?;
     Ok(created_or_updated(created))
 }
 
 pub(super) async fn delete_policy(m: &Mgmt, req: &Req, vhost: &str, name: &str, operator: bool) -> ApiResult {
     require_policy_access(req, operator)?;
-    check_vhost(m, req, vhost)?;
-    if m.broker.delete_policy(vhost, name, operator).await? { Ok(no_content()) } else { Err(ApiError::not_found()) }
+    let of = check_vhost(m, req, vhost)?;
+    if m.broker.delete_policy(&of, name, operator).await? { Ok(no_content()) } else { Err(ApiError::not_found()) }
 }
 
 // ── shovels & federation links ──

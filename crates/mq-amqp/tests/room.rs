@@ -159,7 +159,7 @@ impl Client {
 async fn tenant(broker: &Arc<Broker>, name: &str) {
     broker.put_user(User::new(name, name, vec![])).await.unwrap();
     broker.create_vhost(mq_core::vhost::VHostInfo { name: name.into(), ..Default::default() }).await.unwrap();
-    broker.set_permission(name, name, Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
+    broker.set_permission(&broker.of(name).unwrap(), name, Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
 }
 
 /// Connections of two vhosts that leave no room on the node, all in halves.

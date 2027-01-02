@@ -14,6 +14,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use mq_core::auth::User;
+use mq_core::meta::Of;
 use mq_core::vhost::VHost;
 use serde_json::{Value, json};
 use budget::{Hold, Share, Who};
@@ -115,15 +116,14 @@ pub(crate) fn can_see_vhost(m: &Mgmt, u: &User, vhost: &str) -> bool {
     m.broker.vhost_exists(vhost) && (is_monitor(u) || m.broker.permission(vhost, &u.name).is_some())
 }
 
-/// 404 for a missing vhost, 401 for one the user may not access.
-pub(crate) fn check_vhost(m: &Mgmt, req: &Req, vhost: &str) -> ApiResult<()> {
-    if !m.broker.vhost_exists(vhost) {
-        return Err(ApiError::not_found());
-    }
+/// 404 for a missing vhost, 401 for one the user may not access. The vhost it's about, for what's written into it: taken before the
+/// user's rights are looked at, so that it's never the next one of its name that they weren't asked for.
+pub(crate) fn check_vhost(m: &Mgmt, req: &Req, vhost: &str) -> ApiResult<Of> {
+    let of = m.broker.of(vhost)?;
     if !can_see_vhost(m, &req.user, vhost) {
         return Err(ApiError::vhost_denied());
     }
-    Ok(())
+    Ok(of)
 }
 
 /// A vhost the user may access, woken if it was scaled to zero.

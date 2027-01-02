@@ -6,7 +6,7 @@ use crate::error::{ACCESS_REFUSED, AmqpError, INTERNAL_ERROR, NOT_ALLOWED, NOT_F
 use crate::exchange::{Binding, Dest, DestKind, Exchange, ExchangeKind};
 use crate::inflow::{Bounds, Inflow};
 use crate::log::LogStore;
-use crate::meta::{self, Change, MetaStore, kind};
+use crate::meta::{self, Change, MetaStore, Of, Wrote, kind};
 use crate::picture::Picture;
 use crate::policy::{self, Policy};
 use crate::queue::{ChannelId, ConnId, unopened};
@@ -607,10 +607,10 @@ impl Broker {
         if vhosts.is_empty() && self.users.read().is_empty() {
             info!(user = %self.config.default_user, vhost = %self.config.default_vhost, "first start: creating default vhost and user");
             let vh = self.config.default_vhost.clone();
-            self.make_vhost(VHostInfo { name: vh.clone(), description: "Default virtual host".into(), ..Default::default() }, Some(vhost::OPERATOR)).await?;
+            let (made, _) = self.make_vhost(VHostInfo { name: vh.clone(), description: "Default virtual host".into(), ..Default::default() }, Some(vhost::OPERATOR)).await?;
             let (u, p) = (self.config.default_user.clone(), self.config.default_pass.clone());
             self.put_user(User::new(&u, &p, vec!["administrator".into()])).await?;
-            self.set_permission(&vh, &u, Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await?;
+            self.set_permission(&made.of(), &u, Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await?;
         } else {
             for (_, v) in vhosts {
                 let info: VHostInfo = serde_json::from_value(v)?;
@@ -801,8 +801,8 @@ impl Broker {
     /// version may have put them there. So what's stored like this always writes all its fields (no `skip_serializing_if`): one that
     /// was left out would keep its old value. And whoever adds a field that hangs on another (on a password, say) stores what it was
     /// made from as well, as a node that doesn't know it changes only the other.
-    async fn put_row(&self, kind: &str, key: &str, row: &impl Serialize) -> anyhow::Result<()> {
-        let new = serde_json::to_value(row)?;
+    async fn put_row(&self, of: Option<&Of>, kind: &str, key: &str, row: &impl Serialize) -> Result<()> {
+        let new = serde_json::to_value(row).map_err(AmqpError::internal)?;
         for _ in 0..20 {
             let there = self.meta.get_versioned(kind, key).await?;
             let (mut row, version) = (new.clone(), there.as_ref().map(|(_, version)| *version));
@@ -811,11 +811,51 @@ impl Broker {
                     row.entry(field).or_insert(value);
                 }
             }
-            if self.meta.cas(kind, key, version, &row).await?.is_some() {
+            let written = match of {
+                Some(of) => self.write_of(of, kind, key, Some(&row), Some(version)).await?,
+                None => self.meta.cas(kind, key, version, &row).await?.is_some(),
+            };
+            if written {
                 return Ok(());
             }
         }
-        anyhow::bail!("other nodes keep changing the same {kind}: try again")
+        Err(AmqpError::internal(format!("other nodes keep changing the same {kind}: try again")))
+    }
+
+    /// The vhost that has this name now, for what's written into it later ([`MetaStore::write_of`]). Whoever acts for somebody takes
+    /// it before looking at what they may do: looked up again at the write, it could be the next one of the name.
+    pub fn of(&self, vhost: &str) -> Result<Of> {
+        let info = self.vhost_info(vhost).ok_or_else(|| AmqpError::not_found(format!("vhost '{vhost}'")))?;
+        Ok(Of { vhost: info.name, id: info.id })
+    }
+
+    /// That vhost, if it's still the one that has the name here.
+    async fn open_the(self: &Arc<Self>, of: Option<&Of>) -> Option<Arc<VHost>> {
+        self.open_vhost(&of?.vhost).await.filter(|vh| Some(&vh.of()) == of)
+    }
+
+    /// [`MetaStore::write_of`]: whether it's written. If the vhost isn't there any more, that's an error, and this node looks at what
+    /// has its name.
+    pub async fn write_of(&self, of: &Of, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> Result<bool> {
+        match self.meta.write_of(of, kind, key, value, expected).await? {
+            Wrote::At(_) => Ok(true),
+            Wrote::Not => Ok(false),
+            Wrote::Another => {
+                if let Some(me) = self.me.upgrade() {
+                    me.catch_up_with(&of.vhost).await;
+                }
+                Err(AmqpError::not_found(format!("vhost '{}'", of.vhost)))
+            }
+        }
+    }
+
+    /// This node has put a row's value into its memory, from what it wrote. By then the row may be another, or gone with its vhost,
+    /// and that applied here already: it's read once more, as other nodes' changes are. Nobody waits for that.
+    fn look_again(&self, kind: &str, key: &str) {
+        if let Some(me) = self.me.upgrade() {
+            me.picture.miss(kind, key, false);
+            me.take_changes(Vec::new());
+        }
     }
 
     /// Make a vhost like this, or give the one that's there these settings. (Its limits stay.)
@@ -824,7 +864,7 @@ impl Broker {
         if new {
             return Ok(vh);
         }
-        self.change_vhost(&info.name, |there| *there = VHostInfo { limits: std::mem::take(&mut there.limits), ..info.clone() }).await
+        self.change_vhost(&vh.of(), |there| *there = VHostInfo { limits: std::mem::take(&mut there.limits), ..info.clone() }).await
     }
 
     /// Make a vhost, unless there's one of this name: then that one, as it is. Whether it's new: of two who make it at the same
@@ -960,13 +1000,14 @@ impl Broker {
         Ok(())
     }
 
-    /// Change a vhost that's there, from what its row says now. It never makes one.
-    pub async fn change_vhost(self: &Arc<Self>, name: &str, change: impl Fn(&mut VHostInfo) + Send + Sync) -> Result<Arc<VHost>> {
-        let not_there = || AmqpError::not_found(format!("vhost '{name}'"));
+    /// Change a vhost that's there, from what its row says now. It never makes one, and never changes the next one of its name.
+    pub async fn change_vhost(self: &Arc<Self>, of: &Of, change: impl Fn(&mut VHostInfo) + Send + Sync) -> Result<Arc<VHost>> {
+        let name = &*of.vhost;
         for _ in 0..20 {
-            let Some((mut row, version)) = self.meta.get_versioned(kind::VHOST, name).await? else {
+            let there = self.meta.get_versioned(kind::VHOST, name).await?;
+            let Some((mut row, version)) = there.filter(|(row, _)| row["id"].as_str() == of.id.as_deref()) else {
                 self.catch_up_with(name).await;
-                return Err(not_there());
+                return Err(AmqpError::not_found(format!("vhost '{name}'")));
             };
             let there: VHostInfo = serde_json::from_value(row.clone()).map_err(AmqpError::internal)?;
             if there.deleting.is_some() {
@@ -1161,8 +1202,8 @@ impl Broker {
         anyhow::bail!("other nodes keep changing the vhost '{name}'")
     }
 
-    pub async fn set_vhost_limits(self: &Arc<Self>, name: &str, limits: HashMap<String, i64>) -> Result<()> {
-        self.change_vhost(name, |vh| vh.limits = limits.clone()).await.map(|_| ())
+    pub async fn change_vhost_limits(self: &Arc<Self>, of: &Of, change: impl Fn(&mut HashMap<String, i64>) + Send + Sync) -> Result<()> {
+        self.change_vhost(of, |vh| change(&mut vh.limits)).await.map(|_| ())
     }
 
     // ── users & permissions ──
@@ -1178,7 +1219,7 @@ impl Broker {
     }
 
     pub async fn put_user(&self, user: User) -> anyhow::Result<()> {
-        self.put_row(kind::USER, &user.name, &user).await?;
+        self.put_row(None, kind::USER, &user.name, &user).await?;
         self.users.write().insert(user.name.clone(), user);
         Ok(())
     }
@@ -1189,7 +1230,8 @@ impl Broker {
             self.meta.delete(kind::USER, name).await?;
             let perms: Vec<(String, String)> = self.permissions.read().keys().filter(|(_, u)| u == name).cloned().collect();
             for (vh, u) in perms {
-                self.clear_permission(&vh, &u).await?;
+                self.permissions.write().remove(&(vh.clone(), u.clone()));
+                self.meta.delete(kind::PERMISSION, &perm_key(&vh, &u)).await?;
             }
             let tps: Vec<(String, String)> = self.topic_permissions.read().keys().filter(|(_, u)| u == name).cloned().collect();
             for (vh, u) in tps {
@@ -1199,6 +1241,19 @@ impl Broker {
             self.close_deleted_user(name);
         }
         Ok(existed)
+    }
+
+    /// Delete a user if it's still this one, whose vhost was the only one it had rights in and is deleted: not one of that name
+    /// that somebody made since, for the next vhost say. (Its rights went with the vhost.)
+    pub async fn delete_user_of_gone_vhost(&self, was: &User) -> anyhow::Result<bool> {
+        let Some((row, version)) = self.meta.get_versioned(kind::USER, &was.name).await? else { return Ok(false) };
+        if row["password_hash"] != serde_json::to_value(was)?["password_hash"] || !self.meta.delete_at(kind::USER, &was.name, version).await? {
+            return Ok(false);
+        }
+        self.users.write().remove(&was.name);
+        self.look_again(kind::USER, &was.name);
+        self.close_deleted_user(&was.name);
+        Ok(true)
     }
 
     /// Closes what `name` still has open on this node, as RabbitMQ does when a user is deleted.
@@ -1234,15 +1289,19 @@ impl Broker {
         v
     }
 
-    pub async fn set_permission(&self, vhost: &str, user: &str, p: Permission) -> anyhow::Result<()> {
-        self.put_row(kind::PERMISSION, &perm_key(vhost, user), &p).await?;
-        self.permissions.write().insert((vhost.into(), user.into()), p);
+    pub async fn set_permission(&self, of: &Of, user: &str, p: Permission) -> Result<()> {
+        let key = perm_key(&of.vhost, user);
+        self.put_row(Some(of), kind::PERMISSION, &key, &p).await?;
+        self.permissions.write().insert((of.vhost.clone(), user.into()), p);
+        self.look_again(kind::PERMISSION, &key);
         Ok(())
     }
 
-    pub async fn clear_permission(&self, vhost: &str, user: &str) -> anyhow::Result<()> {
-        self.permissions.write().remove(&(vhost.to_string(), user.to_string()));
-        self.meta.delete(kind::PERMISSION, &perm_key(vhost, user)).await?;
+    pub async fn clear_permission(&self, of: &Of, user: &str) -> Result<()> {
+        let key = perm_key(&of.vhost, user);
+        self.write_of(of, kind::PERMISSION, &key, None, None).await?;
+        self.permissions.write().remove(&(of.vhost.clone(), user.to_string()));
+        self.look_again(kind::PERMISSION, &key);
         Ok(())
     }
 
@@ -1257,40 +1316,41 @@ impl Broker {
         v
     }
 
-    pub async fn set_topic_permission(&self, vhost: &str, user: &str, p: TopicPermission) -> anyhow::Result<()> {
-        let list = {
-            let mut tp = self.topic_permissions.write();
-            let list = tp.entry((vhost.into(), user.into())).or_default();
+    pub async fn set_topic_permission(&self, of: &Of, user: &str, p: TopicPermission) -> Result<()> {
+        self.change_topic_permissions(of, user, |list| {
             list.retain(|x| x.exchange != p.exchange);
-            list.push(p);
-            list.clone()
-        };
-        self.meta.put(kind::TOPIC_PERMISSION, &perm_key(vhost, user), &serde_json::to_value(&list)?).await?;
-        Ok(())
+            list.push(p.clone());
+        })
+        .await
     }
 
-    pub async fn clear_topic_permission(&self, vhost: &str, user: &str, exchange: Option<&str>) -> anyhow::Result<()> {
-        let list = {
-            let mut tp = self.topic_permissions.write();
-            let key = (vhost.to_string(), user.to_string());
-            match exchange {
-                Some(x) => {
-                    if let Some(l) = tp.get_mut(&key) {
-                        l.retain(|p| p.exchange != x);
+    pub async fn clear_topic_permission(&self, of: &Of, user: &str, exchange: Option<&str>) -> Result<()> {
+        self.change_topic_permissions(of, user, |list| list.retain(|p| exchange.is_some_and(|x| p.exchange != x))).await
+    }
+
+    /// Change a user's topic permissions in a vhost, from what their row says now.
+    async fn change_topic_permissions(&self, of: &Of, user: &str, change: impl Fn(&mut Vec<TopicPermission>)) -> Result<()> {
+        let key = perm_key(&of.vhost, user);
+        for _ in 0..20 {
+            let there = self.meta.get_versioned(kind::TOPIC_PERMISSION, &key).await?;
+            let version = there.as_ref().map(|(_, version)| *version);
+            let mut list: Vec<TopicPermission> = there.map_or(Ok(Vec::new()), |(row, _)| serde_json::from_value(row)).map_err(AmqpError::internal)?;
+            change(&mut list);
+            let row = if list.is_empty() { None } else { Some(serde_json::to_value(&list).map_err(AmqpError::internal)?) };
+            let nothing = row.is_none() && version.is_none();
+            if nothing || self.write_of(of, kind::TOPIC_PERMISSION, &key, row.as_ref(), Some(version)).await? {
+                {
+                    let (mut all, who) = (self.topic_permissions.write(), (of.vhost.clone(), user.to_string()));
+                    match list.is_empty() {
+                        true => _ = all.remove(&who),
+                        false => _ = all.insert(who, list),
                     }
                 }
-                None => {
-                    tp.remove(&key);
-                }
+                self.look_again(kind::TOPIC_PERMISSION, &key);
+                return Ok(());
             }
-            tp.get(&key).cloned().unwrap_or_default()
-        };
-        if list.is_empty() {
-            self.meta.delete(kind::TOPIC_PERMISSION, &perm_key(vhost, user)).await?;
-        } else {
-            self.meta.put(kind::TOPIC_PERMISSION, &perm_key(vhost, user), &serde_json::to_value(&list)?).await?;
         }
-        Ok(())
+        Err(AmqpError::internal(format!("other nodes keep changing the topic permissions of '{user}': try again")))
     }
 
     /// Connection-level vhost access check (NOT_ALLOWED on failure, like `connection.open`).
@@ -1347,35 +1407,40 @@ impl Broker {
 
     // ── policies & parameters ──
 
-    pub async fn put_policy(&self, p: Policy, operator: bool) -> Result<()> {
+    pub async fn put_policy(&self, of: &Of, p: Policy, operator: bool) -> Result<()> {
         policy::validate_definition(&p.definition, operator).map_err(AmqpError::precondition)?;
         crate::auth::check_pattern(&p.pattern).map_err(|e| AmqpError::precondition(format!("invalid pattern: {e}")))?;
+        let p = Policy { vhost: of.vhost.clone(), ..p };
         let k = if operator { kind::OPERATOR_POLICY } else { kind::POLICY };
-        self.put_row(k, &meta::key(&[&p.vhost, &p.name]), &p).await?;
+        let key = meta::key(&[&p.vhost, &p.name]);
+        self.put_row(Some(of), k, &key, &p).await?;
         {
             let list = if operator { &self.operator_policies } else { &self.policies };
             let mut l = list.write();
             l.retain(|x| !(x.vhost == p.vhost && x.name == p.name));
-            l.push(p.clone());
+            l.push(p);
         }
-        self.policies_changed(&p.vhost).await;
+        self.look_again(k, &key);
+        self.policies_changed(&of.vhost).await;
         Ok(())
     }
 
-    pub async fn delete_policy(&self, vhost: &str, name: &str, operator: bool) -> Result<bool> {
-        let list = if operator { &self.operator_policies } else { &self.policies };
-        let existed = {
-            let mut l = list.write();
+    /// Whether there was one.
+    pub async fn delete_policy(&self, of: &Of, name: &str, operator: bool) -> Result<bool> {
+        let k = if operator { kind::OPERATOR_POLICY } else { kind::POLICY };
+        let key = meta::key(&[&of.vhost, name]);
+        let gone = self.write_of(of, k, &key, None, None).await?;
+        let known = {
+            let mut l = if operator { self.operator_policies.write() } else { self.policies.write() };
             let before = l.len();
-            l.retain(|x| !(x.vhost == vhost && x.name == name));
+            l.retain(|x| !(x.vhost == of.vhost && x.name == name));
             before != l.len()
         };
-        if existed {
-            let k = if operator { kind::OPERATOR_POLICY } else { kind::POLICY };
-            self.meta.delete(k, &meta::key(&[vhost, name])).await?;
-            self.policies_changed(vhost).await;
+        self.look_again(k, &key);
+        if known {
+            self.policies_changed(&of.vhost).await;
         }
-        Ok(existed)
+        Ok(gone)
     }
 
     async fn policies_changed(&self, vhost: &str) {
@@ -1398,20 +1463,25 @@ impl Broker {
             .collect()
     }
 
-    pub async fn put_parameter(&self, component: &str, vhost: &str, name: &str, value: Value) -> anyhow::Result<()> {
-        self.meta.put(kind::PARAMETER, &meta::key(&[component, vhost, name]), &value).await?;
-        self.parameters.write().insert((component.into(), vhost.into(), name.into()), value);
-        self.emit(Event::ParameterChanged { component: component.into(), vhost: vhost.into(), name: name.into() });
+    pub async fn put_parameter(&self, component: &str, of: &Of, name: &str, value: Value) -> Result<()> {
+        let key = meta::key(&[component, &of.vhost, name]);
+        self.write_of(of, kind::PARAMETER, &key, Some(&value), None).await?;
+        self.parameters.write().insert((component.into(), of.vhost.clone(), name.into()), value);
+        self.look_again(kind::PARAMETER, &key);
+        self.emit(Event::ParameterChanged { component: component.into(), vhost: of.vhost.clone(), name: name.into() });
         Ok(())
     }
 
-    pub async fn delete_parameter(&self, component: &str, vhost: &str, name: &str) -> anyhow::Result<bool> {
-        let existed = self.parameters.write().remove(&(component.into(), vhost.into(), name.into())).is_some();
-        if existed {
-            self.meta.delete(kind::PARAMETER, &meta::key(&[component, vhost, name])).await?;
-            self.emit(Event::ParameterChanged { component: component.into(), vhost: vhost.into(), name: name.into() });
+    /// Whether there was one.
+    pub async fn delete_parameter(&self, component: &str, of: &Of, name: &str) -> Result<bool> {
+        let key = meta::key(&[component, &of.vhost, name]);
+        let gone = self.write_of(of, kind::PARAMETER, &key, None, None).await?;
+        let known = self.parameters.write().remove(&(component.into(), of.vhost.clone(), name.into())).is_some();
+        self.look_again(kind::PARAMETER, &key);
+        if known {
+            self.emit(Event::ParameterChanged { component: component.into(), vhost: of.vhost.clone(), name: name.into() });
         }
-        Ok(existed)
+        Ok(gone)
     }
 
     pub fn global_parameters(&self) -> Vec<(String, Value)> {
@@ -1683,7 +1753,8 @@ impl Broker {
         if let Some(vh) = only_vhost.filter(|vh| refused(vh)) {
             return Err(AmqpError::precondition(format!("vhost name '{vh}' begins with 'vh_', as the ids of vhosts do")));
         }
-        let of_refused = |v: &Value| only_vhost.is_none() && v["vhost"].as_str().is_some_and(refused);
+        // (What's in a vhost may name it by its id.)
+        let of_refused = |v: &Value| only_vhost.is_none() && v["vhost"].as_str().is_some_and(|name| refused(name) && self.find_vhost(name).is_none());
         let arr = |k: &str| -> Vec<Value> { defs.get(k).and_then(|v| v.as_array()).into_iter().flatten().filter(|v| !of_refused(v)).cloned().collect() };
         let vh_of = |v: &Value| only_vhost.map(String::from).unwrap_or_else(|| v["vhost"].as_str().unwrap_or("/").to_string());
         let ie = |e: anyhow::Error| AmqpError::internal(format!("{e:#}"));
@@ -1712,6 +1783,10 @@ impl Broker {
             };
             self.put_user(user).await.map_err(ie)?;
         }
+        // What's in the file goes into the vhosts that were there when it came, or that it makes, and not into the next ones of their names.
+        let mut vhosts: HashMap<String, Of> = self.vhost_infos().into_iter().map(|(i, _)| (i.name.clone(), Of { vhost: i.name, id: i.id })).collect();
+        let by_id: Vec<_> = vhosts.values().filter_map(|of| Some((of.id.clone()?, of.clone()))).collect();
+        vhosts.extend(by_id);
         for v in arr("vhosts") {
             let name = v["name"].as_str().unwrap_or("/").to_string();
             if refused(&name) {
@@ -1728,13 +1803,17 @@ impl Broker {
                 limits: v.get("limits").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
                 ..Default::default()
             };
-            self.create_vhost(info).await?;
+            let made = self.create_vhost(info).await?;
+            vhosts.insert(name, made.of());
         }
         if let Some(vh) = only_vhost
             && !self.vhost_exists(vh)
         {
-            self.create_vhost(VHostInfo { name: vh.into(), ..Default::default() }).await?;
+            let made = self.create_vhost(VHostInfo { name: vh.into(), ..Default::default() }).await?;
+            vhosts.insert(vh.into(), made.of());
         }
+        let no_vhost = |vhost: &str| format!("no vhost '{vhost}'");
+        let whose = |vhost: &str| vhosts.get(vhost).ok_or_else(|| AmqpError::not_found(format!("vhost '{vhost}'")));
         for p in arr("permissions") {
             let (vhost, user) = (vh_of(&p), p["user"].as_str().unwrap_or_default().to_string());
             let perm = Permission {
@@ -1748,7 +1827,8 @@ impl Broker {
                 report.skip("permission", Some(&vhost), &user, reason);
                 continue;
             }
-            self.set_permission(&vhost, &user, perm).await.map_err(ie)?;
+            let r = async { self.set_permission(whose(&vhost)?, &user, perm).await }.await;
+            report.took("permission", &vhost, &user, r)?;
         }
         for p in arr("topic_permissions") {
             let (vhost, user) = (vh_of(&p), p["user"].as_str().unwrap_or_default().to_string());
@@ -1763,7 +1843,9 @@ impl Broker {
                 report.skip("topic_permission", Some(&vhost), &format!("{user} on {}", tp.exchange), reason);
                 continue;
             }
-            self.set_topic_permission(&vhost, &user, tp).await.map_err(ie)?;
+            let what = format!("{user} on {}", tp.exchange);
+            let r = async { self.set_topic_permission(whose(&vhost)?, &user, tp).await }.await;
+            report.took("topic_permission", &vhost, &what, r)?;
         }
         for p in arr("global_parameters") {
             self.put_global_parameter(p["name"].as_str().unwrap_or_default(), p["value"].clone()).await.map_err(ie)?;
@@ -1780,7 +1862,8 @@ impl Broker {
                 report.skip("parameter", Some(&vhost), &format!("{component}/{name}"), e);
                 continue;
             }
-            self.put_parameter(component, &vhost, name, p["value"].clone()).await.map_err(ie)?;
+            let r = async { self.put_parameter(component, whose(&vhost)?, name, p["value"].clone()).await }.await;
+            report.took("parameter", &vhost, &format!("{component}/{name}"), r)?;
         }
         for p in arr("policies") {
             let mut pol = Policy {
@@ -1813,12 +1896,11 @@ impl Broker {
                 continue;
             }
             let (vhost, name) = (pol.vhost.clone(), pol.name.clone());
-            match self.put_policy(pol, false).await {
-                Ok(()) if !dropped.is_empty() => report.partial("policy", Some(&vhost), &name, format!("dropped {}", why_dropped())),
-                Ok(()) => {}
-                Err(e) if e.code == INTERNAL_ERROR => return Err(e),
-                Err(e) => report.skip("policy", Some(&vhost), &name, e.reply_text()),
+            let r = async { self.put_policy(whose(&vhost)?, pol, false).await }.await;
+            if r.is_ok() && !dropped.is_empty() {
+                report.partial("policy", Some(&vhost), &name, format!("dropped {}", why_dropped()));
             }
+            report.took("policy", &vhost, &name, r)?;
         }
         for x in arr("exchanges") {
             let name = x["name"].as_str().unwrap_or_default();
@@ -1826,8 +1908,8 @@ impl Broker {
                 continue;
             }
             let vhost = vh_of(&x);
-            let Some(vh) = self.open_vhost(&vhost).await else {
-                report.skip("exchange", Some(&vhost), name, format!("no vhost '{vhost}'"));
+            let Some(vh) = self.open_the(vhosts.get(&vhost)).await else {
+                report.skip("exchange", Some(&vhost), name, no_vhost(&vhost));
                 continue;
             };
             let r = vh
@@ -1850,8 +1932,8 @@ impl Broker {
         for q in arr("queues") {
             let name = q["name"].as_str().unwrap_or_default().to_string();
             let vhost = vh_of(&q);
-            let Some(vh) = self.open_vhost(&vhost).await else {
-                report.skip("queue", Some(&vhost), &name, format!("no vhost '{vhost}'"));
+            let Some(vh) = self.open_the(vhosts.get(&vhost)).await else {
+                report.skip("queue", Some(&vhost), &name, no_vhost(&vhost));
                 continue;
             };
             let r = vh
@@ -1879,8 +1961,8 @@ impl Broker {
             let rk = b["routing_key"].as_str().unwrap_or_default();
             let what = format!("{source} -> {dname} [{rk}]");
             let vhost = vh_of(&b);
-            let Some(vh) = self.open_vhost(&vhost).await else {
-                report.skip("binding", Some(&vhost), &what, format!("no vhost '{vhost}'"));
+            let Some(vh) = self.open_the(vhosts.get(&vhost)).await else {
+                report.skip("binding", Some(&vhost), &what, no_vhost(&vhost));
                 continue;
             };
             let dest = match b["destination_type"].as_str() {
@@ -1896,6 +1978,7 @@ impl Broker {
         if !report.skipped.is_empty() {
             warn!(skipped = report.skipped.len(), "definitions imported with items skipped or changed");
         }
+        report.vhosts = vhosts;
         Ok(report)
     }
 }
@@ -1922,12 +2005,24 @@ pub struct Skipped {
 /// What an import skipped or changed.
 #[derive(Clone, Debug, Default, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ImportReport {
+    /// The vhosts it found or made, by their names and by their ids.
+    #[serde(skip)]
+    pub vhosts: HashMap<String, Of>,
     pub skipped: Vec<Skipped>,
 }
 
 impl ImportReport {
     pub fn skip(&mut self, kind: &str, vhost: Option<&str>, name: &str, reason: impl Into<String>) {
         self.skipped.push(Skipped { kind: kind.into(), vhost: vhost.map(String::from), name: name.into(), reason: reason.into(), partial: false });
+    }
+
+    /// An item of a vhost was written, or refused and so left out. If the store failed, that's an error.
+    fn took(&mut self, kind: &str, vhost: &str, name: &str, written: Result<()>) -> Result<()> {
+        match written {
+            Err(e) if e.code != INTERNAL_ERROR => self.skip(kind, Some(vhost), name, e.reply_text()),
+            other => return other,
+        }
+        Ok(())
     }
 
     pub fn partial(&mut self, kind: &str, vhost: Option<&str>, name: &str, reason: impl Into<String>) {
@@ -2395,7 +2490,7 @@ mod tests {
         let busy = b.create_vhost(VHostInfo { name: "busy".into(), ..Default::default() }).await.unwrap();
         let quiet = b.create_vhost(VHostInfo { name: "quiet".into(), ..Default::default() }).await.unwrap();
         let free = b.create_vhost(VHostInfo { name: "free".into(), ..Default::default() }).await.unwrap();
-        b.set_vhost_limits("free", HashMap::from([("max-publish-rate".to_string(), -1)])).await.unwrap();
+        b.change_vhost_limits(&free.of(), |l| _ = l.insert("max-publish-rate".to_string(), -1)).await.unwrap();
         let publish = |vh: Arc<VHost>, n: usize| async move {
             let t = std::time::Instant::now();
             for _ in 0..n {

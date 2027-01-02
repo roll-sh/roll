@@ -24,6 +24,9 @@ struct Shared {
 
 #[async_trait]
 impl MetaStore for Shared {
+    async fn write_of(&self, of: &mq_core::meta::Of, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<mq_core::meta::Wrote> {
+        self.all.write_of(of, kind, key, value, expected).await
+    }
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<Value>> {
         self.all.get(kind, key).await
     }
@@ -259,7 +262,7 @@ async fn a_definition_put_again_has_a_new_version() {
 async fn a_stopped_shovel_stays_stopped_when_its_node_starts_again() {
     let (m, (src, uri)) = (shared(), Source::start(ALWAYS).await);
     let a = Node::start("a", &m).await;
-    a.broker.put_parameter("shovel", "/", "s", shovel(&uri)).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "s", shovel(&uri)).await.unwrap();
     until(10, "it stops", async || a.is_stopped()).await;
     until(10, "it's gone from the source", async || src.connected.load(SeqCst) == 0).await;
     assert_eq!((src.tries(), a.got(), src.acks.load(SeqCst)), (1, 2, 2));
@@ -274,7 +277,7 @@ async fn a_stopped_shovel_stays_stopped_when_its_node_starts_again() {
     assert_eq!((&a.link()["reason"], &a.link()["timestamp"]), (&before["reason"], &before["timestamp"]));
 
     // Put again it tries again, once.
-    a.broker.put_parameter("shovel", "/", "s", shovel(&uri)).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "s", shovel(&uri)).await.unwrap();
     until(10, "it tries", async || src.tries() == 2 && a.is_stopped()).await;
     assert!(stays(|| a.is_stopped() && src.tries() == 2).await);
     // Restarted, too.
@@ -286,7 +289,7 @@ async fn a_stopped_shovel_stays_stopped_when_its_node_starts_again() {
     assert!(a.shovels.restart("/", "s"));
     until(10, "it runs", async || a.runs() && a.got() > 20).await;
     assert_eq!(src.tries(), 4);
-    a.broker.delete_parameter("shovel", "/", "s").await.unwrap();
+    a.broker.delete_parameter("shovel", &a.broker.of("/").unwrap(), "s").await.unwrap();
     until(10, "nothing is left of it", async || stops(&m).await.is_empty() && src.connected.load(SeqCst) == 0).await;
     a.stop().await;
 }
@@ -296,7 +299,7 @@ async fn every_node_stops_and_settles_what_is_on_its_way() {
     // One node meets it, the other gets small ones.
     let (m, (src, uri)) = (shared(), Source::start(0).await);
     let (a, b) = (Node::start("a", &m).await, Node::start("b", &m).await);
-    a.broker.put_parameter("shovel", "/", "s", shovel(&uri)).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "s", shovel(&uri)).await.unwrap();
     until(10, "both run", async || a.runs() && b.runs() && b.got() > 5).await;
     a.stop().await;
     src.large.store(1, SeqCst);
@@ -320,13 +323,13 @@ async fn every_node_stops_and_settles_what_is_on_its_way() {
 async fn what_arrives_is_acknowledged_when_another_node_stops() {
     let (m, (src, uri)) = (shared(), Source::start(0).await);
     let b = Node::start("b", &m).await;
-    b.broker.put_parameter("shovel", "/", "s", shovel(&uri)).await.unwrap();
+    b.broker.put_parameter("shovel", &b.broker.of("/").unwrap(), "s", shovel(&uri)).await.unwrap();
     until(10, "it runs", async || b.got() > 20).await;
     let (def, version) = m.get_versioned(kind::PARAMETER, &meta::key(&["shovel", "/", "s"])).await.unwrap().unwrap();
     // What another node writes that met the message, for this definition and for one before it.
     let (m2, (_other, uri2)) = (shared(), Source::start(ALWAYS).await);
     let c = Node::start("c", &m2).await;
-    c.broker.put_parameter("shovel", "/", "s", shovel(&uri2)).await.unwrap();
+    c.broker.put_parameter("shovel", &c.broker.of("/").unwrap(), "s", shovel(&uri2)).await.unwrap();
     until(10, "it stops", async || stops(&m2).await.len() == 1).await;
     let mut stop = stops(&m2).await.remove(0);
     stop["def"] = json!(format!("{:016x}", def.to_string().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))));
@@ -354,7 +357,7 @@ async fn a_stop_that_cant_be_written_holds_here_and_is_written_later() {
     let (m, (src, uri)) = (shared(), Source::start(ALWAYS).await);
     m.fails.store(true, SeqCst);
     let a = Node::start("a", &m).await;
-    a.broker.put_parameter("shovel", "/", "s", shovel(&uri)).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "s", shovel(&uri)).await.unwrap();
     until(10, "it stops", async || a.is_stopped() && src.connected.load(SeqCst) == 0).await;
     // Hearing of the definition again doesn't start it either.
     a.broker.emit(mq_core::broker::Event::ParameterChanged { component: "shovel".into(), vhost: "/".into(), name: "s".into() });
@@ -373,9 +376,9 @@ async fn a_federation_link_stays_stopped_until_its_upstream_or_its_policy_change
     let vh = a.broker.vhost("/").unwrap();
     vh.declare_exchange("fed", "fanout", true, false, false, Default::default(), false).await.unwrap();
     let up = json!({ "uri": uri, "reconnect-delay": 1 });
-    a.broker.put_parameter("federation-upstream", "/", "up", up.clone()).await.unwrap();
+    a.broker.put_parameter("federation-upstream", &a.broker.of("/").unwrap(), "up", up.clone()).await.unwrap();
     let policy = Policy { vhost: "/".into(), name: "f".into(), pattern: "^fed$".into(), apply_to: "exchanges".into(), definition: json!({ "federation-upstream-set": "all" }), priority: 0 };
-    a.broker.put_policy(policy.clone(), false).await.unwrap();
+    a.broker.put_policy(&a.broker.of("/").unwrap(), policy.clone(), false).await.unwrap();
     until(20, "it stops", async || a.is_stopped() && src.connected.load(SeqCst) == 0).await;
     assert_eq!((src.tries(), stops(&m).await.len()), (1, 1));
     a.stop().await;
@@ -383,12 +386,12 @@ async fn a_federation_link_stays_stopped_until_its_upstream_or_its_policy_change
     let a = Node::start("a", &m).await;
     until(20, "it knows", async || a.is_stopped()).await;
     assert!(stays(|| a.is_stopped() && src.tries() == 1).await);
-    a.broker.put_parameter("federation-upstream", "/", "up", up).await.unwrap();
+    a.broker.put_parameter("federation-upstream", &a.broker.of("/").unwrap(), "up", up).await.unwrap();
     until(20, "it tries", async || src.tries() == 2 && a.is_stopped()).await;
     // Without its policy it's forgotten, with it it's a new one.
-    a.broker.delete_policy("/", "f", false).await.unwrap();
+    a.broker.delete_policy(&a.broker.of("/").unwrap(), "f", false).await.unwrap();
     until(20, "it's gone", async || stops(&m).await.is_empty() && a.link().is_null()).await;
-    a.broker.put_policy(policy, false).await.unwrap();
+    a.broker.put_policy(&a.broker.of("/").unwrap(), policy, false).await.unwrap();
     until(20, "it tries", async || src.tries() == 3 && a.is_stopped()).await;
     a.stop().await;
 }
@@ -397,9 +400,9 @@ async fn a_federation_link_stays_stopped_until_its_upstream_or_its_policy_change
 async fn a_definition_put_again_while_its_link_runs_is_the_one_that_stops() {
     let (m, (src, uri)) = (shared(), Source::start(0).await);
     let a = Node::start("a", &m).await;
-    a.broker.put_parameter("shovel", "/", "s", shovel(&uri)).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "s", shovel(&uri)).await.unwrap();
     until(10, "it runs", async || a.got() > 5).await;
-    a.broker.put_parameter("shovel", "/", "s", shovel(&uri)).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "s", shovel(&uri)).await.unwrap();
     assert!(stays(|| a.runs() && src.tries() == 1).await, "it just goes on");
     src.now.notify_one();
     until(10, "it stops", async || a.is_stopped() && src.connected.load(SeqCst) == 0).await;
@@ -419,14 +422,14 @@ async fn a_link_starts_though_what_changed_isnt_its_own() {
     let mut a = Node::start("a", &m).await;
     a.broker.vhost("/").unwrap().declare_exchange("fed", "fanout", true, false, false, Default::default(), false).await.unwrap();
     let up = |hops: u32| json!({ "uri": uri, "max-hops": hops, "reconnect-delay": 1 });
-    a.broker.put_parameter("federation-upstream", "/", "up", up(1)).await.unwrap();
-    a.broker.put_parameter("federation-upstream-set", "/", "set", json!([{ "upstream": "up", "max-hops": 3 }])).await.unwrap();
+    a.broker.put_parameter("federation-upstream", &a.broker.of("/").unwrap(), "up", up(1)).await.unwrap();
+    a.broker.put_parameter("federation-upstream-set", &a.broker.of("/").unwrap(), "set", json!([{ "upstream": "up", "max-hops": 3 }])).await.unwrap();
     // This node hears of the row a while after it was written.
     a.follows.abort();
     let _ = (&mut a.follows).await;
     m.put(kind::PARAMETER, &meta::key(&["federation-upstream", "/", "up"]), &up(2)).await.unwrap();
     let policy = Policy { vhost: "/".into(), name: "f".into(), pattern: "^fed$".into(), apply_to: "exchanges".into(), definition: json!({ "federation-upstream-set": "set" }), priority: 0 };
-    a.broker.put_policy(policy, false).await.unwrap();
+    a.broker.put_policy(&a.broker.of("/").unwrap(), policy, false).await.unwrap();
     assert!(stays(|| src.tries() == 0).await, "it waits until it knows");
     a.broker.apply_change(kind::PARAMETER, &meta::key(&["federation-upstream", "/", "up"])).await.unwrap();
     until(10, "it runs", async || a.runs() && src.tries() == 1).await;

@@ -248,9 +248,8 @@ pub async fn create(State(api): State<Arc<HttpApi>>, auth: Auth, body: Bytes) ->
         }
         _ => auth.user.clone(),
     };
-    if !api.broker.vhost_exists(&req.vhost) {
-        return Err(ApiError::not_found(format!("NOT_FOUND - no vhost '{}'", req.vhost)));
-    }
+    // (Before the owner's rights are looked at: it's the vhost they're about.)
+    let of = api.broker.of(&req.vhost).map_err(|_| ApiError::not_found(format!("NOT_FOUND - no vhost '{}'", req.vhost)))?;
     api.broker.check_vhost_access(&owner, &req.vhost).map_err(|e| ApiError::forbidden(e.reply_text()))?;
     let now = mq_core::now_ms() / 1000;
     let id = hex::encode(random_bytes(ID_LEN / 2));
@@ -265,7 +264,7 @@ pub async fn create(State(api): State<Arc<HttpApi>>, auth: Auth, body: Bytes) ->
         expires_at: req.expires_in.map(|s| now.saturating_add(s)),
         hash: hash_secret(&secret),
     };
-    api.broker.meta.put(kind::TOKEN, &id, &token.to_meta()).await?;
+    api.broker.write_of(&of, kind::TOKEN, &id, Some(&token.to_meta()), None).await?;
     let mut out = token.to_json();
     out["token"] = format!("{PREFIX}{id}_{secret}").into();
     Ok((StatusCode::CREATED, Json(out)))

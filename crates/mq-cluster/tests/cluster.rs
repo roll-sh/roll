@@ -1764,7 +1764,7 @@ fn a_deleted_user_is_disconnected_on_every_node() {
     let client = Runtime::new().unwrap();
     client.block_on(async {
         a.broker.put_user(mq_core::auth::User::new("shop", "pw", vec![])).await.unwrap();
-        a.broker.set_permission("/", "shop", mq_core::auth::Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
+        a.broker.set_permission(&a.broker.of("/").unwrap(), "shop", mq_core::auth::Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
         wait_until("the user on b", Duration::from_secs(5), async || b.broker.user("shop").is_some() && b.broker.permission("/", "shop").is_some()).await;
         let (_guest, cha) = channel(&a.url).await;
         declare(&cha, "orders").await;
@@ -1799,6 +1799,9 @@ struct OneAtATime {
 
 #[async_trait::async_trait]
 impl MetaStore for OneAtATime {
+    async fn write_of(&self, of: &mq_core::meta::Of, kind: &str, key: &str, value: Option<&serde_json::Value>, expected: Option<Option<i64>>) -> anyhow::Result<mq_core::meta::Wrote> {
+        self.all.write_of(of, kind, key, value, expected).await
+    }
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<serde_json::Value>> {
         self.all.get(kind, key).await
     }
@@ -1884,6 +1887,9 @@ struct Gappy {
 
 #[async_trait::async_trait]
 impl MetaStore for Gappy {
+    async fn write_of(&self, of: &mq_core::meta::Of, kind: &str, key: &str, value: Option<&serde_json::Value>, expected: Option<Option<i64>>) -> anyhow::Result<mq_core::meta::Wrote> {
+        self.all.write_of(of, kind, key, value, expected).await
+    }
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<serde_json::Value>> {
         anyhow::ensure!(!self.gone.load(Ordering::SeqCst), "connection closed");
         self.all.get(kind, key).await
@@ -2593,7 +2599,7 @@ fn made_again(idle: u64) {
     let names: Vec<String> = (0..12).map(|i| format!("q{i}")).collect();
     let make = async |queues: &[String]| {
         a.broker.make_vhost(mq_core::vhost::VHostInfo { name: "shop".into(), ..Default::default() }, None).await.unwrap();
-        a.broker.set_permission("shop", "guest", mq_core::auth::Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
+        a.broker.set_permission(&a.broker.of("shop").unwrap(), "guest", mq_core::auth::Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
         let (_c, ch) = channel(&url(&a)).await;
         for q in queues {
             declare(&ch, q).await;
@@ -2654,6 +2660,9 @@ struct Behind {
 
 #[async_trait::async_trait]
 impl MetaStore for Behind {
+    async fn write_of(&self, of: &mq_core::meta::Of, kind: &str, key: &str, value: Option<&serde_json::Value>, expected: Option<Option<i64>>) -> anyhow::Result<mq_core::meta::Wrote> {
+        self.all.write_of(of, kind, key, value, expected).await
+    }
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<serde_json::Value>> {
         self.all.get(kind, key).await
     }

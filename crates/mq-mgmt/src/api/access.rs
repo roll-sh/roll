@@ -5,10 +5,10 @@ use crate::Mgmt;
 use crate::format;
 use crate::http::{ApiError, ApiResult, Req, created_or_updated, list, no_content, ok, shape};
 use mq_core::auth::{self, Permission, TopicPermission, User, hash_password};
+use mq_core::meta::Of;
 use mq_core::queue::QueueType;
 use mq_core::vhost::VHostInfo;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 
 // ── vhosts ──
 
@@ -55,19 +55,18 @@ pub(super) async fn put_vhost(m: &Mgmt, req: &Req, name: &str) -> ApiResult {
     };
     let mut info = VHostInfo { name: name.to_string(), ..Default::default() };
     set(&mut info);
-    let (_, created) = m.broker.make_vhost(info, None).await?;
+    let (vh, created) = m.broker.make_vhost(info, None).await?;
     if !created {
-        m.broker.change_vhost(name, set).await?;
+        m.broker.change_vhost(&vh.of(), set).await?;
     }
     Ok(created_or_updated(created))
 }
 
 pub(super) async fn delete_vhost(m: &Mgmt, req: &Req, name: &str) -> ApiResult {
     require_admin(req)?;
-    if !m.broker.vhost_exists(name) {
-        return Err(ApiError::not_found());
-    }
-    m.broker.delete_vhost(name).await?;
+    // The one that this node knows: not another that has the name by now.
+    let of = m.broker.of(name)?;
+    m.broker.delete_the_vhost(name, of.id.as_deref()).await?;
     Ok(no_content())
 }
 
@@ -176,14 +175,12 @@ pub(super) fn permission(m: &Mgmt, req: &Req, vhost: &str, user: &str) -> ApiRes
     Ok(ok(shape(req, format::permission(vhost, user, &p))))
 }
 
-fn user_and_vhost(m: &Mgmt, vhost: &str, user: &str) -> ApiResult<()> {
-    if !m.broker.vhost_exists(vhost) {
-        return Err(ApiError::bad_request("vhost_not_found"));
-    }
+fn user_and_vhost(m: &Mgmt, vhost: &str, user: &str) -> ApiResult<Of> {
+    let of = m.broker.of(vhost).map_err(|_| ApiError::bad_request("vhost_not_found"))?;
     if m.broker.user(user).is_none() {
         return Err(ApiError::bad_request("user_not_found"));
     }
-    Ok(())
+    Ok(of)
 }
 
 fn pattern(body: &Value, key: &str) -> ApiResult<String> {
@@ -194,20 +191,21 @@ fn pattern(body: &Value, key: &str) -> ApiResult<String> {
 
 pub(super) async fn put_permission(m: &Mgmt, req: &Req, vhost: &str, user: &str) -> ApiResult {
     require_admin(req)?;
-    user_and_vhost(m, vhost, user)?;
+    let of = user_and_vhost(m, vhost, user)?;
     let body = req.json()?;
     let p = Permission { configure: pattern(&body, "configure")?, write: pattern(&body, "write")?, read: pattern(&body, "read")? };
     let created = m.broker.permission(vhost, user).is_none();
-    m.broker.set_permission(vhost, user, p).await?;
+    m.broker.set_permission(&of, user, p).await?;
     Ok(created_or_updated(created))
 }
 
 pub(super) async fn delete_permission(m: &Mgmt, req: &Req, vhost: &str, user: &str) -> ApiResult {
     require_admin(req)?;
+    let of = m.broker.of(vhost)?;
     if m.broker.permission(vhost, user).is_none() {
         return Err(ApiError::not_found());
     }
-    m.broker.clear_permission(vhost, user).await?;
+    m.broker.clear_permission(&of, user).await?;
     Ok(no_content())
 }
 
@@ -228,31 +226,33 @@ pub(super) fn topic_permission(m: &Mgmt, req: &Req, vhost: &str, user: &str) -> 
 
 pub(super) async fn put_topic_permission(m: &Mgmt, req: &Req, vhost: &str, user: &str) -> ApiResult {
     require_admin(req)?;
-    user_and_vhost(m, vhost, user)?;
+    let of = user_and_vhost(m, vhost, user)?;
     let body = req.json()?;
     let exchange = body_str(&body, "exchange").ok_or_else(|| ApiError::bad_request("key_missing: exchange"))?.to_string();
     let p = TopicPermission { exchange: exchange.clone(), write: pattern(&body, "write")?, read: pattern(&body, "read")? };
     let created = !m.broker.topic_permissions().iter().any(|(v, u, tp)| v == vhost && u == user && tp.exchange == exchange);
-    m.broker.set_topic_permission(vhost, user, p).await?;
+    m.broker.set_topic_permission(&of, user, p).await?;
     Ok(created_or_updated(created))
 }
 
 pub(super) async fn delete_topic_permission(m: &Mgmt, req: &Req, vhost: &str, user: &str) -> ApiResult {
     require_admin(req)?;
+    let of = m.broker.of(vhost)?;
     if !m.broker.topic_permissions().iter().any(|(v, u, _)| v == vhost && u == user) {
         return Err(ApiError::not_found());
     }
     let body = req.json()?;
-    m.broker.clear_topic_permission(vhost, user, body_str(&body, "exchange")).await?;
+    m.broker.clear_topic_permission(&of, user, body_str(&body, "exchange")).await?;
     Ok(no_content())
 }
 
 pub(super) async fn delete_topic_permission_for(m: &Mgmt, req: &Req, vhost: &str, user: &str, exchange: &str) -> ApiResult {
     require_admin(req)?;
+    let of = m.broker.of(vhost)?;
     if !m.broker.topic_permissions().iter().any(|(v, u, p)| v == vhost && u == user && p.exchange == exchange) {
         return Err(ApiError::not_found());
     }
-    m.broker.clear_topic_permission(vhost, user, Some(exchange)).await?;
+    m.broker.clear_topic_permission(&of, user, Some(exchange)).await?;
     Ok(no_content())
 }
 
@@ -281,34 +281,29 @@ pub(super) fn vhost_limits(m: &Mgmt, req: &Req, vhost: Option<&str>) -> ApiResul
 const VHOST_LIMITS: &[&str] = &["max-connections", "max-queues", "max-publish-rate", "max-publish-bytes-rate"];
 const USER_LIMITS: &[&str] = &["max-connections", "max-channels"];
 
-async fn update_vhost_limits(m: &Mgmt, vhost: &str, f: impl FnOnce(&mut HashMap<String, i64>)) -> ApiResult<()> {
-    let mut limits = m.broker.vhost_infos().into_iter().find(|(i, _)| i.name == vhost).map(|(i, _)| i.limits).ok_or_else(ApiError::not_found)?;
-    f(&mut limits);
-    m.broker.set_vhost_limits(vhost, limits).await?;
-    Ok(())
-}
-
 pub(super) async fn put_vhost_limit(m: &Mgmt, req: &Req, vhost: &str, name: &str) -> ApiResult {
     require_admin(req)?;
-    check_vhost(m, req, vhost)?;
+    let of = check_vhost(m, req, vhost)?;
     if !VHOST_LIMITS.contains(&name) {
         return Err(ApiError::bad_request(format!("Validation failed\n\nUnrecognised terms [{{<<\"{name}\">>,..}}] in limits\n")));
     }
     let value = limit_value(req)?;
-    update_vhost_limits(m, vhost, |l| {
-        l.insert(name.to_string(), value);
-    })
-    .await?;
+    m.broker
+        .change_vhost_limits(&of, |l| {
+            l.insert(name.to_string(), value);
+        })
+        .await?;
     Ok(no_content())
 }
 
 pub(super) async fn delete_vhost_limit(m: &Mgmt, req: &Req, vhost: &str, name: &str) -> ApiResult {
     require_admin(req)?;
-    check_vhost(m, req, vhost)?;
-    update_vhost_limits(m, vhost, |l| {
-        l.remove(name);
-    })
-    .await?;
+    let of = check_vhost(m, req, vhost)?;
+    m.broker
+        .change_vhost_limits(&of, |l| {
+            l.remove(name);
+        })
+        .await?;
     Ok(no_content())
 }
 

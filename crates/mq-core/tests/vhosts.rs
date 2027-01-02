@@ -1,7 +1,7 @@
 //! A vhost is the one it was made as, whatever else gets its name, and on whichever node.
 
 use bytes::Bytes;
-use mq_core::auth::{Permission, User};
+use mq_core::auth::{Permission, TopicPermission, User};
 use mq_core::exchange::Dest;
 use mq_core::policy::Policy;
 use mq_core::error::{NOT_FOUND, PRECONDITION_FAILED, RESOURCE_LOCKED};
@@ -20,11 +20,19 @@ struct Meta(Arc<MemMeta>, Late, Refused);
 /// Rows of this kind can't be read.
 type Refused = Arc<parking_lot::Mutex<Option<&'static str>>>;
 
-/// A row that takes so many seconds to arrive, once.
+/// A row that takes so many seconds to arrive, once. With `written ` before its key: the answer to writing it does.
 type Late = Arc<parking_lot::Mutex<Option<(&'static str, String, u64)>>>;
 
 #[async_trait::async_trait]
 impl MetaStore for Meta {
+    async fn write_of(&self, of: &mq_core::meta::Of, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<mq_core::meta::Wrote> {
+        let wrote = self.0.write_of(of, kind, key, value, expected).await;
+        let late = self.1.lock().take_if(|(k, x, _)| *k == kind && x.strip_prefix("written ") == Some(key));
+        if let Some((_, _, secs)) = late {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+        }
+        wrote
+    }
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<Value>> {
         anyhow::ensure!(*self.2.lock() != Some(kind), "out of reach");
         let row = self.0.get(kind, key).await;
@@ -138,13 +146,66 @@ async fn changing_a_vhost_goes_by_its_row() {
     a.make_vhost(named("shop"), None).await.unwrap();
     b.follow().await;
     let id = row(&meta, "shop").await["id"].clone();
-    a.change_vhost("shop", |vh| vh.description = "set there".into()).await.unwrap();
-    b.set_vhost_limits("shop", [("max-queues".to_string(), 7)].into()).await.unwrap();
+    a.change_vhost(&a.of("shop").unwrap(), |vh| vh.description = "set there".into()).await.unwrap();
+    let of = b.of("shop").unwrap();
+    b.change_vhost_limits(&of, |l| _ = l.insert("max-queues".into(), 7)).await.unwrap();
     let now = row(&meta, "shop").await;
     assert_eq!((&now["id"], &now["description"], &now["limits"]["max-queues"]), (&id, &json!("set there"), &json!(7)));
     a.delete_vhost("shop").await.unwrap();
-    let e = b.set_vhost_limits("shop", Default::default()).await.unwrap_err();
+    let e = b.change_vhost_limits(&of, |l| l.clear()).await.unwrap_err();
     assert_eq!((e.code, row(&meta, "shop").await), (NOT_FOUND, Value::Null));
+}
+
+/// A node that hasn't heard that a vhost was deleted and made anew writes nothing into the next one of its name, and takes nothing away.
+#[tokio::test(start_paused = true)]
+async fn what_is_written_into_a_vhost_never_lands_in_the_next_one_of_its_name() {
+    let meta = MemMeta::new();
+    let (a, mut b) = (Node::start(&meta).await, Node::start(&meta).await);
+    let may = |what: &str| Permission { configure: what.into(), write: what.into(), read: what.into() };
+    let topic = |what: &str| TopicPermission { exchange: "amq.topic".into(), write: what.into(), read: what.into() };
+    let policy = |max: u32| -> Policy { serde_json::from_value(json!({ "vhost": "shop", "name": "p", "pattern": ".*", "definition": { "max-length": max } })).unwrap() };
+    a.put_user(User::new("ann", "x", vec![])).await.unwrap();
+    for _ in 0..2 {
+        // (The second time it's the next one, and only `a` knows.)
+        if a.vhost_exists("shop") {
+            a.delete_vhost("shop").await.unwrap();
+        }
+        let of = a.make_vhost(named("shop"), None).await.unwrap().0.of();
+        a.set_permission(&of, "ann", may("new")).await.unwrap();
+        a.set_topic_permission(&of, "ann", topic("new")).await.unwrap();
+        a.put_policy(&of, policy(1), false).await.unwrap();
+        a.put_policy(&of, policy(1), true).await.unwrap();
+        a.put_parameter("c", &of, "n", json!("new")).await.unwrap();
+        if b.of("shop").is_err() {
+            b.follow().await;
+        }
+    }
+    let old = b.of("shop").unwrap();
+    assert_ne!(old, a.of("shop").unwrap());
+    let rows = async || {
+        let mut all = Vec::new();
+        for (kind, key) in [(kind::VHOST, vec!["shop"]), (kind::PERMISSION, vec!["shop", "ann"]), (kind::TOPIC_PERMISSION, vec!["shop", "ann"]), (kind::POLICY, vec!["shop", "p"]), (kind::OPERATOR_POLICY, vec!["shop", "p"]), (kind::PARAMETER, vec!["c", "shop", "n"])] {
+            all.push((kind, meta.get_versioned(kind, &mq_core::meta::key(&key)).await.unwrap().expect(kind)));
+        }
+        all
+    };
+    let before = rows().await;
+    let gone = |what: &str, r: mq_core::error::Result<()>| assert_eq!(r.expect_err(what).code, NOT_FOUND, "{what}");
+    gone("permission", b.set_permission(&old, "ann", may("old")).await);
+    gone("no permission", b.clear_permission(&old, "ann").await);
+    gone("topic permission", b.set_topic_permission(&old, "ann", topic("old")).await);
+    gone("no topic permission", b.clear_topic_permission(&old, "ann", None).await);
+    for operator in [false, true] {
+        gone("policy", b.put_policy(&old, policy(2), operator).await);
+        gone("no policy", b.delete_policy(&old, "p", operator).await.map(|_| ()));
+    }
+    gone("parameter", b.put_parameter("c", &old, "n", json!("old")).await);
+    gone("no parameter", b.delete_parameter("c", &old, "n").await.map(|_| ()));
+    gone("limits", b.change_vhost_limits(&old, |l| _ = l.insert("max-queues".into(), 1)).await);
+    gone("deletion", b.delete_the_vhost("shop", old.id.as_deref()).await);
+    assert_eq!(rows().await, before);
+    // And it has looked at what's there now.
+    assert_eq!((b.of("shop").unwrap(), b.permission("shop", "ann").map(|p| p.read)), (a.of("shop").unwrap(), Some("new".into())));
 }
 
 /// Rows from before there were ids get one, by whoever comes across them, and to a node that has the vhost open it stays the same.
@@ -194,7 +255,7 @@ async fn a_vhost_made_again_is_another_one_on_every_node() {
         queue(&first, "jobs").await;
         queue(&first, "old").await;
         for user in ["ann", "guest"] {
-            a.set_permission("shop", user, may()).await.unwrap();
+            a.set_permission(&a.of("shop").unwrap(), user, may()).await.unwrap();
         }
         b.follow().await;
         let had = b.open_vhost("shop").await.unwrap();
@@ -203,7 +264,7 @@ async fn a_vhost_made_again_is_another_one_on_every_node() {
         let (second, new) = a.make_vhost(named("shop"), None).await.unwrap();
         assert!(new);
         queue(&second, "jobs").await;
-        a.set_permission("shop", "guest", may()).await.unwrap();
+        a.set_permission(&a.of("shop").unwrap(), "guest", may()).await.unwrap();
         // It takes long until b hears that ann's right is gone.
         *b.2.lock() = Some((kind::PERMISSION, key(&["shop", "ann"]), 60));
         let hears = async {
@@ -332,7 +393,7 @@ async fn a_deletion_that_is_cut_short_is_ended_by_another_node() {
     marked["deleting"] = mq_core::now_ms().into();
     meta.put(kind::VHOST, "shop", &marked).await.unwrap();
     b.follow().await;
-    let codes = [a.delete_vhost("shop").await.unwrap_err().code, a.make_vhost(named("shop"), None).await.err().unwrap().code, b.set_vhost_limits("shop", Default::default()).await.unwrap_err().code];
+    let codes = [a.delete_vhost("shop").await.unwrap_err().code, a.make_vhost(named("shop"), None).await.err().unwrap().code, b.change_vhost_limits(&a.of("shop").unwrap(), |l| l.clear()).await.unwrap_err().code];
     assert_eq!(codes, [RESOURCE_LOCKED; 3]);
     tokio::time::sleep(Duration::from_secs(240)).await;
     assert_eq!(row(&meta, "shop").await["id"], marked["id"], "it may still be at it");
@@ -362,7 +423,7 @@ async fn a_deletion_that_goes_on_late_leaves_the_next_vhost_alone() {
         let fill = async |on: &Node| {
             let (vh, new) = on.make_vhost(named("shop"), None).await.unwrap();
             assert!(new);
-            on.set_permission("shop", "guest", Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
+            on.set_permission(&on.of("shop").unwrap(), "guest", Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
             for i in 0..8 {
                 let args = [("x-delayed-type", mq_core::FieldValue::from("fanout"))].into_iter().collect();
                 vh.declare_exchange(&format!("later{i}"), "x-delayed-message", true, false, false, args, false).await.unwrap();
@@ -428,9 +489,9 @@ async fn names_with_the_keys_separator_are_names_like_others() {
         queue(&vh, "q\u{1f}q").await;
         vh.declare_exchange("x\u{1e}\u{1f}", "direct", true, false, false, Default::default(), false).await.unwrap();
         vh.bind("x\u{1e}\u{1f}", Dest::queue("q\u{1f}q"), "x\u{1f}y", Default::default(), None).await.unwrap();
-        a.set_permission(vhost, "u\u{1e}s", all()).await.unwrap();
-        a.put_policy(policy(vhost), false).await.unwrap();
-        a.put_parameter("c", vhost, "n\u{1f}", json!(1)).await.unwrap();
+        a.set_permission(&a.of(vhost).unwrap(), "u\u{1e}s", all()).await.unwrap();
+        a.put_policy(&a.of(vhost).unwrap(), policy(vhost), false).await.unwrap();
+        a.put_parameter("c", &a.of(vhost).unwrap(), "n\u{1f}", json!(1)).await.unwrap();
     }
     b.follow().await;
     let c = Node::start(&meta).await;
@@ -525,4 +586,53 @@ async fn what_is_kept_by_name_is_not_for_a_strangers_vhost() {
         }
         assert!(n.find_vhost("vh_00000000000000000000").is_none() && n.kept_vhost("nowhere").is_none());
     }
+}
+
+/// A node writes what somebody may do in a vhost, and hears late that it's written. Meanwhile the vhost was deleted, the next one of its name
+/// made, and this node has heard of both. It doesn't keep what was for the one before.
+#[tokio::test(start_paused = true)]
+async fn what_was_written_late_is_not_for_the_next_vhost() {
+    let meta = MemMeta::new();
+    let (mut a, b) = (Node::start(&meta).await, Node::start(&meta).await);
+    a.make_vhost(named("shop"), Some(OPERATOR)).await.unwrap();
+    let old = a.of("shop").unwrap();
+    for late in [kind::PERMISSION, kind::TOPIC_PERMISSION, kind::POLICY, kind::PARAMETER] {
+        let name = if late == kind::PARAMETER { key(&["shovel", "shop", "ann"]) } else { key(&["shop", "ann"]) };
+        *a.2.lock() = Some((late, format!("written {name}"), 5));
+        let (writer, of) = (a.0.clone(), a.of("shop").unwrap());
+        let writes = tokio::spawn(async move {
+            let all = || ".*".to_string();
+            match late {
+                kind::PERMISSION => writer.set_permission(&of, "ann", Permission { configure: all(), write: all(), read: all() }).await,
+                kind::TOPIC_PERMISSION => writer.set_topic_permission(&of, "ann", TopicPermission { exchange: "x".into(), write: all(), read: all() }).await,
+                kind::POLICY => writer.put_policy(&of, Policy { vhost: "shop".into(), name: "ann".into(), pattern: all(), apply_to: "queues".into(), definition: json!({ "max-length": 1 }), priority: 0 }, false).await,
+                _ => writer.put_parameter("shovel", &of, "ann", json!({})).await,
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(a.2.lock().is_none() && !writes.is_finished(), "{late}: it's written, and not answered");
+        b.apply_changes(b.meta.changes_since(0).await.unwrap().0).await;
+        b.delete_vhost("shop").await.unwrap();
+        b.make_vhost(named("shop"), Some(OPERATOR)).await.unwrap();
+        a.follow().await;
+        writes.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let kept = (a.permission("shop", "ann").is_some(), a.topic_permissions().len(), a.export_definitions(None).await.unwrap()["policies"].as_array().map_or(0, |p| p.len()), a.parameters(None, None).len());
+        assert_eq!(kept, (false, 0, 0, 0), "{late}");
+    }
+    assert!(a.id("shop") != old.id);
+}
+
+/// A deleted vhost's own user goes with it, and not the one that the next vhost of its name got meanwhile.
+#[tokio::test(start_paused = true)]
+async fn the_user_of_a_gone_vhost_is_that_one_only() {
+    let meta = MemMeta::new();
+    let a = Node::start(&meta).await;
+    let (was, next) = (User::new("shop", "old", vec!["management".into()]), User::new("shop", "new", vec!["management".into()]));
+    a.put_user(was.clone()).await.unwrap();
+    a.put_user(next).await.unwrap();
+    assert!(!a.delete_user_of_gone_vhost(&was).await.unwrap() && a.user("shop").is_some_and(|u| u.check_password("new")));
+    a.put_user(was.clone()).await.unwrap();
+    assert!(a.delete_user_of_gone_vhost(&was).await.unwrap() && a.user("shop").is_none());
+    assert!(meta.get(kind::USER, "shop").await.unwrap().is_none());
 }

@@ -1,6 +1,8 @@
 //! The roll API end to end: an in-process broker with an AMQP listener, the API on a random
 //! port, and an unmodified AMQP client (lapin) alongside.
 
+use axum::extract::{Request, State};
+use axum::middleware::{Next, from_fn_with_state};
 use mq_control::{ControlConfig, Endpoints, QueuesControl};
 use mq_core::log::MemStore;
 use mq_core::meta::MemMeta;
@@ -317,11 +319,11 @@ async fn a_vhost_knows_its_maker_and_takes_its_own_user_with_it() {
     tokio::spawn(async move { axum::serve(listener, router).await });
     api.post("/v1/queues/vhosts", json!({ "name": "three" })).await;
     assert_eq!(made_by(&api, "three").as_deref(), Some("operator"));
-    // One for a project is that one's, and a preview's is whoever's who opened the change.
+    // One for a project is that one's, and a preview's copy says so: that's how previews know it again.
     let r = api.http.post(format!("{}/v1/queues/vhosts", api.base)).header("x-roll-project", "prj_1").json(&json!({ "name": "four" })).send().await.unwrap();
     assert_eq!(r.status(), 201);
     api.post("/v1/queues/vhosts", json!({ "name": "five", "preview": true })).await;
-    assert_eq!((made_by(&api, "four").as_deref(), made_by(&api, "five").as_deref()), (Some("project"), Some("other")));
+    assert_eq!((made_by(&api, "four").as_deref(), made_by(&api, "five").as_deref()), (Some("project"), Some("preview")));
     let (status, e) = api.send(reqwest::Method::POST, "/v1/queues/vhosts", json!({ "name": "vh_3" })).await;
     assert_eq!(status, 400, "{e}");
 
@@ -374,4 +376,42 @@ async fn a_vhost_goes_by_its_id_too() {
     assert_eq!(api.send(Method::DELETE, &at, json!({})).await.0, 204);
     assert!(!b.vhost_exists("a/b"));
     assert_eq!(api.send(Method::DELETE, &format!("/v1/queues/permissions/{id}/guest"), json!({})).await.0, 404);
+}
+
+/// What a caller may do is decided for the vhost that was there when the request came. If another has the name by the time it's done, nothing
+/// of it is done to that one.
+#[tokio::test]
+async fn a_request_is_about_the_vhost_that_was_there_when_it_came() {
+    let mut api = Api::start().await;
+    let b = api.control.broker.clone();
+    api.post("/v1/queues/vhosts", json!({ "name": "shop" })).await;
+    // Stands for the gate: while it looks, somebody deletes the vhost, and somebody else makes one of the same name.
+    let gate = move |State(b): State<Arc<Broker>>, req: Request, next: Next| async move {
+        b.delete_vhost("shop").await.unwrap();
+        let (vh, _) = b.make_vhost(mq_core::vhost::VHostInfo { name: "shop".into(), ..Default::default() }, None).await.unwrap();
+        vh.declare_exchange("theirs", "direct", true, false, false, Default::default(), false).await.unwrap();
+        b.set_permission(&vh.of(), "guest", mq_core::auth::Permission { configure: "theirs".into(), write: "".into(), read: "".into() }).await.unwrap();
+        next.run(req).await
+    };
+    let router = mq_control::api::router(api.control.clone()).layer(from_fn_with_state(b.clone(), gate)).layer(from_fn_with_state(b.clone(), mq_control::api::which_vhost));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    api.base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    use reqwest::Method;
+    for (method, path, body) in [
+        (Method::PUT, "permissions/shop/guest", json!({ "configure": ".*", "write": ".*", "read": ".*" })),
+        (Method::DELETE, "permissions/shop/guest", json!({})),
+        (Method::PUT, "policies/shop/p", json!({ "pattern": ".*", "definition": { "max-length": 1 } })),
+        (Method::POST, "vhosts/shop/credentials", json!({})),
+        (Method::POST, "vhosts/shop/queues", json!({ "name": "ours" })),
+        (Method::DELETE, "vhosts/shop/exchanges/theirs", json!({})),
+        (Method::DELETE, "vhosts/shop", json!({})),
+    ] {
+        let (status, answer) = api.send(method.clone(), &format!("/v1/queues/{path}"), body).await;
+        assert_eq!(status, 404, "{method} {path}: {answer}");
+        let vh = b.vhost("shop").expect(path);
+        assert!(vh.exchange("theirs").is_some() && vh.queue("ours").is_none(), "{method} {path}");
+        assert_eq!(b.permission("shop", "guest").map(|p| p.configure).as_deref(), Some("theirs"), "{method} {path}");
+        assert!(b.policies.read().is_empty() && b.user("shop").is_none(), "{method} {path}");
+    }
 }

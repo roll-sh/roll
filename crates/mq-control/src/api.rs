@@ -9,11 +9,12 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use mq_core::auth::{self, Permission, User};
 use mq_core::exchange::{Dest, DestKind};
+use mq_core::meta::Of;
 use mq_core::message::Properties;
 use mq_core::policy::{self, Policy, Target};
 use mq_core::queue::{ConfirmTicket, Outcome, QueueConfig, QueueRef};
 use mq_core::vhost::{DeclareQueue, VHost, VHostInfo};
-use mq_core::{AmqpError, FieldTable, FieldValue, Message};
+use mq_core::{AmqpError, Broker, FieldTable, FieldValue, Message};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -119,8 +120,33 @@ fn enc(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, URL_PART).to_string()
 }
 
-/// A path that begins with a vhost, by its id or its name: the handler gets the name.
-struct At<T>(T);
+/// A path that begins with a vhost, by its id or its name: the handler gets the name, and which one it is.
+struct At<T>(T, Of);
+
+/// Which vhost a request is about, as this node had it when the request came ([`which_vhost`]).
+#[derive(Clone)]
+struct Meant {
+    given: String,
+    /// `None`: there was none.
+    of: Option<Of>,
+}
+
+/// The vhost that `given` names now, by its id or its name.
+fn named(broker: &Broker, given: &str) -> Option<Of> {
+    broker.find_vhost(given).map(|there| Of { vhost: there.name, id: there.id })
+}
+
+/// Note which vhost a request names. Goes in front of whatever decides what the caller may do: what's written then goes only into the
+/// vhost that was there before that, and not into the next one of its name.
+pub async fn which_vhost(State(broker): State<Arc<Broker>>, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let rest = ["/v1/queues/vhosts/", "/v1/queues/permissions/", "/v1/queues/policies/"].iter().find_map(|p| req.uri().path().strip_prefix(p));
+    let given = rest.and_then(|r| r.split('/').next()).and_then(|v| percent_encoding::percent_decode_str(v).decode_utf8().ok()).map(String::from);
+    if let Some(given) = given {
+        let of = named(&broker, &given);
+        req.extensions_mut().insert(Meant { given, of });
+    }
+    next.run(req).await
+}
 
 trait BeginsWithVhost: serde::de::DeserializeOwned + Send {
     fn vhost(&mut self) -> &mut String;
@@ -145,25 +171,28 @@ impl<T: BeginsWithVhost> axum::extract::FromRequestParts<AppState> for At<T> {
         let Path(mut path) = Path::<T>::from_request_parts(parts, c).await.map_err(IntoResponse::into_response)?;
         let given = path.vhost();
         let gone = || ApiError::not_found(format!("no vhost '{given}'")).into_response();
-        let there = match c.broker.find_vhost(given) {
-            Some(there) if there.name != *given => there,
-            None if mq_core::vhost::reads_like_an_id(given) => return Err(gone()),
-            _ => return Ok(At(path)),
+        let reads = parts.method == axum::http::Method::GET;
+        let meant = parts.extensions.get::<Meant>().filter(|m| m.given == *given);
+        let of = match meant.map_or_else(|| named(&c.broker, given), |m| m.of.clone()) {
+            Some(of) => of,
+            None if reads && !mq_core::vhost::reads_like_an_id(given) => Of { vhost: given.clone(), id: None },
+            None => return Err(gone()),
         };
         // Another node may have deleted it and made the next one of its name, and this one hasn't heard yet.
-        if parts.method != axum::http::Method::GET {
-            let row = c.broker.meta.get(mq_core::meta::kind::VHOST, &there.name).await.map_err(|e| ApiError::from(e).into_response())?;
+        if of.vhost != *given && !reads {
+            let row = c.broker.meta.get(mq_core::meta::kind::VHOST, &of.vhost).await.map_err(|e| ApiError::from(e).into_response())?;
             if row.is_none_or(|r| r["id"] != *given) {
                 return Err(gone());
             }
         }
-        *given = there.name;
-        Ok(At(path))
+        *given = of.vhost.clone();
+        Ok(At(path, of))
     }
 }
 
-async fn vhost(c: &QueuesControl, name: &str) -> ApiResult<Arc<VHost>> {
-    c.broker.open_vhost(name).await.ok_or_else(|| ApiError::not_found(format!("no vhost '{name}'")))
+/// The vhost that was meant, if it's still the one that has the name.
+async fn vhost(c: &QueuesControl, of: &Of) -> ApiResult<Arc<VHost>> {
+    c.broker.open_vhost(&of.vhost).await.filter(|vh| vh.of() == *of).ok_or_else(|| ApiError::not_found(format!("no vhost '{}'", of.vhost)))
 }
 
 fn queue(vh: &VHost, name: &str) -> ApiResult<QueueRef> {
@@ -381,7 +410,7 @@ async fn rates(State(c): State<AppState>, Query(q): Query<RatesQuery>) -> Json<V
     Json(json!({ "step_s": crate::sampler::STEP_S, "points": c.sampler.points(seconds) }))
 }
 
-async fn queue_rates(State(c): State<AppState>, At((vhost, queue)): At<(String, String)>, Query(q): Query<RatesQuery>) -> Json<Value> {
+async fn queue_rates(State(c): State<AppState>, At((vhost, queue), _): At<(String, String)>, Query(q): Query<RatesQuery>) -> Json<Value> {
     let seconds = q.seconds.unwrap_or(300).clamp(5, 300);
     Json(json!({ "step_s": crate::sampler::STEP_S, "points": c.sampler.queue_history(&vhost, &queue, seconds) }))
 }
@@ -430,6 +459,8 @@ async fn list_vhosts(State(c): State<AppState>) -> Json<Value> {
             json!({
                 "name": info.name,
                 "id": info.id,
+                "made_by": info.made_by,
+                "goes_by_name": b.goes_by_name(&info),
                 "description": info.description,
                 "default_queue_type": info.default_queue_type.clone().unwrap_or_else(|| b.config.default_queue_type.clone()),
                 "state": if vh.is_some() { "running" } else { "sleeping" },
@@ -503,7 +534,8 @@ fn made_by_secrets(u: &User) -> bool {
 /// Creates `user` (or gives it a new password) with full rights on `vhost` and none
 /// elsewhere, and returns its credentials and connection URLs. The password is only ever
 /// shown here.
-async fn provision_user(c: &QueuesControl, vhost: &str, user: &str) -> ApiResult<Value> {
+async fn provision_user(c: &QueuesControl, of: &Of, user: &str) -> ApiResult<Value> {
+    let vhost = &*of.vhost;
     let user = user.trim();
     if user.is_empty() {
         return Err(ApiError::bad("user name is required"));
@@ -524,8 +556,16 @@ async fn provision_user(c: &QueuesControl, vhost: &str, user: &str) -> ApiResult
     if let Some(e) = existing {
         u.limits = e.limits;
     }
-    c.broker.put_user(u).await?;
-    c.broker.set_permission(vhost, user, Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await?;
+    // (First the rights: if the vhost isn't there any more, no user is made and nobody's password changes.)
+    let had = c.broker.permission(vhost, user);
+    c.broker.set_permission(of, user, Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await?;
+    if let Err(e) = c.broker.put_user(u).await {
+        // (They aren't for whoever makes a user of that name later.)
+        if had.is_none() {
+            let _ = c.broker.clear_permission(of, user).await;
+        }
+        return Err(e.into());
+    }
     Ok(json!({
         "user": user,
         "password": password,
@@ -546,7 +586,7 @@ struct CredentialsBody {
 /// grant. Checked before anything changes.
 async fn issue_credentials(
     State(c): State<AppState>,
-    At(name): At<String>,
+    At(name, of): At<String>,
     grant: Option<axum::Extension<roll_auth::Grant>>,
     capable: Option<axum::Extension<roll_auth::Capable>>,
     body: Option<Json<CredentialsBody>>,
@@ -568,7 +608,7 @@ async fn issue_credentials(
             return Err(ApiError::new(StatusCode::FORBIDDEN, format!("user '{}' exists: a new password cuts its clients, so it needs admin allowed on vhost '{name}' as well as reveal", user.trim())));
         }
     }
-    Ok(Json(provision_user(&c, &name, &user).await?))
+    Ok(Json(provision_user(&c, &of, &user).await?))
 }
 
 async fn create_vhost(
@@ -599,43 +639,46 @@ async fn create_vhost(
     }
     let info = VHostInfo { name: name.clone(), description: body.description, default_queue_type: body.default_queue_type, ..Default::default() };
     // (A request with a grant is the operator's too, narrowed: it isn't roll's own token.)
-    let own = operator.is_some() && grant.is_none() && !body.preview;
-    let by = if headers.contains_key("x-roll-project") { Some(mq_core::vhost::PROJECT) } else { own.then_some(mq_core::vhost::OPERATOR) };
-    if !c.broker.make_vhost(info, by).await?.1 {
+    let own = operator.is_some() && grant.is_none();
+    let by = match (headers.contains_key("x-roll-project"), own) {
+        (true, _) => Some(mq_core::vhost::PROJECT),
+        (_, true) => Some(if body.preview { mq_core::vhost::PREVIEW } else { mq_core::vhost::OPERATOR }),
+        _ => None,
+    };
+    let (vh, new) = c.broker.make_vhost(info, by).await?;
+    if !new {
         return Err(there());
     }
+    let of = vh.of();
     let user = c.broker.config.default_user.clone();
     if c.broker.user(&user).is_some() {
-        c.broker.set_permission(&name, &user, Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await?;
+        c.broker.set_permission(&of, &user, Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await?;
     }
     let credentials = match &tenant {
-        Some(u) => Some(provision_user(&c, &name, u).await?),
+        Some(u) => Some(provision_user(&c, &of, u).await?),
         None => None,
     };
     let all = list_vhosts(State(c.clone())).await.0;
-    let mut v = all.as_array().and_then(|a| a.iter().find(|v| v["name"] == name.as_str()).cloned()).unwrap_or(Value::Null);
+    let mut v = all.as_array().and_then(|a| a.iter().find(|v| v["id"] == json!(of.id)).cloned()).unwrap_or(Value::Null);
     if let (Some(cr), Some(o)) = (credentials, v.as_object_mut()) {
         o.insert("credentials".into(), cr);
     }
     Ok((StatusCode::CREATED, Json(v)))
 }
 
-async fn delete_vhost(State(c): State<AppState>, At(name): At<String>) -> ApiResult<StatusCode> {
+async fn delete_vhost(State(c): State<AppState>, At(name, of): At<String>) -> ApiResult<StatusCode> {
     // The one that this node knows, and that whoever asks may delete: not another that has the name by now.
-    let Some(VHostInfo { id, .. }) = c.broker.vhost_info(&name) else {
-        return Err(ApiError::not_found(format!("no vhost '{name}'")));
-    };
     // Its own user (`credentials`) goes with it, or its password would be good for the next vhost of this name.
     let rights: Vec<_> = c.broker.permissions().into_iter().filter(|(_, u, _)| *u == name).map(|(vh, _, _)| vh).collect();
-    let own = rights == [name.clone()] && c.broker.user(&name).is_some_and(|u| u.tags == ["management"]);
-    c.broker.delete_the_vhost(&name, id.as_deref()).await?;
-    if own {
-        c.broker.delete_user(&name).await?;
+    let own = c.broker.user(&name).filter(|u| rights == [name.clone()] && u.tags == ["management"]);
+    c.broker.delete_the_vhost(&name, of.id.as_deref()).await?;
+    if let Some(own) = own {
+        c.broker.delete_user_of_gone_vhost(&own).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn suspend_vhost(State(c): State<AppState>, At(name): At<String>) -> ApiResult {
+async fn suspend_vhost(State(c): State<AppState>, At(name, _): At<String>) -> ApiResult {
     if c.broker.is_asleep(&name) {
         return Ok(Json(json!({ "state": "sleeping" })));
     }
@@ -650,16 +693,16 @@ async fn suspend_vhost(State(c): State<AppState>, At(name): At<String>) -> ApiRe
     Ok(Json(json!({ "state": "sleeping" })))
 }
 
-async fn wake_vhost(State(c): State<AppState>, At(name): At<String>) -> ApiResult {
+async fn wake_vhost(State(c): State<AppState>, At(_, of): At<String>) -> ApiResult {
     let t = std::time::Instant::now();
-    vhost(&c, &name).await?;
+    vhost(&c, &of).await?;
     Ok(Json(json!({ "state": "running", "took_ms": t.elapsed().as_millis() as u64 })))
 }
 
 // ── queues ──
 
-async fn list_queues(State(c): State<AppState>, At(vh): At<String>) -> ApiResult {
-    let vh = vhost(&c, &vh).await?;
+async fn list_queues(State(c): State<AppState>, At(_, of): At<String>) -> ApiResult {
+    let vh = vhost(&c, &of).await?;
     let dlqs = dead_letter_queues(&c, &vh);
     let mut qs = vh.queues();
     qs.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
@@ -677,8 +720,8 @@ struct DeclareQueueBody {
     arguments: Option<Value>,
 }
 
-async fn declare_queue(State(c): State<AppState>, At(vh): At<String>, Json(body): Json<DeclareQueueBody>) -> ApiResult<(StatusCode, Json<Value>)> {
-    let vh = vhost(&c, &vh).await?;
+async fn declare_queue(State(c): State<AppState>, At(_, of): At<String>, Json(body): Json<DeclareQueueBody>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let vh = vhost(&c, &of).await?;
     let mut args = table(&body.arguments);
     if let Some(t) = body.kind.filter(|t| !t.is_empty()) {
         args.insert("x-queue-type", FieldValue::str(t));
@@ -690,8 +733,8 @@ async fn declare_queue(State(c): State<AppState>, At(vh): At<String>, Json(body)
     Ok((StatusCode::CREATED, Json(queue_json(&c, &ok.queue, &dlqs))))
 }
 
-async fn get_queue(State(c): State<AppState>, At((vh, name)): At<(String, String)>) -> ApiResult {
-    let vh = vhost(&c, &vh).await?;
+async fn get_queue(State(c): State<AppState>, At((_, name), of): At<(String, String)>) -> ApiResult {
+    let vh = vhost(&c, &of).await?;
     let q = queue(&vh, &name)?;
     let dlqs = dead_letter_queues(&c, &vh);
     let mut v = queue_json(&c, &q, &dlqs);
@@ -730,15 +773,15 @@ async fn get_queue(State(c): State<AppState>, At((vh, name)): At<(String, String
     Ok(Json(v))
 }
 
-async fn delete_queue(State(c): State<AppState>, At((vh, name)): At<(String, String)>) -> ApiResult<StatusCode> {
-    let vh = vhost(&c, &vh).await?;
+async fn delete_queue(State(c): State<AppState>, At((_, name), of): At<(String, String)>) -> ApiResult<StatusCode> {
+    let vh = vhost(&c, &of).await?;
     queue(&vh, &name)?;
     vh.delete_queue(&name, false, false, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn purge_queue(State(c): State<AppState>, At((vh, name)): At<(String, String)>) -> ApiResult {
-    let vh = vhost(&c, &vh).await?;
+async fn purge_queue(State(c): State<AppState>, At((_, name), of): At<(String, String)>) -> ApiResult {
+    let vh = vhost(&c, &of).await?;
     let purged = queue(&vh, &name)?.purge().await?;
     Ok(Json(json!({ "purged": purged })))
 }
@@ -749,8 +792,8 @@ struct BrowseQuery {
     count: Option<usize>,
 }
 
-async fn browse(State(c): State<AppState>, At((vh, name)): At<(String, String)>, Query(q): Query<BrowseQuery>) -> ApiResult {
-    let vh = vhost(&c, &vh).await?;
+async fn browse(State(c): State<AppState>, At((_, name), of): At<(String, String)>, Query(q): Query<BrowseQuery>) -> ApiResult {
+    let vh = vhost(&c, &of).await?;
     let queue = queue(&vh, &name)?;
     let msgs = queue.peek(q.offset.unwrap_or(0), q.count.unwrap_or(50).clamp(1, 500)).await?;
     let out: Vec<Value> = msgs
@@ -807,9 +850,9 @@ async fn publish_confirmed(vh: &VHost, exchange: &str, msg: Message) -> ApiResul
 }
 
 /// DLQ replay: move dead-lettered messages back to where they were first published.
-async fn replay(State(c): State<AppState>, At((vh, name)): At<(String, String)>, body: Option<Json<ReplayBody>>) -> ApiResult {
+async fn replay(State(c): State<AppState>, At((_, name), of): At<(String, String)>, body: Option<Json<ReplayBody>>) -> ApiResult {
     let body = body.map(|b| b.0).unwrap_or_default();
-    let vh = vhost(&c, &vh).await?;
+    let vh = vhost(&c, &of).await?;
     let q = queue(&vh, &name)?;
     let max = body.count.unwrap_or(1000).clamp(1, 100_000);
     let (mut replayed, mut skipped) = (0usize, 0usize);
@@ -853,8 +896,8 @@ async fn replay(State(c): State<AppState>, At((vh, name)): At<(String, String)>,
 
 // ── exchanges and bindings ──
 
-async fn list_exchanges(State(c): State<AppState>, At(vh): At<String>) -> ApiResult {
-    let vh = vhost(&c, &vh).await?;
+async fn list_exchanges(State(c): State<AppState>, At(_, of): At<String>) -> ApiResult {
+    let vh = vhost(&c, &of).await?;
     let mut xs = vh.exchanges();
     xs.sort_by(|a, b| a.name.cmp(&b.name));
     let out: Vec<Value> = xs
@@ -891,20 +934,20 @@ struct DeclareExchangeBody {
     arguments: Option<Value>,
 }
 
-async fn declare_exchange(State(c): State<AppState>, At(vh): At<String>, Json(b): Json<DeclareExchangeBody>) -> ApiResult<(StatusCode, Json<Value>)> {
-    let vh = vhost(&c, &vh).await?;
+async fn declare_exchange(State(c): State<AppState>, At(_, of): At<String>, Json(b): Json<DeclareExchangeBody>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let vh = vhost(&c, &of).await?;
     let x = vh.declare_exchange(&b.name, &b.kind, b.durable.unwrap_or(true), b.auto_delete, b.internal, table(&b.arguments), false).await?;
     Ok((StatusCode::CREATED, Json(json!({ "name": x.name, "type": x.kind.name(), "durable": x.durable }))))
 }
 
-async fn delete_exchange(State(c): State<AppState>, At((vh, name)): At<(String, String)>) -> ApiResult<StatusCode> {
-    let vh = vhost(&c, &vh).await?;
+async fn delete_exchange(State(c): State<AppState>, At((_, name), of): At<(String, String)>) -> ApiResult<StatusCode> {
+    let vh = vhost(&c, &of).await?;
     vh.delete_exchange(&name, false).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_bindings(State(c): State<AppState>, At(vh): At<String>) -> ApiResult {
-    let vh = vhost(&c, &vh).await?;
+async fn list_bindings(State(c): State<AppState>, At(_, of): At<String>) -> ApiResult {
+    let vh = vhost(&c, &of).await?;
     Ok(Json(Value::Array(vh.bindings().iter().map(binding_json).collect())))
 }
 
@@ -931,15 +974,15 @@ fn dest(b: &BindingBody) -> ApiResult<Dest> {
     }
 }
 
-async fn bind(State(c): State<AppState>, At(vh): At<String>, Json(b): Json<BindingBody>) -> ApiResult<(StatusCode, Json<Value>)> {
-    let vh = vhost(&c, &vh).await?;
+async fn bind(State(c): State<AppState>, At(_, of): At<String>, Json(b): Json<BindingBody>) -> ApiResult<(StatusCode, Json<Value>)> {
+    let vh = vhost(&c, &of).await?;
     let d = dest(&b)?;
     vh.bind(&b.source, d, &b.routing_key, table(&b.arguments), None).await?;
     Ok((StatusCode::CREATED, Json(json!({ "ok": true }))))
 }
 
-async fn unbind(State(c): State<AppState>, At(vh): At<String>, Json(b): Json<BindingBody>) -> ApiResult<StatusCode> {
-    let vh = vhost(&c, &vh).await?;
+async fn unbind(State(c): State<AppState>, At(_, of): At<String>, Json(b): Json<BindingBody>) -> ApiResult<StatusCode> {
+    let vh = vhost(&c, &of).await?;
     let d = dest(&b)?;
     vh.unbind(&b.source, d, &b.routing_key, table(&b.arguments), None).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -957,8 +1000,8 @@ struct PublishBody {
     properties: Option<Value>,
 }
 
-async fn publish(State(c): State<AppState>, At(vh): At<String>, Json(b): Json<PublishBody>) -> ApiResult {
-    let vh = vhost(&c, &vh).await?;
+async fn publish(State(c): State<AppState>, At(_, of): At<String>, Json(b): Json<PublishBody>) -> ApiResult {
+    let vh = vhost(&c, &of).await?;
     let body = match b.body_encoding.as_deref() {
         Some("base64") => base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b.body.trim()).map_err(|e| ApiError::bad(format!("invalid base64 body: {e}")))?,
         None | Some("utf8") | Some("string") => b.body.into_bytes(),
@@ -1062,12 +1105,9 @@ fn all() -> String {
     "all".into()
 }
 
-async fn put_policy(State(c): State<AppState>, At((vh, name)): At<(String, String)>, Json(b): Json<PolicyBody>) -> ApiResult {
-    if !c.broker.vhost_exists(&vh) {
-        return Err(ApiError::not_found(format!("no vhost '{vh}'")));
-    }
+async fn put_policy(State(c): State<AppState>, At((vh, name), of): At<(String, String)>, Json(b): Json<PolicyBody>) -> ApiResult {
     let p = Policy { vhost: vh, name, pattern: b.pattern, apply_to: b.apply_to, definition: b.definition, priority: b.priority };
-    c.broker.put_policy(p.clone(), b.operator).await?;
+    c.broker.put_policy(&of, p.clone(), b.operator).await?;
     Ok(Json(policy_json(&p, b.operator)))
 }
 
@@ -1077,8 +1117,8 @@ struct OperatorQuery {
     operator: bool,
 }
 
-async fn delete_policy(State(c): State<AppState>, At((vh, name)): At<(String, String)>, Query(q): Query<OperatorQuery>) -> ApiResult<StatusCode> {
-    if !c.broker.delete_policy(&vh, &name, q.operator).await? {
+async fn delete_policy(State(c): State<AppState>, At((vh, name), of): At<(String, String)>, Query(q): Query<OperatorQuery>) -> ApiResult<StatusCode> {
+    if !c.broker.delete_policy(&of, &name, q.operator).await? {
         return Err(ApiError::not_found(format!("no policy '{name}' in vhost '{vh}'")));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -1152,22 +1192,19 @@ struct PermissionBody {
     read: String,
 }
 
-async fn put_permission(State(c): State<AppState>, At((vh, user)): At<(String, String)>, Json(b): Json<PermissionBody>) -> ApiResult {
-    if !c.broker.vhost_exists(&vh) {
-        return Err(ApiError::not_found(format!("no vhost '{vh}'")));
-    }
+async fn put_permission(State(c): State<AppState>, At((vh, user), of): At<(String, String)>, Json(b): Json<PermissionBody>) -> ApiResult {
     if c.broker.user(&user).is_none() {
         return Err(ApiError::not_found(format!("no user '{user}'")));
     }
     for re in [&b.configure, &b.write, &b.read] {
         auth::check_pattern(re).map_err(|e| ApiError::bad(format!("invalid regex '{}': {e}", auth::shown(re))))?;
     }
-    c.broker.set_permission(&vh, &user, Permission { configure: b.configure.clone(), write: b.write.clone(), read: b.read.clone() }).await?;
+    c.broker.set_permission(&of, &user, Permission { configure: b.configure.clone(), write: b.write.clone(), read: b.read.clone() }).await?;
     Ok(Json(json!({ "vhost": vh, "user": user, "configure": b.configure, "write": b.write, "read": b.read })))
 }
 
-async fn delete_permission(State(c): State<AppState>, At((vh, user)): At<(String, String)>) -> ApiResult<StatusCode> {
-    c.broker.clear_permission(&vh, &user).await?;
+async fn delete_permission(State(c): State<AppState>, At((_, user), of): At<(String, String)>) -> ApiResult<StatusCode> {
+    c.broker.clear_permission(&of, &user).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
