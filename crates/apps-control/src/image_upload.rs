@@ -357,6 +357,49 @@ mod tests {
         assert!(untagged(&archive(&[("../x", "hi"), ("manifest.json", "[]")]), &dir.path().join("c.tar")).is_err());
     }
 
+    /// What an archive says of its files is read up to a limit, in whichever way it says it: one that goes past it is refused.
+    #[test]
+    fn what_an_archive_says_of_its_files_is_limited() {
+        use tar::EntryType::{GNULongLink, GNULongName, XHeader};
+        let dir = tempfile::tempdir().unwrap();
+        let with = |kind: Option<tar::EntryType>, said: &[u8], files: usize, manifest: &str| {
+            let mut b = tar::Builder::new(Vec::new());
+            let header = |kind, size: usize| {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(kind);
+                h.set_size(size as u64);
+                h.set_mode(0o644);
+                h
+            };
+            if let Some(kind) = kind {
+                b.append_data(&mut header(kind, said.len()), "said", said).unwrap();
+            }
+            for i in 0..files {
+                b.append_data(&mut header(tar::EntryType::Regular, 0), format!("f{i}"), &b""[..]).unwrap();
+            }
+            b.append_data(&mut header(tar::EntryType::Regular, manifest.len()), "manifest.json", manifest.as_bytes()).unwrap();
+            untagged(&b.into_inner().unwrap(), &dir.path().join("out.tar"))
+        };
+        let refused = |r: anyhow::Result<Option<String>>, why: &str| {
+            let e = r.expect_err(why).to_string();
+            assert!(e.contains(why), "{e}");
+        };
+        let said = |len: usize| format!("{len} note={}\n", "n".repeat(len - 7 - len.to_string().len())).into_bytes();
+        let most = super::SAID_MAX as usize;
+        for kind in [GNULongLink, XHeader] {
+            assert!(with(Some(kind), &said(most), 1, "[]").is_ok(), "{kind:?}");
+            refused(with(Some(kind), &said(most + 1), 1, "[]"), "takes more than 64 KiB");
+        }
+        refused(with(Some(GNULongName), &said(most + 1), 1, "[]"), "takes more than 64 KiB");
+        assert!(with(Some(GNULongName), &[b'n'; super::NAME_MAX], 1, "[]").is_ok());
+        refused(with(Some(GNULongName), &[b'n'; super::NAME_MAX + 1], 1, "[]"), "longer than 4 KiB");
+        assert!(with(None, b"", super::ENTRIES_MAX - 1, "[]").is_ok());
+        refused(with(None, b"", super::ENTRIES_MAX, "[]"), "more than 10000 files");
+        let list = |len: usize| format!("[{}]", " ".repeat(len - 2));
+        assert!(with(None, b"", 1, &list(super::CONFIG_MAX as usize)).is_ok());
+        refused(with(None, b"", 1, &list(super::CONFIG_MAX as usize + 1)), "manifest.json is over 1 MiB");
+    }
+
     #[tokio::test]
     async fn an_archive_is_on_the_disk_while_somebody_has_it() {
         let dir = tempfile::tempdir().unwrap();
