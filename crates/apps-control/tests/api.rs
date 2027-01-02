@@ -1238,6 +1238,8 @@ async fn a_provider_signs_visitors_in_by_their_domain_or_organisation() {
     let (st, page) = call(&w.api, "GET", &format!("{env}/fetch?path=/pages/home%3Fx%3D1"), None).await;
     let body: Value = serde_json::from_str(page["body"].as_str().unwrap_or("")).unwrap_or(Value::Null);
     assert_eq!((st, page["status"].as_u64(), &body["path"], &page["truncated"]), (StatusCode::OK, Some(200), &json!("/pages/home"), &json!(false)), "{page}");
+    let (st, part) = call(&w.api, "GET", &format!("{env}/fetch?path=/breaks"), None).await;
+    assert_eq!((st, &part["body"], &part["truncated"]), (StatusCode::OK, &json!("the first piece"), &json!(true)), "a part isn't taken for the whole");
     assert_eq!(call(&w.api, "GET", &format!("{env}/fetch?path=//evil.example/"), None).await.0, StatusCode::BAD_REQUEST);
 }
 

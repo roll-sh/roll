@@ -651,19 +651,24 @@ pub(crate) async fn call_check(apps: Arc<Apps>, service: &str, env: &str, host: 
         let (status, headers) = (r.status().as_u16(), r.headers().clone());
         // At most `max` read; the rest dropped, so its instance's lease and meter end with it.
         let mut body = r.into_body().into_data_stream();
-        let mut out = Vec::new();
+        let (mut out, mut broke) = (Vec::new(), false);
         use futures::StreamExt;
-        while let Some(Ok(chunk)) = body.next().await {
+        while let Some(chunk) = body.next().await {
+            let Ok(chunk) = chunk else {
+                broke = true;
+                break;
+            };
             let room = max.saturating_sub(out.len());
             out.extend_from_slice(&chunk[..chunk.len().min(room)]);
             if out.len() >= max {
                 break;
             }
         }
-        (status, headers, out)
+        // (A part of an answer isn't one.)
+        if broke { Err("its answer broke off".to_string()) } else { Ok((status, headers, out)) }
     })
     .await
-    .map_err(|_| format!("it didn't answer within {} s", timeout.as_secs()))
+    .map_err(|_| format!("it didn't answer within {} s", timeout.as_secs()))?
 }
 
 /// A request to an environment for its owner's API (`…/fetch`; Vercel MCP's
@@ -681,7 +686,12 @@ pub(crate) async fn call_fetch(apps: Arc<Apps>, service: &str, env: &str, host: 
         let mut body = r.into_body().into_data_stream();
         let (mut out, mut cut) = (Vec::new(), false);
         use futures::StreamExt;
-        while let Some(Ok(chunk)) = body.next().await {
+        while let Some(chunk) = body.next().await {
+            // (One that breaks off is cut short too.)
+            let Ok(chunk) = chunk else {
+                cut = true;
+                break;
+            };
             let room = max.saturating_sub(out.len());
             out.extend_from_slice(&chunk[..chunk.len().min(room)]);
             if chunk.len() > room {
