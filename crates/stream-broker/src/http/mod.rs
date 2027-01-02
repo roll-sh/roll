@@ -54,7 +54,7 @@ pub async fn produce_one(b: &Arc<Broker>, stream: &Arc<Stream>, topic: &Arc<Topi
     let resp = fleet
         .cluster
         .dispatch(&crate::fleet::key(&stream.id), req, move |_, guard| async move {
-            if !b2.wait_serving(&s2, guard.epoch(), std::time::Instant::now() + crate::fleet::RIDE_OUT).await {
+            if !b2.wait_serving(&s2, &guard, std::time::Instant::now() + crate::fleet::RIDE_OUT).await {
                 return roll_cluster::unavailable(std::time::Duration::from_millis(500));
             }
             match produce_here(&b2, &s2, &t2, one).await {
@@ -155,7 +155,7 @@ async fn route_to_owner(State(api): S, req: axum::extract::Request, next: axum::
     fleet
         .cluster
         .dispatch_waiting_with(&crate::fleet::key(&stream.id), req, move |req, guard| async move {
-            if !b.wait_serving(&stream, guard.epoch(), std::time::Instant::now() + crate::fleet::RIDE_OUT).await {
+            if !b.wait_serving(&stream, &guard, std::time::Instant::now() + crate::fleet::RIDE_OUT).await {
                 return roll_cluster::unavailable(std::time::Duration::from_millis(500));
             }
             let lease = crate::fleet::Lease::new(guard, stream);
