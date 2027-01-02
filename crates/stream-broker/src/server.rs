@@ -64,26 +64,31 @@ enum Out {
     /// (`_until` is let go once it's written.)
     Response { correlation_id: i32, api: ApiKey, version: i16, body: Body, _until: Option<Arc<()>> },
     /// A fetch's. Once it's `written` the connection's next one begins.
-    Fetched { correlation_id: i32, version: i16, answer: Fetching, written: oneshot::Sender<()> },
+    Fetched { correlation_id: i32, version: i16, answer: Wanted<(ResponseKind, Option<Room>)>, written: oneshot::Sender<()> },
     Raw(Bytes),
     Close,
     /// Write what's queued and hand the transport back (the connection is spliced elsewhere).
     Detach,
 }
 
-/// A fetch's answer to come. Nothing is read or waited for once nobody wants it any more.
-struct Fetching(JoinHandle<(ResponseKind, Option<Room>)>);
+/// An answer to come. One that's only `read` ends once nobody wants it any more.
+struct Wanted<T> {
+    answer: JoinHandle<T>,
+    read: bool,
+}
 
-impl Drop for Fetching {
+impl<T> Drop for Wanted<T> {
     fn drop(&mut self) {
-        self.0.abort();
+        if self.read {
+            self.answer.abort();
+        }
     }
 }
 
 #[allow(clippy::large_enum_variant)]
 enum Body {
     Now(ResponseKind),
-    Later(JoinHandle<ResponseKind>),
+    Later(Wanted<ResponseKind>),
 }
 
 /// How far a connection is when its requests start.
@@ -437,7 +442,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                     drop(until);
                     answer
                 });
-                Out::Response { correlation_id, api, version, body: Body::Later(answer), _until: produce.then(|| unwritten.clone()) }
+                Out::Response { correlation_id, api, version, body: Body::Later(Wanted { answer, read: api == ApiKey::ListOffsets }), _until: produce.then(|| unwritten.clone()) }
             }
             // One after the other, in the order they came. Else a client that takes no answers has many of them made.
             // (What comes after them on the connection is answered after them: a produce behind three fetches that
@@ -452,7 +457,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                         Err(_) => (ResponseKind::Fetch(Default::default()), None),
                     }
                 });
-                Out::Fetched { correlation_id, version, answer: Fetching(answer), written }
+                Out::Fetched { correlation_id, version, answer: Wanted { answer, read: true }, written }
             }
             Reply::None => continue,
             Reply::Close => Out::Close,
@@ -685,14 +690,14 @@ async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::R
             }
             Out::Fetched { correlation_id, version, mut answer, written } => {
                 // What's ready doesn't wait for what isn't.
-                if !answer.0.is_finished() && !buf.is_empty() {
+                if !answer.answer.is_finished() && !buf.is_empty() {
                     if !takes(w, &buf, stalled, cut).await {
                         return false;
                     }
                     buf.clear();
                     has = None;
                 }
-                let (resp, mut room) = match (&mut answer.0).await {
+                let (resp, mut room) = match (&mut answer.answer).await {
                     Ok(r) => r,
                     Err(e) => {
                         warn!(error = %e, "a fetch failed");
@@ -704,7 +709,11 @@ async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::R
                 if let Some(r) = &mut room {
                     r.holds(2 * size);
                 }
-                buf.reserve(size + 4096);
+                let partitions = match &resp {
+                    ResponseKind::Fetch(r) => r.responses.iter().map(|t| t.partitions.len() + 1).sum(),
+                    _ => 0,
+                };
+                buf.reserve(size + 4096 + 128 * partitions);
                 if let Err(e) = encode_response(&mut buf, correlation_id, ApiKey::Fetch, version, &resp) {
                     warn!(error = %e, version, "encoding a fetch's answer");
                     break;
@@ -718,16 +727,16 @@ async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::R
             Out::Response { correlation_id, api, version, body, _until } => {
                 let resp = match body {
                     Body::Now(r) => r,
-                    Body::Later(h) => {
+                    Body::Later(mut h) => {
                         // What's ready doesn't wait for what isn't.
-                        if !h.is_finished() && !buf.is_empty() {
+                        if !h.answer.is_finished() && !buf.is_empty() {
                             if !takes(w, &buf, stalled, cut).await {
                                 return false;
                             }
                             buf.clear();
                             has = None;
                         }
-                        match h.await {
+                        match (&mut h.answer).await {
                             Ok(r) => r,
                             Err(e) => {
                                 warn!(error = %e, ?api, "request handler failed");

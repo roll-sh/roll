@@ -12,6 +12,7 @@
 
 use crate::broker::Broker;
 use crate::ids::{new_uuid, now, now_ms};
+use budget::{Budget, Full, Hold, Share, Who};
 use bytes::Bytes;
 use kafka_protocol::ResponseError;
 use std::collections::{BTreeMap, HashMap};
@@ -137,15 +138,32 @@ struct Member {
     sync_waiter: Option<oneshot::Sender<SyncResult>>,
     last_seen: Instant,
     order: u64,
+    /// For what it brought.
+    hold: Hold,
 }
 
 impl Member {
+    /// It brings that from now on, if there's room.
+    fn brings(&mut self, protocols: Vec<(String, Bytes)>) -> Result<(), ResponseError> {
+        let (size, had) = (size_of_all(&protocols), self.hold.size());
+        if size > had {
+            self.hold.grow(size - had).map_err(|full| no_room(full, ResponseError::GroupMaxSizeReached))?;
+        } else {
+            self.hold.shrink_to(size);
+        }
+        self.protocols = protocols;
+        Ok(())
+    }
     fn metadata(&self, protocol: &str) -> Bytes {
         self.protocols.iter().find(|(n, _)| n == protocol).map(|(_, m)| m.clone()).unwrap_or_default()
     }
     fn awaiting(&self) -> bool {
         self.join_waiter.is_some() || self.sync_waiter.is_some()
     }
+}
+
+fn size_of_all(protocols: &[(String, Bytes)]) -> usize {
+    protocols.iter().map(|(n, m)| n.len() + m.len()).sum()
 }
 
 struct Group {
@@ -157,6 +175,8 @@ struct Group {
     generation: i32,
     leader: Option<String>,
     members: HashMap<String, Member>,
+    /// For what they're assigned.
+    assigned: Option<Hold>,
     /// Member ids handed out with MEMBER_ID_REQUIRED, waiting for the rejoin.
     pending: HashMap<String, Instant>,
     statics: HashMap<String, String>,
@@ -164,6 +184,10 @@ struct Group {
     delay_until: Option<Instant>,
     sync_deadline: Option<Instant>,
     next_order: u64,
+    /// While it's empty: when it was last in use.
+    used: Instant,
+    /// What there is to know of it once it's empty is stored.
+    stored: bool,
 }
 
 impl Group {
@@ -176,12 +200,15 @@ impl Group {
             generation,
             leader: None,
             members: HashMap::new(),
+            assigned: None,
             pending: HashMap::new(),
             statics: HashMap::new(),
             rebalance_deadline: None,
             delay_until: None,
             sync_deadline: None,
             next_order: 0,
+            used: Instant::now(),
+            stored: true,
         }
     }
 
@@ -241,15 +268,37 @@ impl Group {
 const MAX_PROTOCOLS: usize = 50;
 const MAX_METADATA: usize = 1 << 20;
 
+/// What members bring and are assigned: of all groups on a node, of one stream's, and of one group.
+const ROOM: Share = Share { node: 256 << 20, owner: 128 << 20, database: 32 << 20 };
+
 type Key = (String, String);
 type Idle = (Option<i64>, HashMap<String, Instant>);
 
-#[derive(Default)]
 pub struct Groups {
     groups: Mutex<HashMap<Key, Arc<Mutex<Group>>>>,
     /// By stream, since when a group with offsets has had no members, as far as this owner has seen
     /// (under which tenure of the stream).
     idle: Mutex<HashMap<String, Idle>>,
+    room: Arc<Budget>,
+}
+
+impl Default for Groups {
+    fn default() -> Self {
+        Self { groups: Mutex::default(), idle: Mutex::default(), room: Budget::new(ROOM) }
+    }
+}
+
+/// Why a group gets no more room. If it has all that a group may have, that's `its_own`, and clients give up. If others
+/// have the room it passes: after this error Java's client and librdkafka pause, look for the coordinator and join anew.
+fn no_room(full: Full, its_own: ResponseError) -> ResponseError {
+    match full {
+        Full::Database => its_own,
+        Full::Owner | Full::Node => ResponseError::CoordinatorNotAvailable,
+    }
+}
+
+fn who(stream: &str, group: &str) -> Who {
+    Who::new(stream, &format!("{stream}/{group}"))
 }
 
 fn key(stream: &str, group: &str) -> Key {
@@ -347,9 +396,13 @@ impl Groups {
             }
             member_id = format!("{}-{}", if req.client_id.is_empty() { "member" } else { &req.client_id }, new_uuid());
             if let Some(instance) = &req.instance_id {
-                if let Some(old) = g.statics.get(instance).cloned()
-                    && let Some(mut m) = g.members.remove(&old)
-                {
+                let old = g.statics.get(instance).cloned().unwrap_or_default();
+                if let Some(m) = g.members.get_mut(&old) {
+                    let unchanged = m.protocols == req.protocols;
+                    if let Err(e) = m.brings(req.protocols.clone()) {
+                        return Ok(JoinResult::error(e, ""));
+                    }
+                    let mut m = g.members.remove(&old).unwrap();
                     // A static member restarted: it takes over its old identity and assignment.
                     if let Some(w) = m.join_waiter.take() {
                         let _ = w.send(JoinResult::error(ResponseError::FencedInstanceId, &old));
@@ -357,12 +410,10 @@ impl Groups {
                     if let Some(w) = m.sync_waiter.take() {
                         let _ = w.send(SyncResult::error(ResponseError::FencedInstanceId));
                     }
-                    let unchanged = m.protocols == req.protocols;
                     m.id = member_id.clone();
                     m.last_seen = now;
                     m.session_timeout = session_timeout;
                     m.rebalance_timeout = rebalance_timeout;
-                    m.protocols = req.protocols.clone();
                     let was_leader = g.leader.as_deref() == Some(old.as_str());
                     if was_leader {
                         g.leader = Some(member_id.clone());
@@ -383,12 +434,16 @@ impl Groups {
                 g.pending.insert(member_id.clone(), now + session_timeout);
                 return Ok(JoinResult::error(ResponseError::MemberIdRequired, &member_id));
             }
-            self.add_member(&mut g, &member_id, &req, session_timeout, rebalance_timeout, now);
+            if let Err(e) = self.add_member(&mut g, stream, &member_id, &req, session_timeout, rebalance_timeout, now) {
+                return Ok(JoinResult::error(e, ""));
+            }
             return Err(self.park_join(b, stream, &req.group_id, &mut g, &member_id, true));
         }
 
         if g.pending.remove(&member_id).is_some() {
-            self.add_member(&mut g, &member_id, &req, session_timeout, rebalance_timeout, now);
+            if let Err(e) = self.add_member(&mut g, stream, &member_id, &req, session_timeout, rebalance_timeout, now) {
+                return Ok(JoinResult::error(e, ""));
+            }
             return Err(self.park_join(b, stream, &req.group_id, &mut g, &member_id, true));
         }
         if let Some(instance) = &req.instance_id
@@ -400,7 +455,9 @@ impl Groups {
             return Ok(JoinResult::error(ResponseError::UnknownMemberId, &member_id));
         };
         let changed = m.protocols != req.protocols;
-        m.protocols = req.protocols.clone();
+        if changed && let Err(e) = m.brings(req.protocols.clone()) {
+            return Ok(JoinResult::error(e, &member_id));
+        }
         m.session_timeout = session_timeout;
         m.rebalance_timeout = rebalance_timeout;
         m.last_seen = now;
@@ -414,7 +471,9 @@ impl Groups {
         }
     }
 
-    fn add_member(&self, g: &mut Group, id: &str, req: &JoinRequest, session: Duration, rebalance: Duration, now: Instant) {
+    #[allow(clippy::too_many_arguments)]
+    fn add_member(&self, g: &mut Group, stream: &str, id: &str, req: &JoinRequest, session: Duration, rebalance: Duration, now: Instant) -> Result<(), ResponseError> {
+        let hold = self.room.take(&who(stream, &req.group_id), size_of_all(&req.protocols)).map_err(|full| no_room(full, ResponseError::GroupMaxSizeReached))?;
         g.next_order += 1;
         let order = g.next_order;
         if g.members.is_empty() {
@@ -438,8 +497,10 @@ impl Groups {
                 sync_waiter: None,
                 last_seen: now,
                 order,
+                hold,
             },
         );
+        Ok(())
     }
 
     /// Register the member's join waiter, starting a rebalance if needed.
@@ -468,6 +529,7 @@ impl Groups {
                     let _ = w.send(SyncResult::error(ResponseError::RebalanceInProgress));
                 }
             }
+            g.assigned = None;
         }
         let now = Instant::now();
         let timeout = g.members.values().map(|m| m.rebalance_timeout).max().unwrap_or(Duration::from_secs(1));
@@ -504,9 +566,11 @@ impl Groups {
         g.delay_until = None;
         if g.members.is_empty() {
             g.state = State::Empty;
+            g.assigned = None;
             g.protocol = None;
             g.leader = None;
-            let _ = b.store.save_group(stream, g.tenure, group_id, g.protocol_type.as_deref().unwrap_or(""), g.generation, now_secs());
+            g.used = now;
+            g.stored = b.store.save_group(stream, g.tenure, group_id, g.protocol_type.as_deref().unwrap_or(""), g.generation, now_secs()).is_ok();
             debug!(stream, group = group_id, generation = g.generation, "group is empty");
             return;
         }
@@ -581,10 +645,21 @@ impl Groups {
                 Ok(ok(&g, a))
             }
             State::CompletingRebalance => {
+                let leads = g.leader.as_deref() == Some(req.member_id.as_str());
+                let mut assignments = HashMap::new();
+                if leads {
+                    assignments = req.assignments.into_iter().filter(|(id, _)| g.members.contains_key(id)).collect::<HashMap<String, Bytes>>();
+                    // What they had goes first.
+                    g.members.values_mut().for_each(|m| m.assignment = Bytes::new());
+                    g.assigned = None;
+                    match self.room.take(&who(stream, &req.group_id), assignments.values().map(|a| a.len()).sum()) {
+                        Ok(hold) => g.assigned = Some(hold),
+                        Err(full) => return Ok(SyncResult::error(no_room(full, ResponseError::UnknownServerError))),
+                    }
+                }
                 let (tx, rx) = oneshot::channel();
                 g.members.get_mut(&req.member_id).unwrap().sync_waiter = Some(tx);
-                if g.leader.as_deref() == Some(req.member_id.as_str()) {
-                    let assignments: HashMap<String, Bytes> = req.assignments.into_iter().collect();
+                if leads {
                     g.state = State::Stable;
                     g.sync_deadline = None;
                     let ids: Vec<String> = g.members.keys().cloned().collect();
@@ -700,6 +775,15 @@ impl Groups {
                     self.prepare_rebalance(b, &mut g);
                     self.maybe_complete_join(b, &stream, &group_id, &mut g, false);
                 }
+                // (Whoever wants it at this moment tries again, and it's read from the store.)
+                State::Empty if g.stored && g.members.is_empty() && g.pending.is_empty() && now.saturating_duration_since(g.used) > b.config.groups.empty_stays => {
+                    g.state = State::Dead;
+                    // (Not another one of that name, if the stream went and came back just now.)
+                    let (mut all, key) = (code_sql::lock(&self.groups), key(&stream, &group_id));
+                    if all.get(&key).is_some_and(|now| Arc::ptr_eq(now, &group)) {
+                        all.remove(&key);
+                    }
+                }
                 _ => {}
             }
         }
@@ -723,7 +807,10 @@ impl Groups {
         let mut g = code_sql::lock(&group);
         match g.state {
             State::Dead => Err(ResponseError::CoordinatorNotAvailable),
-            State::Empty if generation < 0 => Ok(()),
+            State::Empty if generation < 0 => {
+                g.used = Instant::now();
+                Ok(())
+            }
             State::CompletingRebalance => Err(ResponseError::RebalanceInProgress),
             _ => {
                 if let Some(e) = check_member(&g, member_id, instance_id, generation) {
@@ -832,6 +919,11 @@ impl Groups {
         topics.sort();
         topics.dedup();
         Some(topics)
+    }
+
+    /// How many are in memory.
+    pub fn in_memory(&self) -> usize {
+        code_sql::lock(&self.groups).len()
     }
 
     pub fn is_active(&self, stream: &str, group_id: &str) -> bool {

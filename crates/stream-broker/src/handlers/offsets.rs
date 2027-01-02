@@ -2,7 +2,7 @@
 //! OffsetForLeaderEpoch.
 
 use super::fetch::read_raw;
-use super::{Ctx, Handled, later};
+use super::{Again, Ctx, Handled, later};
 use crate::broker::{Broker, Partition, Stream, Topic};
 use crate::records;
 use anyhow::Context as _;
@@ -72,6 +72,7 @@ pub fn list_offsets(ctx: Ctx, req: ListOffsetsRequest) -> Handled {
     later(async move {
         let committed = req.isolation_level == 1;
         let mut topics = Vec::with_capacity(req.topics.len());
+        let mut again = Again::default();
         for t in req.topics {
             let topic = ctx.stream.topic(&t.name);
             let mut tr = ListOffsetsTopicResponse::default().with_name(t.name.clone());
@@ -87,6 +88,11 @@ pub fn list_offsets(ctx: Ctx, req: ListOffsetsRequest) -> Handled {
                     tr.partitions.push(pr);
                     continue;
                 };
+                if again.is((topic.id, rp.partition_index)) {
+                    pr.error_code = ResponseError::InvalidRequest.code();
+                    tr.partitions.push(pr);
+                    continue;
+                }
                 if rp.current_leader_epoch > 0 {
                     pr.error_code = ResponseError::UnknownLeaderEpoch.code();
                     tr.partitions.push(pr);

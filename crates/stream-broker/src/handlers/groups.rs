@@ -1,7 +1,7 @@
 //! Consumer group APIs: coordinator lookup, membership, committed offsets and group admin.
 
 use super::metadata::{GROUP_OPS, OPS_OMITTED};
-use super::{Ctx, Handled, later, once, s};
+use super::{Again, Ctx, Handled, later, once, s};
 use crate::groups::{JoinRequest, SyncRequest};
 use crate::ids::now;
 use crate::store::OffsetRow;
@@ -235,12 +235,14 @@ fn group_offsets(ctx: &Ctx, group: &str, topics: Option<Vec<(String, Vec<i32>)>>
             (t.clone(), v)
         }).collect(),
     };
+    let mut again = Again::default();
     Ok(wanted
         .into_iter()
         .map(|(t, parts)| {
             let committed = by_topic.get(&t);
             let ps = parts
                 .into_iter()
+                .filter(|p| !again.is((t.clone(), *p)))
                 .map(|p| {
                     if unstable.contains(&(t.clone(), p)) {
                         return (p, -1, -1, String::new(), ResponseError::UnstableOffsetCommit.code());
@@ -258,9 +260,11 @@ fn group_offsets(ctx: &Ctx, group: &str, topics: Option<Vec<(String, Vec<i32>)>>
 
 pub fn offset_fetch(ctx: &Ctx, req: OffsetFetchRequest) -> OffsetFetchResponse {
     if ctx.version >= 8 {
+        let mut again = Again::default();
         let groups = req
             .groups
             .into_iter()
+            .filter(|g| !again.is(g.group_id.clone()))
             .map(|g| {
                 let topics = g.topics.map(|ts| ts.into_iter().map(|t| (t.name.to_string(), t.partition_indexes)).collect());
                 match group_offsets(ctx, &g.group_id, topics, req.require_stable) {

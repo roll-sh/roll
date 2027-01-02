@@ -97,6 +97,8 @@ pub struct GroupConfig {
     /// [`GroupConfig::in_use_every`].)
     pub offsets_retention_ms: i64,
     pub max_size: usize,
+    /// So long a group that nobody is in, or asks for, stays in memory. What's stored of it stays.
+    pub empty_stays: Duration,
 }
 
 impl GroupConfig {
@@ -180,6 +182,7 @@ impl Config {
                 max_session_timeout_ms: 1_800_000,
                 offsets_retention_ms: 7 * 86_400_000,
                 max_size: 10_000,
+                empty_stays: Duration::from_secs(60),
             },
             txn: TxnConfig {
                 max_timeout_ms: 900_000,
@@ -189,7 +192,7 @@ impl Config {
                 finish_after_ms: 60_000,
             },
             max_request_bytes: 100 << 20,
-            takes_nothing_timeout: Duration::from_secs(120),
+            takes_nothing_timeout: Duration::from_secs(300),
             max_in_flight: 64,
             sign_in_timeout: Duration::from_secs(30),
             sign_in_places: 1_000,

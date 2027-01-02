@@ -1,7 +1,7 @@
 //! DescribeConfigs, AlterConfigs and IncrementalAlterConfigs for topics, plus a read-only view
 //! of the broker configs clients and tools look at.
 
-use super::{Ctx, s};
+use super::{Again, Ctx, s};
 use crate::broker::{Broker, Topic};
 use crate::error::KafkaError;
 use crate::topic_config::{self, DEFS, Kind};
@@ -97,9 +97,11 @@ fn broker_configs(ctx: &Ctx) -> Vec<Entry> {
 }
 
 pub fn describe(ctx: &Ctx, req: DescribeConfigsRequest) -> DescribeConfigsResponse {
+    let mut again = Again::default();
     let results = req
         .resources
         .into_iter()
+        .filter(|r| !again.is((r.resource_type, r.resource_name.clone())))
         .map(|r| {
             // Null means every config; so does an empty list (some clients send that).
             let keys: Option<Vec<String>> = r.configuration_keys.as_ref().filter(|k| !k.is_empty()).map(|k| k.iter().map(|x| x.to_string()).collect());
