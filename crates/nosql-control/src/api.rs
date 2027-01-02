@@ -28,7 +28,7 @@ impl IntoResponse for ControlError {
         let status = match &self {
             ControlError::NotFound(_) => StatusCode::NOT_FOUND,
             ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
-            ControlError::Conflict(_) => StatusCode::CONFLICT,
+            ControlError::Conflict(_) | ControlError::Moving(_) => StatusCode::CONFLICT,
             ControlError::Forbidden(_) => StatusCode::FORBIDDEN,
             ControlError::Internal(e) if code_sql::unavailable(e) || e.is::<nosql_storage::Passing>() => StatusCode::SERVICE_UNAVAILABLE,
             ControlError::Internal(e) => {
@@ -40,7 +40,11 @@ impl IntoResponse for ControlError {
             ControlError::Internal(e) => format!("{e:#}"),
             e => e.to_string(),
         };
-        (status, Json(json!({ "error": msg }))).into_response()
+        let mut r = (status, Json(json!({ "error": msg }))).into_response();
+        if matches!(self, ControlError::Moving(_)) {
+            r.extensions_mut().insert(nosql_server::NotOpened);
+        }
+        r
     }
 }
 

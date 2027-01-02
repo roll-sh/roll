@@ -29,6 +29,9 @@ pub enum ControlError {
     Invalid(String),
     #[error("{0}")]
     Conflict(String),
+    /// The same of a database that closed here before it was opened: nothing was done ([`nosql_server::NotOpened`]).
+    #[error("{0}")]
+    Moving(String),
     #[error("{0}")]
     Forbidden(String),
     #[error(transparent)]
@@ -528,7 +531,7 @@ impl Control {
     pub async fn lease(&self, d: &NosqlDb) -> Result<Lease> {
         let spec = Arc::new(self.spec(d)?);
         Directory::open(self.node.as_ref(), &spec).await.map_err(|e| match e {
-            nosql_server::directory::OpenError::Closing => ControlError::Conflict(e.to_string()),
+            nosql_server::directory::OpenError::Closing => ControlError::Moving(e.to_string()),
             nosql_server::directory::OpenError::Unavailable(m) => ControlError::Internal(anyhow::anyhow!("{m}")),
         })
     }
@@ -1108,7 +1111,7 @@ impl Control {
     async fn login_now(&self, d: &NosqlDb) -> Result<Login> {
         let stored = match self.lease(d).await {
             Ok(l) => eng::auth::salted_hash(l.db(), &d.superuser).await.map_err(engine_err)?,
-            Err(e @ ControlError::Conflict(_)) => return Err(e),
+            Err(e @ (ControlError::Conflict(_) | ControlError::Moving(_))) => return Err(e),
             Err(e) => {
                 tracing::warn!(db = d.id, error = %e, "a nosql database didn't open before it was put back; its superuser gets the password roll shows");
                 None

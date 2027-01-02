@@ -313,6 +313,10 @@ impl Presented {
     }
 }
 
+/// On an answer: the request did nothing, as its database closed here before it was opened. Whoever passed it on can ask the next owner.
+#[derive(Clone, Copy, Debug)]
+pub struct NotOpened;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
     /// The database is closing (moving away, being restored): try again shortly.

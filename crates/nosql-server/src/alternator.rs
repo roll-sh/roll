@@ -38,7 +38,7 @@ use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 use crate::body::{self, Refused};
-use crate::directory::{Directory, Lease, Loaded, Metrics, OpenError};
+use crate::directory::{Directory, Lease, Loaded, Metrics, NotOpened, OpenError};
 
 /// How a directory's databases serve Alternator.
 #[derive(Clone, Debug)]
@@ -264,7 +264,13 @@ async fn handle(dir: &Arc<dyn Directory>, opts: &AlternatorOptions, req: Request
     };
     let lease: Lease = match dir.open(&spec).await {
         Ok(l) => l,
-        Err(e) => return unavailable(&e),
+        Err(e) => {
+            let mut r = unavailable(&e);
+            if matches!(e, OpenError::Closing) {
+                r.extensions_mut().insert(NotOpened);
+            }
+            return r;
+        }
     };
     let alt = alternator_of(&lease, opts);
     if let Some(c) = &conn {
