@@ -362,6 +362,33 @@ async fn clone_streams_before_the_history_walk_finishes() {
     }
 }
 
+/// git leaves a server that sends too little for too long, if it's told to, as people do for connections that hang. A clone that waits for its plan
+/// hears enough, and prints nothing of that, also if it's quiet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_hears_of_its_server_while_its_clone_is_planned() {
+    let (mem, tip) = history(20, |i| i.checked_sub(1).into_iter().collect());
+    mem.update("r", |r| r.refs.insert("refs/heads/main".into(), tip.parse().unwrap()));
+    let (go_on, held) = std::sync::mpsc::channel();
+    let (began, begins) = tokio::sync::oneshot::channel();
+    *mem.pause_plan.lock().unwrap() = Some((began, held));
+    let url = serve(mem.clone()).await;
+    let home = std::sync::Arc::new(tempfile::tempdir().unwrap());
+    let clones = ["--progress", "-q"].map(|how| {
+        let (url, home) = (format!("{url}/r.git"), home.clone());
+        tokio::task::spawn_blocking(move || git_raw(home.path(), home.path(), &["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=2", "clone", how, "--bare", &url, &format!("c{how}")]))
+    });
+    begins.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert!(clones.iter().all(|c| !c.is_finished()), "they stay");
+    go_on.send(()).unwrap();
+    for c in clones {
+        let out = c.await.unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        assert!(said.lines().all(|l| !l.trim_start_matches("remote:").trim().is_empty()), "{said:?}");
+    }
+}
+
 #[tokio::test]
 async fn cold_fetch_streams_the_plan_when_delta_search_stalls() {
     let mem = Mem::with_repo("r");
