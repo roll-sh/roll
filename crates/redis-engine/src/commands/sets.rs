@@ -241,20 +241,26 @@ fn srandmember_count(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     }
     let (count, uniq) = if l >= 0 { (l as u64, true) } else { (l.unsigned_abs(), false) };
     let mut rng = rng(cx);
-    let budget = cx.reply_budget();
+    let (budget, picks) = (cx.reply_budget(), cx.picks(count as usize));
     let Some(s) = cx.get_set(&args[1])? else { return Ok(Reply::Array(vec![])) };
     if count == 0 {
         return Ok(Reply::Array(vec![]));
     }
     // Repetitions allowed: independent draws, until the output buffer limit closes the client.
     if !uniq || count == 1 {
-        let (mut out, mut bytes) = (Vec::new(), 0u64);
+        if !Cx::fits(Cx::PICKS, picks, 0) {
+            return Err(TOO_LARGE);
+        }
+        let (mut out, mut bytes) = (Vec::with_capacity(picks), 0u64);
         for _ in 0..count {
             let m = s.random_member(&mut rng);
             bytes += m.len() as u64 + 5;
             out.push(Reply::bulk(m));
             if bytes > budget {
                 break;
+            }
+            if count > 1 && !Cx::fits(Cx::PICKS, out.len(), bytes as usize) {
+                return Err(TOO_LARGE);
             }
         }
         return Ok(Reply::Array(out));

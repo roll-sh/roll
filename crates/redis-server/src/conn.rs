@@ -3,6 +3,8 @@
 
 use crate::database::Database;
 use crate::directory::{AuthError, AuthRequest, Directory, Session};
+use crate::long::{Ran, Refused};
+use redis_engine::commands::scripting::is_kill;
 use crate::repl::psync;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use redis_engine::client::{ConnStats, ReplyBuf, ReplyMode};
@@ -547,8 +549,7 @@ const LAST_ANSWER: Duration = Duration::from_secs(2);
 
 /// Attach a connection to `db` unless it already has `maxclients` of them.
 fn admit(db: &Database) -> bool {
-    let max = db.engine_unless_busy(0).map(|e| e.cfg.maxclients);
-    if max.is_some_and(|m| db.io.clients.load(Ordering::Relaxed) >= m) {
+    if db.io.clients.load(Ordering::Relaxed) >= db.max_clients() {
         db.io.rejected.fetch_add(1, Ordering::Relaxed);
         return false;
     }
@@ -561,7 +562,7 @@ fn admit(db: &Database) -> bool {
 /// Show the connection in CLIENT LIST right away unless the engine is busy (a running script):
 /// then it registers with its first command.
 fn register(db: &Database, client: &Client) {
-    if let Some(mut eng) = db.shards[0].engine.try_lock() {
+    if let Some(mut eng) = db.try_engine(0) {
         eng.register_client(client);
     }
 }
@@ -626,7 +627,8 @@ impl Conn {
         if db.hub.limits_cached(&self.limits).client_eviction == 0 {
             return false;
         }
-        if let Some(mut eng) = db.engine_unless_busy(0) {
+        // (While a script has it: the next command or the cron does it.)
+        if let Some(mut eng) = db.try_engine(0) {
             eng.evict_clients(false);
         }
         self.stats.killed.load(Ordering::Relaxed)
@@ -894,7 +896,10 @@ impl Conn {
                     && let Some(db) = self.db().cloned()
                 {
                     let micros = started.elapsed().as_micros() as u64;
-                    db.engine(0).record_external(&self.client, &args, micros, &r);
+                    // (Not while a script goes on and on: logging in doesn't wait for it.)
+                    if let Some(mut eng) = db.engine_unless_busy_async(0).await {
+                        eng.record_external(&self.client, &args, micros, &r);
+                    }
                 }
                 self.emit(&args, r);
                 continue;
@@ -912,6 +917,12 @@ impl Conn {
             while db.shard(0).scripts.debugging.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            if self.client.multi.is_none() && is_kill(self.pending.front().unwrap()) && db.can_end(0).await {
+                let args = self.pop_pending();
+                let r = db.while_busy(&self.client, &args);
+                self.emit(&args, r);
+                continue;
+            }
             let on_core = crate::cores::current().is_some();
             if on_core && self.client.ldb != LdbMode::Off {
                 // A debugging session blocks in place: it goes on on the multi-thread runtime.
@@ -928,7 +939,7 @@ impl Conn {
                         continue;
                     }
                     let args = self.pop_pending();
-                    let r = redis_engine::commands::scripting::while_busy(&db.shard(0).scripts, &args);
+                    let r = db.while_busy(&self.client, &args);
                     self.emit(&args, r);
                     continue;
                 };
@@ -1086,37 +1097,30 @@ impl Conn {
         }
     }
 
-    /// A command that may run long (a script, MIGRATE, DEBUG) from a core thread: it runs on a
-    /// blocking thread, so the core's other connections (BUSY replies, SCRIPT KILL) and databases
+    /// A command that may run long (a script, MIGRATE, DEBUG) from a core thread: it runs beside it, in
+    /// turn ([`crate::long`]), so the core's other connections (BUSY replies, SCRIPT KILL) and databases
     /// go on meanwhile. False if it didn't run (the engine was busy; answered, or retried after a
     /// debugging session).
     async fn run_long(&mut self, db: &Arc<Database>, actions: &mut Vec<ServerAction>) -> bool {
         let args = self.pop_pending();
         self.client.reply_budget = self.reply_budget(db);
         self.client.pending_replies = !self.out.is_empty();
-        let mut client = std::mem::replace(&mut self.client, Client::new(0));
-        let shard_db = db.clone();
-        let (client, args, ran) = tokio::task::spawn_blocking(move || {
-            let ran = shard_db.engine_unless_busy(0).map(|mut eng| {
-                let out = eng.call(&mut client, &args);
-                let deadline = matches!(out, Outcome::Blocked).then(|| eng.block_deadline(client.id).unwrap_or(0));
-                (out, eng.take_after_reply(), eng.take_server_actions(), deadline)
-            });
-            (client, args, ran)
-        })
-        .await
-        .expect("command thread");
+        let client = std::mem::replace(&mut self.client, Client::new(0));
+        let (client, args, ran) = crate::long::command(db, client, args).await;
         self.client = client;
-        let Some((out, pushes, acts, deadline)) = ran else {
-            if db.shard(0).scripts.debugging.load(Ordering::SeqCst) {
-                // Run once the debugging session ends.
-                self.pending_bytes += redis_proto::command_len(&args) as u64;
-                self.pending.push_front(args);
+        let Ran { out, pushes, actions: acts, deadline } = match ran {
+            Ok(ran) => ran,
+            Err(why) => {
+                if why == Refused::Busy && db.shard(0).scripts.debugging.load(Ordering::SeqCst) {
+                    // Run once the debugging session ends.
+                    self.pending_bytes += redis_proto::command_len(&args) as u64;
+                    self.pending.push_front(args);
+                    return false;
+                }
+                let r = crate::long::refusal(db, why, &self.client, &args);
+                self.emit(&args, r);
                 return false;
             }
-            let r = redis_engine::commands::scripting::while_busy(&db.shard(0).scripts, &args);
-            self.emit(&args, r);
-            return false;
         };
         actions.extend(acts);
         self.finish_call(&args, out, pushes, actions, deadline);
@@ -1191,14 +1195,19 @@ impl Conn {
                 return Some(Reply::error("NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time"));
             }
             let db = self.db().cloned().unwrap();
-            let r = db.engine(0).call(&mut self.client, &args);
+            let Some(mut eng) = db.engine_unless_busy_async(0).await else {
+                // HELLO is answered while a script goes on.
+                let replica = db.upstream.lock().is_some();
+                return Some(redis_engine::commands::server::hello_beside(&mut self.client, db.hub.names.lock().clone(), &args, replica));
+            };
+            let r = eng.call(&mut self.client, &args);
             return Some(match r {
                 Outcome::Reply(r) => r,
                 Outcome::Blocked => Reply::Nil,
             });
         }
         let db = self.db()?.clone();
-        if let Err(r) = redis_engine::acl::check_command(&db.acl, &self.client, &args, db.engine(0).cfg.databases) {
+        if let Err(r) = redis_engine::acl::check_command(&db.acl, &self.client, &args, db.databases) {
             return Some(r);
         }
         if eq(name, "monitor") {
@@ -1212,7 +1221,7 @@ impl Conn {
             return Some(self.wait(&args).await);
         }
         if eq(name, "failover") {
-            return Some(self.failover(&args));
+            return Some(self.failover(&args).await);
         }
         if eq(name, "waitaof") {
             return Some(self.waitaof(&args).await);
@@ -1234,7 +1243,7 @@ impl Conn {
             if let Err(r) = psync::accept_failover(&db, &args).await {
                 return Some(r);
             }
-            return Some(match psync::start(&db, &args, &self.repl_conf) {
+            return Some(match psync::start(&db, &args, &self.repl_conf).await {
                 Ok(start) => {
                     self.sync = Some(start);
                     Reply::Raw(Bytes::new())
@@ -1417,20 +1426,17 @@ impl Conn {
                 None => Reply::error("ERR No shutdown in progress."),
             };
         }
-        let timeout = db.engine(0).cfg.get(b"shutdown-timeout").first().and_then(|(_, v)| v.parse::<u64>().ok()).unwrap_or(10);
+        let timeout = db.engine_async(0).await.cfg.get(b"shutdown-timeout").first().and_then(|(_, v)| v.parse::<u64>().ok()).unwrap_or(10);
         let replicas = db.io.redis_replicas.load(Ordering::Relaxed) as usize;
         if !now && timeout > 0 && replicas > 0 {
             let cancel = Arc::new(tokio::sync::Notify::new());
             *db.shutdown.lock() = Some(cancel.clone());
             let until = redis_engine::util::now_ms() + timeout as i64 * 1000;
-            let paused: Vec<_> = (0..db.shards.len())
-                .map(|i| {
-                    let mut e = db.engine(i);
-                    let prev = e.clients.pause;
-                    e.clients.pause = Some((until, false));
-                    prev
-                })
-                .collect();
+            let mut paused = Vec::new();
+            for i in 0..db.shards.len() {
+                let mut e = db.engine_async(i).await;
+                paused.push(e.clients.pause.replace((until, false)));
+            }
             let offset = db.repl_offset();
             db.publish_raw(&[b"REPLCONF", b"GETACK", b"*"]);
             let backlog = db.backlog.lock().clone();
@@ -1446,7 +1452,7 @@ impl Conn {
             db.shutdown.lock().take();
             if aborted {
                 for (i, prev) in paused.into_iter().enumerate() {
-                    db.engine(i).clients.pause = prev;
+                    db.engine_async(i).await.clients.pause = prev;
                 }
                 return Reply::error("ERR Errors trying to SHUTDOWN. Check logs.");
             }
@@ -1466,13 +1472,13 @@ impl Conn {
 
     /// FAILOVER [TO host port [FORCE]] [ABORT] [TIMEOUT ms] (`failoverCommand`): pause writes
     /// and hand over to a replica once it caught up (see [`psync::failover_cron`]).
-    fn failover(&mut self, args: &[Bytes]) -> Reply {
+    async fn failover(&mut self, args: &[Bytes]) -> Reply {
         let Some(db) = self.db().cloned() else { return Reply::error("NOAUTH Authentication required.") };
         if args.len() == 2 && eq(&args[1], "abort") {
             if db.failover.lock().is_none() {
                 return Reply::error("ERR No failover in progress.");
             }
-            psync::abort_failover(&db, "Failover manually aborted");
+            psync::abort_failover(&db, "Failover manually aborted").await;
             return Reply::Ok;
         }
         let not_int = || Reply::error("ERR value is not an integer or out of range");
@@ -1518,15 +1524,20 @@ impl Conn {
             None => None,
         };
         let now = redis_engine::util::now_ms();
-        *db.failover.lock() = Some(crate::database::Failover {
+        let f = crate::database::Failover {
             in_progress: false,
             target,
             end_ms: if timeout > 0 { now + timeout } else { 0 },
             force,
             listening_port: self.listening_port(),
-        });
-        db.set_failover_pause(true);
-        Reply::Ok
+        };
+        // (To its end, should the client hang up.)
+        let begins = crate::persist::to_its_end("a failover of a redis database", async move { Ok(db.begin_failover(f).await) });
+        match begins.await {
+            Ok(Ok(())) => Reply::Ok,
+            Ok(Err(why)) => Reply::error(why),
+            Err(_) => Reply::error("ERR FAILOVER already in progress."),
+        }
     }
 
     async fn waitaof(&mut self, args: &[Bytes]) -> Reply {
@@ -1645,9 +1656,7 @@ impl Conn {
             s.db.io.clients.fetch_sub(1, Ordering::Relaxed);
             s.user.unwatch(self.client.id);
             s.db.hub.remove_client(self.client.id);
-            for shard in &s.db.shards {
-                shard.engine.lock().remove_client(self.client.id);
-            }
+            s.db.client_left(self.client.id);
         }
     }
 }
@@ -1729,7 +1738,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> LdbIo for SockIo<'_, R, W> {
 }
 
 /// Commands that may run long or block on I/O (scripts, MIGRATE, DEBUG), and an EXEC of any.
-fn is_long(args: &[Bytes], client: &Client) -> bool {
+pub(crate) fn is_long(args: &[Bytes], client: &Client) -> bool {
     // Most commands are ruled out by their first letter.
     if !matches!(args.first().and_then(|n| n.first()).map(|c| c | 0x20), Some(b'e' | b'f' | b'm' | b'd')) {
         return false;

@@ -107,11 +107,13 @@ pub struct NodeConfig {
     pub public_only: bool,
     /// Copies of primaries outside take turns in it. Without one they don't.
     pub copies: Option<Arc<crate::copies::Copies>>,
+    /// Who has how many threads for commands that compute for long.
+    pub places: Arc<crate::long::Places>,
 }
 
 impl Default for NodeConfig {
     fn default() -> Self {
-        Self { idle_timeout: Some(Duration::from_secs(300)), domain: None, snapshots: SnapshotPolicy::default(), handoff_spread: Duration::from_secs(2), public_only: false, copies: None }
+        Self { idle_timeout: Some(Duration::from_secs(300)), domain: None, snapshots: SnapshotPolicy::default(), handoff_spread: Duration::from_secs(2), public_only: false, copies: None, places: Default::default() }
     }
 }
 
@@ -451,6 +453,7 @@ impl Node {
             if let Some(c) = &self.cfg.copies {
                 let _ = db.copies.set(c.clone());
             }
+            db.long.set(self.cfg.places.clone());
             self.set_idle_timeout(&spec.id, spec.idle_timeout);
             self.retention.lock().insert(spec.id.clone(), spec.history_retention);
             if let Some(primary) = &spec.replica_of {

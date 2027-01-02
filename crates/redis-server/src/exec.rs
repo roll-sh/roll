@@ -7,12 +7,15 @@ use crate::database::Database;
 use crate::directory::Session;
 use bytes::Bytes;
 use redis_engine::commands::replication::ServerAction;
+use redis_engine::commands::scripting::is_kill;
 use redis_engine::{Client, Outcome, Reply, Sink};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub struct Detached {
     pub client: Client,
+    /// Its id: a command that runs long has the client meanwhile, and whoever asked for it may go before that's over.
+    id: u64,
     pub db: Arc<Database>,
     rx: mpsc::UnboundedReceiver<Msg>,
 }
@@ -25,7 +28,7 @@ impl Detached {
         client.user = session.user.clone();
         client.authenticated = true;
         client.addr = addr.to_string();
-        Self { client, db: session.db.clone(), rx }
+        Self { id: client.id, client, db: session.db.clone(), rx }
     }
 
     /// Run `cmds` in order, waiting out any that block. Replies of blocked commands come back
@@ -36,15 +39,36 @@ impl Detached {
         while it.peek().is_some() {
             let mut blocked = None;
             let mut actions = Vec::new();
-            {
-                let Some(mut eng) = self.db.engine_unless_busy(0) else {
+            if self.client.multi.is_none() && it.peek().is_some_and(|args| is_kill(args)) && self.db.can_end(0).await {
+                out.push(self.db.while_busy(&self.client, &it.next().unwrap()));
+                continue;
+            }
+            if it.peek().is_some_and(|args| crate::conn::is_long(args, &self.client)) {
+                // (Beside the threads that all of the node's requests share, and in the same line as everybody.)
+                let client = std::mem::replace(&mut self.client, Client::new(0));
+                let (client, args, ran) = crate::long::command(&self.db, client, it.next().unwrap()).await;
+                self.client = client;
+                match ran {
+                    Ok(ran) => {
+                        actions = ran.actions;
+                        match ran.out {
+                            Outcome::Reply(r) => out.push(r),
+                            Outcome::Blocked => blocked = Some(ran.deadline.unwrap_or(0)),
+                        }
+                    }
+                    Err(why) => {
+                        out.push(crate::long::refusal(&self.db, why, &self.client, &args));
+                        continue;
+                    }
+                }
+            } else {
+                let Some(mut eng) = self.db.engine_unless_busy_async(0).await else {
                     let args = it.next().unwrap();
-                    out.push(redis_engine::commands::scripting::while_busy(&self.db.shard(0).scripts, &args));
+                    out.push(self.db.while_busy(&self.client, &args));
                     continue;
                 };
-                for args in it.by_ref() {
-                    let client = &mut self.client;
-                    let outcome = crate::conn::long_running(&args, || eng.call(client, &args));
+                while let Some(args) = it.next_if(|args| !crate::conn::is_long(args, &self.client)) {
+                    let outcome = eng.call(&mut self.client, &args);
                     actions = eng.take_server_actions();
                     match outcome {
                         Outcome::Reply(r) => out.push(r),
@@ -92,7 +116,7 @@ impl Detached {
                     None => return Reply::Nil,
                 },
                 _ = timer, if deadline > 0 => {
-                    let mut eng = self.db.engine(0);
+                    let mut eng = self.db.engine_async(0).await;
                     if let Some(r) = eng.block_timeout(self.client.id) {
                         return r;
                     }
@@ -124,9 +148,7 @@ impl Detached {
 
 impl Drop for Detached {
     fn drop(&mut self) {
-        self.db.hub.remove_client(self.client.id);
-        for shard in &self.db.shards {
-            shard.engine.lock().remove_client(self.client.id);
-        }
+        self.db.hub.remove_client(self.id);
+        self.db.client_left(self.id);
     }
 }

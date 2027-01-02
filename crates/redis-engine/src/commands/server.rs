@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::client::ReplyMode;
+use crate::hub::Names;
 use crate::util::now_us;
 use crate::{cmd, container};
 
@@ -407,7 +408,16 @@ pub fn cluster_disabled(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
 /// HELLO [protover [AUTH username password] [SETNAME clientname]]. Authentication is checked by
 /// the server layer before this runs.
 pub fn hello(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let mut resp = cx.client.resp;
+    say_hello(cx.client, Names::of(&cx.eng.cfg), cx.eng.replica, args)
+}
+
+/// HELLO while a script has the engine.
+pub fn hello_beside(client: &mut crate::Client, names: Names, args: &[Bytes], replica: bool) -> Reply {
+    say_hello(client, names, replica, args).unwrap_or_else(Reply::from)
+}
+
+fn say_hello(client: &mut crate::Client, names: Names, replica: bool, args: &[Bytes]) -> CmdResult {
+    let mut resp = client.resp;
     let mut name = None;
     if args.len() > 1 {
         let v = crate::util::parse_i64(&args[1]).ok_or(Error::new("ERR Protocol version is not an integer or out of range"))?;
@@ -428,22 +438,21 @@ pub fn hello(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             }
         }
     }
-    cx.client.resp = resp;
+    client.resp = resp;
     if let Some(n) = name {
-        cx.client.name = if n.is_empty() { None } else { Some(n) };
+        client.name = if n.is_empty() { None } else { Some(n) };
     }
     let mut m = vec![
-        (Reply::bulk("server"), Reply::bulk_str(product(cx.cfg()).0.to_lowercase())),
-        (Reply::bulk("version"), Reply::bulk(product(cx.cfg()).1)),
+        (Reply::bulk("server"), Reply::bulk_str(names.product.0.to_lowercase())),
+        (Reply::bulk("version"), Reply::bulk(names.product.1)),
         (Reply::bulk("proto"), Reply::Int(resp as i64)),
-        (Reply::bulk("id"), Reply::Int(cx.client.id as i64)),
+        (Reply::bulk("id"), Reply::Int(client.id as i64)),
         (Reply::bulk("mode"), Reply::bulk("standalone")),
-        (Reply::bulk("role"), Reply::bulk(if cx.eng.replica { "replica" } else { "master" })),
+        (Reply::bulk("role"), Reply::bulk(if replica { "replica" } else { "master" })),
         (Reply::bulk("modules"), loaded_modules()),
     ];
-    let zone = crate::config::find("availability-zone").map(|p| p.get(cx.cfg())).unwrap_or_default();
-    if !zone.is_empty() {
-        m.push((Reply::bulk("availability_zone"), Reply::bulk_str(zone)));
+    if !names.zone.is_empty() {
+        m.push((Reply::bulk("availability_zone"), Reply::bulk_str(names.zone)));
     }
     Ok(Reply::Map(m))
 }

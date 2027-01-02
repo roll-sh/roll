@@ -1000,6 +1000,21 @@ pub fn appendfilename(c: &Config) -> String {
     extra_str(c, "appendfilename", "appendonly.aof")
 }
 
+/// The longest string there is (512 MB), and LCS's table: `proto-max-bulk-len` can make it less.
+pub const LONGEST: u64 = 512 << 20;
+
+impl Config {
+    pub fn longest(&self) -> u64 {
+        self.proto_max_bulk_len.min(LONGEST)
+    }
+
+    /// How long a command may make a string here: no longer than all a database may hold either.
+    pub fn longest_string(&self) -> u64 {
+        let all = if self.maxmemory_cap > 0 { self.maxmemory_cap.max(1 << 20) } else { LONGEST };
+        self.longest().min(all)
+    }
+}
+
 /// `extended-redis-compatibility`: the server calls itself Redis where clients look.
 pub fn extended_redis(c: &Config) -> bool {
     c.extra.get("extended-redis-compatibility").is_some_and(Val::bool)

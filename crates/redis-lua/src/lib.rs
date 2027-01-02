@@ -137,6 +137,8 @@ unsafe extern "C" {
     /// Instruction-count hook: `check` returns non-zero (with an error object pushed) to stop
     /// the script. `None` removes the hook.
     pub fn roll_sethook(l: *mut lua_State, check: Option<roll_fn>);
+    /// After [`roll_sethook`]: `check` is asked at the next instruction.
+    pub fn roll_sethook_now(l: *mut lua_State);
     /// The debugger hook (lines and every 100k instructions); [`roll_sethook`] with `None`
     /// removes it.
     pub fn roll_setldbhook(l: *mut lua_State, line: roll_ldb_fn);

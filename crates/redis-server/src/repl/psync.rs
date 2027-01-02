@@ -8,7 +8,7 @@
 
 use super::{Backlog, Follower};
 use crate::copies::Turn;
-use crate::database::{Database, Upstream, new_replid};
+use crate::database::{Database, EngineGuard, Upstream, new_replid};
 use crate::follows::{Entry, Position, Whom};
 use crate::persist::SnapshotCodec;
 use crate::snapshot::RdbCodec;
@@ -65,15 +65,19 @@ pub struct Start {
 /// The database's backlog, attached on first use (a replica's, as `readSyncBulkPayload`
 /// creates it: under the primary's replication id).
 pub fn ensure_backlog(db: &Database) -> Arc<Backlog> {
+    let size = backlog_size(db);
+    let _one = db.attaching.lock();
     if let Some(b) = db.backlog.lock().clone() {
         return b;
     }
-    Backlog::attach(db, backlog_size(db))
+    Backlog::attach(db, size)
 }
 
 /// A primary's backlog for its first replica (`createReplicationBacklogIfNeeded`): created from
 /// scratch, it starts a new replication history (a new id, no id2).
 pub fn ensure_primary_backlog(db: &Database) -> Arc<Backlog> {
+    let size = backlog_size(db);
+    let _one = db.attaching.lock();
     if let Some(b) = db.backlog.lock().clone() {
         return b;
     }
@@ -81,7 +85,7 @@ pub fn ensure_primary_backlog(db: &Database) -> Arc<Backlog> {
         *db.replid.lock() = new_replid();
         *db.replid2.lock() = None;
     }
-    let b = Backlog::attach(db, backlog_size(db));
+    let b = Backlog::attach(db, size);
     b.for_redis.store(true, Ordering::Relaxed);
     b
 }
@@ -128,7 +132,16 @@ pub async fn accept_failover(db: &Arc<Database>, args: &[Bytes]) -> Result<(), R
 /// SYNC / PSYNC replid offset: a partial resynchronization from the backlog when it holds the
 /// replica's offset under our replication id (or the previous one, up to where it is valid),
 /// else a full one from a snapshot taken at a stream offset.
-pub fn start(db: &Arc<Database>, args: &[Bytes], conf: &ReplicaConf) -> Result<Start, Reply> {
+pub async fn start(db: &Arc<Database>, args: &[Bytes], conf: &ReplicaConf) -> Result<Start, Reply> {
+    if db.engine_unless_busy_async(0).await.is_none() {
+        return Err(redis_engine::commands::scripting::while_busy(&db.shard(0).scripts, args));
+    }
+    // (The snapshot is the whole keyspace.)
+    let (db, args, conf) = (db.clone(), args.to_vec(), conf.clone());
+    tokio::task::spawn_blocking(move || start_now(&db, &args, &conf)).await.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
+fn start_now(db: &Arc<Database>, args: &[Bytes], conf: &ReplicaConf) -> Result<Start, Reply> {
     let psync = eq(&args[0], "psync");
     if db.failover.lock().is_some() {
         return Err(Reply::error("NOMASTERLINK Can't SYNC while failing over"));
@@ -304,6 +317,10 @@ pub async fn switch(db: &Arc<Database>, to: Option<(String, u16)>, listening_por
     // (Not left halfway by a client that hangs up.)
     let done = crate::persist::to_its_end("a change of whom a redis database follows", async move {
         let mut last = me.following.lock().await;
+        // (REPLICAOF asked before its turn.)
+        if me.failover.lock().is_some() {
+            return Ok(Err(Reply::error("ERR REPLICAOF not allowed while failing over.")));
+        }
         let shipper = me.durability.lock().as_ref().map(|d| d.shipper.clone());
         // (Being unloaded, it may have let go of who stores it already.)
         anyhow::ensure!(!me.closed.load(Ordering::SeqCst), "the database is leaving this server");
@@ -340,11 +357,11 @@ pub async fn switch(db: &Arc<Database>, to: Option<(String, u16)>, listening_por
             me.replicas_reset.notify_waiters();
         })
         .await?;
-        Ok(())
+        Ok(Ok(()))
     });
-    done.await.map_err(|e| {
+    done.await.unwrap_or_else(|e| {
         tracing::warn!(db = db.id, error = %e, "whom a redis database follows couldn't be changed");
-        Reply::error("ERR this can't be stored just now, so it isn't done: try again")
+        Err(Reply::error("ERR this can't be stored just now, so it isn't done: try again"))
     })
 }
 
@@ -409,13 +426,24 @@ pub fn unset_master(db: &Database) {
 }
 
 /// `abortFailover`: a failover that reached its target goes back to being a primary.
-pub fn abort_failover(db: &Database, why: &str) {
-    let Some(f) = db.failover.lock().clone() else { return };
-    tracing::info!(reason = why, "FAILOVER aborted");
-    if f.in_progress {
-        unset_master(db);
-    }
-    db.clear_failover();
+pub async fn abort_failover(db: &Arc<Database>, why: &'static str) {
+    let db = db.clone();
+    // (To its end: the link that asks for it is stopped by it.)
+    let done = crate::persist::to_its_end("aborting a failover of a redis database", async move {
+        let me = db.clone();
+        let _turn = db.following.lock().await;
+        let Some(f) = me.failover.lock().clone() else { return Ok(()) };
+        tracing::info!(reason = why, "FAILOVER aborted");
+        tokio::task::spawn_blocking(move || {
+            if f.in_progress {
+                unset_master(&me);
+            }
+            me.clear_failover();
+        })
+        .await?;
+        Ok(())
+    });
+    let _ = done.await;
 }
 
 /// The Redis-protocol replicas attached to the backlog: (id, address, acknowledged offset).
@@ -440,7 +468,7 @@ pub fn redis_replica_count(db: &Database) -> usize {
 
 /// `updateFailoverStatus`: once a replica (the target, or any) acknowledged everything, hand
 /// over to it; on timeout, hand over anyway with FORCE, else give up.
-pub fn failover_cron(db: &Arc<Database>, now: i64) {
+pub async fn failover_cron(db: &Arc<Database>, now: i64) {
     let Some(f) = db.failover.lock().clone() else { return };
     if f.in_progress {
         return;
@@ -448,7 +476,7 @@ pub fn failover_cron(db: &Arc<Database>, now: i64) {
     if f.end_ms != 0 && f.end_ms <= now {
         match (&f.target, f.force) {
             (Some((h, p)), true) => hand_over(db, h.clone(), *p, f.listening_port),
-            _ => abort_failover(db, "Replica never caught up before timeout"),
+            _ => abort_failover(db, "Replica never caught up before timeout").await,
         }
         return;
     }
@@ -475,9 +503,26 @@ fn hand_over(db: &Arc<Database>, host: String, port: u16, listening_port: u16) {
         f.target = Some((host.clone(), port));
     }
     tracing::info!(host, port, "FAILOVER target is synced, failing over");
-    db.engine(0).unblock_all_for_role_change();
-    follow(db, host, port, listening_port);
-    db.replicas_reset.notify_waiters();
+    let db = db.clone();
+    tokio::spawn(async move {
+        let me = db.clone();
+        // (As any change of whom it follows, so an abort comes before it or after it.)
+        let _turn = db.following.lock().await;
+        let done = tokio::task::spawn_blocking(move || {
+            me.engine(0).unblock_all_for_role_change();
+            if me.closed.load(Ordering::SeqCst) || !me.failover.lock().as_ref().is_some_and(|f| f.in_progress) {
+                return;
+            }
+            follow(&me, host, port, listening_port);
+            // (Unloaded meanwhile, it isn't stopped by that any more.)
+            let shipper = me.durability.lock().as_ref().map(|d| d.shipper.clone());
+            if shipper.is_some_and(|s| s.upgrade().is_none_or(|s| !s.ships(&me))) {
+                stop_following(&me);
+            }
+            me.replicas_reset.notify_waiters();
+        });
+        let _ = done.await;
+    });
 }
 
 impl Follower {
@@ -559,7 +604,7 @@ impl Follower {
             Ok(s) => s,
             // It would never take over: go back to being the primary.
             Err(e) if e.is::<NotPublic>() && self.db.failover.lock().as_ref().is_some_and(|f| f.in_progress) => {
-                abort_failover(&self.db, "Failover target isn't at a public address");
+                abort_failover(&self.db, "Failover target isn't at a public address").await;
                 return Ok(());
             }
             Err(e) => return Err(e),
@@ -684,7 +729,7 @@ impl Follower {
             }
         } else {
             if failing_over {
-                abort_failover(&self.db, "Failover target rejected psync request");
+                abort_failover(&self.db, "Failover target rejected psync request").await;
                 return Ok(());
             }
             anyhow::bail!("unexpected reply to PSYNC from master: {reply}");
@@ -884,20 +929,29 @@ impl Follower {
             // (A large one takes a while, and others need this thread. Nobody asks from `applied` meanwhile: only
             // a stop ends this wait, there's no next link of this follower's then, and another's waits for the
             // engine first, see [`Follower::follow_redis`].)
-            let looked = if whole.raw.len() > LARGE {
-                let me = self.clone();
-                tokio::task::spawn_blocking(move || me.apply_whole(whole)).await??
-            } else {
-                self.apply_whole(whole)?
+            let here = if whole.raw.len() > LARGE { Err(whole) } else { self.apply_here(whole) };
+            let looked = match here {
+                Ok(done) => done?,
+                Err(whole) => {
+                    let me = self.clone();
+                    tokio::task::spawn_blocking(move || me.apply_whole(me.db.engine(0), whole)).await??
+                }
             };
             (room.used, room.max) = (looked.used, looked.max);
         }
         Ok(acks)
     }
 
+    /// [`Follower::apply_whole`] if nobody has the engine; else here it is again.
+    fn apply_here(&self, whole: Whole) -> Result<anyhow::Result<Room>, Whole> {
+        match self.db.try_engine(0) {
+            Some(eng) => Ok(self.apply_whole(eng, whole)),
+            None => Err(whole),
+        }
+    }
+
     /// In one go, for who reads here, for our log and for our replicas.
-    fn apply_whole(&self, whole: Whole) -> anyhow::Result<Room> {
-        let mut eng = self.db.engine(0);
+    fn apply_whole(&self, mut eng: EngineGuard<'_>, whole: Whole) -> anyhow::Result<Room> {
         // (Nobody waits for this link when somebody else is followed from now on, or nobody.)
         anyhow::ensure!(eng.replica && self.is_followed(), "this server follows somebody else, or nobody, by now");
         if !whole.effects.is_empty() {
@@ -962,6 +1016,7 @@ impl Held {
         self.parsed += len;
         // (The bytes are there twice, as they came and in the effects.)
         self.takes += 2 * len + (args.len() + 1) * Self::EACH;
+        anyhow::ensure!(!redis_engine::commands::bitmaps::beyond_any(&args), "the primary has a string longer than 512 MB");
         match &args[..] {
             [] => {}
             [c, ..] if eq(c, "replconf") || eq(c, "ping") => {}

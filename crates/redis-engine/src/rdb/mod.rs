@@ -100,6 +100,8 @@ pub enum RdbError {
     ForeignType(u8),
     /// The CRC64 footer doesn't match.
     Checksum,
+    /// It comes to more than there's room for.
+    TooLarge,
     /// Structurally invalid data.
     Corrupt(&'static str),
     /// Valid RDB this engine can't hold: module values…
@@ -117,6 +119,7 @@ impl std::fmt::Display for RdbError {
             RdbError::Version(v) => write!(f, "can't handle RDB format version {v} (newest supported: {RDB_VERSION})"),
             RdbError::ForeignType(t) => write!(f, "unsupported foreign data type {t}"),
             RdbError::Checksum => f.write_str("RDB checksum mismatch"),
+            RdbError::TooLarge => f.write_str("more data than there is room for"),
             RdbError::Corrupt(what) => write!(f, "corrupt RDB data: {what}"),
             RdbError::Unsupported(what) => write!(f, "unsupported RDB content: {what}"),
             RdbError::EmptyKey => f.write_str("empty key in RDB data"),
@@ -164,14 +167,15 @@ pub fn saved_len(value: crate::value::ValueRef<'_>) -> usize {
 /// `RESTORE`: deserialize a [`dump`] payload (or one from any version `cfg` accepts), choosing
 /// encodings by `cfg`. [`RdbError::Version`] and [`RdbError::Checksum`] report a bad footer.
 pub fn restore(payload: &[u8], cfg: &Config) -> Result<Value, RdbError> {
-    restore_with(payload, cfg, false)
+    restore_with(payload, cfg, false, u64::MAX)
 }
 
-/// [`restore`]; `skip_crc` trusts the checksum (DEBUG SET-SKIP-CHECKSUM-VALIDATION).
-pub fn restore_with(payload: &[u8], cfg: &Config, skip_crc: bool) -> Result<Value, RdbError> {
+/// [`restore`]; `skip_crc` trusts the checksum (DEBUG SET-SKIP-CHECKSUM-VALIDATION). Its compressed strings may come to `room` bytes.
+pub fn restore_with(payload: &[u8], cfg: &Config, skip_crc: bool, room: u64) -> Result<Value, RdbError> {
     let ver = verify_payload(payload, cfg, skip_crc)?;
     // The object is read from the whole buffer: one that overruns into the footer is not rejected.
     let mut d = Dec::new(SliceSrc::new(payload), cfg, ver);
+    d.room = room;
     let t = d.byte()?;
     if FOREIGN.contains(&ver) && (FOREIGN_TYPE_MIN..=ty::PATH_HASH).contains(&t) {
         return Err(RdbError::ForeignType(t));
@@ -204,6 +208,7 @@ pub fn restore_functions(payload: &[u8], cfg: &Config, skip_crc: bool) -> Result
     // Records are read from the whole buffer (a string may overrun into the footer)
     // until only the footer is left.
     let mut d = Dec::new(SliceSrc::new(payload), cfg, ver);
+    d.room = if cfg.maxmemory == 0 { u64::MAX } else { cfg.maxmemory };
     let mut codes = Vec::new();
     while payload.len() - d.src().pos() > 10 {
         let t = d.byte().map_err(|_| FunctionsPayloadError::Message("can not read data type"))?;

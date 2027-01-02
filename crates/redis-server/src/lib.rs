@@ -8,6 +8,7 @@ pub mod database;
 pub mod directory;
 pub mod exec;
 pub mod http;
+pub mod long;
 pub mod net;
 pub mod node;
 pub mod persist;

@@ -132,6 +132,8 @@ pub(crate) struct Dec<'c, S: Src> {
     scores: Vec<(usize, usize, f64)>,
     /// The last string read was LZF-compressed (loaded as a raw object, not an embedded one).
     lzf: bool,
+    /// How much compressed strings may come to, all together.
+    pub room: u64,
 }
 
 impl<'c, S: Src> Dec<'c, S> {
@@ -147,6 +149,7 @@ impl<'c, S: Src> Dec<'c, S> {
             spans: Vec::new(),
             scores: Vec::new(),
             lzf: false,
+            room: u64::MAX,
         }
     }
 
@@ -260,6 +263,7 @@ impl<'c, S: Src> Dec<'c, S> {
                 if len == 0 || len > clen.saturating_mul(90).saturating_add(64) {
                     return Err(bad("invalid LZF string lengths"));
                 }
+                self.room = self.room.checked_sub(len).ok_or(RdbError::TooLarge)?;
                 let mut z = take(&mut self.z);
                 z.clear();
                 self.src.append(clen as usize, &mut z)?;

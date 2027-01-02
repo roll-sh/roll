@@ -909,23 +909,28 @@ impl Shipper {
 
     /// Snapshot an attached database at its current offset, and record it in the manifest
     /// (see [`Shipper::snapshotted`] for `retain_ms`). Writes wait while the keyspace is
-    /// encoded; compression and upload don't. `None` without a codec, or when nothing changed
-    /// since the last snapshot.
+    /// encoded; compression and upload don't. `None` without a codec, when nothing changed
+    /// since the last snapshot, or when a script had the database for all of a second: the next round's then.
     pub async fn snapshot(self: &Arc<Self>, db: &Arc<Database>, retain_ms: i64) -> anyhow::Result<Option<SnapRef>> {
         let Some(codec) = self.cfg.codec.clone() else { return Ok(None) };
         let attached = self.dbs.lock().get(&db.id).map(|l| (l.manifest.clone(), Arc::downgrade(&l.stay)));
         let Some((m, stay)) = attached else { anyhow::bail!("database {} is not attached", db.id) };
-        let (offset, selected, replaced, raw) = {
-            let eng = db.engine(0);
-            let (offset, selected) = (db.snapshot_point(), db.followed_db());
-            let replaced = self.dbs.lock().get(&db.id).map_or(0, |l| l.replaced);
-            if m.snapshots.last().is_some_and(|s| s.offset == offset) {
+        let (me, own, last) = (self.clone(), db.clone(), m.snapshots.last().map(|s| s.offset));
+        let encoded = db.aside(0, Some(Duration::from_secs(1)), move |eng| {
+            let (offset, selected) = (own.snapshot_point(), own.followed_db());
+            let replaced = me.dbs.lock().get(&own.id).map_or(0, |l| l.replaced);
+            if last == Some(offset) {
                 return Ok(None);
             }
             let mut raw = Vec::new();
-            codec.save(&eng, &mut raw)?;
-            (offset, selected, replaced, raw)
+            codec.save(eng, &mut raw)?;
+            anyhow::Ok(Some((offset, selected, replaced, raw)))
+        });
+        let Some(encoded) = encoded.await else {
+            tracing::info!(db = db.id, "a redis database was busy all the while: its snapshot is made later");
+            return Ok(None);
         };
+        let Some((offset, selected, replaced, raw)) = encoded? else { return Ok(None) };
         let at_ms = redis_engine::util::now_ms();
         let key = self.put_snapshot(&db.id, offset, raw).await?;
         // The log up to the snapshot is in storage too, so the manifest stays consistent.
@@ -1388,7 +1393,8 @@ fn replay<'a>(
             let codec = codec.ok_or_else(|| anyhow::anyhow!("snapshot {} needs a snapshot codec", snap.key))?;
             let data = objects.get(&snap.key).await?.ok_or_else(|| anyhow::anyhow!("snapshot {} is missing", snap.key))?;
             let data = tokio::task::spawn_blocking(move || zstd::decode_all(&data[..])).await??;
-            codec.load(db, &data)?;
+            // (Much at once, on a thread that others need.)
+            steps::aside(|| codec.load(db, &data))?;
             st.applied = snap.offset;
             st.last_ms = snap.at_ms;
             st.dbsel = snap.selected;
@@ -1463,7 +1469,7 @@ fn replay<'a>(
                 m.segments.push(SegRef { end, ..seg });
             }
             if !effects.is_empty() {
-                db.engine(0).apply_all(&effects);
+                steps::aside(|| db.engine(0).apply_all(&effects));
             }
             if st.gap.is_some() {
                 // This segment up to the gap, if it has anything before it, and none after it.

@@ -132,6 +132,11 @@ it does). `mem()` must be O(1).
 - A text pattern in a script has at most 2,000 items that repeat, may be left out or are captures
   (`pattern too complex`). Valkey's Lua has no such limit. How deep `cjson` and `cmsgpack` go, if a
   script raises their own limits, depends on the thread's stack.
+- No string is longer than 512 MB or than the plan's memory, whatever `proto-max-bulk-len` says. A command that makes one more
+  than 1 MB longer, `COPY` and `BITOP` are refused (`OOM`) if that doesn't fit under `maxmemory`, before and not after it, also in
+  a transaction and in a script, where Valkey lets them through.
+- `SRANDMEMBER`, `HRANDFIELD` and `ZRANDMEMBER` with a negative count, `SORT` with many `GET`s and `KEYS` answer with an error
+  if the reply would take some hundred MB.
 - A bare byte 0xff in an inline command, or in the first line of a script or function, is kept, as
   Valkey on arm64 does. Valkey on x86-64 drops it (`sdsparsearg` reads it as "no character").
 - A script's answer that is in itself is the error `reached lua stack limit`. One that takes more than 256 MB, as a value can be
@@ -140,6 +145,11 @@ it does). `mem()` must be O(1).
 - On a cluster or behind the edge, `MIGRATE`, `REPLICAOF` and `FAILOVER` connect to public addresses
   only (`Config::refused_addr`; rolld's `ROLL_REDIS_ALLOW_PRIVATE` allows the others).
 - Unordered listings (`KEYS`, `SMEMBERS` of a hash table) come in another order.
+- A script can be ended between its commands too, and not only every 100,000 instructions. And after five seconds also
+  where `busy-reply-threshold` is 0 or more than that.
+- On a node with others, 16 databases of an account run scripts (`EVAL`, `FCALL`, `MIGRATE`, `DEBUG`) at the same time. Those of
+  further ones wait, and after five seconds answer `BUSY Scripts of your other databases are running …`.
+  The 16 is chosen, not measured (`long::THREADS` in `crates/redis-server`).
 
 A feature comes from Valkey's documentation, source or behaviour. Don't read or port the source of
 Redis 7.4 or later, or of its modules: it is under another licence.

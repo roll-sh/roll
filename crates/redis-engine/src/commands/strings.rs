@@ -376,19 +376,27 @@ pub fn msetex(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     Ok(Reply::Int(1))
 }
 
-fn max_bulk(cx: &Cx) -> usize {
-    cx.cfg().proto_max_bulk_len as usize
+/// How long a command may make the string at `key`, or it's as long as it is.
+fn longest(cx: &mut Cx, key: &[u8]) -> usize {
+    if cx.mode == crate::Mode::Replay { usize::MAX } else { (cx.cfg().longest_string() as usize).max(cx.string_len(key)) }
 }
 
 pub fn append(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let limit = max_bulk(cx);
-    if let Some(cur) = cx.get_str(&args[1])?
-        && cur.len() + args[2].len() > limit {
+    let limit = longest(cx, &args[1]);
+    if let Some(cur) = cx.get_str(&args[1])? {
+        let len = cur.len() + args[2].len();
+        if len > limit {
             return Err(TOO_BIG);
         }
+        cx.room_to_grow(&args[1], len)?;
+    }
     let existed = cx.peek(&args[1]).is_some();
     let mut e = cx.get_or_create(&args[1], Kind::String)?;
     let s = if existed { e.str_in_place() } else { e.str() };
+    // (A long one's buffer doesn't double.)
+    if s.len() + args[2].len() >= 1 << 20 {
+        super::bitmaps::make_room(s, s.len() + args[2].len());
+    }
     s.extend_from_slice(&args[2]);
     let len = s.len();
     e.notify(notify::STRING, "append");
@@ -698,12 +706,16 @@ pub fn setrange(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if value.is_empty() {
         return Ok(Reply::Int(cur_len.unwrap_or(0) as i64));
     }
-    if offset + value.len() > max_bulk(cx) {
+    if offset.saturating_add(value.len()) > longest(cx, &args[1]) {
         return Err(TOO_BIG);
     }
+    cx.room_to_grow(&args[1], offset + value.len())?;
     let mut e = cx.get_or_create(&args[1], Kind::String)?;
     let s = e.str_in_place();
     if s.len() < offset + value.len() {
+        if offset + value.len() >= 1 << 20 {
+            super::bitmaps::make_room(s, offset + value.len());
+        }
         s.resize(offset + value.len(), 0);
     }
     s[offset..offset + value.len()].copy_from_slice(value);
@@ -749,23 +761,28 @@ pub fn lcs(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         return Err(Error::new("ERR If you want both the length and indexes, please just use IDX."));
     }
     let (n, m) = (a.len(), bv.len());
-    // The table of u32 cells against proto-max-bulk-len.
-    if ((n + 1) as u64).saturating_mul((m + 1) as u64).saturating_mul(4) > cx.cfg().proto_max_bulk_len {
+    // (Valkey's table of u32 cells against proto-max-bulk-len.)
+    if ((n + 1) as u64).saturating_mul((m + 1) as u64).saturating_mul(4) > cx.cfg().longest() {
         return Err(Error::new("ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len"));
     }
-    // dp[i][j] = LCS length of a[..i], b[..j]
-    let w = m + 1;
-    let mut dp = vec![0u32; (n + 1) * w];
-    for i in 1..=n {
-        for j in 1..=m {
-            dp[i * w + j] = if a[i - 1] == bv[j - 1] {
-                dp[(i - 1) * w + j - 1] + 1
-            } else {
-                dp[(i - 1) * w + j].max(dp[i * w + j - 1])
-            };
+    // `row`: LCS lengths of a[..i] and b[..j], along the shorter one, from the step before up to where this one is. `up`, a bit a cell:
+    // whether the cell of a[..i - 1] is longer than the one of b[..j - 1], which is all that the way back asks.
+    let bit = |i: usize, j: usize| (i - 1) * m + (j - 1);
+    let mut up = vec![0u8; if want_len { 0 } else { (n * m).div_ceil(8) }];
+    let mut row = vec![0u32; n.min(m) + 1];
+    for outer in 1..=n.max(m) {
+        let mut diagonal = 0;
+        for inner in 1..row.len() {
+            let (before, behind) = (row[inner], row[inner - 1]);
+            let (i, j, above, left) = if m <= n { (outer, inner, before, behind) } else { (inner, outer, behind, before) };
+            row[inner] = if a[i - 1] == bv[j - 1] { diagonal + 1 } else { above.max(left) };
+            if above > left && !want_len {
+                up[bit(i, j) / 8] |= 1 << (bit(i, j) % 8);
+            }
+            diagonal = before;
         }
     }
-    let total = dp[n * w + m] as usize;
+    let total = row[n.min(m)] as usize;
     if want_len {
         return Ok(Reply::Int(total as i64));
     }
@@ -807,7 +824,7 @@ pub fn lcs(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             }
             i -= 1;
             j -= 1;
-        } else if dp[(i - 1) * w + j] > dp[i * w + j - 1] {
+        } else if up[bit(i, j) / 8] >> (bit(i, j) % 8) & 1 == 1 {
             i -= 1;
         } else {
             j -= 1;

@@ -19,6 +19,7 @@ use crate::object::{Object, ObjectMut};
 use crate::value::{Entry, Kind, Str, Value, ValueRef};
 use bytes::Bytes;
 use redis_proto::Reply;
+use std::time::{Duration, Instant};
 
 pub struct Cx<'a> {
     pub eng: &'a mut Engine,
@@ -224,6 +225,9 @@ macro_rules! typed_get {
         }
     };
 }
+
+/// What [`Cx::room_for`] doesn't look at.
+const SMALL: usize = 1 << 20;
 
 impl<'a> Cx<'a> {
     pub(crate) fn new(eng: &'a mut Engine, client: &'a mut Client, now: i64, cmd: &'static Command, mode: Mode) -> Self {
@@ -537,6 +541,24 @@ impl<'a> Cx<'a> {
         self.client.reply_budget
     }
 
+    /// Whether a reply of so many elements, with `bytes` in all, fits into `most`, whatever the client's own limit is. If not it's
+    /// an error ([`crate::commands::TOO_LARGE`]), and no end to the connection: a script gets it too, and a part would look like the
+    /// whole.
+    pub fn fits(most: usize, elements: usize, bytes: usize) -> bool {
+        // What one takes beside its bytes: as a reply, and in the allocator.
+        const EACH: usize = size_of::<Reply>() + 32;
+        elements.saturating_mul(EACH).saturating_add(bytes) <= most
+    }
+
+    /// What a reply that's as long as a number in its command says may take. (A single value is as long as it is.)
+    pub const PICKS: usize = 256 << 20;
+
+    /// How many of `count` elements are made at most: past the client's own limit its connection ends. (On the wire one is at least
+    /// five bytes.)
+    pub fn picks(&self, count: usize) -> usize {
+        count.min((self.reply_budget() / 5 + 2).try_into().unwrap_or(usize::MAX))
+    }
+
     /// Propagate the command even if it changed nothing (FLUSHDB of an empty database).
     pub fn force_propagate(&mut self) {
         self.force_propagate = true;
@@ -602,6 +624,50 @@ impl<'a> Cx<'a> {
         match self.eng.dispatch(self.client, args, now, mode) {
             crate::engine::Outcome::Reply(r) => r,
             crate::engine::Outcome::Blocked => Reply::Nil,
+        }
+    }
+
+    /// How long the string at `key` is (0: there's none).
+    pub fn string_len(&mut self, key: &[u8]) -> usize {
+        match self.peek(key).map(|e| e.value()) {
+            Some(ValueRef::Str(s)) => s.len(),
+            _ => 0,
+        }
+    }
+
+    /// Before the string at `key` is made `to` bytes long in one step: whether memory has room for it.
+    pub fn room_to_grow(&mut self, key: &[u8], to: usize) -> Result<(), Error> {
+        let more = to.saturating_sub(self.string_len(key));
+        if self.is_small(more) {
+            return Ok(());
+        }
+        self.check_type(key, Kind::String)?;
+        self.room_for(|cx| to.saturating_sub(cx.string_len(key)))
+    }
+
+    /// Whether memory isn't asked about `more` bytes. (In a transaction or a script nobody looks afterwards, so there it's only small
+    /// while the database isn't far over its limit.)
+    fn is_small(&self, more: usize) -> bool {
+        let inside = matches!(self.mode, Mode::Exec | Mode::Script { .. });
+        more == 0 || more <= SMALL && !(inside && self.eng.is_over())
+    }
+
+    /// Whether memory has room for `more` bytes, which whoever makes room may change. (What's applied from the log or from a primary
+    /// had it there, and a small step is looked at afterwards, like any write.)
+    pub fn room_for(&mut self, more: impl Fn(&mut Self) -> usize) -> Result<(), Error> {
+        if self.mode == Mode::Replay || self.client.internal {
+            return Ok(());
+        }
+        let until = Instant::now() + Duration::from_millis(100);
+        loop {
+            let (more, before) = (more(self), self.eng.used_memory());
+            if self.is_small(more) || self.eng.evict_for(more, self.now) {
+                return Ok(());
+            }
+            // (Nothing goes, or not fast enough: what went makes the next try shorter.)
+            if self.eng.used_memory() >= before || Instant::now() > until {
+                return Err(crate::commands::OOM);
+            }
         }
     }
 

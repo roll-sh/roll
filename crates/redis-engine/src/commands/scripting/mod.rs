@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_int;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use vm::{FnDef, Flavor, Vm};
 
 pub static COMMANDS: &[Command] = &[
@@ -152,7 +152,25 @@ pub struct ScriptCtl {
     pub debugging: AtomicBool,
     /// Name and command of the running script, and when it started (FUNCTION STATS).
     pub info: parking_lot::Mutex<Option<(String, Vec<Bytes>, Instant)>>,
+    /// It can be ended, though it isn't `busy`: that would come much later, or never.
+    pub long: AtomicBool,
+    /// Told when `busy`, `long` or `debugging` is set: those who wait for the engine.
+    pub on_busy: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
+
+impl ScriptCtl {
+    fn tells(&self) {
+        if let Some(f) = self.on_busy.get() {
+            f();
+        }
+    }
+}
+
+/// So many commands of a script go by before it looks at the clock. (Between instructions it does so every 100,000, and a command that takes long
+/// is only one of them.)
+const COMMANDS_BETWEEN: u32 = 16;
+/// After so long a script can be ended, also where `busy-reply-threshold` is 0, or is more: its thread is one that others need too.
+const CAN_END: Duration = Duration::from_secs(5);
 
 struct Script {
     body: Bytes,
@@ -594,6 +612,8 @@ pub(crate) struct Run {
     threshold_ms: u64,
     timed_out: bool,
     ctl: Arc<ScriptCtl>,
+    /// Its commands since the last look at the clock.
+    commands: u32,
     /// The script returned an error reply that a command already counted in the error stats.
     pub error_counted: bool,
 }
@@ -649,16 +669,30 @@ impl Run {
         Ok(user.check(cmd, args, dbs).is_ok())
     }
 
-    /// Called every 100k instructions: past the busy threshold the script becomes killable.
+    /// Called every 100k instructions, and between commands: whether it is to end. Past the busy threshold the script becomes killable.
     pub fn interrupted(&mut self) -> bool {
         if !self.timed_out {
-            if (self.start.elapsed().as_millis() as u64) < self.threshold_ms {
-                return false;
+            let ran = self.start.elapsed();
+            let busy = self.threshold_ms > 0 && ran.as_millis() as u64 >= self.threshold_ms;
+            if busy {
+                self.timed_out = true;
+                self.ctl.busy.store(true, Ordering::SeqCst);
+                self.ctl.tells();
+            } else if ran >= CAN_END && !self.ctl.long.swap(true, Ordering::SeqCst) {
+                self.ctl.tells();
             }
-            self.timed_out = true;
-            self.ctl.busy.store(true, Ordering::SeqCst);
         }
         self.ctl.kill.load(Ordering::SeqCst)
+    }
+
+    /// After one of its commands: whether it is to end now.
+    pub(crate) fn ends_between(&mut self) -> bool {
+        self.commands += 1;
+        if self.commands < COMMANDS_BETWEEN {
+            return false;
+        }
+        self.commands = 0;
+        !self.cx().eng.scripting.ldb.active && self.interrupted()
     }
 }
 
@@ -778,6 +812,7 @@ unsafe fn invoke(cx: &mut Cx, l: *mut lua_State, cmd: &[Bytes], nkeys: usize, na
         threshold_ms,
         timed_out: false,
         ctl: ctl.clone(),
+        commands: 0,
         error_counted: false,
     };
     let reply = unsafe {
@@ -786,7 +821,7 @@ unsafe fn invoke(cx: &mut Cx, l: *mut lua_State, cmd: &[Bytes], nkeys: usize, na
         let debugging = eval && cx.eng.scripting.ldb.active;
         if debugging {
             roll_setldbhook(l, ldb::line_hook);
-        } else if threshold_ms > 0 {
+        } else {
             roll_sethook(l, Some(vm::hook_check));
         }
         push_array(l, keys);
@@ -821,9 +856,7 @@ unsafe fn invoke(cx: &mut Cx, l: *mut lua_State, cmd: &[Bytes], nkeys: usize, na
             vm::pop_reply(l, run.client.resp == 3, caller_resp3)
         };
         lua_pop(l, 1); // the error handler
-        if debugging || threshold_ms > 0 {
-            roll_sethook(l, None);
-        }
+        roll_sethook(l, None);
         vm::set_registry_ptr::<Run>(l, vm::RUN_CTX, None);
         reply
     };
@@ -831,6 +864,7 @@ unsafe fn invoke(cx: &mut Cx, l: *mut lua_State, cmd: &[Bytes], nkeys: usize, na
     drop(run);
     cx.eng.scripting.running = None;
     ctl.busy.store(false, Ordering::SeqCst);
+    ctl.long.store(false, Ordering::SeqCst);
     *ctl.info.lock() = None;
     crate::commands::multi::wrap_effects(cx, start_effects);
     cx.no_propagate();
@@ -903,6 +937,7 @@ fn eval_debugging(cx: &mut Cx, args: &[Bytes], ro: bool) -> CmdResult {
     }
     let ctl = cx.eng.scripting.ctl.clone();
     ctl.debugging.store(!forked, Ordering::SeqCst);
+    ctl.tells();
     cx.eng.scripting.ldb.start(forked, &args[1]);
     let reply = eval_script(cx, args, false, ro);
     cx.eng.scripting.ldb.end();
@@ -1271,7 +1306,14 @@ fn running_script(ctl: &ScriptCtl) -> Reply {
 }
 
 const BUSY_EVAL: &str = "BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.";
+/// The same while other databases of the account have all the threads that one account has for such commands. (roll's own.)
+pub const BUSY_OTHERS: &str = "BUSY Scripts of your other databases are running, as many as may run at the same time. Try again later, or end one of them with SCRIPT KILL.";
 const BUSY_FUNCTION: &str = "BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.";
+
+/// Whether it ends a script: SCRIPT KILL, FUNCTION KILL.
+pub fn is_kill(args: &[Bytes]) -> bool {
+    args.len() == 2 && eq(&args[1], "kill") && (eq(&args[0], "script") || eq(&args[0], "function"))
+}
 
 /// The reply to a command from another connection while a script runs past
 /// `busy-reply-threshold` (`ctl.busy`): SCRIPT KILL, FUNCTION KILL and FUNCTION STATS work,
