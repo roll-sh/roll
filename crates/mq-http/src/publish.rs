@@ -28,8 +28,14 @@ use tokio::sync::{oneshot, watch};
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 const DEDUP_MAX: usize = 100_000;
 
-/// The first publish result for an id, once its confirm is in.
-type ResultRx = watch::Receiver<Option<Value>>;
+/// What became of the message that was published for an id: `confirmed` once its confirm is in, also if nobody waits for that any more.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Told {
+    routed: bool,
+    confirmed: Option<bool>,
+}
+
+type ResultRx = watch::Receiver<Told>;
 
 /// Recently published message ids and their results.
 #[derive(Default)]
@@ -40,13 +46,13 @@ pub struct DedupWindow {
 /// Ids with their results, and their expiry in arrival order.
 #[derive(Default)]
 struct Window {
-    map: HashMap<String, ResultRx>,
+    map: HashMap<String, (u64, ResultRx)>,
     order: VecDeque<(u64, String)>,
 }
 
 enum Claim {
-    New(watch::Sender<Option<Value>>),
-    Dup(watch::Receiver<Option<Value>>),
+    New(Arc<watch::Sender<Told>>),
+    Dup(ResultRx),
 }
 
 impl DedupWindow {
@@ -58,16 +64,21 @@ impl DedupWindow {
             if *exp > now && map.len() <= DEDUP_MAX {
                 break;
             }
-            map.remove(k);
+            if map.get(k).is_some_and(|(until, _)| until == exp) {
+                map.remove(k);
+            }
             order.pop_front();
         }
-        if let Some(rx) = map.get(key) {
+        // (One that wasn't confirmed is published again.)
+        if let Some((_, rx)) = map.get(key)
+            && rx.borrow().confirmed != Some(false)
+        {
             return Claim::Dup(rx.clone());
         }
-        let (tx, rx) = watch::channel(None);
-        map.insert(key.to_string(), rx);
+        let (tx, rx) = watch::channel(Told { routed: true, confirmed: None });
+        map.insert(key.to_string(), (now + window_ms, rx));
         order.push_back((now + window_ms, key.to_string()));
-        Claim::New(tx)
+        Claim::New(Arc::new(tx))
     }
 
     fn release(&self, key: &str) {
@@ -77,19 +88,53 @@ impl DedupWindow {
 
 /// Messages handed to the engine, awaiting their confirms.
 pub(crate) enum Pending {
-    Sent { rx: oneshot::Receiver<bool>, routed: bool, id: String, claim: Option<watch::Sender<Option<Value>>> },
-    Dup { rx: watch::Receiver<Option<Value>>, id: String },
+    Sent { rx: oneshot::Receiver<bool>, routed: bool, id: String },
+    Dup { rx: ResultRx, id: String },
 }
 
 /// Publish `msgs` to `exchange` (`""` = default). `queue` is set for the queue endpoint, whose
 /// messages are routed by the queue name. Returns one `{id, routed, confirmed}` per message.
-pub(crate) async fn publish_messages(api: &HttpApi, auth: &Auth, vh: &Arc<VHost>, exchange: &str, queue: Option<&str>, msgs: Vec<InMessage>) -> ApiResult<Vec<Value>> {
-    let pending = send_messages(api, auth, vh, exchange, queue, msgs).await?;
-    Ok(confirms(pending).await)
+/// `had`: what the same request was answered before. Those confirmed by then aren't published again.
+async fn publish_messages(api: &HttpApi, auth: &Auth, vh: &Arc<VHost>, exchange: &str, queue: Option<&str>, msgs: Vec<InMessage>, had: Option<Value>) -> ApiResult<Vec<Value>> {
+    let mut out: Vec<Option<Value>> = had.map(results).unwrap_or_default().into_iter().map(|r| confirmed(&r).then_some(r)).collect();
+    out.resize(msgs.len(), None);
+    let batch = msgs.len() > 1;
+    let msgs = msgs.into_iter().enumerate().filter(|(i, _)| out[*i].is_none()).map(|(i, m)| (batch.then_some(i), m)).collect();
+    let mut new = confirms(send_messages(api, auth, vh, exchange, queue, msgs).await?).await.into_iter();
+    Ok(out.into_iter().filter_map(|had| had.or_else(|| new.next())).collect())
 }
 
-/// Validate, check permissions and hand the messages to the engine, in order.
-pub(crate) async fn send_messages(api: &HttpApi, auth: &Auth, vh: &Arc<VHost>, exchange: &str, queue: Option<&str>, msgs: Vec<InMessage>) -> ApiResult<Vec<Pending>> {
+/// An answer's results, one for each message ([`shape`]).
+fn results(answer: Value) -> Vec<Value> {
+    match answer.get("results") {
+        Some(Value::Array(all)) => all.clone(),
+        _ => vec![answer],
+    }
+}
+
+fn confirmed(result: &Value) -> bool {
+    result["confirmed"] == true
+}
+
+/// Whether each message of an answer was confirmed: then the request is done, and is never carried out again.
+pub(crate) fn all_confirmed(answer: &Value) -> bool {
+    match answer.get("results") {
+        Some(Value::Array(all)) => all.iter().all(confirmed),
+        _ => confirmed(answer),
+    }
+}
+
+/// Of two answers to the same request, for each of its messages the result that says it was confirmed, if one does.
+pub(crate) fn better(answer: Value, other: Option<Value>) -> Value {
+    let Some(other) = other else { return answer };
+    let batch = answer.get("results").is_some();
+    let (all, others) = (results(answer), results(other));
+    let mut others = others.into_iter();
+    shape(all.into_iter().map(|r| others.next().filter(|o| confirmed(o) && !confirmed(&r)).unwrap_or(r)).collect(), batch)
+}
+
+/// Validate, check permissions and hand the messages to the engine, in order. Each with its place in its batch, if it came in one.
+pub(crate) async fn send_messages(api: &HttpApi, auth: &Auth, vh: &Arc<VHost>, exchange: &str, queue: Option<&str>, msgs: Vec<(Option<usize>, InMessage)>) -> ApiResult<Vec<Pending>> {
     if msgs.is_empty() {
         return Err(ApiError::bad_request("no messages"));
     }
@@ -107,11 +152,13 @@ pub(crate) async fn send_messages(api: &HttpApi, auth: &Auth, vh: &Arc<VHost>, e
         dedup_header = q.meta.arguments.get_bool("x-message-deduplication").unwrap_or(false);
     }
     let perm_name = if exchange.is_empty() { DEFAULT_EXCHANGE } else { exchange };
-    let batch = msgs.len() > 1;
     let mut checked: HashSet<String> = HashSet::new();
     let mut built = Vec::with_capacity(msgs.len());
-    for (i, m) in msgs.into_iter().enumerate() {
-        let at = |e: ApiError| if batch { ApiError { message: format!("messages[{i}]: {}", e.message), ..e } } else { e };
+    for (place, m) in msgs {
+        let at = |e: ApiError| match place {
+            Some(i) => ApiError { message: format!("messages[{i}]: {}", e.message), ..e },
+            None => e,
+        };
         let rk = match (queue, &m.routing_key) {
             (Some(q), Some(rk)) if rk != q => return Err(at(ApiError::bad_request("routing_key must be empty or the queue name on the queue endpoint"))),
             (Some(q), _) => q.to_string(),
@@ -161,18 +208,25 @@ pub(crate) async fn send_messages(api: &HttpApi, auth: &Auth, vh: &Arc<VHost>, e
             None => None,
         };
         let (tx, rx) = oneshot::channel();
+        let told = claim.clone();
         let ticket = ConfirmTicket::new(move |ok| {
+            if let Some(c) = told {
+                c.send_modify(|t| t.confirmed = Some(ok));
+            }
             let _ = tx.send(ok);
         });
         match vh.publish(exchange, msg, Some(ticket)).await {
             Ok(out) => {
+                if let Some(c) = claim {
+                    c.send_modify(|t| t.routed = out.routed > 0);
+                }
                 if let Some(t) = out.confirm {
                     t.settle(true);
                 }
                 if out.routed == 0 && mandatory {
                     vh.stats.returned.fetch_add(1, Ordering::Relaxed);
                 }
-                pending.push(Pending::Sent { rx, routed: out.routed > 0, id, claim });
+                pending.push(Pending::Sent { rx, routed: out.routed > 0, id });
             }
             Err(e) => {
                 if let Some(k) = &dkey {
@@ -190,41 +244,40 @@ pub(crate) async fn confirms(pending: Vec<Pending>) -> Vec<Value> {
     let mut out = Vec::with_capacity(pending.len());
     for p in pending {
         match p {
-            Pending::Sent { rx, routed, id, claim } => {
+            Pending::Sent { rx, routed, id } => {
                 let confirmed = matches!(tokio::time::timeout(CONFIRM_TIMEOUT, rx).await, Ok(Ok(true)));
-                let r = json!({"id": id, "routed": routed, "confirmed": confirmed});
-                if let Some(c) = claim {
-                    c.send_replace(Some(r.clone()));
-                }
-                out.push(r);
+                out.push(json!({"id": id, "routed": routed, "confirmed": confirmed}));
             }
             Pending::Dup { mut rx, id } => {
-                let first = tokio::time::timeout(CONFIRM_TIMEOUT, rx.wait_for(|v| v.is_some())).await.ok().and_then(|r| r.ok().and_then(|v| v.clone()));
-                let mut r = first.unwrap_or_else(|| json!({"id": id, "routed": true, "confirmed": false}));
-                r["duplicate"] = true.into();
-                out.push(r);
+                let _ = tokio::time::timeout(CONFIRM_TIMEOUT, rx.wait_for(|t| t.confirmed.is_some())).await;
+                let first = *rx.borrow();
+                out.push(json!({"id": id, "routed": first.routed, "confirmed": first.confirmed == Some(true), "duplicate": true}));
             }
         }
     }
     out
 }
 
-/// Run `f` under the request's `Idempotency-Key` (if any): successes are stored and replayed.
-async fn idempotent(api: &HttpApi, auth: &Auth, path: &str, headers: &HeaderMap, body: &[u8], f: impl Future<Output = ApiResult<Value>>) -> Response {
+/// Run `f` under the request's `Idempotency-Key` (if any): successes are stored and replayed. If not all of its messages were confirmed
+/// then, it runs again, and `f` is given that answer.
+async fn idempotent<F>(api: &HttpApi, auth: &Auth, path: &str, headers: &HeaderMap, body: &[u8], f: impl FnOnce(Option<Value>) -> F) -> Response
+where
+    F: Future<Output = ApiResult<Value>>,
+{
     let key = match idempotency::header_key(headers) {
         Ok(k) => k,
         Err(e) => return e.into_response(),
     };
     let Some(key) = key else {
-        return f.await.map(Json).into_response();
+        return f(None).await.map(Json).into_response();
     };
     let skey = idempotency::scoped_key(&auth.identity(), "POST", path, &key);
     match api.idem.begin(&skey, &idempotency::fingerprint(body)).await {
         Err(e) => e.into_response(),
         Ok(Begin::Replay(s)) => (s.status, [("idempotent-replayed", "true")], Json(s.body)).into_response(),
-        Ok(Begin::Fresh) => {
+        Ok(Begin::Run(had)) => {
             let guard = AbortGuard { api, key: &skey, armed: true };
-            let r = f.await;
+            let r = f(had).await;
             match &r {
                 Ok(v) => api.idem.finish(&skey, StatusCode::OK, v).await,
                 Err(_) => api.idem.abort(&skey),
@@ -279,11 +332,11 @@ pub(crate) async fn room(api: &HttpApi, auth: &Auth, body: &[u8]) -> ApiResult<H
 pub async fn to_exchange(State(api): State<Arc<HttpApi>>, auth: Auth, P((vhost, exchange)): P<(String, String)>, headers: HeaderMap, body: Bytes) -> Response {
     let path = format!("/v1/vhosts/{vhost}/exchanges/{exchange}/publish");
     let exchange = if exchange == DEFAULT_EXCHANGE { String::new() } else { exchange };
-    idempotent(&api, &auth, &path, &headers, &body, async {
+    idempotent(&api, &auth, &path, &headers, &body, async |had| {
         let vh = api.vhost(&auth, &vhost).await?;
         let _room = room(&api, &auth, &body).await?;
         let (msgs, batch) = message::parse_publish(&body)?;
-        Ok(shape(publish_messages(&api, &auth, &vh, &exchange, None, msgs).await?, batch))
+        Ok(shape(publish_messages(&api, &auth, &vh, &exchange, None, msgs, had).await?, batch))
     })
     .await
 }
@@ -291,11 +344,11 @@ pub async fn to_exchange(State(api): State<Arc<HttpApi>>, auth: Auth, P((vhost, 
 /// `POST /v1/vhosts/{vhost}/queues/{queue}/messages`
 pub async fn to_queue(State(api): State<Arc<HttpApi>>, auth: Auth, P((vhost, queue)): P<(String, String)>, headers: HeaderMap, body: Bytes) -> Response {
     let path = format!("/v1/vhosts/{vhost}/queues/{queue}/messages");
-    idempotent(&api, &auth, &path, &headers, &body, async {
+    idempotent(&api, &auth, &path, &headers, &body, async |had| {
         let vh = api.vhost(&auth, &vhost).await?;
         let _room = room(&api, &auth, &body).await?;
         let (msgs, batch) = message::parse_publish(&body)?;
-        Ok(shape(publish_messages(&api, &auth, &vh, "", Some(&queue), msgs).await?, batch))
+        Ok(shape(publish_messages(&api, &auth, &vh, "", Some(&queue), msgs, had).await?, batch))
     })
     .await
 }
@@ -309,8 +362,11 @@ mod tests {
         let d = DedupWindow::default();
         let Claim::New(tx) = d.claim("a", 60_000) else { panic!("first claim") };
         let Claim::Dup(rx) = d.claim("a", 60_000) else { panic!("duplicate") };
-        tx.send_replace(Some(json!(1)));
-        assert_eq!(*rx.borrow(), Some(json!(1)));
+        tx.send_modify(|t| t.confirmed = Some(true));
+        assert_eq!(rx.borrow().confirmed, Some(true));
+        assert!(matches!(d.claim("a", 60_000), Claim::Dup(_)));
+        tx.send_modify(|t| t.confirmed = Some(false));
+        assert!(matches!(d.claim("a", 60_000), Claim::New(_)));
         d.release("a");
         assert!(matches!(d.claim("a", 60_000), Claim::New(_)));
         // Expired entries make way.
