@@ -2311,6 +2311,42 @@ async fn a_call_waits_while_its_cluster_moves() {
     still_there(&b, &name, &pw, "first", "after the move").await;
 }
 
+/// A request that came while its cluster was put to sleep, and has yet to open it, doesn't keep the cluster from its next owner, and is
+/// answered by that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_has_yet_to_open_a_cluster_doesnt_keep_it() {
+    let (slow, _, a, b) = two_on_slow().await;
+    let name = placed_on(&a, "one");
+    let (_, pw) = with_a_document(&a, &name, "first", false).await;
+    let key = search_control::cluster::key(&name);
+    assert!(a.control.node.get_loaded(&name).is_some());
+    // What it stores as it goes to sleep takes its time.
+    let hold = slow.hold(true, &search_store::keys::cluster_prefix(&name), false);
+    let sleeps = tokio::spawn({
+        let (node, name) = (a.control.node.clone(), name.clone());
+        async move { node.unload(&name).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold.arrived.notified()).await.expect("it goes to sleep");
+    let reads = tokio::spawn({
+        let (url, name, pw) = (format!("{}/docs/_doc/1", a.rest), name.clone(), pw.clone());
+        async move { call(&reqwest::Client::new(), reqwest::Method::GET, url, Some((&name, &pw)), None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!reads.is_finished() && a.cluster.owns(&key));
+    let drained = tokio::spawn({
+        let c = a.cluster.clone();
+        async move { c.drain(Duration::from_secs(20)).await }
+    });
+    eventually(10, async || (matches!(a.cluster.route_async(&key).await, Ok(roll_cluster::Route::Unavailable { .. })), ())).await.expect("the cluster is on its way");
+    hold.go.notify_one();
+    assert!(sleeps.await.unwrap());
+    // (A lease waits ten seconds here for whoever holds it.)
+    let (s, v) = tokio::time::timeout(Duration::from_secs(6), reads).await.expect("the request keeps the cluster").unwrap();
+    assert_eq!((s, &v["_source"]["text"]), (200, &json!("first")), "{v}");
+    assert!(b.cluster.owns(&key));
+    drained.await.unwrap();
+}
+
 /// Who may reach a branch is what its parent says when the branch is whole: an address or a page
 /// taken off the parent while it's copied isn't let in, unless whoever made the branch gave a list
 /// for it. The copy a reset keeps for undoing it is the same.
