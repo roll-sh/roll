@@ -5,7 +5,7 @@ use lz4::BlockMode;
 use lz4::{Decoder, EncoderBuilder};
 use std::io;
 
-use super::{Compressor, Decompressor};
+use super::{Compressor, Decompressor, Unpacked};
 
 /// Gzip compression algorithm. See [Kafka's broker configuration](https://kafka.apache.org/documentation/#brokerconfigs_compression.type)
 /// for more information.
@@ -42,15 +42,17 @@ impl<B: ByteBuf> Decompressor<B> for Lz4 {
     where
         F: FnOnce(&mut Self::Buf) -> Result<R>,
     {
-        let mut tmp = BytesMut::new().writer();
-
         // Allocate a temporary buffer to hold the uncompressed bytes
         let buf = buf.copy_to_bytes(buf.remaining());
 
-        let mut decoder = Decoder::new(buf.reader()).context("Failed to decompress lz4")?;
-        io::copy(&mut decoder, &mut tmp).context("Failed to decompress lz4")?;
+        // roll: up to `MAX_UNPACKED` bytes.
+        let mut tmp = Unpacked::by(|tmp| {
+            let mut decoder = Decoder::new(buf.reader()).context("Failed to decompress lz4")?;
+            io::copy(&mut decoder, tmp).context("Failed to decompress lz4")?;
+            Ok(())
+        })?;
 
-        f(&mut tmp.into_inner().into())
+        f(&mut tmp)
     }
 }
 

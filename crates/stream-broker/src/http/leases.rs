@@ -15,13 +15,15 @@
 //! - `read`: committed as delivered (at-most-once).
 //! - `manual`: the client POSTs `/groups/{g}/commit`.
 
-use super::data::{ReadQuery, read_many};
+use super::data::{ReadQuery, Records, answer, read_many};
 use super::{Api, ApiError, ApiResult};
 use crate::broker::{Stream, Topic};
 use crate::error::KafkaError;
 use crate::ids::{now, random_string};
 use crate::store::OffsetRow;
+use axum::response::Response;
 use kafka_protocol::ResponseError;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -161,16 +163,21 @@ impl Leases {
         true
     }
 
-    /// Offsets were committed explicitly: nothing is pending below them any more.
+    /// Offsets were committed explicitly: nothing is pending below them any more, and who reads before
+    /// them goes on from there (past a record that can't be read, say).
     pub fn committed(&self, stream: &Stream, group: &str, consumer: Option<&str>, committed: &[OffsetRow]) {
         let mut map = self.0.lock().unwrap();
         let Some(g) = present(&mut map, stream, group) else { return };
         for r in committed {
             if let Some(l) = g.leases.get_mut(&(r.topic.clone(), r.partition))
                 && consumer.is_none_or(|c| c == l.consumer)
-                && l.pending.is_some_and(|p| p <= r.offset)
             {
-                l.pending = None;
+                if l.pending.is_some_and(|p| p <= r.offset) {
+                    l.pending = None;
+                }
+                if !l.busy && l.pos.is_some_and(|p| p < r.offset) {
+                    l.pos = Some(r.offset);
+                }
             }
         }
     }
@@ -296,8 +303,19 @@ impl Drop for Reading<'_> {
     }
 }
 
+#[derive(Serialize)]
+struct Consumed {
+    commit: Vec<Value>,
+    consumer: String,
+    group: String,
+    lease_ms: u64,
+    partitions: Vec<i32>,
+    records: Records,
+    topic: String,
+}
+
 /// `GET .../topics/{t}/records?group=...`.
-pub async fn consume(api: &Api, stream: &Stream, topic: &Topic, group: &str, q: &ReadQuery) -> ApiResult<Value> {
+pub async fn consume(api: &Api, stream: &Stream, topic: &Topic, group: &str, q: &ReadQuery) -> ApiResult<Response> {
     if group.is_empty() || group.len() > 255 {
         return Err(ApiError::bad("group ids are 1-255 characters"));
     }
@@ -377,13 +395,7 @@ pub async fn consume(api: &Api, stream: &Stream, topic: &Topic, group: &str, q: 
         b.store.commit_offsets(&stream.id, tenure, group, &now_commit).map_err(KafkaError::stored)?;
     }
     let commit: Vec<Value> = pos.iter().map(|(p, o)| json!({ "topic": topic.name, "partition": p, "offset": o })).collect();
-    Ok(json!({
-        "topic": topic.name,
-        "group": group,
-        "consumer": consumer,
-        "partitions": parts,
-        "records": records,
-        "commit": commit,
-        "lease_ms": lease.as_millis() as u64,
-    }))
+    let size = records.iter().map(|r| r.size).sum();
+    let lease_ms = lease.as_millis() as u64;
+    answer(Consumed { commit, consumer, group: group.into(), lease_ms, partitions: parts, records: Records(records), topic: topic.name.clone() }, size).await
 }

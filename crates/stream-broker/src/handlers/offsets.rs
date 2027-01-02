@@ -5,10 +5,12 @@ use super::fetch::read_raw;
 use super::{Ctx, Handled, later};
 use crate::broker::{Broker, Partition, Stream, Topic};
 use crate::records;
+use anyhow::Context as _;
 use kafka_protocol::ResponseError;
 use kafka_protocol::messages::list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsResponse, ListOffsetsTopicResponse};
 use kafka_protocol::messages::offset_for_leader_epoch_response::{EpochEndOffset, OffsetForLeaderEpochResponse, OffsetForLeaderTopicResult};
 use kafka_protocol::messages::{ListOffsetsRequest, OffsetForLeaderEpochRequest, ResponseKind};
+use std::ops::ControlFlow;
 
 pub const LATEST: i64 = -1;
 pub const EARLIEST: i64 = -2;
@@ -23,19 +25,32 @@ const SCAN_BYTES: usize = 4 << 20;
 pub async fn offset_for_timestamp(b: &Broker, stream: &Stream, topic: &Topic, p: &Partition, ts: i64) -> anyhow::Result<Option<(i64, i64)>> {
     let log = b.log(topic, p).map_err(|e| anyhow::anyhow!(e.message()))?;
     let Some(start) = log.find_timestamp(ts) else { return Ok(None) };
-    scan(b, stream, topic, p, start.offset, |_, t| t >= ts).await
+    scan(b, stream, topic, p, start.offset, ts).await
 }
 
-/// Read forward from `offset` until `pred(offset, timestamp)` holds.
-async fn scan(b: &Broker, stream: &Stream, topic: &Topic, p: &Partition, mut offset: i64, pred: impl Fn(i64, i64) -> bool) -> anyhow::Result<Option<(i64, i64)>> {
+/// Read forward from `offset` to the first record at or after `ts`.
+async fn scan(b: &Broker, stream: &Stream, topic: &Topic, p: &Partition, mut offset: i64, ts: i64) -> anyhow::Result<Option<(i64, i64)>> {
     for _ in 0..10_000 {
         let r = read_raw(b, stream, topic, p, offset, SCAN_BYTES, false).await.map_err(|(e, _, _)| anyhow::anyhow!(e.message()))?;
         if r.records.is_empty() {
             return Ok(None);
         }
-        for (o, t) in records::timestamps(&r.records)? {
-            if o >= offset && pred(o, t) {
-                return Ok(Some((o, t)));
+        for (h, one) in records::data_batches(&r.records, None) {
+            let find = move || {
+                let mut found = None;
+                let read = records::each(&one, |r| {
+                    let t = records::timestamp(&h, &r);
+                    if r.offset < offset || t < ts {
+                        return ControlFlow::Continue(());
+                    }
+                    found = Some((r.offset, t));
+                    ControlFlow::Break(())
+                });
+                read.map(|()| found)
+            };
+            let found = records::apart(h.compression() != 0, find).await?;
+            if let Some(found) = found.with_context(|| format!("the batch at offset {}", h.base_offset))? {
+                return Ok(Some(found));
             }
         }
         let next = stream_log::batch::headers(&r.records).last().map(|(_, h)| h.next_offset()).unwrap_or(offset + 1);
@@ -50,7 +65,7 @@ async fn scan(b: &Broker, stream: &Stream, topic: &Topic, p: &Partition, mut off
 async fn max_timestamp(b: &Broker, stream: &Stream, topic: &Topic, p: &Partition) -> anyhow::Result<Option<(i64, i64)>> {
     let log = b.log(topic, p).map_err(|e| anyhow::anyhow!(e.message()))?;
     let Some((max, read)) = log.find_max_timestamp() else { return Ok(None) };
-    scan(b, stream, topic, p, read.offset, |_, t| t >= max).await
+    scan(b, stream, topic, p, read.offset, max).await
 }
 
 pub fn list_offsets(ctx: Ctx, req: ListOffsetsRequest) -> Handled {
@@ -108,7 +123,7 @@ pub fn list_offsets(ctx: Ctx, req: ListOffsetsRequest) -> Handled {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        tracing::warn!(error = %e, "offset lookup");
+                        tracing::warn!(error = %format!("{e:#}"), "offset lookup");
                         pr.error_code = ResponseError::KafkaStorageError.code();
                     }
                 }
