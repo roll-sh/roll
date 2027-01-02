@@ -262,6 +262,9 @@ pub struct DbConfig {
     pub address: std::net::IpAddr,
     /// `native_transport_port`.
     pub native_port: u16,
+    /// Whether the node lets databases have user-defined functions. If it doesn't, all is as with
+    /// `user_defined_functions_enabled` off; what's stored stays.
+    pub functions: bool,
     pub settings: Settings,
     /// The initial superuser of a hosted database (created at open when missing; also the role
     /// a `role@db` login of the platform credential acts as).
@@ -323,10 +326,16 @@ impl DbConfig {
             host_id: None,
             address: std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)),
             native_port: 9042,
+            functions: true,
             settings: Settings::defaults(dialect),
             superuser: None,
             masking: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Whether functions can be made and called here.
+    pub fn functions_enabled(&self) -> bool {
+        self.functions && self.settings.user_defined_functions_enabled
     }
 
     /// The presented node's host id.

@@ -124,6 +124,57 @@ async fn create_validation_and_views() {
     assert!(r.json::<Value>().await.unwrap()["error"].as_str().unwrap().starts_with("invalid request body"));
 }
 
+/// A server that doesn't let databases have functions: they answer as if they hadn't enabled them,
+/// keep their tables and what they've stored, and have it all back from a server that does.
+#[tokio::test]
+async fn functions_are_the_servers_to_allow() {
+    let mut e = env().await;
+    let mut dbs = Vec::new();
+    for (dialect, language, off) in [
+        ("scylla", "lua", "User defined functions are disabled. Set enable_user_defined_functions and experimental_features:udf to enable them"),
+        ("cassandra", "java", "User-defined functions are disabled in cassandra.yaml - set user_defined_functions_enabled=true to enable"),
+    ] {
+        let db = e.post("/v1/nosql/databases", json!({"name": dialect, "dialect": dialect, "durability": "sync", "settings": {"user_defined_functions_enabled": true}})).await;
+        let c = e.connect(&db).await;
+        keyspace(&c, "ks").await;
+        exec(&c, "INSERT INTO ks.t (k, v) VALUES (1, 'one')").await;
+        let make = format!("CREATE FUNCTION ks.next(x int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE {language} AS 'return x + 1;'");
+        exec(&c, &make).await;
+        dbs.push((db, make, off));
+    }
+    const CALL: &str = "SELECT ks.next(k) FROM ks.t";
+    for allowed in [true, false, true] {
+        e = e.next_server_with(|cfg| cfg.functions = allowed).await;
+        for (db, make, off) in &dbs {
+            let path = format!("/v1/nosql/databases/{}", id(db));
+            let c = e.connect(db).await;
+            assert_eq!(texts(&c, "SELECT v FROM ks.t").await, ["one"]);
+            assert_eq!(texts(&c, "SELECT function_name FROM system_schema.functions WHERE keyspace_name = 'ks'").await, ["next"]);
+            let shown = match db["dialect"].as_str() {
+                Some("scylla") => "SELECT value FROM system.config WHERE name = 'enable_user_defined_functions'",
+                _ => "SELECT value FROM system_views.settings WHERE name = 'user_defined_functions_enabled'",
+            };
+            assert_eq!(texts(&c, shown).await, [allowed.to_string()]);
+            if allowed {
+                match db["dialect"].as_str() {
+                    Some("scylla") => assert_eq!(int(&q(&c, CALL).await[0][0]), 2),
+                    // Java isn't run, which the call says as it did before.
+                    _ => assert!(server_code(c.query(CALL, nosql_proto::QueryParams::default()).await.err().unwrap()).1.contains("Java UDFs are not supported")),
+                }
+            } else {
+                for cql in [CALL, &make.replace("ks.next", "ks.other"), &make.replace("CREATE", "CREATE OR REPLACE")] {
+                    assert_eq!(server_code(c.query(cql, nosql_proto::QueryParams::default()).await.expect_err(cql)), (0x2200, off.to_string()), "{cql}");
+                }
+            }
+            // A setting that applies live still does.
+            e.patch(&path, json!({"settings": {"tombstone_warn_threshold": 7}})).await;
+            assert!(e.control.node.get_loaded(&id(db)).is_some(), "not reloaded");
+            e.patch(&path, json!({"settings": {"tombstone_warn_threshold": null}})).await;
+            assert_eq!(texts(&c, "SELECT v FROM ks.t").await, ["one"]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn patch_settings_live_and_errors() {
     let e = env().await;
