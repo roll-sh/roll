@@ -78,12 +78,30 @@ pub struct Timing {
     pub renew_every: Duration,
 }
 
+impl Timing {
+    /// How long a backend goes on with the keys of one [`Backend::acquire`]: renewals are due in between.
+    pub fn piece(&self) -> Duration {
+        self.renew_every / 8
+    }
+}
+
 /// A live member, as last seen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     pub node: Node,
     pub zone: Option<String>,
     pub draining: bool,
+}
+
+/// What came of giving leases back ([`Backend::release`], [`Backend::delete`]).
+#[derive(Debug, Default)]
+pub struct Given {
+    /// How many it got to, in the order they were given in.
+    pub asked: usize,
+    /// Those of them that may still be this node's: writing them failed.
+    pub failed: Vec<String>,
+    /// Why, for the last of those.
+    pub error: Option<crate::Error>,
 }
 
 /// Leases the backend confirmed this node holds, and when the confirmation was sent (on
@@ -99,6 +117,8 @@ pub struct Confirmed {
     /// Those of `leases` that had no record when this answer took them ([`crate::Guard::unheld`]). None
     /// for a renewal: what was there before isn't known then.
     pub unheld: Vec<String>,
+    /// How many of the keys an acquisition got to, in their order: at least one, and no more after [`Timing::piece`].
+    pub asked: usize,
 }
 
 /// Who holds a key, for routing.
@@ -145,13 +165,15 @@ pub trait Backend: Send + Sync + 'static {
     /// caller adopts one whose acquisition answer was lost (or that it fenced while the backend
     /// was slow), and releases again one it meant to give up.
     fn renew(&self) -> Result<Confirmed>;
-    /// Take each key that's free (by the backend's rule) or already ours; the ones held now.
+    /// Take each key that's free (by the backend's rule) or already ours; the ones held now. It may stop before the last
+    /// ([`Confirmed::asked`]).
     fn acquire(&self, keys: &[String]) -> Result<Confirmed>;
     /// Make leases of ours free at once (same holder and epoch only), so another node may take
-    /// them; nothing is deleted.
-    fn release(&self, leases: &[(String, i64)]) -> Result<()>;
-    /// Delete leases of ours (same holder and epoch only): nobody takes them until asked to.
-    fn delete(&self, leases: &[(String, i64)]) -> Result<()>;
+    /// them; nothing is deleted. In their order, at least one, and no more after [`Timing::piece`].
+    fn release(&self, leases: &[(String, i64)]) -> Result<Given>;
+    /// Delete leases of ours (same holder and epoch only): nobody takes them until asked to. As many as
+    /// [`Backend::release`] would.
+    fn delete(&self, leases: &[(String, i64)]) -> Result<Given>;
     /// The next page (at most `page`) of keys that may be takeable, and whether more pages
     /// follow. The backend keeps the cursor; a round ends when no more pages follow.
     fn sweep(&self, page: usize) -> Result<(Vec<String>, bool)>;

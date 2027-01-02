@@ -4,7 +4,7 @@
 
 mod common;
 
-use roll_cluster::backend::{Backend, Confirmed, Holder, LeaseState, Member, Registration, Timing};
+use roll_cluster::backend::{Backend, Confirmed, Given, Holder, LeaseState, Member, Registration, Timing};
 use roll_cluster::{Cluster, Ownership, Route, placement};
 use common::*;
 use parking_lot::Mutex;
@@ -83,6 +83,28 @@ fn a_node_that_carries_connections_is_known_until_they_end() {
         tokio::time::timeout(Duration::from_secs(10), drain).await.expect("it leaves").unwrap();
     });
     assert!(eventually(Duration::from_secs(10), || !b.is_alive(url)), "it is still there");
+}
+
+/// A node that drains has handed its keys over once others can take them, however long giving them back takes.
+#[test]
+fn keys_are_handed_over_once_they_are_given_back() {
+    let env = Env::new(Kind::Memory, "given").unwrap();
+    let a = Cluster::join(Box::new(Counts(env.backend(), Default::default(), Duration::from_millis(500))), env.config("a")).unwrap();
+    for i in 0..3 {
+        assert!(matches!(a.route(&format!("given:{i}")), Ok(Route::Local(_))));
+    }
+    let b = env.join("b");
+    rt().block_on(async {
+        let drain = tokio::spawn({
+            let a = a.clone();
+            async move { a.drain(Duration::from_secs(60)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(20), a.handed_over()).await.expect("it holds nothing any more");
+        for i in 0..3 {
+            assert!(matches!(b.route(&format!("given:{i}")), Ok(Route::Local(_))), "key {i} can't be taken yet");
+        }
+        tokio::time::timeout(Duration::from_secs(20), drain).await.expect("it leaves").unwrap();
+    });
 }
 
 /// A key that's being handed off is still this node's while a guard is on it, for longer than one lease, and nobody else takes it. It's
@@ -559,8 +581,8 @@ fn one_question_without_an_answer_doesnt_make_a_node_gone() {
     });
 }
 
-/// A node's lease store, and how often it was asked who holds something.
-struct Counts(Box<dyn Backend>, Arc<AtomicUsize>);
+/// A node's lease store, how often it was asked who holds something, and how long it takes to give leases back.
+struct Counts(Box<dyn Backend>, Arc<AtomicUsize>, Duration);
 
 impl Backend for Counts {
     fn name(&self) -> &'static str {
@@ -584,10 +606,11 @@ impl Backend for Counts {
     fn acquire(&self, keys: &[String]) -> roll_cluster::Result<Confirmed> {
         self.0.acquire(keys)
     }
-    fn release(&self, leases: &[(String, i64)]) -> roll_cluster::Result<()> {
+    fn release(&self, leases: &[(String, i64)]) -> roll_cluster::Result<Given> {
+        std::thread::sleep(self.2);
         self.0.release(leases)
     }
-    fn delete(&self, leases: &[(String, i64)]) -> roll_cluster::Result<()> {
+    fn delete(&self, leases: &[(String, i64)]) -> roll_cluster::Result<Given> {
         self.0.delete(leases)
     }
     fn sweep(&self, page: usize) -> roll_cluster::Result<(Vec<String>, bool)> {
@@ -617,7 +640,7 @@ impl Backend for Counts {
 fn who_waits_for_a_dead_nodes_key_asks_together() {
     let env = Env::new(Kind::Memory, "together").unwrap();
     let asked = Arc::new(AtomicUsize::new(0));
-    let a = Cluster::join(Box::new(Counts(env.backend(), asked.clone())), env.config("a")).unwrap();
+    let a = Cluster::join(Box::new(Counts(env.backend(), asked.clone(), Duration::ZERO)), env.config("a")).unwrap();
     let b = env.join("b");
     converge(&[a.clone(), b.clone()]);
     let key = key_for(&["a", "b"], "b", "together");

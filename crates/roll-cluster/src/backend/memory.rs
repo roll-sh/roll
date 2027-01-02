@@ -3,7 +3,7 @@
 //! loses one, so everything it touches is its own; several nodes on one store (tests) behave as
 //! on Postgres, with the process's monotonic clock as the shared clock.
 
-use super::{Backend, Confirmed, Holder, LeaseState, Member, Registration, Timing, next_epoch, wall_ms};
+use super::{Backend, Confirmed, Given, Holder, LeaseState, Member, Registration, Timing, next_epoch, wall_ms};
 use crate::{Error, Node, Result, clock};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -163,7 +163,7 @@ impl Backend for Memory {
         let basis = clock::now();
         let mut tb = self.store.0.lock();
         if tb.nodes.get(&id).is_none_or(|n| n.incarnation != inc) {
-            return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new() });
+            return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new(), asked: 0 });
         }
         let now = clock::now();
         let mut leases = Vec::new();
@@ -171,7 +171,7 @@ impl Backend for Memory {
             l.expires_at = now + t.lease_ttl;
             leases.push((k.clone(), l.epoch));
         }
-        Ok(Confirmed { leases, basis, taken_over: 0, unheld: Vec::new() })
+        Ok(Confirmed { leases, basis, taken_over: 0, unheld: Vec::new(), asked: 0 })
     }
 
     fn acquire(&self, keys: &[String]) -> Result<Confirmed> {
@@ -179,7 +179,7 @@ impl Backend for Memory {
         let basis = clock::now();
         let mut tb = self.store.0.lock();
         if tb.nodes.get(&id).is_none_or(|n| n.incarnation != inc) {
-            return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new() });
+            return Ok(Confirmed { leases: Vec::new(), basis, taken_over: 0, unheld: Vec::new(), asked: keys.len() });
         }
         let now = clock::now();
         let (mut leases, mut unheld, mut taken_over) = (Vec::new(), Vec::new(), 0);
@@ -209,10 +209,10 @@ impl Backend for Memory {
                 Some(_) => {}
             }
         }
-        Ok(Confirmed { leases, basis, taken_over, unheld })
+        Ok(Confirmed { leases, basis, taken_over, unheld, asked: keys.len() })
     }
 
-    fn release(&self, leases: &[(String, i64)]) -> Result<()> {
+    fn release(&self, leases: &[(String, i64)]) -> Result<Given> {
         let (id, ..) = self.me();
         let now = clock::now();
         let mut tb = self.store.0.lock();
@@ -222,10 +222,10 @@ impl Backend for Memory {
                 l.released = true;
             }
         }
-        Ok(())
+        Ok(Given { asked: leases.len(), ..Given::default() })
     }
 
-    fn delete(&self, leases: &[(String, i64)]) -> Result<()> {
+    fn delete(&self, leases: &[(String, i64)]) -> Result<Given> {
         let (id, ..) = self.me();
         let mut tb = self.store.0.lock();
         for (k, e) in leases {
@@ -233,7 +233,7 @@ impl Backend for Memory {
                 tb.leases.remove(k);
             }
         }
-        Ok(())
+        Ok(Given { asked: leases.len(), ..Given::default() })
     }
 
     fn sweep(&self, page: usize) -> Result<(Vec<String>, bool)> {
