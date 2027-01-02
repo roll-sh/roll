@@ -12,6 +12,11 @@
 //! plain-value arithmetic reports it through [`crate::guard::note_big_overflow`]. Multiplication
 //! is Karatsuba above [`KARATSUBA_LIMBS`] and radix conversion divides and conquers over
 //! squared powers of the radix, so large values stay sub-quadratic where Java's are.
+//!
+//! `1E-300000000` is a few letters and, next to a 1, 300 million digits. Two decimals whose scales
+//! are further apart than [`MOST_ZEROS`] are therefore refused with Java's range error, and what
+//! takes long with the digits there are (products, quotients, text) looks at the execution's time
+//! ([`crate::guard::go_on`]); a number given up half way is a placeholder nobody gets to see.
 
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -77,6 +82,11 @@ fn mul_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
     out
 }
 
+/// What `n` passes over `limbs` limbs are of an execution's work ([`crate::guard::work`]).
+fn rows(limbs: usize, n: usize) -> u32 {
+    (1 + limbs.saturating_mul(n) / 32).min(u32::MAX as usize) as u32
+}
+
 /// Operand length (limbs) from which multiplication splits (Java's Karatsuba threshold is 80
 /// ints; ours is lower because the schoolbook loop here is not intrinsified).
 pub const KARATSUBA_LIMBS: usize = 40;
@@ -84,7 +94,7 @@ pub const KARATSUBA_LIMBS: usize = 40;
 /// `out += a * b` (`out` holds at least `a.len() + b.len()` limbs; the sum must fit).
 fn mul_into(a: &[u32], b: &[u32], out: &mut [u32]) {
     let (a, b) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    if b.is_empty() {
+    if b.is_empty() || !crate::guard::go_on(rows(a.len(), b.len().min(KARATSUBA_LIMBS))) {
         return;
     }
     if b.len() < KARATSUBA_LIMBS {
@@ -295,6 +305,10 @@ fn radix_rec(x: &[u32], pad: usize, radix: u32, chunk_digits: usize, chunk: u32,
 }
 
 fn divmod_small(a: &[u32], d: u32) -> (Vec<u32>, u32) {
+    if !crate::guard::go_on(rows(a.len(), 1)) {
+        // (a remainder: nobody divides on)
+        return (Vec::new(), 1);
+    }
     let mut q = vec![0u32; a.len()];
     let mut rem = 0u64;
     for i in (0..a.len()).rev() {
@@ -367,6 +381,9 @@ fn divmod_mag(a: &[u32], b: &[u32]) -> (Vec<u32>, Vec<u32>) {
     let mut q = vec![0u32; m + 1];
     let b32 = 1u64 << 32;
     for j in (0..=m).rev() {
+        if !crate::guard::go_on(rows(n, 1)) {
+            return (Vec::new(), Vec::new());
+        }
         let num = ((u[j + n] as u64) << 32) | u[j + n - 1] as u64;
         let mut qhat = num / v[n - 1] as u64;
         let mut rhat = num % v[n - 1] as u64;
@@ -482,17 +499,34 @@ impl BigInt {
             return None;
         }
         let mut mag: Vec<u32> = Vec::new();
-        for ch in digits.chars() {
-            let d = ch.to_digit(radix)?;
-            let mut carry = d as u64;
+        // a limb's worth of digits at a time
+        let (chunk_digits, _) = radix_chunk(radix);
+        let (mut chunk, mut value, mut n) = (1u64, 0u64, 0);
+        let mut push = |chunk: u64, value: u64| {
+            let mut carry = value;
             for limb in mag.iter_mut() {
-                let x = *limb as u64 * radix as u64 + carry;
+                let x = *limb as u64 * chunk + carry;
                 *limb = x as u32;
                 carry = x >> 32;
             }
             if carry > 0 {
                 mag.push(carry as u32);
             }
+            crate::guard::go_on(rows(mag.len(), 1))
+        };
+        for ch in digits.chars() {
+            value = value * radix as u64 + ch.to_digit(radix)? as u64;
+            chunk *= radix as u64;
+            n += 1;
+            if n == chunk_digits {
+                if !push(chunk, value) {
+                    return Some(BigInt::zero());
+                }
+                (chunk, value, n) = (1, 0, 0);
+            }
+        }
+        if n > 0 {
+            push(chunk, value);
         }
         Some(BigInt::from_parts(neg, mag))
     }
@@ -561,8 +595,12 @@ impl BigInt {
     }
 
     /// `10^n`, as Java's `bigTenToThe` (`BigInteger.TEN.pow(n)` past its cache): out of range
-    /// for `n >= 715,827,883`.
-    pub fn pow10(n: u32) -> BigInt {
+    /// above [`MOST_ZEROS`] (in Java for `n >= 715,827,883`).
+    pub fn pow10(n: u64) -> BigInt {
+        if n > MOST_ZEROS {
+            return big_overflow(if n > MAX_MAG_BITS { crate::guard::BigSite::PowShift } else { crate::guard::BigSite::Pow });
+        }
+        let n = n as u32;
         if n <= 64 {
             let mut r = BigInt::from_i64(1);
             let mut left = n;
@@ -666,6 +704,7 @@ impl BigInt {
         let mut result = BigInt::from_i64(1).modulo(m)?;
         let mut b = base;
         for i in 0..e.bit_length_mag() {
+            crate::guard::work(1)?;
             if e.mag[i / 32] >> (i % 32) & 1 == 1 {
                 result = result.mul(&b).modulo(m)?;
             }
@@ -854,6 +893,11 @@ impl BigInt {
         (0..len).rev().map(|i| (v[i / 4] >> ((i % 4) * 8)) as u8).collect()
     }
 
+    /// No fewer than the decimal digits of the magnitude, and hardly more.
+    fn most_digits(&self) -> u64 {
+        self.bit_length_mag() as u64 * 30_103 / 100_000 + 1
+    }
+
     /// Number of decimal digits of the magnitude (1 for zero).
     fn digit_count(&self) -> i32 {
         if self.mag.is_empty() {
@@ -947,6 +991,10 @@ fn div_round(n: &BigInt, d: &BigInt, mode: Rounding) -> Result<BigInt, Thrown> {
 }
 
 // ------------------------------------------------------------------------------ BigDec
+
+/// The zeros that bringing a decimal to another scale may add or take (Java: 715 million). No sum
+/// of decimals anybody means needs as many, and so many are made in milliseconds.
+pub const MOST_ZEROS: u64 = 100_000;
 
 /// `java.math.BigDecimal`: `unscaled × 10^-scale`.
 #[derive(Debug, Clone)]
@@ -1062,19 +1110,32 @@ impl BigDec {
         &self.unscaled
     }
 
+    /// The zeros of a divisor of `10^zeros` or more that tell as much: one more than it has digits
+    /// leaves nothing of it, and less than a half. (What is out of range in Java too stays so.)
+    fn cut(&self, zeros: u64) -> u64 {
+        if zeros < 715_827_883 { zeros.min(self.unscaled.most_digits() + 1) } else { zeros }
+    }
+
+    /// At scale `s`, its further digits cut off.
     fn with_scale_exact(&self, s: i32) -> BigDec {
-        if s >= self.scale {
-            BigDec::new(self.unscaled.mul(&BigInt::pow10((s - self.scale) as u32)), s)
+        let zeros = s.abs_diff(self.scale) as u64;
+        // Nothing is nothing at any scale.
+        let unscaled = if zeros == 0 || self.unscaled.is_zero() {
+            self.unscaled.clone()
+        } else if s > self.scale {
+            self.unscaled.mul(&BigInt::pow10(zeros))
         } else {
-            BigDec::new(self.unscaled.divrem(&BigInt::pow10((self.scale - s) as u32)).unwrap().0, s)
-        }
+            // (a power out of range is a placeholder of 0)
+            self.unscaled.divrem(&BigInt::pow10(self.cut(zeros))).unwrap_or_default().0
+        };
+        BigDec::new(unscaled, s)
     }
 
     pub fn set_scale(&self, s: i32, mode: Rounding) -> Result<BigDec, Thrown> {
         if s >= self.scale {
             return Ok(self.with_scale_exact(s));
         }
-        let d = BigInt::pow10((self.scale as i64 - s as i64) as u32);
+        let d = BigInt::pow10(self.cut(s.abs_diff(self.scale) as u64));
         Ok(BigDec::new(div_round(&self.unscaled, &d, mode)?, s))
     }
 
@@ -1112,7 +1173,7 @@ impl BigDec {
             if drop <= 0 {
                 return Ok(r);
             }
-            let d = BigInt::pow10(drop as u32);
+            let d = BigInt::pow10(drop as u64);
             r = BigDec::new(div_round(&r.unscaled, &d, mc.mode)?, r.scale - drop);
         }
     }
@@ -1158,9 +1219,9 @@ impl BigDec {
         // quotient at target_scale: u1 * 10^(target_scale + s2 - s1) / u2
         let shift = target_scale + o.scale as i64 - self.scale as i64;
         let (num, den) = if shift >= 0 {
-            (self.unscaled.mul(&BigInt::pow10(shift as u32)), o.unscaled.clone())
+            (self.unscaled.mul(&BigInt::pow10(shift as u64)), o.unscaled.clone())
         } else {
-            (self.unscaled.clone(), o.unscaled.mul(&BigInt::pow10((-shift) as u32)))
+            (self.unscaled.clone(), o.unscaled.mul(&BigInt::pow10(shift.unsigned_abs())))
         };
         let (q, r) = num.divrem(&den)?;
         // fold the remainder into a sticky digit so the final rounding sees it
@@ -1180,9 +1241,9 @@ impl BigDec {
         }
         let e = scale as i64 + o.scale as i64 - self.scale as i64;
         let (n, d) = if e >= 0 {
-            (self.unscaled.mul(&BigInt::pow10(e as u32)), o.unscaled.clone())
+            (self.unscaled.mul(&BigInt::pow10(e as u64)), o.unscaled.clone())
         } else {
-            (self.unscaled.clone(), o.unscaled.mul(&BigInt::pow10((-e) as u32)))
+            (self.unscaled.clone(), o.unscaled.mul(&BigInt::pow10(self.cut(e.unsigned_abs()))))
         };
         Ok(BigDec::new(div_round(&n, &d, mode)?, scale))
     }
@@ -1212,10 +1273,12 @@ impl BigDec {
             return Err(arith(if self.signum() == 0 { "Division undefined" } else { "Division by zero" }));
         }
         let preferred = self.scale as i64 - o.scale as i64;
-        // integer part of (u1/10^s1) / (u2/10^s2) = u1 * 10^s2 / (u2 * 10^s1)
-        let (num, den) = (self.unscaled.mul(&BigInt::pow10(o.scale.max(0) as u32)), o.unscaled.mul(&BigInt::pow10(self.scale.max(0) as u32)));
-        let (num, den) = if self.scale < 0 { (num.mul(&BigInt::pow10((-self.scale) as u32)), den) } else { (num, den) };
-        let (num, den) = if o.scale < 0 { (num, den.mul(&BigInt::pow10((-o.scale) as u32))) } else { (num, den) };
+        // integer part of (u1/10^s1) / (u2/10^s2) = u1 * 10^(s2 - s1) / u2
+        let (num, den) = if preferred <= 0 {
+            (self.unscaled.mul(&BigInt::pow10(preferred.unsigned_abs())), o.unscaled.clone())
+        } else {
+            (self.unscaled.clone(), o.unscaled.mul(&BigInt::pow10(self.cut(preferred as u64))))
+        };
         let q = num.divrem(&den)?.0;
         let q = BigDec::new(q, 0);
         if preferred > 0 {
@@ -1246,6 +1309,18 @@ impl BigDec {
     }
 
     pub fn compare(&self, o: &BigDec) -> Ordering {
+        // By sign, then by where the first digit stands, as Java does, before any zeros are added.
+        let (a, b) = (self.signum(), o.signum());
+        if a != b || a == 0 {
+            return a.cmp(&b);
+        }
+        if self.scale.abs_diff(o.scale) > 64 {
+            let first = |d: &BigDec| d.precision() as i64 - d.scale as i64;
+            let by = first(self).cmp(&first(o));
+            if by.is_ne() {
+                return if a < 0 { by.reverse() } else { by };
+            }
+        }
         let s = self.scale.max(o.scale);
         self.with_scale_exact(s).unscaled.cmp(&o.with_scale_exact(s).unscaled)
     }
@@ -1266,11 +1341,7 @@ impl BigDec {
     }
 
     pub fn to_big_int(&self) -> BigInt {
-        if self.scale <= 0 {
-            self.with_scale_exact(0).unscaled
-        } else {
-            self.unscaled.divrem(&BigInt::pow10(self.scale as u32)).unwrap().0
-        }
+        self.with_scale_exact(0).unscaled
     }
 
     pub fn to_f64(&self) -> f64 {

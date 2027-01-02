@@ -1868,6 +1868,9 @@ Checked against Elasticsearch 9.5.5 (captures in
   - **What counts:** everything a script does, its library calls too (streams, `BigInteger`,
     `equals` of nested lists), and every step of a pattern that backtracks (`pattern_replace`,
     `gsub`, `grok`, ES|QL's `REPLACE`). Painless's loop limit (`max_loop_counter`) applies besides.
+- A `BigDecimal` is brought to another scale with at most 100,000 more digits. Past that it's
+  Java's `ArithmeticException: BigInteger would overflow supported range`, which Java raises
+  only from 715 million digits on. Comparing decimals and cutting digits off needs none.
 - Thread pools gate requests: `search` (int(p * 3 / 2) + 1, queue size * 1000), `write` (p,
   queue max(10000, 750 * p)), `get` and `analyze` (1, queue 16) take a slot per request and
   queue FIFO behind a full pool; a full queue refuses with 429
