@@ -394,118 +394,25 @@ async fn allowed_domains_decide_who_signs_in() {
     assert_eq!(env.call(&mut ada, Method::GET, "/v1/accounts/me", None).await.status, StatusCode::OK);
 }
 
-/// The device requests an agent's sign-up let in: the code, the person, and whether they had just
-/// proved who they are.
-#[derive(Default)]
-struct FakeDevices(Mutex<Vec<(String, String, bool)>>);
-
-#[async_trait::async_trait]
-impl roll_accounts::agents::Devices for FakeDevices {
-    async fn allow(&self, user_code: &str, person: roll_auth::SignedIn, _: Option<std::net::IpAddr>) -> Result<(), String> {
-        if user_code == "GONE-GONE" {
-            return Err("it ran out".into());
-        }
-        self.0.lock().unwrap().push((user_code.into(), person.handle.clone(), person.fresh_until > code_sql::now_ms()));
-        Ok(())
-    }
-}
-
-/// Signing up from an agent: the code mailed to someone new makes their account and lets the agent
-/// in. An address with an account or an invite gets no code, and the answer is the same; a code is
-/// good for its own way in only; the beta's list holds here too.
+/// What a command line from before `roll login --link` calls for an agent: whoever's address it
+/// names, it's told the link is the way, and no mail goes out.
 #[tokio::test]
-async fn an_agent_signs_someone_new_up_with_the_code_they_read_out() {
+async fn an_agents_calls_for_a_code_mail_nobody() {
     let env = Env::new().await;
-    let agent = &mut Browser::default();
-    let start = async |agent: &mut Browser, email: &str, device: &str| env.call(agent, Method::POST, "/v1/accounts/agent/start", Some(json!({ "email": email, "user_code": device }))).await;
-    let verify = async |agent: &mut Browser, challenge: &Value, code: &str| env.call(agent, Method::POST, "/v1/accounts/agent/verify", Some(json!({ "challenge": challenge, "code": code }))).await;
-    assert_eq!(start(agent, "new@roll.sh", "BCDF-GHJK").await.status, StatusCode::SERVICE_UNAVAILABLE, "nowhere to let an agent in");
-    let devices = Arc::new(FakeDevices::default());
-    env.accounts.set_devices(devices.clone());
-
-    // The newest mail to `to` whose subject has `subject`, once there are more than `already`.
-    let mail = async |to: &str, subject: &str, already: usize| {
-        for _ in 0..400 {
-            let mut found: Vec<(String, Value)> = std::fs::read_dir(&env.outbox)
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.ok().filter(|e| !e.file_name().to_string_lossy().starts_with('.')))
-                .filter_map(|e| Some((e.file_name().to_string_lossy().into_owned(), serde_json::from_slice::<Value>(&std::fs::read(e.path()).ok()?).ok()?)))
-                .filter(|(_, m)| m["to"] == to && m["subject"].as_str().unwrap().contains(subject))
-                .collect();
-            if found.len() > already {
-                found.sort_by(|a, b| a.0.cmp(&b.0));
-                return found.pop().unwrap().1;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("no mail to {to} about {subject}");
-    };
-    let code_of = |m: &Value| m["subject"].as_str().unwrap()[..6].to_string();
-
     env.invite("boss@roll.sh").await;
     env.operator(Method::PUT, "/v1/accounts/domain-policy", json!({ "domains": ["roll.sh"], "open": true, "beta": false })).await;
-
-    // Someone new: their code makes the account and lets the agent in, once, with no session.
-    let a = start(agent, "new@roll.sh", "BCDF-GHJK").await;
-    assert_eq!(a.status, StatusCode::ACCEPTED, "{}", a.json);
-    let m = mail("new@roll.sh", "code to set up roll", 0).await;
-    assert!(!m["text"].as_str().unwrap().contains("/signin"), "no link that signs anyone in: {m}");
-    let (challenge, code) = (a.json["challenge"].clone(), code_of(&m));
-    let as_a_browser = env.call(&mut Browser::default(), Method::POST, "/v1/accounts/email/verify", Some(json!({ "challenge": challenge, "code": code }))).await;
-    assert_eq!(as_a_browser.json["code"], "bad_code", "an agent's code signs no browser in");
-    let wrong = if code == "000000" { "000001" } else { "000000" };
-    assert_eq!(verify(agent, &challenge, wrong).await.json["code"], "bad_code");
-    let a = verify(agent, &challenge, &code).await;
-    assert_eq!((a.status, &a.json), (StatusCode::OK, &json!({ "status": "connected", "handle": "new" })));
-    assert!(a.headers.get(header::SET_COOKIE).is_none());
-    assert_eq!(*devices.0.lock().unwrap(), [("BCDF-GHJK".to_string(), "new".to_string(), true)]);
-    assert!(env.owners.0.lock().unwrap().iter().any(|h| h == "new"), "with an owner of their own");
-    assert_eq!(verify(agent, &challenge, &code).await.json["code"], "bad_code", "used once");
-
-    // Someone with an account, or an invite waiting: the same answer, a mail with no code or link.
-    for email in ["new@roll.sh", "boss@roll.sh"] {
-        let a = start(agent, email, "BCDF-GHJK").await;
-        assert_eq!((a.status, a.json.as_object().unwrap().len()), (StatusCode::ACCEPTED, 1), "{}", a.json);
-        let m = mail(email, "Connect your agent to roll", 0).await;
-        assert!(!m["text"].as_str().unwrap().contains("http"), "{m}");
-        assert_eq!(verify(agent, &a.json["challenge"], "123456").await.json["code"], "bad_code");
+    let mails = || std::fs::read_dir(&env.outbox).into_iter().flatten().count();
+    let before = mails();
+    for (path, body) in [
+        ("start", json!({ "email": "new@roll.sh", "user_code": "BCDF-GHJK" })),
+        ("start", json!({ "email": "boss@roll.sh", "user_code": "BCDF-GHJK" })),
+        ("verify", json!({ "challenge": "chl_x", "code": "123456" })),
+    ] {
+        let a = env.call(&mut Browser::default(), Method::POST, &format!("/v1/accounts/agent/{path}"), Some(body)).await;
+        assert_eq!((a.status, &a.json["code"]), (StatusCode::CONFLICT, &json!("approve_in_browser")), "{}", a.json);
     }
-
-    // A browser's code doesn't let an agent in.
-    let sent = count_codes(&env.outbox, "new@roll.sh");
-    let a = env.call(&mut Browser::default(), Method::POST, "/v1/accounts/email/start", Some(json!({ "email": "new@roll.sh" }))).await;
-    let code = env.code_for("new@roll.sh", sent).await;
-    assert_eq!(verify(agent, &a.json["challenge"], &code).await.json["code"], "bad_code");
-
-    // An account made between the mail and the code is connected in the browser; so is one whose
-    // device request ran out meanwhile.
-    let a = start(agent, "late@roll.sh", "BCDF-GHJK").await;
-    let code = code_of(&mail("late@roll.sh", "code to set up roll", 0).await);
-    assert_eq!(env.email_sign_in(&mut Browser::default(), "late@roll.sh", None).await.status, StatusCode::OK);
-    let late = verify(agent, &a.json["challenge"], &code).await;
-    assert_eq!((late.status, &late.json["code"]), (StatusCode::CONFLICT, &json!("approve_in_browser")));
-    let a = start(agent, "slow@roll.sh", "GONE-GONE").await;
-    let code = code_of(&mail("slow@roll.sh", "code to set up roll", 0).await);
-    assert_eq!(verify(agent, &a.json["challenge"], &code).await.json["code"], "approve_in_browser");
-    assert_eq!(devices.0.lock().unwrap().len(), 1);
-
-    // The beta: the code puts them on the list; once they're in, the next one makes the account.
-    env.operator(Method::PUT, "/v1/accounts/domain-policy", json!({ "domains": ["roll.sh"], "open": false, "beta": true })).await;
-    let a = start(agent, "eve@example.org", "BCDF-GHJK").await;
-    let code = code_of(&mail("eve@example.org", "code to join the roll beta", 0).await);
-    let a = verify(agent, &a.json["challenge"], &code).await;
-    assert_eq!((a.status, &a.json["code"]), (StatusCode::FORBIDDEN, &json!("beta_requested")));
-    let list = env.operator(Method::GET, "/v1/accounts/beta", json!({})).await.json;
-    let id = list.as_array().unwrap().iter().find(|r| r["email"] == "eve@example.org").unwrap()["id"].as_str().unwrap().to_string();
-    assert_eq!(env.operator(Method::POST, &format!("/v1/accounts/beta/{id}/approve"), json!({})).await.status, StatusCode::OK);
-    let a = start(agent, "eve@example.org", "BCDF-GHJK").await;
-    let code = code_of(&mail("eve@example.org", "code to set up roll", 0).await);
-    assert_eq!(verify(agent, &a.json["challenge"], &code).await.json["status"], "connected");
-
-    // Nobody at an address no policy lets in.
-    env.operator(Method::PUT, "/v1/accounts/domain-policy", json!({ "domains": ["roll.sh"], "open": false, "beta": false })).await;
-    assert_eq!(start(agent, "mallory@evil.example", "BCDF-GHJK").await.json["code"], "domain_not_allowed");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(mails(), before);
 }
 
 /// The beta: anyone can ask to join by signing in; an admin lets them in, and their next sign-in

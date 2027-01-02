@@ -106,7 +106,7 @@ function Ask({ code, again }: { code: string; again: () => void }) {
       notice={
         <>
           {!cli && <NotRolls client={client} />}
-          <p>Only allow it if you started this yourself, on a device in front of you. roll never sends you a code to enter: if someone gave you this one, they&apos;re trying to get into your account.</p>
+          <p>Only allow it if you started this yourself or asked your own AI agent to. roll never sends you a code to enter: if anyone else gave you this one, they&apos;re trying to get into your account.</p>
         </>
       }
     />

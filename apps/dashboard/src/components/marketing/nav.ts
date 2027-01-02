@@ -31,7 +31,7 @@ export type SetupLine = { id: "agent" | "cli" | "mcp"; title: string; body: stri
  * Products. Three lines to copy, no links: a page belongs in the bar, in Products or in the footer.
  */
 export const SETUP: SetupLine[] = [
-  { id: "agent", title: "Set up with your agent", body: "Paste this into Claude Code, Codex or Cursor. It signs you up and sets up roll.", text: AGENT_PROMPT, done: "Copied. Paste it into your agent.", icon: Bot },
+  { id: "agent", title: "Set up with your agent", body: "Paste this into Claude Code, Codex or Cursor. It gives you a link to sign in and sets up roll.", text: AGENT_PROMPT, done: "Copied. Paste it into your agent.", icon: Bot },
   { id: "cli", title: "Install the command line", body: "Then run roll login.", text: INSTALL, win: "irm https://roll.sh/install.ps1 | iex", done: "Copied. Paste it into your terminal.", icon: Terminal },
   { id: "mcp", title: "Connect over MCP", body: "Add this address to any agent, then press Allow in the browser.", text: MCP_URL, done: "Copied. Add it to your agent.", icon: Plug },
 ];

@@ -9,7 +9,7 @@ const AGENTS = [
   { Icon: CursorLogo, ink: "text-fg" },
 ];
 
-/** Copies the sentence someone pastes into their coding agent, which signs them up and sets roll up. */
+/** Copies the sentence someone pastes into their coding agent, which gives them a link to sign in and sets roll up. */
 export function AgentSetup({ className }: { className: string }) {
   const [copied, setCopied] = useState(false);
   const copy = () => {

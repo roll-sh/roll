@@ -25,9 +25,9 @@ roll login [OPTIONS] [URL]
 - `[URL]`: The roll to sign in to (default: `ROLL_API_URL`, else your last login's). Commands then go to it when `ROLL_API_URL` isn't set
 - `--scope <SCOPE>`: The preset the consent screen starts from (you choose what it may do there): developer (`roll run` reveals in environments that aren't protected; protected ones ask), read-only, agent, project, development, previews [default: developer]
 - `--no-browser`: Don't open a browser here: show a code to enter on roll in any browser (over SSH, in a container). Over SSH it's the default
-- `--email <ADDRESS>`: For an AI agent signing its person up: roll emails them a 6-digit code (it makes their account), and prints a link for someone who has an account. Finish with `--code` or `--wait`
-- `--code <CODE>`: Finish `--email`: the code they read to you
-- `--wait`: Finish `--email`: they opened the link and allowed it
+- `--link`: For an AI agent connecting its person: print a link and return. They open it, sign in or make their account, and press Allow. Finish with `--wait`
+- `--email <ADDRESS>`: The same as `--link`: the address isn't used
+- `--wait`: Finish `--link`: wait until they've pressed Allow, 90 seconds at most
 
 ## roll logout
 

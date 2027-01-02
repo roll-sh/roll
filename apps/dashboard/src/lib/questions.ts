@@ -37,6 +37,6 @@ export const QUESTIONS: { q: string; a: string }[] = [
   },
   {
     q: "How do I start?",
-    a: `Paste this into your coding agent: “${AGENT_PROMPT}” It signs you up, asks what you want and builds it. Or sign in at roll.sh and do it yourself.`,
+    a: `Paste this into your coding agent: “${AGENT_PROMPT}” It gives you a link to sign in or sign up, asks what you want and builds it. Or sign in at roll.sh and do it yourself.`,
   },
 ];

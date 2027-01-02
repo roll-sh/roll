@@ -6,7 +6,7 @@
       "type": "skill-md",
       "description": "Sign someone up to roll, connect to it and use it. Sandboxes to run commands in, app hosting, CI, Redis, search and secrets, from the command line. Use it when someone asks you to set them up on roll or connect to it, or to run, deploy or store something on it.",
       "url": "/SKILL.md",
-      "digest": "sha256:01ae436dcf1b4c7039780927eee4d6599903fbea27891488d218e650bab13ef8"
+      "digest": "sha256:0f465e6322404379dcbddd015c6e028eda6fcbc1c1a262725e511a297f339c07"
     }
   ]
 }
