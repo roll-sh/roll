@@ -440,9 +440,6 @@ impl JavaRegex {
         let mut bt = Backtracker::new(text, self.groups, start, &mut caps.scratch);
         let mut s = start;
         let found = loop {
-            if thread_time::spend(1).is_err() {
-                break false;
-            }
             bt.reset();
             let found = bt.run(&self.root, s, &mut |_, p| Some(p));
             if let Some(end) = found {
@@ -922,6 +919,8 @@ const MAX_DEPTH: u32 = 3000;
 /// ([`thread_time`]): what a search cut short by that found isn't what the pattern means, and
 /// whoever set the time asks ([`thread_time::over`]) before using it.
 const MAX_STEPS: u64 = 50_000_000;
+/// Steps between two looks at the time.
+const LOOK_EVERY: u64 = 256;
 
 type K<'k> = &'k mut dyn FnMut(&mut Backtracker<'_>, usize) -> Option<usize>;
 
@@ -934,6 +933,8 @@ struct Backtracker<'t> {
     search_start: usize,
     depth: u32,
     steps: u64,
+    /// The steps at which the time is looked at next ([`Self::in_time`]).
+    look_at: u64,
     stack: crate::stack::Depth,
 }
 
@@ -980,6 +981,7 @@ impl<'t> Backtracker<'t> {
             search_start,
             depth: 0,
             steps: 0,
+            look_at: LOOK_EVERY,
             stack: crate::stack::Depth::start(),
         }
     }
@@ -1000,7 +1002,17 @@ impl<'t> Backtracker<'t> {
     #[inline]
     fn step(&mut self) -> bool {
         self.steps += 1;
-        self.steps <= MAX_STEPS && (!self.steps.is_multiple_of(64) || thread_time::spend(1).is_ok())
+        self.steps < self.look_at || self.in_time()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn in_time(&mut self) -> bool {
+        if self.steps > MAX_STEPS || thread_time::spend(1).is_err() {
+            return false;
+        }
+        self.look_at = self.steps + LOOK_EVERY;
+        true
     }
 
     /// Pushes a copy of the groups; returns its mark for [`Self::restore`]/[`Self::release`].
