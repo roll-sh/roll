@@ -41,7 +41,7 @@ mod value;
 pub use error::SelectError;
 pub use eval::MAX_RECORD_BYTES;
 pub use parser::MAX_EXPRESSION_BYTES;
-pub use query::{DECOMPRESS_CHUNK, OUTPUT_HIGH_WATER, Query, Stats};
+pub use query::{DECOMPRESS_CHUNK, MAX_STEPS, MAX_STEPS_A_BYTE, OUTPUT_HIGH_WATER, Query, SLICE_STEPS, Stats};
 pub use request::{
     Compression, CsvInput, CsvOutput, FileHeaderInfo, Input, JsonInput, JsonOutput, JsonType, MAX_REQUEST_BYTES, Output,
     QuoteFields, ScanRange, SelectRequest, parse_request,

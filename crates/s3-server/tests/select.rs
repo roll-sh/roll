@@ -216,3 +216,23 @@ async fn the_event_stream_on_the_wire() {
     assert_eq!(kinds[kinds.len() - 2], "Stats");
     assert_eq!(String::from_utf8(records).unwrap(), "ada\nalan\ngrace\nlinus\n");
 }
+
+/// Who goes away in the middle took what was sent until then, and that counts.
+#[tokio::test]
+async fn an_answer_that_is_broken_off_counts_what_was_sent() {
+    let t = start().await;
+    t.client.create_bucket().bucket("half").send().await.unwrap();
+    let id = t.store.bucket("half").unwrap().id;
+    let whole = 32 << 20;
+    put(&t.client, "half", "k", b"a line of some length, twice as long\n".repeat(whole / 37)).await;
+    let sent = || t.store.meter.pending(&id).egress_internal;
+    let before = sent();
+    let ask = t.client.select_object_content().bucket("half").key("k").expression("select * from s3object").expression_type(ExpressionType::Sql);
+    let mut out = ask.input_serialization(csv_in(FileHeaderInfo::None, CompressionType::None)).output_serialization(csv_out()).send().await.unwrap();
+    let Ok(Some(SelectObjectContentEventStream::Records(r))) = out.payload.recv().await else { panic!("no records") };
+    let first = r.payload().unwrap().as_ref().len() as u64;
+    drop(out);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let counted = sent() - before;
+    assert!((first..whole as u64 / 2).contains(&counted), "{counted} bytes, {first} of them read");
+}

@@ -1,6 +1,9 @@
 //! Binding: resolve names against the input (CSV columns, JSON attributes), inline SELECT-list
 //! aliases (CSV), and pull aggregates out into slots.
 
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
+
 use crate::ast::*;
 use crate::error::{Result, SelectError};
 use crate::eval::Fields;
@@ -45,7 +48,7 @@ pub(crate) struct Bound {
 }
 
 pub(crate) fn bind(q: &Select, schema: &Schema<'_>) -> Result<Bound> {
-    let mut b = Binder { q, schema, aggs: Vec::new(), alias_stack: Vec::new(), depth: 0, nodes: 0, text: 0, in_agg: false, allow_agg: true, row_outside_agg: false, has_agg: false };
+    let mut b = Binder { q, schema, aggs: Vec::new(), alias_stack: Vec::new(), header: OnceCell::new(), aliases: OnceCell::new(), found: RefCell::default(), depth: 0, nodes: 0, text: 0, in_agg: false, allow_agg: true, row_outside_agg: false, has_agg: false };
     let mut columns = Vec::new();
     let mut aggregate = false;
     let mut mixed = false;
@@ -112,11 +115,45 @@ fn positional(name: &str) -> Option<Result<usize>> {
     })
 }
 
+/// Names in order, so that none has to be looked for among all: first by how they read in any case, then as they are.
+struct Sorted(Vec<u32>);
+
+impl Sorted {
+    fn lower(s: &str) -> impl Iterator<Item = u8> + '_ {
+        s.bytes().map(|b| b.to_ascii_lowercase())
+    }
+
+    fn new<'n>(n: usize, name: impl Fn(usize) -> &'n str) -> Self {
+        let mut all: Vec<u32> = (0..n as u32).collect();
+        all.sort_by(|a, b| {
+            let (a, b) = (name(*a as usize), name(*b as usize));
+            Self::lower(a).cmp(Self::lower(b)).then_with(|| a.cmp(b))
+        });
+        Sorted(all)
+    }
+
+    /// Where `name` is.
+    fn find<'n>(&self, name: &Name, of: impl Fn(usize) -> &'n str) -> &[u32] {
+        let to = |i: &u32| {
+            let n = of(*i as usize);
+            let any_case = Self::lower(n).cmp(Self::lower(&name.text));
+            if name.quoted { any_case.then_with(|| n.cmp(&name.text)) } else { any_case }
+        };
+        let from = self.0.partition_point(|i| to(i).is_lt());
+        &self.0[from..from + self.0[from..].partition_point(|i| to(i).is_eq())]
+    }
+}
+
 struct Binder<'a> {
     q: &'a Select,
     schema: &'a Schema<'a>,
     aggs: Vec<(AggFunc, Option<Expr>)>,
     alias_stack: Vec<usize>,
+    /// Of the header and the SELECT list.
+    header: OnceCell<Sorted>,
+    aliases: OnceCell<Sorted>,
+    /// Aliases that were looked for, in quotes or not.
+    found: RefCell<HashMap<(bool, String), Option<usize>>>,
     depth: usize,
     nodes: usize,
     text: usize,
@@ -140,23 +177,37 @@ impl Binder<'_> {
     /// A CSV column by name: a header name, else `_N`.
     fn column(&self, name: &Name) -> Result<Option<usize>> {
         if let Schema::Csv { header: Some(h), .. } = self.schema {
-            let mut found = None;
-            for i in 0..h.len() {
-                if h.text(i)?.is_some_and(|col| name.matches(col)) {
-                    if found.is_some() {
-                        return Err(SelectError::new(
-                            "AmbiguousFieldName",
-                            format!("The field name {} matches multiple fields in the file. Check the SQL expression and the file, and try again.", name.text),
-                        ));
-                    }
-                    found = Some(i);
+            let by_name = self.header.get_or_init(|| Sorted::new(h.len(), |i| h.text(i).ok().flatten().unwrap_or("")));
+            match by_name.find(name, |i| h.text(i).ok().flatten().unwrap_or("")) {
+                [] => {}
+                [i] => return Ok(Some(*i as usize)),
+                _ => {
+                    return Err(SelectError::new(
+                        "AmbiguousFieldName",
+                        format!("The field name {} matches multiple fields in the file. Check the SQL expression and the file, and try again.", name.text),
+                    ));
                 }
-            }
-            if found.is_some() {
-                return Ok(found);
             }
         }
         positional(&name.text).transpose()
+    }
+
+    /// The first item of the SELECT list with this alias.
+    fn item(&self, items: &[SelectItem], name: &Name) -> Option<usize> {
+        fn alias(items: &[SelectItem], i: usize) -> &str {
+            items[i].alias.as_ref().map_or("", |a| &a.text)
+        }
+        let asked = (name.quoted, name.text.clone());
+        if let Some(known) = self.found.borrow().get(&asked) {
+            return *known;
+        }
+        let by_name = self.aliases.get_or_init(|| Sorted::new(items.len(), |i| alias(items, i)));
+        // (Written in quotes, an alias matches only as it is; so does such a name.)
+        let any_case = Name { text: name.text.clone(), quoted: false };
+        let hits = by_name.find(&any_case, |i| alias(items, i)).iter().map(|i| *i as usize);
+        let first = hits.filter(|&i| items[i].alias.as_ref().is_some_and(|a| if name.quoted || a.quoted { a.text == name.text } else { true })).min();
+        self.found.borrow_mut().insert(asked, first);
+        first
     }
 
     /// A bare name in CSV: a column, else a SELECT-list alias, else (no header) a double-quoted
@@ -168,9 +219,7 @@ impl Binder<'_> {
         }
         let q = self.q;
         if let SelectList::Items(items) = &q.items {
-            let hit = items.iter().position(|it| {
-                it.alias.as_ref().is_some_and(|a| if name.quoted || a.quoted { a.text == name.text } else { a.text.eq_ignore_ascii_case(&name.text) })
-            });
+            let hit = self.item(items, name);
             if let Some(idx) = hit {
                 if self.alias_stack.contains(&idx) {
                     return Err(SelectError::new(

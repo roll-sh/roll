@@ -27,6 +27,7 @@ pkcs1.workspace = true
 pkcs8.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
 roll-auth.workspace = true
+rustix = { workspace = true, features = ["time"] }
 s3-proto.workspace = true
 s3-image.workspace = true
 s3-select.workspace = true
@@ -48,6 +49,7 @@ tower.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 md-5.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 # Tests only: SHA-1 SAML signatures and BitTorrent pieces to check against.
 sha1 = { workspace = true, features = ["oid"] }
 aws-sdk-s3control.workspace = true

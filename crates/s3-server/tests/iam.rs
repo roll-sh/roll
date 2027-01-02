@@ -726,6 +726,19 @@ async fn requester_pays() {
     let paid = t.store.meter.pending_paid(&other.id, &bucket.id);
     assert_eq!((paid.class_a, paid.class_b, paid.egress_internal), (1, 1, 10_000), "billed to the requester: {paid:?}");
     assert_eq!(t.store.meter.pending(&bucket.id).class_b, 0, "not to the owner");
+    // A Select's answer as well. (The SDK has no field for the header there.)
+    t.client.put_object().bucket("datasets").key("rows.csv").body(ByteStream::from(b"a,b\n".repeat(500))).send().await.unwrap();
+    let before = (t.store.meter.pending_paid(&other.id, &bucket.id), t.store.meter.pending(&bucket.id));
+    use aws_sdk_s3::types::{CsvInput, CsvOutput, ExpressionType, InputSerialization, OutputSerialization};
+    let ask = oc.select_object_content().bucket("datasets").key("rows.csv").expression("select _1 from s3object").expression_type(ExpressionType::Sql);
+    let ask = ask.input_serialization(InputSerialization::builder().csv(CsvInput::builder().build()).build()).output_serialization(OutputSerialization::builder().csv(CsvOutput::builder().build()).build());
+    let pays = |r: &mut aws_sdk_s3::config::http::HttpRequest| drop(r.headers_mut().insert("x-amz-request-payer", "requester"));
+    let mut answer = ask.customize().mutate_request(pays).send().await.unwrap().payload;
+    while answer.recv().await.unwrap().is_some() {}
+    let now = (t.store.meter.pending_paid(&other.id, &bucket.id), t.store.meter.pending(&bucket.id));
+    assert_eq!((now.0.class_b - before.0.class_b, now.0.egress_internal - before.0.egress_internal), (1, 1000), "{now:?}");
+    assert_eq!((now.1.class_b, now.1.egress_internal), (before.1.class_b, before.1.egress_internal), "not to the owner");
+    t.store.flush_meter().unwrap();
     // Anonymous requests can't pay: refused.
     let anon = reqwest::Client::new().get(format!("{}/datasets/big.csv", t.endpoint)).header("x-amz-request-payer", "requester").send().await.unwrap();
     assert_eq!(anon.status().as_u16(), 403);
@@ -738,7 +751,7 @@ async fn requester_pays() {
     let day = s3_store::day_of(t.store.now());
     let rows = t.store.usage_paid(Some(&other.id), None, &day).unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!((rows[0].bucket_id.as_str(), rows[0].class_b, rows[0].egress_internal), (bucket.id.as_str(), 1, 10_000));
+    assert_eq!((rows[0].bucket_id.as_str(), rows[0].class_b, rows[0].egress_internal), (bucket.id.as_str(), 2, 11_000));
 }
 
 /// A Select's rows, or its error's code.

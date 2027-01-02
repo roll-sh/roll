@@ -11,7 +11,7 @@ use crate::bind::{Bound, Schema, bind};
 use crate::csv::{BOM, Flow, Quoting, Splitter, split_fields};
 use crate::decompress::Decoder;
 use crate::error::{Result, SelectError};
-use crate::eval::{Ctx, Fields, MAX_HELD_CSV, MAX_HELD_JSON, Row, eval};
+use crate::eval::{Ctx, Fields, MAX_HELD_CSV, MAX_HELD_JSON, MAX_ROW_STEPS, Row, eval, too_much};
 use crate::jsondoc::{DocReader, from_path};
 use crate::output::{Cell, Output};
 use crate::request::{
@@ -23,6 +23,12 @@ use crate::value::{Num, Value, compare, parse_json, parse_num};
 /// Once this much output is buffered, processing pauses (the rest of the input is kept) until
 /// the caller takes the output; see [`Query::backlogged`].
 pub const OUTPUT_HIGH_WATER: usize = 1 << 20;
+/// So many steps (some 20 ns each) a [`Query::feed`] takes, and the row it's at. Then it keeps the rest of the input, as when the output is full.
+pub const SLICE_STEPS: u64 = 200_000;
+/// A query may take so many steps, some 10 s of computing ...
+pub const MAX_STEPS: u64 = if cfg!(test) { 20_000_000 } else { 500_000_000 };
+/// ... and so many for each byte it reads, unpacked. (A filter takes one or a few, and a list of a thousand ids 200.)
+pub const MAX_STEPS_A_BYTE: u64 = if cfg!(test) { 100 } else { 1000 };
 /// Decompressed bytes are produced and processed this much at a time.
 pub const DECOMPRESS_CHUNK: usize = 64 * 1024;
 
@@ -50,7 +56,9 @@ pub struct Stats {
 ///     if q.pending_output() > 256 * 1024 { send(q.take_output()); }
 ///     if q.done() { break; }
 /// }
-/// q.finish()?;
+/// while !q.finish()? {
+///     send(q.take_output());
+/// }
 /// send(q.take_output());
 /// ```
 ///
@@ -243,9 +251,12 @@ impl Query {
     fn process(&mut self, raw: &[u8]) -> Result<usize> {
         self.ensure_reader();
         let Some(reader) = self.reader.as_mut() else { return Err(SelectError::internal("no reader")) };
+        // Bytes that are read in a step, whether they give rows or not: split, copied and checked, or parsed.
+        let a_step = if matches!(reader, Reader::Csv(_)) { 16 } else { 4 };
         let Some(dec) = self.decoder.as_mut() else {
             let (n, flow) = reader.feed(raw, &mut self.engine)?;
             self.processed += n as u64;
+            self.engine.read(n / a_step);
             if flow == Flow::Done {
                 self.done = true;
                 return Ok(raw.len());
@@ -261,6 +272,7 @@ impl Query {
                 let (n, flow) = reader.feed(&self.dec_buf[self.dec_pos..], &mut self.engine)?;
                 self.dec_pos += n;
                 self.processed += n as u64;
+                self.engine.read(n / a_step);
                 match flow {
                     Flow::Done => {
                         self.done = true;
@@ -269,8 +281,9 @@ impl Query {
                     Flow::Pause => return Ok(rc),
                     Flow::Continue => {}
                 }
-            } else if self.engine.paused() {
-                // Processed everything decompressed so far, but the output is full.
+            }
+            if self.engine.paused() {
+                // Processed everything decompressed so far, but the output is full or it was enough for once.
                 return Ok(rc);
             }
             self.dec_buf.clear();
@@ -301,14 +314,22 @@ impl Query {
         if self.done() {
             return Ok(());
         }
-        let r = self.feed_inner(data);
+        let r = self.slice(|q| q.feed_slice(data));
         if let Err(e) = &r {
             self.failed = Some(e.clone());
         }
         r
     }
 
-    fn feed_inner(&mut self, data: &[u8]) -> Result<()> {
+    /// What `f` does until it pauses.
+    fn slice<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.engine.slice = self.engine.steps.get() + SLICE_STEPS;
+        let r = f(self)?;
+        let most = MAX_STEPS.saturating_add(self.processed.saturating_mul(MAX_STEPS_A_BYTE));
+        if self.engine.steps.get() > most { Err(too_much()) } else { Ok(r) }
+    }
+
+    fn feed_slice(&mut self, data: &[u8]) -> Result<()> {
         if self.stash_pos < self.stash.len() {
             self.stash.extend_from_slice(data);
             let stash = std::mem::take(&mut self.stash);
@@ -333,46 +354,53 @@ impl Query {
         Ok(())
     }
 
-    /// The input ended: process the last record and emit aggregate results.
-    pub fn finish(&mut self) -> Result<()> {
+    /// The input ended: process the last record and emit aggregate results. False: that isn't all yet, as its rows may be many, and it
+    /// pauses like [`Query::feed`]. Take the output and call this again.
+    pub fn finish(&mut self) -> Result<bool> {
         if let Some(e) = &self.failed {
             return Err(e.clone());
         }
         if self.finished {
-            return Ok(());
+            return Ok(true);
         }
-        let r = self.finish_inner();
+        let r = self.slice(Self::finish_slice);
         match &r {
             Err(e) => self.failed = Some(e.clone()),
-            Ok(()) => self.finished = true,
+            Ok(over) => self.finished = *over,
         }
         r
     }
 
-    fn finish_inner(&mut self) -> Result<()> {
-        self.engine.draining = true;
-        if !self.done() && self.stash_pos < self.stash.len() {
-            let stash = std::mem::take(&mut self.stash);
-            let pos = std::mem::take(&mut self.stash_pos);
-            self.process(&stash[pos..])?;
+    fn finish_slice(&mut self) -> Result<bool> {
+        if self.backlogged() {
+            self.feed_slice(&[])?;
+            if self.backlogged() {
+                return Ok(false);
+            }
         }
         if !self.done() && self.decoder.is_some() {
             self.process(&[])?;
-            if !self.done()
-                && let Some(d) = &self.decoder
-            {
-                d.finish()?;
+            if !self.done() {
+                if self.engine.paused() {
+                    return Ok(false);
+                }
+                if let Some(d) = &self.decoder {
+                    d.finish()?;
+                }
             }
         }
         if !self.done() {
             self.ensure_reader();
-            if let Some(r) = self.reader.as_mut()
-                && r.finish(&mut self.engine)? == Flow::Done
-            {
-                self.done = true;
+            if let Some(r) = self.reader.as_mut() {
+                match r.finish(&mut self.engine)? {
+                    Flow::Done => self.done = true,
+                    Flow::Pause => return Ok(false),
+                    Flow::Continue => {}
+                }
             }
         }
-        self.engine.finish()
+        self.engine.finish()?;
+        Ok(true)
     }
 
     /// Output bytes produced so far (and clears the buffer).
@@ -391,8 +419,8 @@ impl Query {
         self.done || self.engine.done
     }
 
-    /// Input was held back because the output buffer filled up: take the output and call
-    /// `feed(&[])` until this is false before feeding more (that keeps memory bounded).
+    /// Input was held back because the output buffer filled up, or it was enough for once ([`SLICE_STEPS`]): take the output, let others
+    /// have a turn, and call `feed(&[])` until this is false before feeding more (that keeps memory bounded).
     pub fn backlogged(&self) -> bool {
         !self.done()
             && (self.stash_pos < self.stash.len()
@@ -529,16 +557,12 @@ impl LinesReader {
 
     fn finish(&mut self, eng: &mut Engine) -> Result<Flow> {
         let flow = self.drain(eng)?;
-        if flow == Flow::Done {
+        if flow != Flow::Continue {
             return Ok(flow);
         }
         let LinesReader { split, steps, pending, skip_before } = self;
         let mut f = |rec: &[u8], start: u64| on_line(rec, start, steps, pending, *skip_before, eng);
-        let flow = split.finish(&mut f)?;
-        if flow == Flow::Done {
-            return Ok(flow);
-        }
-        self.drain(eng)
+        split.finish(&mut f)
     }
 }
 
@@ -690,8 +714,9 @@ struct Engine {
     held: usize,
     /// The most of it, and of what one expression keeps.
     most: usize,
-    /// Finishing: never pause.
-    draining: bool,
+    steps: StdCell<u64>,
+    /// Pause once there were so many.
+    slice: u64,
     done: bool,
 }
 
@@ -710,7 +735,8 @@ impl Engine {
             accs: Vec::new(),
             held: 0,
             most,
-            draining: false,
+            steps: StdCell::new(0),
+            slice: u64::MAX,
             done,
         }
     }
@@ -743,15 +769,26 @@ impl Engine {
     }
 
     fn paused(&self) -> bool {
-        !self.draining && self.out.buf.len() >= OUTPUT_HIGH_WATER
+        self.out.buf.len() >= OUTPUT_HIGH_WATER || self.steps.get() >= self.slice
+    }
+
+    /// Input was read.
+    fn read(&self, steps: usize) {
+        self.steps.set(self.steps.get() + steps as u64);
     }
 
     fn row(&mut self, row: Row<'_>) -> Result<Flow> {
+        let flow = self.take_row(row)?;
+        Ok(if flow == Flow::Continue && self.paused() { Flow::Pause } else { flow })
+    }
+
+    fn take_row(&mut self, row: Row<'_>) -> Result<Flow> {
         if self.done {
             return Ok(Flow::Done);
         }
         let Some(b) = &self.bound else { return Err(SelectError::internal("the query isn't bound")) };
-        let cx = Ctx { now: &self.now, aggs: &[], held: StdCell::new(0), most: self.most };
+        let until = self.steps.get() + MAX_ROW_STEPS;
+        let cx = Ctx { now: &self.now, aggs: &[], held: StdCell::new(0), most: self.most, steps: &self.steps, until };
         if let Some(f) = &b.filter
             && eval(f, row, &cx)? != Value::Bool(true)
         {
@@ -804,7 +841,7 @@ impl Engine {
             self.done = true;
             return Ok(Flow::Done);
         }
-        Ok(if self.paused() { Flow::Pause } else { Flow::Continue })
+        Ok(Flow::Continue)
     }
 
     fn has_aggregates(&self) -> bool {
@@ -832,7 +869,8 @@ impl Engine {
             return Ok(());
         }
         let vals: Vec<Value> = std::mem::take(&mut self.accs).into_iter().map(Acc::result).collect();
-        let cx = Ctx { now: &self.now, aggs: &vals, held: StdCell::new(0), most: self.most };
+        let until = self.steps.get() + MAX_ROW_STEPS;
+        let cx = Ctx { now: &self.now, aggs: &vals, held: StdCell::new(0), most: self.most, steps: &self.steps, until };
         self.out.begin();
         for (name, e) in &b.columns {
             self.out.cell(name, Cell::Value(&eval(e, Row::None, &cx)?))?;

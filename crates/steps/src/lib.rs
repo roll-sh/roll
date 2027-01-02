@@ -10,6 +10,7 @@ use std::future::Future;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 thread_local! {
     /// How many steps have begun here, one inside the other (a request that asks the same routes in process), and since when they hold
@@ -90,6 +91,17 @@ pub fn computes_aside<T>(f: impl FnOnce() -> T) -> T {
     // (Counted before it's known whether there is room: two who come at once don't both take the last place.)
     let (before, _place) = (COMPUTING.fetch_add(1, Relaxed), Place);
     if before < *CORES { aside(f) } else { f() }
+}
+
+/// [`aside`] for pieces of some milliseconds, as many at a time as there are cores. Who comes later waits for a place, and holds no thread
+/// meanwhile. Also says how long it waited. It is one line for the whole node, first come, first served: behind a piece of some seconds
+/// everybody stands still, so what takes longer pauses in between, or needs turns by customer (`budget::cores`).
+pub async fn aside_in_turn<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+    static PLACES: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get())));
+    let came = Instant::now();
+    let _place = PLACES.acquire().await.expect("never closed");
+    let waited = came.elapsed();
+    (aside(f), waited)
 }
 
 /// One that has begun. It ends on the thread that it began on.
