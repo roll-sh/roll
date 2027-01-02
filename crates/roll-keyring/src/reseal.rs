@@ -511,7 +511,7 @@ mod tests {
     #[test]
     fn a_value_written_back_under_the_old_key_after_the_pass_is_caught_by_a_clean_pass() {
         let dir = tempfile::tempdir().unwrap();
-        let db = code_sql::Db::open_sqlite(&dir.path().join("t.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 2048 }).unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("t.db")), "keyring").unwrap();
         db.write(|c| {
             c.execute("CREATE TABLE kept (id TEXT PRIMARY KEY, v TEXT)", ())?;
             c.execute("CREATE TABLE cursors (key TEXT PRIMARY KEY, value TEXT NOT NULL)", ())?;

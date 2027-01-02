@@ -70,12 +70,13 @@ impl Servers {
         Ok(Self { db, on_deleted: OnceLock::new(), changing: tokio::sync::Mutex::new(()) })
     }
 
-    /// In a SQLite file of its own (a node alone).
+    /// In a SQLite file of its own (a node alone; in tests with `ROLL_CODE_TEST_DATABASE` set, a
+    /// fresh Postgres schema).
     pub fn sqlite(path: &std::path::Path) -> anyhow::Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        Self::open(Db::open_sqlite(path, code_sql::SqliteOptions::default())?)
+        Self::open(Db::open_or_test(&code_sql::Target::Sqlite(path.to_path_buf()), "tasks")?)
     }
 
     /// Call `f(id)` for each one that's gone.

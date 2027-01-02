@@ -491,7 +491,7 @@ async fn a_restart_takes_aborted_transactions_from_the_log() {
         let mut config = tb.broker.config.clone();
         let (dir, ids) = tb.stop().await;
         config.listen = "127.0.0.1:0".parse().unwrap();
-        let db = code_sql::Db::open(&code_sql::Target::Sqlite(config.home.join("stream.db"))).unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(config.home.join("stream.db")), "streams").unwrap();
         for q in before.replace("PID", &pid.0.to_string()).split("; ") {
             db.write(|c| -> code_sql::Result<()> { c.execute(q, ()).map(drop) }).unwrap();
         }
