@@ -1345,33 +1345,51 @@ impl Apps {
         }
     }
 
-    /// A deployment's run begins here: how many of its runs ended with their node.
-    async fn begin_deploy_run(self: &Arc<Self>, deployment: &str) -> usize {
+    /// A deployment's run begins here: its id, and how many of the deployment's runs ended with their node.
+    async fn begin_deploy_run(self: &Arc<Self>, deployment: &str) -> (String, usize) {
         let run = crate::model::random(12);
         self.deploy_runs.lock().insert(deployment.to_string(), run.clone());
+        // (This node stops, and may have given back already what runs here: what begins now isn't noted.)
+        if self.stop.is_cancelled() {
+            self.deploy_runs.lock().remove(deployment);
+            return (run, 0);
+        }
         let id = deployment.to_string();
         let r = run.clone();
         let lost = self.db(move |s| s.begin_deploy_run(&id, &r)).await.unwrap_or(0);
         // Given back while that was written: said again, now that it's there.
         if self.deploy_runs.lock().get(deployment) != Some(&run) {
-            let id = deployment.to_string();
-            let _ = self.db(move |s| s.end_deploy_run(&id, &run)).await;
+            self.end_deploy_run(deployment, &run).await;
         }
         if lost < RUNS_LOST {
-            return lost;
+            return (run, lost);
         }
         // A node that just gave the service back may still be saying so.
         tokio::time::sleep(SAYS_SO).await;
         let id = deployment.to_string();
-        self.db(move |s| s.deploy_runs(&id)).await.map_or(lost, |n| n.saturating_sub(1))
+        (run, self.db(move |s| s.deploy_runs(&id)).await.map_or(lost, |n| n.saturating_sub(1)))
     }
 
-    /// It ended here, or the service leaves this node in good order.
-    async fn end_deploy_run(self: &Arc<Self>, deployment: &str) {
-        let Some(run) = self.deploy_runs.lock().remove(deployment) else { return };
-        let id = deployment.to_string();
+    /// It ended here.
+    async fn end_deploy_run(self: &Arc<Self>, deployment: &str, run: &str) {
+        {
+            // (If the service left and came back meanwhile, the next run's is there.)
+            let mut runs = self.deploy_runs.lock();
+            if runs.get(deployment).is_some_and(|r| r == run) {
+                runs.remove(deployment);
+            }
+        }
+        let (id, run) = (deployment.to_string(), run.to_string());
         if let Err(e) = self.db(move |s| s.end_deploy_run(&id, &run)).await {
             warn!(deployment, error = %e, "apps: a deployment's run that ended stays counted as lost");
+        }
+    }
+
+    /// The service leaves this node in good order, or the node stops: what runs here of it goes on elsewhere, or later.
+    async fn give_back_deploy_run(self: &Arc<Self>, deployment: &str) {
+        let run = self.deploy_runs.lock().get(deployment).cloned();
+        if let Some(run) = run {
+            self.end_deploy_run(deployment, &run).await;
         }
     }
 
@@ -1386,12 +1404,12 @@ impl Apps {
             self.report(&d, "pending", "deploying").await;
             self.provisioning(&d, None, true).await;
         };
-        let ((), lost) = tokio::join!(said, self.begin_deploy_run(&d.id));
+        let ((), (run, lost)) = tokio::join!(said, self.begin_deploy_run(&d.id));
         let result = match lost < RUNS_LOST {
             true => self.run_inner(&d, &log, cancel.clone(), stay).await,
             false => Err(anyhow::anyhow!("the server it ran on stopped {RUNS_LOST} times before it was done, so it isn't begun again: deploy it again, and if that ends like this too, tell roll")),
         };
-        self.end_deploy_run(&d.id).await;
+        self.end_deploy_run(&d.id, &run).await;
         self.cancels.lock().remove(&d.id);
         let goes_on = result.is_err() && self.goes_on(&d, stay, &cancel).await;
         let id = d.id.clone();
@@ -2418,9 +2436,12 @@ impl Apps {
         if d.trigger == Trigger::Upload {
             let id = d.id.clone();
             if let Some(key) = self.db(move |s| s.deployment_upload(&id)).await?.filter(|k| k.ends_with(".image.tar")) {
-                let (bytes, size) = self.fetch_upload(&key).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?;
-                log.line(format!("loading the uploaded image ({} MiB)", size >> 20));
-                let (archive, platform) = self.images_unpacked.unpack(bytes, self.arriving_file()).await?;
+                let fetch = async {
+                    let (bytes, size) = self.fetch_upload(&key).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?;
+                    log.line(format!("loading the uploaded image ({} MiB)", size >> 20));
+                    Ok(bytes)
+                };
+                let (archive, platform) = self.images_unpacked.unpack(fetch, self.arriving_file()).await?;
                 // Another processor's image would only fail as "exec format error" once started.
                 if let (Some(image), Some(here)) = (platform, self.deps.runtime.platform())
                     && image != here
@@ -3444,7 +3465,7 @@ impl Apps {
                 if let Some(t) = self.cancels.lock().get(&d.id) {
                     t.cancel();
                 }
-                self.end_deploy_run(&d.id).await;
+                self.give_back_deploy_run(&d.id).await;
             }
         }
         // On a runtime the nodes share, what runs stays for the next owner to keep (stopping it
@@ -5065,7 +5086,7 @@ impl Apps {
         // What is still being deployed begins again when this node is back: that isn't a run that was lost.
         let here: Vec<String> = self.deploy_runs.lock().keys().cloned().collect();
         for d in here {
-            self.end_deploy_run(&d).await;
+            self.give_back_deploy_run(&d).await;
         }
     }
 }
