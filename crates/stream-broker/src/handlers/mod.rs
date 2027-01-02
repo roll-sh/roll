@@ -25,6 +25,8 @@ use tracing::debug;
 pub enum Reply {
     Now(ResponseKind),
     Later(BoxFuture<'static, ResponseKind>),
+    /// A fetch's: with the room it takes until it's written.
+    Fetch(BoxFuture<'static, (ResponseKind, Option<budget::Hold>)>),
     /// `acks=0` produce: the client expects nothing back.
     None,
     /// The answer, and then the connection closes.

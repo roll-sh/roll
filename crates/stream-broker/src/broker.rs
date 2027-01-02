@@ -41,6 +41,8 @@ pub struct Broker {
     pub(crate) remote: RemoteCache,
     /// Memory for the tail caches of every open partition.
     pub tail_budget: Arc<TailBudget>,
+    /// What fetches' answers hold.
+    pub answers: Arc<budget::Budget>,
     flush_tx: mpsc::UnboundedSender<FlushJob>,
     flush_rx: Mutex<Option<mpsc::UnboundedReceiver<FlushJob>>>,
     /// Read-held across a transaction's marker and its `aborted_txns` row, write-held while a
@@ -380,6 +382,7 @@ impl Broker {
         let broker = Arc::new(Self {
             remote: RemoteCache { max: config.remote_cache_bytes, inner: Mutex::default() },
             tail_budget: TailBudget::new(config.tail_cache_total_bytes),
+            answers: crate::handlers::fetch::budget(),
             groups: Groups::default(),
             txns: Txns::default(),
             plain: PlainCache::default(),

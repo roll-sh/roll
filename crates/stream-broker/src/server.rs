@@ -29,7 +29,7 @@ use std::time::Duration;
 use roll_sign_in::SigningIn;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -63,6 +63,8 @@ pub struct Session {
 enum Out {
     /// (`_until` is let go once it's written.)
     Response { correlation_id: i32, api: ApiKey, version: i16, body: Body, _until: Option<Arc<()>> },
+    /// A fetch's. Once it's `written` the connection's next one begins.
+    Fetched { correlation_id: i32, version: i16, answer: JoinHandle<(ResponseKind, Option<budget::Hold>)>, written: oneshot::Sender<()> },
     Raw(Bytes),
     Close,
     /// Write what's queued and hand the transport back (the connection is spliced elsewhere).
@@ -233,6 +235,9 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
     let mut moving = false;
     // Held by every produce whose answer isn't known yet, and by every one whose answer isn't written yet.
     let (unknown, unwritten) = (Arc::new(()), Arc::new(()));
+    // Hears once the last fetch's answer is written, and nothing if it never is. (There was none yet.)
+    let (none, mut fetched) = oneshot::channel();
+    let _ = none.send(());
     // An answer that found no place in the queue before the stream began to move.
     let mut last = None;
     loop {
@@ -424,6 +429,19 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                     answer
                 });
                 Out::Response { correlation_id, api, version, body: Body::Later(answer), _until: produce.then(|| unwritten.clone()) }
+            }
+            // One after the other, in the order they came. Else a client that takes no answers has many of them made.
+            Reply::Fetch(f) => {
+                let (written, next) = oneshot::channel();
+                let before = std::mem::replace(&mut fetched, next);
+                let answer = tokio::spawn(async move {
+                    match before.await {
+                        Ok(()) => f.await,
+                        // The connection is over: nothing is read for nobody.
+                        Err(_) => (ResponseKind::Fetch(Default::default()), None),
+                    }
+                });
+                Out::Fetched { correlation_id, version, answer, written }
             }
             Reply::None => continue,
             Reply::Close => Out::Close,
@@ -619,8 +637,9 @@ async fn write_out<W: AsyncWrite + Unpin>(mut w: BufWriter<W>, rx: mpsc::Receive
 
 /// Whether the connection goes on elsewhere.
 async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::Receiver<Out>) -> bool {
-    // Of a produce whose answer is encoded and not written yet.
+    // Of a produce, and of a fetch, whose answer is encoded and not written yet.
     let mut has = None;
+    let mut fetched: Option<(Option<budget::Hold>, oneshot::Sender<()>)> = None;
     let mut buf = BytesMut::with_capacity(64 * 1024);
     let mut detach = false;
     while let Some(out) = rx.recv().await {
@@ -633,6 +652,28 @@ async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::R
             Out::Raw(data) => {
                 buf.put_u32(data.len() as u32);
                 buf.put_slice(&data);
+            }
+            Out::Fetched { correlation_id, version, answer, written } => {
+                // What's ready doesn't wait for what isn't.
+                if !answer.is_finished() && !buf.is_empty() {
+                    if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
+                        return false;
+                    }
+                    buf.clear();
+                    has = None;
+                }
+                let (resp, hold) = match answer.await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!(error = %e, "a fetch failed");
+                        break;
+                    }
+                };
+                fetched = Some((hold, written));
+                if let Err(e) = encode_response(&mut buf, correlation_id, ApiKey::Fetch, version, &resp) {
+                    warn!(error = %e, version, "encoding a fetch's answer");
+                    break;
+                }
             }
             Out::Response { correlation_id, api, version, body, _until } => {
                 let resp = match body {
@@ -663,12 +704,20 @@ async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::R
             }
         }
         // Coalesce pipelined responses into one write.
-        if rx.is_empty() || buf.len() > 1 << 20 {
+        if rx.is_empty() || buf.len() > 1 << 20 || fetched.is_some() {
             if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
                 return false;
             }
             buf.clear();
+            // (A large answer's memory isn't the connection's for good.)
+            if buf.capacity() > 2 << 20 {
+                buf = BytesMut::with_capacity(64 * 1024);
+            }
             has = None;
+            if let Some((hold, written)) = fetched.take() {
+                drop(hold);
+                let _ = written.send(());
+            }
         }
     }
     if !buf.is_empty() && w.write_all(&buf).await.is_err() {
