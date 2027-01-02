@@ -64,6 +64,8 @@ pub struct Stream {
     pub usage: Usage,
     pub ingress: Bucket,
     pub egress: Bucket,
+    /// Where its requests wait to unpack batches, one at a time ([`crate::records::apart`]).
+    pub unpacking: crate::records::Place,
     /// This node's tenure of the stream (the fleet).
     pub tenure: Tenure,
 }
@@ -442,6 +444,7 @@ impl Broker {
             usage: Usage::default(),
             ingress: Bucket::default(),
             egress: Bucket::default(),
+            unpacking: Default::default(),
             tenure: Tenure::default(),
         }
     }

@@ -48,7 +48,7 @@ async fn scan(b: &Broker, stream: &Stream, topic: &Topic, p: &Partition, mut off
                 });
                 read.map(|()| found)
             };
-            let found = records::apart(h.compression() != 0, find).await?;
+            let found = records::apart(&stream.unpacking, h.compression() != 0, find).await?;
             if let Some(found) = found.with_context(|| format!("the batch at offset {}", h.base_offset))? {
                 return Ok(Some(found));
             }

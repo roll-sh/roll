@@ -6,17 +6,32 @@
 //! Batches are taken one after the other, and a batch's records too ([`each`]), never collected, and few
 //! are unpacked at a time ([`apart`]).
 
+use anyhow::Context as _;
 use bytes::{Bytes, BytesMut};
 use kafka_protocol::compression::TooLarge;
 use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{Compression, Record, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions, TimestampType};
 use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::time::Duration;
 use stream_log::AbortedTxn;
 use stream_log::batch::{self, BatchOptions, Header, NewRecord};
 use tokio::sync::Semaphore;
 
-/// How many requests unpack batches at once on a node.
+/// How many requests unpack batches at once on a node, and for how long one waits for that.
 static UNPACKING: Semaphore = Semaphore::const_new(2);
+const WAITS: Duration = Duration::from_secs(30);
+
+/// A stream's own place: one of its requests at a time stands in line for the node's. So nobody waits
+/// behind more than one request of each other stream.
+#[derive(Clone)]
+pub struct Place(Arc<Semaphore>);
+
+impl Default for Place {
+    fn default() -> Self {
+        Place(Arc::new(Semaphore::new(1)))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Decoded {
@@ -47,15 +62,17 @@ pub fn is_too_large(e: &anyhow::Error) -> bool {
     e.is::<TooLarge>()
 }
 
-/// Run `f`, which decodes batches. If some are `packed` that takes a while: it's done on a thread of
-/// its own, and for few requests at a time. (One that's given up goes on, and keeps its place until then.)
-pub async fn apart<T: Send + 'static>(packed: bool, f: impl FnOnce() -> T + Send + 'static) -> anyhow::Result<T> {
+/// Run `f`, which decodes batches of the stream that `own` is of. If some are `packed` that takes a while:
+/// it's done on a thread of its own, and for few requests at a time. (One that's given up goes on, and
+/// keeps its places until then.)
+pub async fn apart<T: Send + 'static>(own: &Place, packed: bool, f: impl FnOnce() -> T + Send + 'static) -> anyhow::Result<T> {
     if !packed {
         return Ok(f());
     }
-    let place = UNPACKING.acquire().await?;
+    let places = async { anyhow::Ok((own.0.clone().acquire_owned().await?, UNPACKING.acquire().await?)) };
+    let places = tokio::time::timeout(WAITS, places).await.context("too many batches are being unpacked; retry")??;
     let run = move || {
-        let _place = place;
+        let _places = places;
         f()
     };
     Ok(tokio::task::spawn_blocking(run).await?)
@@ -155,6 +172,21 @@ mod tests {
             if codec != Compression::None {
                 assert!(b.len() < 50 * 100, "{codec:?} should compress");
             }
+        }
+    }
+
+    /// Whoever has many requests in line holds up nobody for longer than one of them.
+    #[tokio::test]
+    async fn a_stream_has_one_place_in_line() {
+        let (many, other) = (Place::default(), Place::default());
+        let slow = || std::thread::sleep(Duration::from_millis(200));
+        let all: Vec<_> = (0..10).map(|_| (many.clone(), slow)).map(|(p, f)| tokio::spawn(async move { apart(&p, true, f).await })).collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let began = std::time::Instant::now();
+        apart(&other, true, || ()).await.unwrap();
+        assert!(began.elapsed() < Duration::from_millis(150) && !all[1].is_finished(), "{:?}", began.elapsed());
+        for a in all {
+            a.await.unwrap().unwrap();
         }
     }
 
