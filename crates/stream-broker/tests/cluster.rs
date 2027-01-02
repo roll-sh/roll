@@ -2075,8 +2075,15 @@ async fn what_a_producer_has_no_answer_for_isnt_stored() {
         let (owner, other) = owner_and_other(&nodes);
         create_topic(other, "steady", serde_json::json!({})).await;
         let id = stream_id(owner);
+        // (An owner says for a moment yet that it serves the stream when it's the next one's.)
+        let tenure = |n: &TestNode| match n.broker.stream(&id)?.tenure.serving() {
+            fleet::Serving::Yes { generation, .. } => Some(generation),
+            _ => None,
+        };
+        let mut had = None;
         for round in 0..3 {
-            let now = nodes.iter().find(|n| serving(n, &id)).unwrap();
+            let now = nodes.iter().find(|n| tenure(n) > had).unwrap();
+            had = tenure(now);
             let end = |n: &TestNode| n.broker.log(&n.broker.stream(&id).unwrap().topic("steady").unwrap(), &n.broker.stream(&id).unwrap().topic("steady").unwrap().partition(0).unwrap()).unwrap().log_end();
             let before = end(now);
             let (mut answers, mut asks) = tokio::io::split(connected(by, now, nodes.iter().find(|n| n.id != now.id).unwrap()).await);
@@ -2107,13 +2114,15 @@ async fn what_a_producer_has_no_answer_for_isnt_stored() {
                 heard
             };
             let moves = async {
+                // (Until it's served it would only wait for the next owner.)
+                eventually("its connection", T, || now.broker.stream(&id).is_some_and(|s| s.tenure.active() > 0)).await;
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 assert!(now.cluster.handoff(&fleet::key(&id)));
             };
             let (heard, ()) = tokio::join!(hears, moves);
             asking.abort();
-            eventually("the next owner", T, || nodes.iter().any(|n| serving(n, &id))).await;
-            let stored = end(nodes.iter().find(|n| serving(n, &id)).unwrap()) - before;
+            eventually("the next owner", T, || nodes.iter().any(|n| tenure(n) > had)).await;
+            let stored = end(nodes.iter().find(|n| tenure(n) > had).unwrap()) - before;
             assert!(heard > 0 && heard == stored, "{by:?}, round {round}: {heard} answers, {stored} stored");
         }
     }
