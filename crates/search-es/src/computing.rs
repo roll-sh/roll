@@ -62,6 +62,21 @@ pub(crate) enum Late {
     Behind(Duration),
 }
 
+/// From here on a document's bytes alone take some milliseconds to go through.
+const LARGE: usize = 32 << 10;
+
+/// `f`, which goes through a document of `len` bytes: a large one off the reactor.
+pub(crate) fn read<T>(len: usize, f: impl FnOnce() -> T) -> T {
+    if len > LARGE { steps::aside(f) } else { f() }
+}
+
+/// `f`, a part of a request on the reactor's threads that may wait for what somebody else's document holds: then it leaves them.
+pub(crate) fn beside_others<T>(f: impl FnOnce() -> T) -> T {
+    let _said = thread_time::until(thread_time::said());
+    thread_time::when_long(steps::leave);
+    f()
+}
+
 /// `f`, which computes something for one document: it fails once the time is used up. Outside of a request (a by-query run, which goes
 /// through millions of them, or a watch) each has the whole cap.
 pub(crate) fn for_a_document<T>(cluster: &Cluster, f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {

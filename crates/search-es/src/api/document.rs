@@ -280,7 +280,7 @@ pub async fn index_one_ahead(ctx: &Ctx<'_>, expr: &str, args: WriteArgs, source:
     let Some(initial_ds) = initial_ds else {
         return index_resolved(ctx, target, args, source, auto_id, &named).await.map(Indexed::Done);
     };
-    let original = parse_doc(&source).ok();
+    let original = crate::computing::read(source.len(), || parse_doc(&source)).ok();
     let mut args = args;
     // The failure document names the id a write was given or generated (ingest runs before
     // ids are generated, so its failures name only a given one).
@@ -385,7 +385,7 @@ async fn index_resolved(ctx: &Ctx<'_>, target: write::Target, mut args: WriteArg
     let cluster = ctx.cluster;
     let mut id = args.id.clone().unwrap_or_else(crate::meta::names::time_based_id);
     let mut executed = Vec::new();
-    let value = parse_doc(&source)?;
+    let value = crate::computing::read(source.len(), || parse_doc(&source))?;
     // Ingest runs before auto ids exist.
     let ingest_args = if auto_id { std::borrow::Cow::Owned(WriteArgs { id: None, ..args.clone() }) } else { std::borrow::Cow::Borrowed(&args) };
     let requested = target.index.name.clone();
@@ -680,15 +680,15 @@ pub fn get_one(ctx: &Ctx, idx: &Arc<IndexMeta>, id: &str, args: &GetArgs) -> EsR
     }
     let t = std::time::Instant::now();
     if args.realtime {
-        shard.shard.note_realtime_get(id.as_bytes()).map_err(crate::engine::convert::index_error)?;
+        crate::computing::beside_others(|| shard.shard.note_realtime_get(id.as_bytes())).map_err(crate::engine::convert::index_error)?;
     }
     // Vectors kept out of the stored source come back from the vector values: every reader of
     // a get (the get APIs, `_update`, the knn `lookup` builder) sees them as Elasticsearch's does.
     let table = engine.table();
     let mut doc = if table.stripped_vectors.is_empty() {
-        shard.shard.get(id.as_bytes(), args.realtime)
+        crate::computing::beside_others(|| shard.shard.get(id.as_bytes(), args.realtime))
     } else {
-        shard.shard.get_with_vectors(id.as_bytes(), args.realtime, &crate::engine::source_vectors::numbers(&table.stripped_vectors))
+        crate::computing::beside_others(|| shard.shard.get_with_vectors(id.as_bytes(), args.realtime, &crate::engine::source_vectors::numbers(&table.stripped_vectors)))
     }
     .map_err(crate::engine::convert::index_error)?;
     if let Some(d) = &mut doc {

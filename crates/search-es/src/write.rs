@@ -563,7 +563,7 @@ pub async fn prepare_checked(
         ctx.requested_templates = requested.clone();
         ctx.template_params = params.clone();
         ctx.join_routing = Some(routing.is_some());
-        let mut parsed = crate::document::parse_document(&idx.mapping, &ctx, value, Some(source), Some(id))?;
+        let mut parsed = crate::computing::read(source.len(), || crate::document::parse_document(&idx.mapping, &ctx, value, Some(source), Some(id)))?;
         if let Some(update) = parsed.dynamic_update {
             if let Some(check) = check {
                 check(&idx)?;
@@ -646,7 +646,7 @@ pub async fn prepare_checked(
                 }
             })?;
             let meta = DocMeta { id: &gen_id, routing: None, source: stored.source, ignored_source: stored.ignored_source, tsid: Some((&tsid, routing.unwrap_or(""))) };
-            let doc = crate::computing::for_a_document(cluster, || convert::to_indexable(&table, &parsed, &meta))?;
+            let doc = crate::computing::read(source.len(), || crate::computing::for_a_document(cluster, || convert::to_indexable(&table, &parsed, &meta)))?;
             let shard_id = crate::meta::routing::shard_for(&idx, &gen_id, routing);
             let shard = engine.shard(shard_id).clone();
             return Ok(Prepared { engine, shard, index: idx, doc, id: gen_id, tsdb: Some(desc), source: source.clone(), routing: routing.map(str::to_string) });
@@ -666,7 +666,7 @@ pub async fn prepare_checked(
             }
         }
         let meta = DocMeta { id, routing, source: stored.source, ignored_source: stored.ignored_source, tsid: None };
-        let doc = crate::computing::for_a_document(cluster, || convert::to_indexable(&table, &parsed, &meta))?;
+        let doc = crate::computing::read(source.len(), || crate::computing::for_a_document(cluster, || convert::to_indexable(&table, &parsed, &meta)))?;
         let shard_id = crate::meta::routing::shard_for(&idx, id, routing);
         let shard = engine.shard(shard_id).clone();
         return Ok(Prepared { engine, shard, index: idx, doc, id: id.to_string(), tsdb: None, source: source.clone(), routing: routing.map(str::to_string) });
@@ -1012,7 +1012,7 @@ pub fn apply_index(cluster: &Cluster, p: Prepared, args: &WriteArgs, auto_id: bo
     p.shard.check_write()?;
     let t = std::time::Instant::now();
     // (Analysis, and what it takes, is the shard's.)
-    let (r, over) = crate::computing::timed(cluster, || p.shard.shard.index(op));
+    let (r, over) = crate::computing::read(p.source.len(), || crate::computing::timed(cluster, || p.shard.shard.index(op)));
     let c = &p.shard.counters;
     let took = t.elapsed().as_nanos() as u64;
     c.index_time_nanos.fetch_add(took, std::sync::atomic::Ordering::Relaxed);

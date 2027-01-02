@@ -65,7 +65,7 @@ pub fn until(until: Until) -> Said {
     Said {
         before,
         over: OVER.take(),
-        long: LONG.take(),
+        long: LONG.get(),
         #[cfg(debug_assertions)]
         thread: std::thread::current().id(),
     }
@@ -93,6 +93,14 @@ fn look_soon() {
 /// For who does it on a thread that others need, and leaves it then.
 pub fn when_long(f: fn()) {
     LONG.set(Some(f));
+}
+
+/// From here on it takes long, whoever looks at the clock or not: it waits for somebody else's work, or writes much.
+pub fn takes_long() {
+    if let Some(f) = LONG.get() {
+        THEN.set(Some(Instant::now() + AGAIN));
+        f();
+    }
 }
 
 /// Whether the work since the last [`until`] had anything to [`spend`].
