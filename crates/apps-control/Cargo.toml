@@ -33,6 +33,7 @@ budget = { path = "../budget" }
 bytes.workspace = true
 chrono.workspace = true
 code-sql.workspace = true
+steps.workspace = true
 croner.workspace = true
 flate2.workspace = true
 futures.workspace = true

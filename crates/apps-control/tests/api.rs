@@ -17318,3 +17318,29 @@ async fn a_demoted_admins_production_deployment_goes_on_after_a_restart() {
     assert!(env["held_why"].is_null() && env["held_after"].is_null(), "{env}");
     assert!(w.fake.instances(&id).iter().any(|(_, dep, st)| *dep == d && *st == FakeState::Running), "production runs");
 }
+
+/// `/__roll/image`: a page's pictures, all asked for at once, all come; the next visitor's are the same
+/// ones, also where the app answers each visitor for themselves; and the gates are asked each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pages_resized_pictures_all_come() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let (id, h) = (svc["id"].as_str().unwrap().to_string(), host(&svc["environments"][0]["url"]));
+    let picture = |n: usize, who: &str| {
+        let r = Request::builder().uri(format!("/__roll/image?url=/pictures/{n}&w=640")).header("host", &h).header("accept", "image/webp").header("cookie", format!("who={who}"));
+        let answer = w.public.clone().oneshot(r.body(Body::empty()).unwrap());
+        async move {
+            let r = answer.await.unwrap();
+            let (st, kind, how) = (r.status(), r.headers().get("content-type").cloned(), r.headers().get("x-roll-image").cloned());
+            let len = r.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+            let body = r.into_body().collect().await.unwrap().to_bytes();
+            assert!(st != StatusCode::OK || (kind.unwrap() == "image/webp" && len == Some(body.len())), "{n}");
+            (st, how.map(|v| v.to_str().unwrap().to_string()).unwrap_or_default())
+        }
+    };
+    let page = |who: &'static str| futures::future::join_all((0..30).map(move |n| picture(n, who)));
+    assert!(page("ada").await.iter().all(|(st, how)| *st == StatusCode::OK && how == "miss"));
+    assert!(page("bob").await.iter().all(|(st, how)| *st == StatusCode::OK && how == "hit"), "made once for the same bytes");
+    call(&w.api, "PUT", &format!("/v1/apps/services/{id}/environments/production"), Some(json!({"access": {"token": "a-token-that-is-long-enough-1"}}))).await;
+    assert!(page("bob").await.iter().all(|(st, _)| *st == StatusCode::UNAUTHORIZED));
+}

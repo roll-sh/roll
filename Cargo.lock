@@ -399,6 +399,7 @@ dependencies = [
  "s3-store",
  "serde",
  "serde_json",
+ "steps",
  "tar",
  "tempfile",
  "thiserror 2.0.21",

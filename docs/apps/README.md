@@ -4322,17 +4322,25 @@ metadata dropped; inputs over 25 MiB or 50 megapixels refused before decoding). 
 fetched in process as the visitor's own request for it would be (through the environment's
 proxy with their headers), so its access, allow list, firewall and rate limit hold, and a static
 site's files and an app's answers both work; only a path of its own, never a URL elsewhere, and
-only an answer that says it's an image. What's made is kept on the node (64 MiB, the newest
-kept; `x-roll-image: hit`), keyed by the environment, its live deployment, the host, the path and
-the plan, so a deploy never answers an old file's image; it carries the source's own
-`Cache-Control`, or a minute. Kept is what's the same for every visitor: nothing where an edge
-function runs, a site's rule has a condition or sends the path elsewhere, traffic is split or a
-rollout is under way; else a site's files are, and an app's answer unless it says `private`,
-`no-store` or `no-cache`, sets a cookie or varies by anything but `Accept`, `Accept-Encoding` and
-`Origin`. For a visitor with a cookie or `Authorization` the app says so itself, with `public` or
-`s-maxage`; without, the image is made for each of their requests, so an app with many pictures
-does well to send `Cache-Control: public`. A kept image counts against the environment's rate
-limit as its source would. At most two transforms run at once on a node. `images.rs`'s tests.
+only an answer that says it's an image. What's made is kept on the node (64 MiB, the newest kept;
+`x-roll-image: hit`) under the environment, the source's bytes and the plan, so the same bytes are
+worked on once, whoever they're for; what the app marks `no-store` isn't kept. Where every visitor
+is answered alike, the source isn't asked for again either: the environment's gates are, and its
+rate limit counts it. A site's files are alike for all, and so is an app's answer unless it says
+`private`, `no-store` or `no-cache`, sets a cookie or varies by anything but `Accept`,
+`Accept-Encoding` and `Origin`; for a visitor with a cookie or `Authorization` the app says so
+itself, with `public` or `s-maxage`. Nothing is where an edge function runs, a site's rule has a
+condition or sends the path elsewhere, traffic is split or a rollout is under way. It's keyed by
+the live deployment, the host, the path and the plan, so a deploy never answers an old file's
+image. An answer carries the source's own `Cache-Control`, or a minute.
+
+Transforms run on half of a node's processors, two at most, and one at a time for an environment
+while others wait. A request that waits holds no image: sources are read as there's room for them
+(128 MiB on a node, 32 MiB an environment's), and what's made is at most 128 MiB (64 MiB an
+environment's), kept or on its way to visitors, who have five minutes to take one. A page's
+pictures may all be asked for at once (4,096 requests an environment, 8,192 a node). Past that, or
+after 50 s of waiting, the answer is a 503 with `Retry-After`.
+`images.rs`'s tests, `a_pages_resized_pictures_all_come`.
 
 ## Views
 

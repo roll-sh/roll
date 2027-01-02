@@ -74,7 +74,7 @@ pub struct Limits {
     pub max_pixels: u64,
     /// Largest side of an output (2500, Supabase's).
     pub max_side: u32,
-    /// Cap on any one allocation a decoder makes.
+    /// Cap on any one allocation a decoder makes, and on the unpacked image (its header says how large).
     pub max_alloc: u64,
     /// The work stops (between stages) after this long.
     pub timeout: Duration,
@@ -213,6 +213,9 @@ fn run(mut d: impl ImageDecoder, limits: &Limits) -> Result<Decoded, ImageError>
     if pixels > limits.max_pixels {
         return Err(ImageError::TooLarge(format!("images over {} megapixels can't be transformed ({w}×{h})", limits.max_pixels / 1_000_000)));
     }
+    if d.total_bytes() > limits.max_alloc {
+        return Err(ImageError::TooLarge(format!("the image is too large to transform: {} MB unpacked", d.total_bytes() / 1_000_000)));
+    }
     let mut l = decoder_limits(limits);
     l.max_image_width = Some(w);
     l.max_image_height = Some(h);
@@ -316,44 +319,57 @@ impl Pixels {
         }
     }
 
+    /// Each RGBA pixel as the RGB that `of` makes of it, in place: a copy would be as large again.
+    fn without_alpha(&mut self, of: impl Fn([u8; 4]) -> [u8; 3]) {
+        let n = self.data.len() / 4;
+        for i in 0..n {
+            let p = [self.data[4 * i], self.data[4 * i + 1], self.data[4 * i + 2], self.data[4 * i + 3]];
+            self.data[3 * i..3 * i + 3].copy_from_slice(&of(p));
+        }
+        self.data.truncate(3 * n);
+        self.channels = 3;
+    }
+
     /// RGBA whose every pixel is opaque becomes RGB (smaller to encode, and JPEG-able).
     fn drop_opaque_alpha(&mut self) {
         if self.channels == 4 && self.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255) {
-            self.data = self.data.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-            self.channels = 3;
+            self.without_alpha(|p| [p[0], p[1], p[2]]);
         }
     }
 
     /// Composite onto white and drop alpha (for JPEG).
     fn flatten(&mut self) {
         if self.channels == 4 {
-            self.data = self
-                .data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|p| {
-                    let a = p[3] as u32;
-                    let mix = |c: u8| ((c as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
-                    [mix(p[0]), mix(p[1]), mix(p[2])]
-                })
-                .collect();
-            self.channels = 3;
+            self.without_alpha(|p| {
+                let a = p[3] as u32;
+                let mix = |c: u8| ((c as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
+                [mix(p[0]), mix(p[1]), mix(p[2])]
+            });
         }
     }
 
-    fn resize(self, g: &Geometry) -> Result<Pixels, ImageError> {
+    fn resize(mut self, g: &Geometry) -> Result<Pixels, ImageError> {
         if g.crop.is_none() && g.width == self.width && g.height == self.height {
             return Ok(self);
         }
         let pt = if self.channels == 4 { fr::PixelType::U8x4 } else { fr::PixelType::U8x3 };
-        let src = fr::images::ImageRef::new(self.width, self.height, &self.data, pt).map_err(|e| ImageError::Internal(e.to_string()))?;
+        let internal = |e: &dyn fmt::Display| ImageError::Internal(e.to_string());
+        // Transparent pixels weigh less: multiplied in place here, as the resizer would in a copy of them all.
+        let alpha = fr::MulDiv::new();
+        if self.channels == 4 {
+            let mut own = fr::images::Image::from_slice_u8(self.width, self.height, &mut self.data, pt).map_err(|e| internal(&e))?;
+            alpha.multiply_alpha_inplace(&mut own).map_err(|e| internal(&e))?;
+        }
+        let src = fr::images::ImageRef::new(self.width, self.height, &self.data, pt).map_err(|e| internal(&e))?;
         let mut dst = fr::images::Image::new(g.width, g.height, pt);
-        let mut opts = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Lanczos3));
+        let mut opts = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Lanczos3)).use_alpha(false);
         if let Some((l, t, w, h)) = g.crop {
             opts = opts.crop(l, t, w, h);
         }
-        fr::Resizer::new().resize(&src, &mut dst, &opts).map_err(|e| ImageError::Internal(e.to_string()))?;
+        fr::Resizer::new().resize(&src, &mut dst, &opts).map_err(|e| internal(&e))?;
+        if self.channels == 4 {
+            alpha.divide_alpha_inplace(&mut dst).map_err(|e| internal(&e))?;
+        }
         Ok(Pixels { data: dst.into_vec(), width: g.width, height: g.height, channels: self.channels })
     }
 
