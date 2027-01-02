@@ -17344,3 +17344,164 @@ async fn a_pages_resized_pictures_all_come() {
     call(&w.api, "PUT", &format!("/v1/apps/services/{id}/environments/production"), Some(json!({"access": {"token": "a-token-that-is-long-enough-1"}}))).await;
     assert!(page("bob").await.iter().all(|(st, _)| *st == StatusCode::UNAUTHORIZED));
 }
+
+/// A picture through `/__roll/image`: the answer's status, and whether it was at hand (`hit`) or made (`miss`).
+async fn resized(w: &World, host: &str, path: &str, headers: &[(&str, &str)]) -> (u16, String) {
+    let url = url::form_urlencoded::byte_serialize(path.as_bytes()).collect::<String>();
+    let mut r = Request::builder().uri(format!("/__roll/image?url={url}&w=640&f=png")).header("host", host);
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    let mut r = r.body(Body::empty()).unwrap();
+    // (Who comes from `from` comes from there.)
+    let from = headers.iter().find(|(k, _)| *k == "x-from").map_or("198.51.100.7:4000", |(_, v)| v);
+    r.extensions_mut().insert(axum::extract::ConnectInfo(from.parse::<std::net::SocketAddr>().unwrap()));
+    let r = w.public.clone().oneshot(r).await.unwrap();
+    assert!(!r.headers().contains_key("x-roll-alike"), "nodes say that to each other");
+    (r.status().as_u16(), r.headers().get("x-roll-image").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default())
+}
+
+/// What's made of a picture goes to the next visitor only when the app's answer is everyone's: by what it
+/// says of itself, and for somebody whom the app may know only when it says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resized_picture_goes_to_others_when_its_everyones() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let h = host(&svc["environments"][0]["url"]);
+    let (ada, bob) = ([("cookie", "who=ada")], [("cookie", "who=bob")]);
+    let of = |headers: &[&str]| format!("/portraits/a?{}", headers.iter().map(|h| format!("h={}", h.replace(' ', "%20"))).collect::<Vec<_>>().join("&"));
+    for (says, everyones) in [
+        (&[][..], false),
+        (&["cache-control:max-age=60"], false),
+        (&["cache-control:private"], false),
+        (&["cache-control:no-store"], false),
+        (&["cache-control:public, no-cache"], false),
+        (&["cache-control:public", "set-cookie:seen=1"], false),
+        (&["cache-control:public", "vary:cookie"], false),
+        (&["cache-control:public", "vary:accept-language"], false),
+        (&["cache-control:public", "vary:*"], false),
+        (&["cache-control:public"], true),
+        (&["cache-control:public, max-age=0", "vary:accept-encoding, origin"], true),
+        (&["cache-control:s-maxage=60"], true),
+    ] {
+        assert_eq!(resized(&w, &h, &of(says), &ada).await, (200, "miss".into()), "{says:?}");
+        assert_eq!(resized(&w, &h, &of(says), &bob).await, (200, if everyones { "hit" } else { "miss" }.into()), "{says:?}");
+    }
+    // A stranger's is the next stranger's, and not that of somebody the app may know.
+    for (who, how) in [(&[][..], "miss"), (&[], "hit"), (&ada, "miss"), (&[("authorization", "Bearer b")], "miss")] {
+        assert_eq!(resized(&w, &h, "/portraits/b", who).await, (200, how.into()), "{who:?}");
+    }
+}
+
+/// Whoever asks for a picture that's at hand meets the environment's gates as for the app's own. And what
+/// an environment that isn't open to all answers is for its visitor's browser alone to keep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_environment_that_closes_keeps_its_answers_from_others() {
+    let w = world().await;
+    let token = "a-token-that-is-long-enough-1";
+    let with_token = format!("roll_access_production={token}; __Host-roll_access_production={token}");
+    let body = json!({ "project": w.project, "name": "web", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80}, "variables": {"FAKE_CACHE": "public, max-age=600, s-maxage=60"} });
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(body)).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let (env, h) = (format!("/v1/apps/services/{id}/environments/production"), host(&svc["environments"][0]["url"]));
+    let set = async |to: Value| {
+        let (st, e) = call(&w.api, "PUT", &env, Some(to)).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+    };
+    let path = "/portraits/a?h=cache-control:public";
+    assert_eq!(resized(&w, &h, path, &[]).await.1, "miss");
+    assert_eq!(resized(&w, &h, path, &[]).await.1, "hit");
+    for (closes, opens, status) in [
+        (json!({"access": {"token": token}}), json!({"access": null}), 401),
+        (json!({"allow_ips": ["203.0.113.0/24"]}), json!({"allow_ips": []}), 403),
+        (json!({"firewall": [{"action": "deny", "path": "/portraits/*"}]}), json!({"firewall": []}), 403),
+        (json!({"maintenance": {"message": "back soon"}}), json!({"maintenance": null}), 503),
+        (json!({"paused": true}), json!({"paused": false}), 503),
+    ] {
+        set(closes.clone()).await;
+        assert_eq!(resized(&w, &h, path, &[]).await.0, status, "{closes}");
+        set(opens).await;
+    }
+    let kept_by = async |path: &str, cookie: &str| {
+        let r = w.public.clone().oneshot(Request::builder().uri(path).header("host", &h).header("cookie", cookie).body(Body::empty()).unwrap()).await.unwrap();
+        let said = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string());
+        (said("cache-control").unwrap_or_default(), said("cdn-cache-control"))
+    };
+    let (own, none) = ("no-store".to_string(), String::new());
+    let open = kept_by("/", "").await;
+    assert_eq!(open, ("public, max-age=600, s-maxage=60".into(), None));
+    set(json!({"access": {"token": token}})).await;
+    // Who's let in gets the one at hand, as theirs.
+    assert_eq!(resized(&w, &h, path, &[("cookie", &with_token)]).await, (200, "hit".into()));
+    let picture = format!("/__roll/image?url={}&w=640&f=png", url::form_urlencoded::byte_serialize(path.as_bytes()).collect::<String>());
+    for (path, says) in [("/", "private, max-age=600"), ("/portraits/b", "private"), ("/portraits/b?h=cache-control:no-store", "no-store"), (&picture, "private")] {
+        assert_eq!(kept_by(path, &with_token).await, (says.into(), Some(own.clone())), "{path}");
+    }
+    // A header of the environment's own doesn't open it again.
+    set(json!({"headers": [{"path": "/*", "set": {"Cache-Control": "public, max-age=60"}, "replace": true}]})).await;
+    assert_eq!(kept_by("/", &with_token).await, ("private, max-age=60".into(), Some(own)));
+    set(json!({"headers": [], "access": null})).await;
+    assert_eq!((kept_by("/", "").await, kept_by("/portraits/b", "").await), (open, (none, None)), "open again, as the app says it");
+    // What nodes ask each other, a visitor can't.
+    let r = w.public.clone().oneshot(Request::builder().uri("/hello").header("host", &h).header("x-roll-ask", "1").header("x-roll-alike", "?").body(Body::empty()).unwrap()).await.unwrap();
+    assert!(r.status() == StatusCode::OK && !r.headers().contains_key("x-roll-alike"));
+}
+
+/// Nothing is kept where something behind the gates still looks at who asks: an edge function, a rewrite
+/// to a service with gates of its own, a site's rule with a condition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resized_picture_isnt_kept_where_a_guard_comes_later() {
+    let w = world().await;
+    // A server's middleware that lets in who has its cookie.
+    let (_, api) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "api", "source": {"kind": "upload"} }))).await;
+    let id = api["id"].as_str().unwrap().to_string();
+    let tree = tempfile::tempdir().unwrap();
+    for (name, text) in [("package.json", r#"{"name":"api","scripts":{"start":"node server.js"}}"#), ("server.js", "x"), ("middleware.ts", "export default () => new Response('no');\nexport const config = { matcher: [\"/portraits/members/*\"] };\n")] {
+        std::fs::write(tree.path().join(name), text).unwrap();
+    }
+    let mut bundle = Vec::new();
+    roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
+    let req = Request::post(format!("/v1/apps/services/{id}/environments/production/deploys")).header("content-type", "application/gzip").body(Body::from(bundle)).unwrap();
+    let d: Value = serde_json::from_slice(&w.api.clone().oneshot(req).await.unwrap().into_body().collect().await.unwrap().to_bytes()).unwrap();
+    settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    let h = host(&call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await.1["url"]);
+    let body = json!({ "project": w.project, "name": "api-functions", "source": {"kind": "image", "image": "nginx:1.27"}, "build": {"builder": "functions"}, "run": {"port": 80, "min_instances": 1}, "functions_for": id, "variables": {"FAKE_GUARD": "1"} });
+    let (st, functions) = call(&w.api, "POST", "/v1/apps/services", Some(body)).await;
+    assert_eq!(st, StatusCode::CREATED, "{functions}");
+    let fid = functions["id"].as_str().unwrap().to_string();
+    settled(&w, &fid, "production", functions["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let (members, open) = ("/portraits/members/a?h=cache-control:public", "/portraits/a?h=cache-control:public");
+    // (The functions are found a moment after they're there.)
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while resized(&w, &h, members, &[]).await.0 != 403 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(resized(&w, &h, members, &[("cookie", "let=in")]).await.0, 200);
+    assert_eq!(resized(&w, &h, members, &[]).await.0, 403);
+    assert_eq!((resized(&w, &h, open, &[]).await.1, resized(&w, &h, open, &[]).await.1), ("miss".into(), "hit".into()), "a path without one");
+    // The function gone, nothing from its time is there.
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{fid}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_ne!(resized(&w, &h, members, &[]).await.1, "hit");
+
+    // A site: one rule to a service, and one for who has a cookie, to another site.
+    let (pics, _) = image_service(&w, "pics", json!({"port": 80})).await;
+    let origin = axum::Router::new().fallback(|| async { ([("content-type", "image/png"), ("cache-control", "public")], apps_control::runtime::fake::PICTURE) });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(axum::serve(l, origin).into_future());
+    *w.fake.site_redirects.lock() = format!("/pics/* service:pics/portraits/:splat?h=cache-control:public 200\n/assets/* http://{at}/:splat 200 Cookie=member\n");
+    w.code.push("edededededed", "site", &[("package.json", r#"{"name":"site","scripts":{"build":"vite build"},"devDependencies":{"vite":"5.0.0"}}"#)]);
+    let (_, site) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    settled(&w, site["id"].as_str().unwrap(), "production", site["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let h = host(&site["environments"][0]["url"]);
+    assert_eq!(resized(&w, &h, "/pics/a", &[]).await.0, 200);
+    let (st, e) = call(&w.api, "PUT", &format!("/v1/apps/services/{}/environments/production", pics["id"].as_str().unwrap()), Some(json!({"allow_ips": ["198.51.100.0/24"]}))).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    assert_eq!((resized(&w, &h, "/pics/a", &[]).await.0, resized(&w, &h, "/pics/a", &[("x-from", "203.0.113.1:4000")]).await.0), (200, 403), "the service's allow list");
+    // The rule reads a path as it was asked, also where a file has the plain one.
+    for path in ["/assets/members.png", "/assets/app.js;x", "/assets/%2e%2e/assets/app.js"] {
+        let (member, stranger) = (resized(&w, &h, path, &[("cookie", "member=1")]).await.0, resized(&w, &h, path, &[]).await.0);
+        assert!(member == 200 && stranger != 200, "{path}: {member}, {stranger}");
+    }
+}
