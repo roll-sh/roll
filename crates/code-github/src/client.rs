@@ -723,33 +723,11 @@ impl GitHub {
             .await
     }
 
-    /// Pull requests in any state, most recently updated first, back to `since` (unix seconds;
-    /// a pull request without `updated_at` counts as recent).
-    pub async fn pull_requests_updated_since(
-        &self,
-        installation: u64,
-        owner: &str,
-        repo: &str,
-        since: u64,
-    ) -> Result<Vec<PullRequest>> {
-        let mut out = Vec::new();
-        let mut next = Some(repo_path(owner, repo, "/pulls?state=all&sort=updated&direction=desc&per_page=100"));
-        let mut pages = 0;
-        while let Some(url) = next.take() {
-            pages += 1;
-            if pages > self.opts.max_pages {
-                break;
-            }
-            let raw = self.execute(Who::Installation(installation), Method::GET, &url, None).await?;
-            let page: Vec<PullRequest> = decode(&raw.body)?;
-            let recent = |p: &PullRequest| {
-                p.updated_at.as_deref().and_then(parse_timestamp).is_none_or(|t| t >= since)
-            };
-            let older = page.iter().any(|p| !recent(p));
-            out.extend(page.into_iter().filter(recent));
-            next = if older { None } else { raw.next };
-        }
-        Ok(out)
+    /// One page (from 1) of a repository's pull requests in any state, the last updated first, and whether another one follows.
+    pub async fn pull_requests_page(&self, installation: u64, owner: &str, repo: &str, page: u32) -> Result<(Vec<PullRequest>, bool)> {
+        let url = repo_path(owner, repo, &format!("/pulls?state=all&sort=updated&direction=desc&per_page=100&page={page}"));
+        let raw = self.execute(Who::Installation(installation), Method::GET, &url, None).await?;
+        Ok((decode(&raw.body)?, raw.next.is_some() && page < self.opts.max_pages))
     }
 
     /// Open a pull request from `head` (a branch of the same repository) into `base`.

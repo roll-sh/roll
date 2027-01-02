@@ -1344,6 +1344,11 @@ const GH_SECRET: &str = "github webhook secret";
 /// Every node runs the GitHub App (its API unreachable: the events used here need no calls), and
 /// `acme/app` is connected to GitHub's acme/app.
 async fn github_net(name: &str) -> (Net, String) {
+    github_net_at(name, format!("http://{}:9/api", [127, 0, 0, 1].map(|b: u8| b.to_string()).join(".")), Duration::from_secs(2)).await
+}
+
+/// [`github_net`] with GitHub's API at `api`, asked for up to `patience`.
+async fn github_net_at(name: &str, api: String, patience: Duration) -> (Net, String) {
     let net = net(name, 3).await;
     let repo_id = net.repo(0, "app").await;
     let link = json!({
@@ -1361,9 +1366,9 @@ async fn github_net(name: &str) -> (Net, String) {
         use rsa::pkcs1::EncodeRsaPrivateKey;
         let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap().to_pkcs1_pem(rsa::pkcs8::LineEnding::LF).unwrap().to_string();
         let mut config = code_github::AppConfig::new(1, key, GH_SECRET, "roll-test");
-        config.api_base = format!("http://{}:9/api", [127, 0, 0, 1].map(|b: u8| b.to_string()).join("."));
+        config.api_base = api.clone();
         config.web_base = "https://github.com".into();
-        let client = code_github::ClientOptions { max_retries: 0, timeout: Duration::from_secs(2), ..Default::default() };
+        let client = code_github::ClientOptions { max_retries: 0, timeout: patience, ..Default::default() };
         let mirror = code_forge::MirrorConfig { debounce: Duration::from_secs(600), max_delay: Duration::from_secs(600), ..Default::default() };
         code_control::github::enable(&n.code, config, code_control::github::Options { mirror, client, ..Default::default() }).unwrap();
         n.code.set_github_delivery_claim(Duration::from_secs(2));
@@ -1484,6 +1489,53 @@ async fn a_stuck_github_delivery_gives_way_to_a_handoff() {
         assert!(Instant::now() < deadline, "the next owner never handled it");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// A delivery that never got to its owner is due at once when that one dies, also when GitHub had its answer long before: it doesn't
+/// wait for the receiving node's claim to lapse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_github_delivery_answered_before_its_owner_died_is_due_at_once() {
+    let (net, repo_id) = github_net("github-late").await;
+    let o = net.owner(&repo_id).unwrap();
+    let p = (o + 1) % 3;
+    for n in &net.nodes {
+        n.code.set_github_delivery_claim(Duration::from_secs(120));
+    }
+    // One stuck on the owner, and the next waits behind it.
+    net.nodes[o].code.github_hang_deliveries(true);
+    let started = net.nodes[o].code.github_deliveries_started();
+    assert_eq!(github_hook(&net.http, &net.nodes[p].url, "issues", "l-1", &issue_opened(1)).await, StatusCode::ACCEPTED);
+    assert_eq!(net.nodes[o].code.github_deliveries_started(), started + 1);
+    assert_eq!(github_hook(&net.http, &net.nodes[p].url, "issues", "l-2", &issue_opened(2)).await, StatusCode::ACCEPTED);
+    // Nothing of the dying node may begin anything more: its tasks go on in this process.
+    net.nodes[o].cluster().fault_kill();
+    net.nodes[o].kill();
+    let deadline = Instant::now() + net.env.takeover() + Duration::from_secs(20);
+    while issue_items(&net, p, 2).await != 1 {
+        assert!(Instant::now() < deadline, "the next owner didn't handle it");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Catching up with a GitHub that doesn't answer ends when the repo moves to another node: the handoff waits for it not even as long
+/// as for other work that takes its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn catching_up_with_github_doesnt_hold_a_handoff() {
+    // Takes connections and never says a word.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}/api", silent.local_addr().unwrap());
+    let (net, repo_id) = github_net_at("github-silent", api, Duration::from_secs(60)).await;
+    let o = net.owner(&repo_id).unwrap();
+    let (_asked, _) = tokio::time::timeout(Duration::from_secs(20), silent.accept()).await.expect("nobody asks GitHub").unwrap();
+    until("the owner catches up", Duration::from_secs(20), || net.nodes[o].code.github_catching_up(&repo_id)).await;
+    let cluster = net.nodes[o].cluster().clone();
+    let began = Instant::now();
+    cluster.drain(Duration::from_secs(20)).await;
+    let took = began.elapsed();
+    println!("the handoff took {took:?}, other work has {:?}", cluster.patience());
+    assert_eq!(cluster.stats().handoff_failures, 0);
+    assert!(!cluster.owns(&repo_id));
+    assert!(took < cluster.patience(), "{took:?}");
 }
 
 // ── membership ──
