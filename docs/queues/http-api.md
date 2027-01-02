@@ -691,7 +691,7 @@ Only users (with HTTP Basic) can manage tokens; a token can't create other token
 | ------------ | --------------------------------------------------------------------- |
 | `name`       | a label                                                               |
 | `vhost`      | the one vhost the token works in                                      |
-| `scopes`     | a list of `publish:<exchange-regex>`, `consume:<queue-regex>` and `manage:<name-regex>` |
+| `scopes`     | a list of `publish:<exchange-regex>`, `consume:<queue-regex>` and `manage:<name-regex>`: up to 100, each up to 1,024 bytes and 1 MB once it's compiled |
 | `expires_in` | optional, in seconds                                                  |
 | `user`       | optional, administrators only: create the token for another user      |
 

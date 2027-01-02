@@ -4,7 +4,7 @@ use super::{body_i64, body_str, body_tags, check_vhost, require_admin, visible_v
 use crate::Mgmt;
 use crate::format;
 use crate::http::{ApiError, ApiResult, Req, created_or_updated, list, no_content, ok, shape};
-use mq_core::auth::{Permission, TopicPermission, User, hash_password};
+use mq_core::auth::{self, Permission, TopicPermission, User, hash_password};
 use mq_core::queue::QueueType;
 use mq_core::vhost::VHostInfo;
 use serde_json::{Value, json};
@@ -188,7 +188,7 @@ fn user_and_vhost(m: &Mgmt, vhost: &str, user: &str) -> ApiResult<()> {
 
 fn pattern(body: &Value, key: &str) -> ApiResult<String> {
     let p = body_str(body, key).ok_or_else(|| ApiError::bad_request(format!("key_missing: {key}")))?;
-    regex::Regex::new(p).map_err(|e| ApiError::bad_request(format!("invalid regular expression '{p}': {e}")))?;
+    auth::check_pattern(p).map_err(|e| ApiError::bad_request(format!("invalid regular expression '{}': {e}", auth::shown(p))))?;
     Ok(p.to_string())
 }
 

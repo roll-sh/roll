@@ -280,7 +280,7 @@ pub(crate) fn list(req: &Req, mut items: Vec<Value>) -> ApiResult {
     let total = items.len();
     if let Some(name) = req.q("name").filter(|n| !n.is_empty()) {
         if req.flag("use_regex") {
-            let re = regex::RegexBuilder::new(name).case_insensitive(true).build().map_err(|e| ApiError::bad_request(format!("invalid regex: {e}")))?;
+            let re = mq_core::auth::name_filter(name).map_err(|e| ApiError::bad_request(format!("invalid regex: {e}")))?;
             items.retain(|i| i.get("name").and_then(|n| n.as_str()).is_some_and(|n| re.is_match(n)));
         } else {
             let needle = name.to_lowercase();

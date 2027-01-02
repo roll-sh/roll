@@ -12,6 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use bytes::Bytes;
 use mq_core::Broker;
+use mq_core::auth::{check_pattern, shown};
 use mq_core::meta::kind;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -50,8 +51,23 @@ pub struct Scope {
     pub pattern: String,
 }
 
+/// The most scopes a new token may have, and the most bytes of each.
+const MAX_SCOPES: usize = 100;
+const MAX_SCOPE: usize = 1024;
+
 impl Scope {
+    /// One that comes in new: its expression can be compiled, and isn't too large.
     pub fn parse(s: &str) -> Result<Scope, String> {
+        if s.len() > MAX_SCOPE {
+            return Err(format!("invalid scope '{}': it can have {MAX_SCOPE} bytes", shown(s)));
+        }
+        let scope = Self::read(s)?;
+        check_pattern(&scope.pattern).map_err(|e| format!("invalid scope '{s}': {e}"))?;
+        Ok(scope)
+    }
+
+    /// One that's stored. Its expression is compiled when it's first asked for, and matches nothing if it can't be.
+    fn read(s: &str) -> Result<Scope, String> {
         let (k, pattern) = s.split_once(':').ok_or_else(|| format!("invalid scope '{s}': expected '<publish|consume|manage>:<regex>'"))?;
         let kind = match k {
             "publish" => ScopeKind::Publish,
@@ -59,7 +75,6 @@ impl Scope {
             "manage" => ScopeKind::Manage,
             _ => return Err(format!("invalid scope '{s}': unknown kind '{k}' (publish, consume or manage)")),
         };
-        regex::Regex::new(pattern).map_err(|e| format!("invalid scope '{s}': {e}"))?;
         Ok(Scope { kind, pattern: pattern.into() })
     }
 }
@@ -99,7 +114,7 @@ impl Token {
             name: v["name"].as_str().unwrap_or_default().into(),
             user: v["user"].as_str()?.into(),
             vhost: v["vhost"].as_str()?.into(),
-            scopes: v["scopes"].as_array()?.iter().filter_map(|s| Scope::parse(s.as_str()?).ok()).collect(),
+            scopes: v["scopes"].as_array()?.iter().filter_map(|s| Scope::read(s.as_str()?).ok()).collect(),
             created_at: v["created_at"].as_u64().unwrap_or(0),
             expires_at: v["expires_at"].as_u64(),
             hash: v["hash"].as_str()?.into(),
@@ -215,7 +230,12 @@ pub async fn create(State(api): State<Arc<HttpApi>>, auth: Auth, body: Bytes) ->
     if req.scopes.is_empty() {
         return Err(ApiError::bad_request("a token needs at least one scope"));
     }
-    let scopes = req.scopes.iter().map(|s| Scope::parse(s)).collect::<Result<Vec<_>, _>>().map_err(ApiError::bad_request)?;
+    if req.scopes.len() > MAX_SCOPES {
+        return Err(ApiError::bad_request(format!("a token can have {MAX_SCOPES} scopes")));
+    }
+    let asked = req.scopes;
+    let scopes = tokio::task::spawn_blocking(move || asked.iter().map(|s| Scope::parse(s)).collect::<Result<Vec<_>, _>>());
+    let scopes = scopes.await.map_err(|e| anyhow::anyhow!("reading a token's scopes: {e}"))?.map_err(ApiError::bad_request)?;
     if req.expires_in == Some(0) {
         return Err(ApiError::bad_request("expires_in must be positive"));
     }
