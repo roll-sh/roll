@@ -91,7 +91,7 @@ pub async fn start(broker: Arc<Broker>, mut config: Config) -> Handle {
     if config.advertised_host.is_empty() {
         config.advertised_host = "localhost".into();
     }
-    let store = store::Store::open(broker.meta.clone()).await;
+    let store = store::Store::open(broker.clone()).await;
 
     // Stored offsets and publisher sequences go with their stream.
     let mut events = broker.events.subscribe();

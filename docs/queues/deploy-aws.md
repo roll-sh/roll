@@ -60,8 +60,8 @@ One fleet serves every tenant (vhost). What sleeps is the tenant, not the node:
 - **Deploys and scale-in.** A stopping node (SIGTERM; ECS's stop timeout is 120 s) fails its
   health check, hands every queue it owns to the other nodes while it keeps serving (in-flight
   acks land first, every write is flushed; publishes in flight wait for the new owner), keeps
-  serving 15 s more while the NLB takes it out, then closes its client connections spread over
-  5–10 s. Clients reconnect through the NLB to the other nodes, with their normal retry.
+  serving 15 s more while the NLB takes it out, then closes its client connections one after
+  the other, within 5–10 s. Clients reconnect through the NLB to the other nodes, with their normal retry.
 - **Spot.** The two-minute notice starts the same drain.
 - **A node dies.** Its leases lapse after about 10 s; the others take its queues over, replaying
   their logs from S3. Confirmed messages are in S3, so nothing confirmed is lost. Connections to

@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::{Notify, broadcast};
 use tracing::{error, info, warn};
@@ -245,6 +245,20 @@ pub struct ConnectionInfo {
     pub close: Notify,
 }
 
+/// See [`Broker::at_work`].
+pub struct AtWork(Arc<AtomicUsize>);
+
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How far apart a node that drains asks its clients to close, where the time allows it.
+const ASKS_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long it waits for them to be gone after the last was asked. (An AMQP client has 3 s to answer.)
+const GONE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl ConnectionInfo {
     pub fn request_close(&self, reason: impl Into<String>) {
         *self.close_reason.lock() = Some(reason.into());
@@ -388,6 +402,8 @@ pub struct Broker {
     pub draining: AtomicBool,
     /// Signalled when draining starts.
     pub drain_started: Notify,
+    /// See [`Broker::at_work`].
+    at_work: Arc<AtomicUsize>,
     /// What delayed exchanges hold is run one at a time per log.
     delayed_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Where queues run in a cluster (`None`: all local).
@@ -482,6 +498,7 @@ impl Broker {
             dead_letters_dropped: AtomicU64::new(0),
             draining: AtomicBool::new(false),
             drain_started: Notify::new(),
+            at_work: Arc::default(),
             placement: RwLock::new(placement),
             activity: Arc::new(Notify::new()),
             awake: AtomicU64::new(0),
@@ -1438,6 +1455,8 @@ impl Broker {
 
     /// Drop a connection: its exclusive queues go with it.
     pub async fn connection_closed(&self, id: ConnId) {
+        // (Until they are, a node that drains waits.)
+        let _at_work = self.at_work();
         let Some(info) = self.connections.write().remove(&id) else { return };
         self.channels.write().retain(|_, c| c.conn != id);
         if let Some(vh) = self.vhost(&info.vhost) {
@@ -1516,19 +1535,39 @@ impl Broker {
         self.channels.read().values().filter(|c| c.user == user).count()
     }
 
-    /// Stop accepting connections and ask existing ones to close, spread over `window` so
-    /// clients don't reconnect all at once (rolling upgrades).
+    /// To be held by a task that still passes on what a client sent, where its connection doesn't wait
+    /// for it: a node that drains does.
+    pub fn at_work(&self) -> AtWork {
+        self.at_work.fetch_add(1, Ordering::SeqCst);
+        AtWork(self.at_work.clone())
+    }
+
+    /// Stop accepting connections and ask existing ones to close, one after the other so clients
+    /// don't reconnect all at once (rolling upgrades). It's over once they're gone and what they left
+    /// to do is done ([`Broker::at_work`]), and within `window` in any case: many are asked faster, and
+    /// who doesn't answer is waited for [`GONE_WITHIN`] at most.
     pub async fn drain(&self, window: std::time::Duration) {
         self.draining.store(true, Ordering::SeqCst);
         self.drain_started.notify_waiters();
-        let conns = self.connections();
-        if conns.is_empty() {
-            return;
-        }
-        let step = window / conns.len() as u32;
-        for c in conns {
+        let mut asked = self.connections();
+        let began = tokio::time::Instant::now();
+        // (A part of the window is left for the last ones to answer.)
+        let step = ASKS_EVERY.min((window - GONE_WITHIN.min(window / 5)) / asked.len().max(1) as u32);
+        for (i, c) in asked.iter().enumerate() {
+            tokio::time::sleep_until(began + step * i as u32).await;
             c.request_close("broker is shutting down for an upgrade; reconnect");
-            tokio::time::sleep(step).await;
+        }
+        let until = (tokio::time::Instant::now() + GONE_WITHIN).min(began + window);
+        loop {
+            {
+                let here = self.connections.read();
+                asked.retain(|c| here.contains_key(&c.id));
+            }
+            let done = asked.is_empty() && self.at_work.load(Ordering::SeqCst) == 0;
+            if done || tokio::time::Instant::now() >= until {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     }
 

@@ -272,6 +272,7 @@ impl Channel {
             redelivered: 0.into(),
         });
         conn.broker.register_channel(info.clone());
+        let at_work = conn.broker.at_work();
         conn.info.channels.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(ChanShared {
             number,
@@ -299,6 +300,7 @@ impl Channel {
             wake_rr: std::sync::atomic::AtomicUsize::new(0),
         };
         tokio::spawn(async move {
+            let _at_work = at_work;
             // A command read past a run of acks, handled next.
             let mut held = None;
             loop {
