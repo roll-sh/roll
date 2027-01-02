@@ -938,7 +938,7 @@ impl Code {
             compare_lines: Cache::new(1024),
             release_previous: Cache::new(4096),
             trending: Default::default(),
-            looks: places::Places::new("roll is looking through as many repositories as it can just now: try again in a moment"),
+            looks: places::Places::new("The server is busy looking through repositories just now: try again in a moment"),
             previews: RwLock::new(None),
             runner: RwLock::new(None),
             github: std::sync::OnceLock::new(),

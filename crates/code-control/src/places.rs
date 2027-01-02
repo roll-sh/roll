@@ -10,6 +10,7 @@ use budget::{Budget, Hold, Share, Who};
 use serde_json::{Value, json};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -30,6 +31,8 @@ pub(crate) struct Places {
     all: Arc<Budget>,
     strangers: Arc<Budget>,
     busy: &'static str,
+    /// How often somebody was told so.
+    told: AtomicU64,
 }
 
 /// Until it's dropped.
@@ -81,17 +84,32 @@ impl Places {
     /// `busy`: what they hear who found none.
     pub(crate) fn new(busy: &'static str) -> Places {
         let of = |node: usize| Budget::of_parts(Share { node, owner: EACH, database: EACH }, 1).with_waiting(WAITING, WAITING_EACH);
-        Places { all: of(PLACES), strangers: of(PLACES - 1), busy }
+        Places { all: of(PLACES), strangers: of(PLACES - 1), busy, told: AtomicU64::new(0) }
     }
 
     pub(crate) async fn take(&self, asker: &Asker, waits: Duration) -> Result<Place> {
-        let (until, busy) = (Instant::now() + waits, || Error::Busy(self.busy));
+        let until = Instant::now() + waits;
+        let busy = || {
+            self.told.fetch_add(1, Relaxed);
+            Error::Busy(self.busy)
+        };
         let part = if asker.known { None } else { Some(self.strangers.wait(&asker.who, 1, until).await.map_err(|_| busy())?) };
         Ok(Place { _place: self.all.wait(&asker.who, 1, until).await.map_err(|_| busy())?, _part: part })
     }
 }
 
+/// How often nobody had a place in time, since the process began.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Busy {
+    pub looks: u64,
+    pub searches: u64,
+}
+
 impl Code {
+    pub fn busy_so_far(&self) -> Busy {
+        Busy { looks: self.looks.told.load(Relaxed), searches: self.ai.searches.told.load(Relaxed) }
+    }
+
     /// Tests: a stranger's place to look through a repo.
     #[doc(hidden)]
     pub async fn look_place(&self, address: Option<IpAddr>) -> Result<impl Drop + use<>> {
@@ -127,6 +145,7 @@ mod tests {
         assert!(places.take(&at(3), now).await.is_err(), "the last one isn't for strangers");
         let mine = places.take(&person(1), now).await.unwrap();
         assert!(places.take(&person(2), now).await.is_err());
+        assert_eq!(places.told.load(Relaxed), 3);
         // One that waits for a second place has the next but the last one, which is for who has none.
         let p = places.clone();
         let waits = tokio::spawn(async move { p.take(&at(1), WAITS).await.map(drop) });

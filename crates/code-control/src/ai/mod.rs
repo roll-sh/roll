@@ -330,7 +330,7 @@ impl Ai {
             first_builds: tokio::sync::Semaphore::new(1),
             building: parking_lot::Mutex::new(Default::default()),
             build_failed: parking_lot::Mutex::new(Default::default()),
-            searches: crate::places::Places::new("roll has as many code searches going as it can just now: try again in a moment"),
+            searches: crate::places::Places::new("The server is busy with other code searches just now: try again in a moment"),
         }
     }
 }

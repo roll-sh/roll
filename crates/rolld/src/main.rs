@@ -844,6 +844,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         router = router.merge(t.api_routes());
     }
     if let Some(c) = &code {
+        logs::watch_code_places(cluster.node_id().to_string(), &c.code);
         router = router.merge(code_control::api::router(c.code.clone()));
     }
     if let Some(q) = &queues {
