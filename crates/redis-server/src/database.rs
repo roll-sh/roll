@@ -381,6 +381,7 @@ impl Drop for EngineGuard<'_> {
         }
         let shard = &self.db.shards[self.shard];
         shard.maxclients.store(self.eng.cfg.maxclients, Ordering::Relaxed);
+        let most = self.eng.scripting.most_to_log();
         // Unlock first, then wake whoever waits for the engine.
         // SAFETY: `eng` is not used again; the field's own drop is skipped (ManuallyDrop).
         unsafe { std::mem::ManuallyDrop::drop(&mut self.eng) };
@@ -388,6 +389,9 @@ impl Drop for EngineGuard<'_> {
         self.db.do_later(self.shard);
         shard.released.notify_waiters();
         self.db.wake_cron();
+        if let Some(bytes) = most {
+            tracing::info!(db = self.db.id, mb = bytes >> 20, "a script had much memory in Lua");
+        }
     }
 }
 

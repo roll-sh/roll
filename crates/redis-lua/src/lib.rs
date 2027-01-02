@@ -119,6 +119,8 @@ unsafe extern "C" {
     // glue.c
     /// A new state whose allocator aborts on failure.
     pub fn roll_newstate() -> *mut lua_State;
+    /// The most bytes the state had since this was last asked.
+    pub fn roll_take_most(l: *mut lua_State) -> usize;
     /// Push a Rust callback as a Lua C function.
     pub fn roll_pushfn(l: *mut lua_State, f: roll_fn);
     /// Open base, table, string, math, debug, os (sandboxed), cjson, struct, cmsgpack and bit.

@@ -22,6 +22,8 @@ pub(crate) const ERROR_HANDLER: &CStr = c"__ERROR_HANDLER__";
 
 /// Collect a little garbage every this many runs (a full cycle at once would add latency).
 const GC_PERIOD: u32 = 50;
+/// What scripts may leave behind before it's looked for when memory is short.
+const MUCH: usize = 4 << 20;
 
 /// Deeper replies than this become "reached lua stack limit" (Lua's own stack runs out at a few
 /// thousand levels anyway; this keeps the Rust recursion well inside a thread's stack).
@@ -48,6 +50,8 @@ pub(crate) enum Flavor {
 pub(crate) struct Vm {
     pub l: *mut lua_State,
     gc_count: u32,
+    /// What was in use after the last full collection, or less since.
+    pub in_use: usize,
 }
 
 // The state is only touched while the owning engine is locked.
@@ -154,13 +158,24 @@ impl Vm {
                 }
             }
             roll_protect_basic_types(l);
-            Vm { l, gc_count: 0 }
+            Vm { l, gc_count: 0, in_use: 0 }
         }
     }
 
     /// Bytes the state uses (`used_memory_vm_*`).
     pub fn memory(&self) -> usize {
         unsafe { lua_gc(self.l, LUA_GCCOUNT, 0) as usize * 1024 }
+    }
+
+    /// Collect all garbage at once if the state grew by more than a few MB, and by half, since that was last done: whoever asks
+    /// often pays for it only after scripts that left much.
+    pub fn collect_much(&mut self) {
+        let now = self.memory();
+        self.in_use = self.in_use.min(now);
+        if now - self.in_use > MUCH.max(self.in_use / 2) {
+            unsafe { lua_gc(self.l, LUA_GCCOLLECT, 0) };
+            self.in_use = self.memory();
+        }
     }
 
     pub fn gc_tick(&mut self) {
