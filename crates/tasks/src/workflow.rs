@@ -204,16 +204,16 @@ async fn check_keys(def: &FunctionDef, event: &Value) -> Result<()> {
     Ok(())
 }
 
-/// For a loop over as many functions, keys or runs as somebody has: others get the thread whenever it went on
+/// For a loop over as many functions, keys, runs or queues as somebody has: others get the thread whenever it went on
 /// for a few milliseconds, however little each round takes.
-struct Turn(std::time::Instant);
+pub(crate) struct Turn(std::time::Instant);
 
 impl Turn {
-    fn begins() -> Self {
+    pub(crate) fn begins() -> Self {
         Turn(std::time::Instant::now())
     }
 
-    async fn rest(&mut self) {
+    pub(crate) async fn rest(&mut self) {
         if self.0.elapsed() > std::time::Duration::from_millis(5) {
             tokio::task::yield_now().await;
             *self = Self::begins();
