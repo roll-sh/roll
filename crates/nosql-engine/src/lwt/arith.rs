@@ -248,7 +248,8 @@ fn float_or_big(ty: &CqlType, a: &[u8], b: &[u8], sub: bool) -> Result<Bytes> {
                 dec_sub(&x, &y)
             } else {
                 dec_add(&x, &y)
-            };
+            }
+            .map_err(crate::error::Error::invalid)?;
             Ok(Bytes::from(v.to_bytes()))
         }
         _ => Err(invalid_value()),

@@ -136,6 +136,12 @@ These are differences we accept on purpose.
   body fails with `FUNCTION_FAILURE` and the message
   `java.lang.UnsupportedOperationException: Java UDFs are not supported by roll` (the shape of
   Cassandra's own failures, which carry the exception's `toString()`).
+- **Very large numbers.** `decimal` and `varint` values of any size are stored, compared and returned. Arithmetic, `sum`,
+  `avg`, `round` and `exp` fail on a `decimal` whose scale is beyond ±10,000, or that far from the other operand's
+  (`BigInteger would overflow supported range`, `Overflow`), as do operators on a `decimal`, and `*`, `/` and `%` on a
+  `varint`, of more than 100,000 digits. Numbers of more than
+  100,000 digits aren't converted from or to text (literals, JSON, `CAST`). `exp`, `log` and `log10` take arguments of up to
+  200 digits.
 - **ScyllaDB's Lua UDFs** run on Lua 5.4 with ScyllaDB's libraries, type mapping, limits and
   messages, with three differences: `dofile`/`loadfile` see no files and `print`/`warn` print
   nothing (ScyllaDB reads and writes the server's), `load` refuses binary chunks (Lua doesn't

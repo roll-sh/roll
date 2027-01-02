@@ -341,7 +341,7 @@ impl Aggregate for Sum {
             }
             Some(Num::F(v)) => self.float.add(v),
             Some(Num::Big(v)) => self.big += v,
-            Some(Num::Dec(v)) => self.dec = super::arith::dec_add(&self.dec, &v),
+            Some(Num::Dec(v)) => self.dec = super::arith::dec_add(&self.dec, &v).map_err(out_of_range)?,
         }
         Ok(())
     }
@@ -360,6 +360,10 @@ impl Aggregate for Sum {
             _ => write_int(&self.ty, self.int),
         }))
     }
+}
+
+fn out_of_range(m: &str) -> Error {
+    Error::invalid(m)
 }
 
 struct Avg {
@@ -402,10 +406,10 @@ impl Aggregate for Avg {
             Num::Big(v) => self.big += v,
             // avg = avg + (value - avg) / count, HALF_EVEN at the operand's scale.
             Num::Dec(v) => {
-                self.dec_sum = super::arith::dec_add(&self.dec_sum, &v);
-                let diff = super::arith::dec_sub(&v, &self.dec);
-                let step = super::arith::dec_div_scale(&diff, &Decimal::from_i64(self.count));
-                self.dec = super::arith::dec_add(&self.dec, &step);
+                self.dec_sum = super::arith::dec_add(&self.dec_sum, &v).map_err(out_of_range)?;
+                let diff = super::arith::dec_sub(&v, &self.dec).map_err(out_of_range)?;
+                let step = super::arith::dec_div_scale(&diff, &Decimal::from_i64(self.count)).map_err(out_of_range)?;
+                self.dec = super::arith::dec_add(&self.dec, &step).map_err(out_of_range)?;
             }
         }
         Ok(())
@@ -415,6 +419,7 @@ impl Aggregate for Avg {
         Ok(Some(match self.ty {
             CqlType::Decimal if ctx.dialect.is_scylla() => Bytes::from(
                 super::arith::dec_div_scale(&self.dec_sum, &Decimal::from_i64(self.count.max(1)))
+                    .map_err(out_of_range)?
                     .to_bytes(),
             ),
             CqlType::Float | CqlType::Double => {
