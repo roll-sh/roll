@@ -7424,15 +7424,37 @@ impl Store {
 
     // ── metrics and usage ──
 
+    /// An environment's minutes as `rows` say, whatever they had.
     pub fn put_minutes(&self, service: &str, env: &str, rows: &[MinuteRow]) -> Result<()> {
+        self.write(|c| {
+            for m in rows {
+                c.execute("DELETE FROM metrics WHERE service = ? AND env = ? AND minute = ?", params![service, env, m.minute])?;
+            }
+            Ok::<_, code_sql::Error>(())
+        })?;
+        self.add_minutes(service, env, rows)
+    }
+
+    /// An environment's minutes, added to what a minute has (two nodes write the one a service moved in, each its part): counts and
+    /// the CPU summed, the rest the higher.
+    pub fn add_minutes(&self, service: &str, env: &str, rows: &[MinuteRow]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
         self.write(|c| {
             for m in rows {
-                c.execute("DELETE FROM metrics WHERE service = ? AND env = ? AND minute = ?", params![service, env, m.minute])?;
                 c.execute(
-                    "INSERT INTO metrics (service, env, minute, requests, errors, p50_ms, p95_ms, p99_ms, cpu, memory_bytes, instances, cold_starts, cold_start_ms, egress_bytes, over_capacity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO metrics (service, env, minute, requests, errors, p50_ms, p95_ms, p99_ms, cpu, memory_bytes, instances, cold_starts, cold_start_ms, egress_bytes, over_capacity) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT (service, env, minute) DO UPDATE SET \
+                     requests = metrics.requests + excluded.requests, errors = metrics.errors + excluded.errors, cpu = metrics.cpu + excluded.cpu, \
+                     cold_starts = metrics.cold_starts + excluded.cold_starts, egress_bytes = metrics.egress_bytes + excluded.egress_bytes, \
+                     over_capacity = metrics.over_capacity + excluded.over_capacity, \
+                     p50_ms = CASE WHEN excluded.p50_ms > metrics.p50_ms THEN excluded.p50_ms ELSE metrics.p50_ms END, \
+                     p95_ms = CASE WHEN excluded.p95_ms > metrics.p95_ms THEN excluded.p95_ms ELSE metrics.p95_ms END, \
+                     p99_ms = CASE WHEN excluded.p99_ms > metrics.p99_ms THEN excluded.p99_ms ELSE metrics.p99_ms END, \
+                     memory_bytes = CASE WHEN excluded.memory_bytes > metrics.memory_bytes THEN excluded.memory_bytes ELSE metrics.memory_bytes END, \
+                     instances = CASE WHEN excluded.instances > metrics.instances THEN excluded.instances ELSE metrics.instances END, \
+                     cold_start_ms = CASE WHEN excluded.cold_start_ms > metrics.cold_start_ms THEN excluded.cold_start_ms ELSE metrics.cold_start_ms END",
                     params![service, env, m.minute, m.requests, m.errors, m.p50_ms, m.p95_ms, m.p99_ms, m.cpu, m.memory_bytes, m.instances, m.cold_starts, m.cold_start_ms, m.egress_bytes, m.over_capacity],
                 )?;
             }

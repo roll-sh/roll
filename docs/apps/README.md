@@ -2630,7 +2630,9 @@ that the person asks for it themselves (403 `reveal_approval_required`).
 - **Metering**: usage per service and environment per hour: CPU-seconds used, GB-seconds of
   memory resident while running, requests, egress bytes, build minutes. Suspended and stopped
   instances meter nothing. A finished minute is written once: while the database can't be reached
-  it isn't kept for later (`Apps::flush_meters`), unlike the other products' usage.
+  it isn't kept for later (`Apps::flush_meters`), unlike the other products' usage. When a service changes its
+  node, the minute being counted is written by both, each its part: the move doesn't wait for it, and the
+  node it leaves writes what it still answers (a WebSocket) until that ends.
 - **Prices** (roll cloud, per second of real use; the dashboard shows them and the month so
   far):
 

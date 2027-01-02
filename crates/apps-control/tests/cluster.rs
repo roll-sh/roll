@@ -1056,7 +1056,8 @@ async fn a_takeover_keeps_the_instances_the_dead_owner_ran() {
 
 /// On a runtime the nodes share, a handoff (a node joining) moves services with their
 /// instances: the old owner lets them go, the new one keeps them, nothing new is made and no
-/// request fails.
+/// request fails. Each request is counted once, by whichever node it was answered on, and so is a
+/// WebSocket that the old one carried on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handoff_on_a_shared_runtime_keeps_the_instances() {
     let shared = Fake::new();
@@ -1071,6 +1072,17 @@ async fn a_handoff_on_a_shared_runtime_keeps_the_instances() {
         assert_eq!(f.nodes[0].public.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
     }
     let made = Fake::count(&shared.counts.creates);
+    // A socket to each, open until they have moved.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (addr, public) = (listener.local_addr().unwrap(), f.nodes[0].public.clone());
+    tokio::spawn(async move { axum::serve(listener, public).await });
+    let mut sockets = Vec::new();
+    for (_, h) in &svcs {
+        let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!("ws://{addr}/ws")).unwrap();
+        req.headers_mut().insert("host", h.parse().unwrap());
+        sockets.push(tokio_tungstenite::connect_async(req).await.unwrap().0);
+    }
+    let mut asked = 2;
     f.join("n1").await;
     let mut failed = Vec::new();
     let (mut moved, mut moved_at) = (Vec::new(), None);
@@ -1082,6 +1094,7 @@ async fn a_handoff_on_a_shared_runtime_keeps_the_instances() {
                 failed.push((round, id.clone(), st));
             }
         }
+        asked += 1;
         moved = svcs.iter().filter(|(id, _)| f.nodes[1].apps.deps.cluster.owns(&apps_control::lease_key(id))).map(|(id, _)| id.clone()).collect();
         if !moved.is_empty() && round >= *moved_at.get_or_insert(round) + 5 {
             break;
@@ -1097,6 +1110,35 @@ async fn a_handoff_on_a_shared_runtime_keeps_the_instances() {
     let req = Request::builder().uri("/").header("host", svcs.iter().find(|(s, _)| s == id).unwrap().1.as_str()).body(Body::empty()).unwrap();
     assert_eq!(f.nodes[1].public.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
     assert_eq!(Fake::count(&shared.counts.creates), made, "the new owner still has its instance");
+    // What the old node counted before, its socket that ends only now, and what the new one counts within the same minute.
+    for n in &f.nodes {
+        n.apps.flush_meters(true).await;
+    }
+    for mut s in sockets {
+        let _ = s.close(None).await;
+        while let Some(Ok(_)) = futures::StreamExt::next(&mut s).await {}
+    }
+    let store = &f.nodes[1].apps.store;
+    for (i, id) in moved.iter().enumerate() {
+        let want = asked + i64::from(i == 0);
+        // (One that met the service moving was told so first, a 503, and sent on.)
+        let counted = || {
+            let shown = store.minutes(id, "production", 0).unwrap();
+            let (requests, errors) = shown.iter().fold((0, 0), |n, m| (n.0 + m.requests, n.1 + m.errors));
+            (requests - errors, requests, store.usage(id, None, 0).unwrap().iter().map(|(_, u)| u.requests).sum::<i64>())
+        };
+        for _ in 0..100 {
+            for n in &f.nodes {
+                n.apps.flush_meters(true).await;
+            }
+            if counted().0 >= want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (answered, shown, metered) = counted();
+        assert_eq!((answered, shown), (want, metered), "each once, and shown as metered");
+    }
 }
 
 /// One roll stream every node reads, as the broker's group leases do: a partition held by a
