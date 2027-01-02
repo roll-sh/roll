@@ -669,6 +669,9 @@ pub fn page(status: StatusCode, title: &str, detail: &str, refresh: bool) -> Res
 pub async fn route(State(p): State<Arc<Previews>>, req: Request, next: Next) -> Response {
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().host().map(str::to_string));
     let Some(change) = host.and_then(|h| p.change_for_host(&h)) else { return next.run(req).await };
+    if let Some(no) = roll_cluster::kept_for_nodes(&req) {
+        return no;
+    }
     let cluster = p.code().ok().and_then(|c| c.cluster().cloned().zip(c.change_or_404(&change).ok().map(|c| c.repo_id)));
     match cluster {
         Some((cluster, repo_id)) => {

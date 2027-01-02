@@ -5746,6 +5746,9 @@ fn unread_host(e: &crate::Error) -> Response {
 }
 
 async fn serve_named(rt: Arc<Runtime>, preview: String, service: String, req: Request) -> Response {
+    if let Some(no) = roll_cluster::kept_for_nodes(&req) {
+        return no;
+    }
     // A deleted preview's hosts, until its rows go: the 404 of a host that names nothing, before
     // its gate too (a 401 would say a private one was there).
     if rt.store.row(&preview).is_ok_and(|r| r.desired == crate::Desired::Deleted) {

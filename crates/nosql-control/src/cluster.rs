@@ -362,12 +362,15 @@ async fn route_alternator(State(control): State<Arc<Control>>, req: Request, nex
     // (What can't be looked up is answered there, too.)
     let Ok(Some(spec)) = dir.route_alternator(host.as_deref(), access_key.as_deref()).await else { return next.run(req).await };
     let original = req.uri().clone();
-    // Forwarded to the owner's internal route (the path comes back off there); run here as is.
-    let (mut parts, body) = req.into_parts();
     // `/` is the nest's own path (`/internal/nosql/alternator`, no trailing slash).
     let path = Some(original.path()).filter(|p| *p != "/").unwrap_or("");
     let query = original.query().map(|q| format!("?{q}")).unwrap_or_default();
-    parts.uri = format!("{ALTERNATOR_INTERNAL}{path}{query}").parse().unwrap_or(original.clone());
+    let Ok(forwarded) = format!("{ALTERNATOR_INTERNAL}{path}{query}").parse() else {
+        return axum::response::IntoResponse::into_response((axum::http::StatusCode::BAD_REQUEST, "the address is too long"));
+    };
+    // Forwarded to the owner's internal route (the path comes back off there); run here as is.
+    let (mut parts, body) = req.into_parts();
+    parts.uri = forwarded;
     parts.extensions.remove::<axum::extract::OriginalUri>();
     let req = Request::from_parts(parts, body);
     cluster

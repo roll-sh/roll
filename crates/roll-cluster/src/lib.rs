@@ -158,7 +158,7 @@ pub mod sign;
 pub use backend::{Backend, DynamoDb, DynamoDbConfig, LeaseState, Memory, MemoryStore, Postgres};
 pub use cluster::{Cluster, Guard, Node, Ownership, Route, Stats, Stay};
 pub use config::ClusterConfig;
-pub use forward::{Acting, ClientAddr, Decided, FORWARD_FAILED, Forwarded, Indexing, MAX_HOPS, Mark, Pin, accept_forwarded, carry, client_addr, client_in, hops, is_upgrade, ran, require_signed, unavailable};
+pub use forward::{Acting, ClientAddr, Decided, FORWARD_FAILED, Forwarded, Indexing, MAX_HOPS, Mark, Pin, accept_forwarded, carry, client_addr, client_in, hops, is_upgrade, kept_for_nodes, ran, require_signed, unavailable};
 pub use hop::{Attached, while_client_is_there};
 pub use keep::{Counted, Filled, Keep, Kept, Once, Visitor, fill, read_off};
 pub use sign::VerifyError;
