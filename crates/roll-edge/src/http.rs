@@ -350,6 +350,7 @@ async fn route(mut req: Request<Incoming>, accepted: &Accepted, cfg: &HttpsConfi
     }
     req.extensions_mut().insert(ConnectInfo(client));
     req.extensions_mut().insert(ViaEdge);
+    req.extensions_mut().insert(roll_auth::FromOutside);
     let req = req.map(Body::new);
     match routes.target(host, req.uri(), req.headers()) {
         Target::Router(r) => r.oneshot(req).await.unwrap_or_else(|e| match e {}),

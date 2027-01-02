@@ -14,11 +14,18 @@
 //!   own caller's mark, whether it came through roll's MCP server and the gate's pin can't be
 //!   altered, added or dropped in transit (and a request without them signs as it always has).
 //!
+//! - `x-roll-code-for`: whose request it is ([`crate::Whose`]), if the sender says so;
+//! - `x-roll-code-sig2`: as `x-roll-code-sig`, but it begins with `roll-code-sig-v2` and ends with `\nfor\n{for}`, also when nothing is
+//!   said. A node from before these two headers neither checks them nor takes them off: what it passes on may carry those of the hop
+//!   before, which aren't this hop's. So for now a request whose second signature isn't good, but the first is, counts as such a node's
+//!   ([`crate::Whose::Before`]). Passed on again, it goes without one.
+//!
 //! The receiver recomputes the MAC and compares it in constant time, and refuses timestamps
 //! more than [`MAX_SKEW`] away from its own clock, so node clocks must agree to within a minute
 //! (lease timing never depends on them). The body isn't signed: put the cluster on a private
 //! network (or one with TLS between nodes), as `docs/code/cluster.md` says.
 
+use crate::Whose;
 use axum::http::{HeaderMap, HeaderValue, Method};
 use roll_crypto::hmac::{Hmac, Mac};
 use roll_crypto::sha2::Sha256;
@@ -48,6 +55,10 @@ pub const MCP_HEADER: &str = "x-roll-code-mcp";
 /// What the first node's gate checked of a service's own deploy (`crate::Pin`,
 /// `roll_auth::OWN_DEPLOY_HEADER`): the owner's gate hands it to roll apps as the first one would.
 pub const PIN_HEADER: &str = "x-roll-code-pin";
+/// Whose request it is ([`crate::Whose`]); only together with [`SIG2_HEADER`].
+pub const FOR_HEADER: &str = "x-roll-code-for";
+/// The signature over all that [`SIG_HEADER`] covers and [`FOR_HEADER`].
+pub const SIG2_HEADER: &str = "x-roll-code-sig2";
 /// Set on a 503 that means "this node can't serve that key right now; route again", as opposed
 /// to a 503 from the application. Forwarders retry on it.
 pub const UNAVAILABLE_HEADER: &str = "x-roll-code-unavailable";
@@ -55,7 +66,7 @@ pub const UNAVAILABLE_HEADER: &str = "x-roll-code-unavailable";
 pub const INDEXING_HEADER: &str = "x-roll-code-indexing";
 
 /// Every header this crate owns. A request carrying any of them must be signed.
-pub const HEADERS: [&str; 10] = [NODE_HEADER, TS_HEADER, SIG_HEADER, HOP_HEADER, CLIENT_HEADER, DECIDED_HEADER, ACTING_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER];
+pub const HEADERS: [&str; 12] = [NODE_HEADER, TS_HEADER, SIG_HEADER, HOP_HEADER, CLIENT_HEADER, DECIDED_HEADER, ACTING_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER, FOR_HEADER, SIG2_HEADER];
 
 /// The largest difference between the sender's and the receiver's clocks that's accepted.
 pub const MAX_SKEW: Duration = Duration::from_secs(60);
@@ -86,9 +97,9 @@ pub(crate) struct Carried<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mac(secret: &[u8], node: &str, ts: i64, method: &Method, path_and_query: &str, hop: &str, client: &str, decided: &str, acting: &str, mark: &str, mcp: &str, pin: &str) -> Hmac<Sha256> {
+fn mac(version: &str, secret: &[u8], node: &str, ts: i64, method: &Method, path_and_query: &str, hop: &str, client: &str, decided: &str, acting: &str, mark: &str, mcp: &str, pin: &str) -> Hmac<Sha256> {
     let mut m = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("HMAC takes keys of any length");
-    for (i, part) in ["roll-code-sig-v1", node, &ts.to_string(), method.as_str(), path_and_query, hop, client].iter().enumerate() {
+    for (i, part) in [version, node, &ts.to_string(), method.as_str(), path_and_query, hop, client].iter().enumerate() {
         if i > 0 {
             m.update(b"\n");
         }
@@ -118,20 +129,37 @@ fn mac(secret: &[u8], node: &str, ts: i64, method: &Method, path_and_query: &str
     m
 }
 
+const V1: &str = "roll-code-sig-v1";
+const V2: &str = "roll-code-sig-v2";
+
+fn with_whose(mut m: Hmac<Sha256>, said: &str) -> Hmac<Sha256> {
+    m.update(b"\nfor\n");
+    m.update(said.as_bytes());
+    m
+}
+
 /// The signing headers for a request (plus the hop and client headers, when given, which the
 /// signature covers).
-pub(crate) fn sign(secret: &[u8], node: &str, method: &Method, path_and_query: &str, hop: Option<u8>, carried: Carried<'_>) -> HeaderMap {
+pub(crate) fn sign(secret: &[u8], node: &str, method: &Method, path_and_query: &str, hop: Option<u8>, whose: &Whose, carried: Carried<'_>) -> HeaderMap {
     let ts = code_sql::now_ms();
     let hop_s = hop.map(|h| h.to_string()).unwrap_or_default();
     // A value that isn't a valid header value is dropped rather than sent mangled.
     let valid = |v: Option<&'_ str>| v.filter(|c| !c.contains('\n') && HeaderValue::from_str(c).is_ok()).unwrap_or("").to_string();
     let (client, decided, acting, mark, mcp, pin) = (valid(carried.client), valid(carried.decided), valid(carried.acting), valid(carried.mark), valid(carried.mcp), valid(carried.pin));
     let (client, decided, acting, mark, mcp, pin) = (client.as_str(), decided.as_str(), acting.as_str(), mark.as_str(), mcp.as_str(), pin.as_str());
-    let sig = mac(secret, node, ts, method, path_and_query, &hop_s, client, decided, acting, mark, mcp, pin).finalize().into_bytes();
+    let said = whose.said();
+    let of = |version| mac(version, secret, node, ts, method, path_and_query, &hop_s, client, decided, acting, mark, mcp, pin);
+    let (sig, sig2) = (of(V1).finalize().into_bytes(), with_whose(of(V2), &said).finalize().into_bytes());
     let mut h = HeaderMap::new();
     h.insert(NODE_HEADER, HeaderValue::from_str(node).expect("node ids are validated header values"));
     h.insert(TS_HEADER, HeaderValue::from(ts));
     h.insert(SIG_HEADER, HeaderValue::from_str(&hex::encode(sig)).expect("hex"));
+    if *whose != Whose::Before {
+        h.insert(SIG2_HEADER, HeaderValue::from_str(&hex::encode(sig2)).expect("hex"));
+    }
+    if !said.is_empty() {
+        h.insert(FOR_HEADER, HeaderValue::from_str(&said).expect("an address of ours"));
+    }
     if hop.is_some() {
         h.insert(HOP_HEADER, HeaderValue::from_str(&hop_s).expect("digits"));
     }
@@ -165,8 +193,8 @@ fn one<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<Option<&'a str>
     v.to_str().map(Some).map_err(|_| VerifyError::Malformed(name))
 }
 
-/// Check a request's signature; the sending node's id if it's good.
-pub(crate) fn verify(secret: &[u8], headers: &HeaderMap, method: &Method, path_and_query: &str) -> Result<String, VerifyError> {
+/// Check a request's signature; the sending node's id if it's good, and whose request it says it is.
+pub(crate) fn verify(secret: &[u8], headers: &HeaderMap, method: &Method, path_and_query: &str) -> Result<(String, Whose), VerifyError> {
     let node = one(headers, NODE_HEADER)?.ok_or(VerifyError::Missing(NODE_HEADER))?;
     let ts = one(headers, TS_HEADER)?.ok_or(VerifyError::Missing(TS_HEADER))?;
     let sig = one(headers, SIG_HEADER)?.ok_or(VerifyError::Missing(SIG_HEADER))?;
@@ -183,12 +211,19 @@ pub(crate) fn verify(secret: &[u8], headers: &HeaderMap, method: &Method, path_a
     }
     let sig = hex::decode(sig).map_err(|_| VerifyError::Malformed(SIG_HEADER))?;
     // Check the MAC before the clock, so a forged request learns nothing about our clock.
-    mac(secret, node, ts, method, path_and_query, hop, client, decided, acting, mark, mcp, pin).verify_slice(&sig).map_err(|_| VerifyError::BadSignature)?;
+    let of = |version| mac(version, secret, node, ts, method, path_and_query, hop, client, decided, acting, mark, mcp, pin);
+    of(V1).verify_slice(&sig).map_err(|_| VerifyError::BadSignature)?;
     let off = code_sql::now_ms().saturating_sub(ts);
     if off.unsigned_abs() > MAX_SKEW.as_millis() as u64 {
         return Err(VerifyError::Stale(off));
     }
-    Ok(node.to_string())
+    let said = one(headers, FOR_HEADER).ok().map(Option::unwrap_or_default);
+    let sig2 = one(headers, SIG2_HEADER).ok().flatten().and_then(|s| hex::decode(s).ok());
+    let whose = match (said, sig2) {
+        (Some(said), Some(sig2)) if with_whose(of(V2), said).verify_slice(&sig2).is_ok() => Whose::read(said).ok_or(VerifyError::Malformed(FOR_HEADER))?,
+        _ => Whose::Before,
+    };
+    Ok((node.to_string(), whose))
 }
 
 #[cfg(test)]
@@ -198,8 +233,8 @@ mod tests {
     #[test]
     fn round_trip_and_tampering() {
         let s = b"0123456789abcdef0123456789abcdef";
-        let h = sign(s, "n1", &Method::POST, "/a?b=c", Some(1), Carried { client: Some("10.0.0.1"), decided: Some("grt_a"), acting: Some("grt_a"), mark: Some("m"), mcp: Some("agent"), pin: Some("abc dep_1") });
-        assert_eq!(verify(s, &h, &Method::POST, "/a?b=c").unwrap(), "n1");
+        let h = sign(s, "n1", &Method::POST, "/a?b=c", Some(1), &Whose::Passed, Carried { client: Some("10.0.0.1"), decided: Some("grt_a"), acting: Some("grt_a"), mark: Some("m"), mcp: Some("agent"), pin: Some("abc dep_1") });
+        assert_eq!(verify(s, &h, &Method::POST, "/a?b=c").unwrap(), ("n1".to_string(), Whose::Passed));
         assert_eq!(verify(s, &h, &Method::GET, "/a?b=c"), Err(VerifyError::BadSignature));
         assert_eq!(verify(s, &h, &Method::POST, "/a?b=d"), Err(VerifyError::BadSignature));
         assert_eq!(verify(b"another secret, same length.....", &h, &Method::POST, "/a?b=c"), Err(VerifyError::BadSignature));
@@ -214,14 +249,30 @@ mod tests {
         let mut t = h.clone();
         t.remove(SIG_HEADER);
         assert_eq!(verify(s, &t, &Method::POST, "/a?b=c"), Err(VerifyError::Missing(SIG_HEADER)));
+        // Whose it is can't be altered, added or dropped and still be believed: then it's as from a node that can't say it.
+        assert!(!sign(s, "n1", &Method::GET, "/p", Some(1), &Whose::Before, Carried::default()).contains_key(SIG2_HEADER));
+        for whose in [Whose::Own, Whose::Unsaid, Whose::Door("/internal/a".into())] {
+            let said = sign(s, "n1", &Method::GET, "/p", Some(1), &whose, Carried::default());
+            let is = |h: &HeaderMap| verify(s, h, &Method::GET, "/p").unwrap().1;
+            assert_eq!(is(&said), whose);
+            let (mut other, mut none, mut old) = (said.clone(), said.clone(), said.clone());
+            other.insert(FOR_HEADER, HeaderValue::from_static("passed"));
+            none.remove(FOR_HEADER);
+            old.remove(SIG2_HEADER);
+            assert_eq!((is(&other), is(&old)), (Whose::Before, Whose::Before));
+            assert_eq!(is(&none), if whose == Whose::Unsaid { Whose::Unsaid } else { Whose::Before });
+            // The first signature doesn't pass for the second.
+            old.insert(SIG2_HEADER, said[SIG_HEADER].clone());
+            assert_eq!(is(&old), Whose::Before);
+        }
         // Plain signing covers the absence of hop and client: adding them later breaks it.
-        let plain = sign(s, "n1", &Method::GET, "/p", None, Carried::default());
+        let plain = sign(s, "n1", &Method::GET, "/p", None, &Whose::Passed, Carried::default());
         assert!(verify(s, &plain, &Method::GET, "/p").is_ok());
         let mut t = plain.clone();
         t.insert(HOP_HEADER, HeaderValue::from_static("1"));
         assert_eq!(verify(s, &t, &Method::GET, "/p"), Err(VerifyError::BadSignature));
         // A grant acted for can't be added to a decision, nor a decision passed off as one.
-        let decided = sign(s, "n1", &Method::GET, "/p", Some(1), Carried { decided: Some("grt_a"), ..Carried::default() });
+        let decided = sign(s, "n1", &Method::GET, "/p", Some(1), &Whose::Passed, Carried { decided: Some("grt_a"), ..Carried::default() });
         let mut t = decided.clone();
         t.insert(ACTING_HEADER, HeaderValue::from_static("grt_a"));
         assert_eq!(verify(s, &t, &Method::GET, "/p"), Err(VerifyError::BadSignature));
@@ -233,7 +284,7 @@ mod tests {
         let mut t = decided.clone();
         t.insert(MARK_HEADER, HeaderValue::from_static("mcp-gateway"));
         assert_eq!(verify(s, &t, &Method::GET, "/p"), Err(VerifyError::BadSignature));
-        let acting = sign(s, "n1", &Method::GET, "/p", Some(1), Carried { acting: Some("m"), ..Carried::default() });
+        let acting = sign(s, "n1", &Method::GET, "/p", Some(1), &Whose::Passed, Carried { acting: Some("m"), ..Carried::default() });
         let mut t = acting.clone();
         let v = t.remove(ACTING_HEADER).unwrap();
         t.insert(MARK_HEADER, v);
@@ -243,7 +294,7 @@ mod tests {
         let mut t = decided.clone();
         t.insert(MCP_HEADER, HeaderValue::from_static("mcp"));
         assert_eq!(verify(s, &t, &Method::GET, "/p"), Err(VerifyError::BadSignature));
-        let via = sign(s, "n1", &Method::GET, "/p", Some(1), Carried { mcp: Some("mcp"), ..Carried::default() });
+        let via = sign(s, "n1", &Method::GET, "/p", Some(1), &Whose::Passed, Carried { mcp: Some("mcp"), ..Carried::default() });
         assert!(verify(s, &via, &Method::GET, "/p").is_ok());
         let mut t = via.clone();
         t.remove(MCP_HEADER);
@@ -263,7 +314,7 @@ mod tests {
         let s = b"0123456789abcdef0123456789abcdef";
         for off in [-61_000i64, 61_000] {
             let ts = code_sql::now_ms() + off;
-            let sig = mac(s, "n1", ts, &Method::GET, "/p", "", "", "", "", "", "", "").finalize().into_bytes();
+            let sig = mac(V1, s, "n1", ts, &Method::GET, "/p", "", "", "", "", "", "", "").finalize().into_bytes();
             let mut h = HeaderMap::new();
             h.insert(NODE_HEADER, HeaderValue::from_static("n1"));
             h.insert(TS_HEADER, HeaderValue::from(ts));

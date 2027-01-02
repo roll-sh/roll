@@ -695,6 +695,7 @@ fn internal(req: Request) -> Result<Request, Box<Response>> {
     let value = HeaderValue::from_str(pq).map_err(|_| Box::new(error(StatusCode::BAD_REQUEST, "bad request path")))?;
     let mut req = fresh(req, Uri::from_static(INTERNAL));
     req.headers_mut().insert(URI_HEADER, value);
+    req.extensions_mut().insert(roll_cluster::Door(INTERNAL));
     Ok(req)
 }
 

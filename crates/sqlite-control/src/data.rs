@@ -87,6 +87,7 @@ async fn serve(State((s, api)): State<Front>, mut req: Request) -> Response {
     let path = own.path_and_query().map_or("/", |p| p.as_str());
     let Ok(forwarded) = format!("{FORWARDED}{path}").parse::<Uri>() else { return refused(StatusCode::BAD_REQUEST, "invalid", "a path roll can't read") };
     req.extensions_mut().insert(OriginalUri(forwarded));
+    req.extensions_mut().insert(roll_cluster::Door(FORWARDED));
     let here = move |mut req: Request| async move {
         req.extensions_mut().insert(OriginalUri(own));
         run(api, req).await

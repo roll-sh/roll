@@ -120,6 +120,23 @@ a timestamp, the method and the path; stale or unsigned requests are 401s). The 
 signed and TLS between nodes is whatever the network provides: put the cluster on a private
 network.
 
+**Each request says whose it is** (`roll_cluster::Whose`, signed too), and the receiver holds it to that before any route sees it:
+
+- **a node's own call** (`roll_cluster::Own` on the request) gets in everywhere;
+- **a client's that goes by a door** (`roll_cluster::Door`: redis' and search's REST, DynamoDB, roll sqlite, storage, tasks, apps' public
+  traffic) gets in only under that door's address, and no other route may lie behind it;
+- **a client's that is only passed on** never gets in at `/internal`: a 404, a line in the log and `NodeRequestsTurnedAway`.
+
+What came in from outside is marked where it comes in (`roll_auth::FromOutside`), and then it's never a node's own, whoever sends it on.
+The mark is set for every host of the edge (`roll-edge/src/http.rs`), by `accept_forwarded` for the API (with git, MCP, tasks, queues'
+HTTP and every product's `/v1` routes), and by rolld for a product's own port from which requests go on: redis' REST, roll sqlite, S3 and
+storage's developer API, search, and apps' addresses. A new listener whose requests may go on to another node sets it too
+(`roll_auth::from_outside`). A new call from one node to another is marked `Own`, and a new door is an address of its own.
+
+One that doesn't say whose it is gets in for now and is counted (`NodeRequestsUnsaid`), as is one from a node of a release that can't say
+it yet (`NodeRequestsFromBefore`). They're refused by the release after one on which both were 0 for a whole day. The route of one that
+doesn't say it is in the log, once for each: `another node's request doesn't say whose it is` (`route`, `from`).
+
 | internal route | what it does |
 | --- | --- |
 | `GET /internal/code/ping` | the node's id |

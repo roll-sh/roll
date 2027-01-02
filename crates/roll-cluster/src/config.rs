@@ -64,6 +64,10 @@ pub struct ClusterConfig {
     /// none, until [`crate::Cluster::serve`] (a process started beside the one it takes over
     /// from, before it can answer). Off by default.
     pub held: bool,
+    /// A request from another node under `/internal` that doesn't say whose it is ([`crate::Whose::Unsaid`]) is turned away as a client's
+    /// is. Off for one release: until then it gets in and is counted ([`crate::Stats::unsaid`]). On in debug builds, so that
+    /// tests find who forgets it.
+    pub refuse_unsaid: bool,
 }
 
 impl std::fmt::Debug for ClusterConfig {
@@ -91,6 +95,7 @@ impl std::fmt::Debug for ClusterConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("max_retry_wait", &self.max_retry_wait)
             .field("held", &self.held)
+            .field("refuse_unsaid", &self.refuse_unsaid)
             .finish()
     }
 }
@@ -129,6 +134,7 @@ impl ClusterConfig {
             connect_timeout: ms(2000),
             max_retry_wait: ms(1000),
             held: false,
+            refuse_unsaid: cfg!(debug_assertions),
         }
     }
 

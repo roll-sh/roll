@@ -684,7 +684,10 @@ impl ClusterMetrics {
         f.insert("HandoffFailures".into(), d.handoff_failures.into());
         f.insert("LeaseTakeovers".into(), d.takeovers.into());
         f.insert("LeasesFenced".into(), d.fenced.into());
-        f.insert("_aws".into(), emf(&[("Handoffs", "Count"), ("HandoffFailures", "Count"), ("LeaseTakeovers", "Count"), ("LeasesFenced", "Count")], &[&["service"]]));
+        f.insert("NodeRequestsUnsaid".into(), d.unsaid.into());
+        f.insert("NodeRequestsFromBefore".into(), d.from_before.into());
+        f.insert("NodeRequestsTurnedAway".into(), d.turned_away.into());
+        f.insert("_aws".into(), emf(&["Handoffs", "HandoffFailures", "LeaseTakeovers", "LeasesFenced", "NodeRequestsUnsaid", "NodeRequestsFromBefore", "NodeRequestsTurnedAway"].map(|n| (n, "Count")), &[&["service"]]));
         f
     }
 
@@ -700,6 +703,9 @@ impl ClusterMetrics {
                 handoff_failures: now.handoff_failures - last.handoff_failures,
                 takeovers: now.takeovers - last.takeovers,
                 fenced: now.fenced - last.fenced,
+                unsaid: now.unsaid - last.unsaid,
+                from_before: now.from_before - last.from_before,
+                turned_away: now.turned_away - last.turned_away,
             };
             *last = now;
             d
@@ -1292,10 +1298,10 @@ mod tests {
         let f = Access { forwarded: true, ..a }.fields(0);
         assert!(!f.contains_key("_aws") && !f.contains_key("Http5xx"), "a forwarded request isn't counted twice");
 
-        let stats = roll_cluster::Stats { handoffs: 3, handoff_failures: 1, takeovers: 2, fenced: 0 };
+        let stats = roll_cluster::Stats { handoffs: 3, handoff_failures: 1, takeovers: 2, unsaid: 4, ..Default::default() };
         let l = line("INFO", "metrics", "cluster", ClusterMetrics::fields("i-1", stats));
         check_emf(&l);
-        assert_eq!((l["HandoffFailures"].as_u64(), l["LeaseTakeovers"].as_u64()), (Some(1), Some(2)));
+        assert_eq!((l["HandoffFailures"].as_u64(), l["LeaseTakeovers"].as_u64(), l["NodeRequestsUnsaid"].as_u64()), (Some(1), Some(2), Some(4)));
         let l = line("INFO", "metrics", "previews", PreviewMetrics::fields(roll_previews::engine::Stats { converges: 9, converge_failures: 1, screenshots: 4, screenshot_failures: 2 }));
         check_emf(&l);
         assert_eq!((l["PreviewConvergeFailures"].as_u64(), l["PreviewScreenshotFailures"].as_u64()), (Some(1), Some(2)));

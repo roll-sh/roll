@@ -155,6 +155,7 @@ async fn on<T: serde::de::DeserializeOwned>(cluster: &Cluster, holder: &Node, ro
     let req = axum::http::Request::builder()
         .method(axum::http::Method::POST)
         .uri(route)
+        .extension(roll_cluster::Own)
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(body))?;
     let resp = cluster.forward(holder, req, 0).await;

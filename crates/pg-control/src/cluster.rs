@@ -206,7 +206,7 @@ impl Control {
     pub(crate) async fn query_on_owner(self: &Arc<Self>, project_id: &str, q: Sql) -> Result<QueryOutput> {
         let cluster = self.cluster().cloned().context("no cluster")?;
         let body = serde_json::to_vec(&q).map_err(anyhow::Error::from)?;
-        let req = Request::post(SQL).header(CONTENT_TYPE, "application/json").body(Body::from(body)).map_err(anyhow::Error::from)?;
+        let req = Request::post(SQL).extension(roll_cluster::Own).header(CONTENT_TYPE, "application/json").body(Body::from(body)).map_err(anyhow::Error::from)?;
         let here = self.clone();
         let resp = cluster.dispatch_waiting(&key(project_id), req, move |_| here.answer(q)).await;
         let status = resp.status();

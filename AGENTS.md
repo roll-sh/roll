@@ -223,7 +223,8 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   - `crates/roll-cluster` is membership, leases and forwarding for every product, on a backend
     (Memory, Postgres on the database's clock, or DynamoDB with no clocks compared);
     `code-control/src/cluster.rs` wires roll code in (docs/code/cluster.md). New products take
-    leases from rolld's handle (`crates/rolld/src/cluster.rs`). In a cluster every request naming a repo, change, thread
+    leases from rolld's handle (`crates/rolld/src/cluster.rs`). A node's own call to another is marked `roll_cluster::Own`, a client's
+    request under an address of ours `Door`; a listener whose requests may go on marks them `FromOutside` (docs/code/cluster.md). In a cluster every request naming a repo, change, thread
     or work item runs on the repo's owner: put new such routes under a routed prefix
     (`cluster::classify`). A repo's background work runs only on its owner: check
     `Code::owns_repo` before side effects, run long work under `Code::while_owner`, and resume it

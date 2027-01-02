@@ -857,7 +857,7 @@ async fn escalation_paths_are_shut() {
     // A signed hop from a node that decided it for this grant: no second approval, and the
     // client's address is the one that node saw. A hop that names another grant is decided again.
     let (fleet, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({ "ip_allow": ["10.1.2.0/24"] })).await;
-    let hop = |decided: &str| Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: Some("10.1.2.3".into()), decided: Some(decided.into()), acting: None, mark: None, mcp: None, pin: None });
+    let hop = |decided: &str| Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: Some("10.1.2.3".into()), decided: Some(decided.into()), acting: None, mark: None, mcp: None, pin: None, whose: roll_cluster::Whose::Passed });
     let (s, out) = d.raw(&fleet, Method::DELETE, "/v1/projects/pa", Body::empty(), &[], hop(&grant)).await;
     assert_eq!((s, out["grant"].as_str()), (StatusCode::OK, Some(grant.as_str())), "{out}");
     // A forward says whether the decision was an approval of the `ask` (an owner skipping the ask
@@ -874,7 +874,7 @@ async fn escalation_paths_are_shut() {
     assert_eq!((s, out["decided"].as_str()), (StatusCode::OK, Some(format!("{here_grant}:asked").as_str())), "approved here: {out}");
     let (_, out) = d.raw(&fleet, Method::DELETE, "/v1/projects/pa", Body::empty(), &[], hop("tok_other")).await;
     assert_eq!(out["code"], "approval_pending", "{out}");
-    let stranger = Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: Some("192.0.2.9".into()), decided: Some(grant.clone()), acting: None, mark: None, mcp: None, pin: None });
+    let stranger = Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: Some("192.0.2.9".into()), decided: Some(grant.clone()), acting: None, mark: None, mcp: None, pin: None, whose: roll_cluster::Whose::Passed });
     let (_, out) = d.raw(&fleet, Method::DELETE, "/v1/projects/pa", Body::empty(), &[], stranger).await;
     assert_eq!(out["code"], "ip_not_allowed", "{out}");
 
@@ -899,7 +899,7 @@ async fn escalation_paths_are_shut() {
     assert_eq!((s, out["grant"].as_str(), out["acting"].as_str()), (StatusCode::OK, Some(viewer_id.as_str()), Some(viewer_id.as_str())), "{out}");
     let (_, out) = d.raw(&viewer, Method::GET, "/v1/previews/pv1", Body::empty(), &[], None).await;
     assert!(out["grant"].is_string() && out["acting"].is_null(), "{out}");
-    let owner_hop = Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: None, decided: Some(viewer_id.clone()), acting: Some(viewer_id.clone()), mark: None, mcp: None, pin: None });
+    let owner_hop = Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: None, decided: Some(viewer_id.clone()), acting: Some(viewer_id.clone()), mark: None, mcp: None, pin: None, whose: roll_cluster::Whose::Passed });
     let (s, out) = acting(viewer_id.clone(), owner_hop).await;
     assert_eq!((s, out["grant"].as_str(), out["acting"].as_str()), (StatusCode::OK, Some(viewer_id.as_str()), Some(viewer_id.as_str())), "on the owner: {out}");
 }
@@ -3798,7 +3798,7 @@ async fn one_yes_for_several_actions_takes_the_people_of_each() {
         assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{asked}/approve"), Some(json!({}))).await.0, StatusCode::OK);
         let ran = d.send(&copier, method.clone(), path, Some(body.clone()), &[("x-roll-approval", &asked)]).await;
         assert_eq!(ran, (StatusCode::OK, json!({ "reveal": reveal, "write": true })), "{path}");
-        let hop = roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: None, decided: Some(format!("{id}:asked")), acting: None, mark: None, mcp: None, pin: None };
+        let hop = roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: None, decided: Some(format!("{id}:asked")), acting: None, mark: None, mcp: None, pin: None, whose: roll_cluster::Whose::Passed };
         assert_eq!(d.raw(&copier, method, path, Body::from(body.to_string()), &[], Some(hop)).await, ran, "{path}: on its owner");
     }
     // A route any token may call asks only about the repo it reads.
@@ -9800,7 +9800,7 @@ async fn an_own_deploys_pin_reaches_the_owner_only_through_a_signed_hop() {
     let d = Daemon::new(0);
     let (token, grant) = d.token(json!([{ "product": "apps", "resources": [{ "id": "svc_web" }], "actions": { "write": "allow" } }]), json!({})).await;
     let path = "/v1/apps/services/svc_web/environments/staging/deploys";
-    let hop = |pin: Option<&str>| Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: None, decided: Some(grant.clone()), acting: None, mark: None, mcp: None, pin: pin.map(String::from) });
+    let hop = |pin: Option<&str>| Some(roll_cluster::Forwarded { node: "n1".into(), hops: 1, client: None, decided: Some(grant.clone()), acting: None, mark: None, mcp: None, pin: pin.map(String::from), whose: roll_cluster::Whose::Passed });
     let forged = [(roll_auth::OWN_DEPLOY_HEADER, "evil999 dep_x")];
     let (s, v) = d.raw(&token, Method::POST, path, Body::from("{}"), &forged, hop(Some("abc123 dep_1"))).await;
     assert_eq!((s, v["pin"].as_str()), (StatusCode::ACCEPTED, Some("abc123 dep_1")), "the signed hop's pin, not the header: {v}");

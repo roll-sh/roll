@@ -728,6 +728,7 @@ fn to_internal(mut req: Request, service: &str, env: &str, deployment: Option<&s
     h.insert(HeaderName::from_static(TARGET), target);
     req.extensions_mut().remove::<axum::extract::OriginalUri>();
     *req.uri_mut() = Uri::from_static(INTERNAL);
+    req.extensions_mut().insert(roll_cluster::Door(INTERNAL));
     Ok(req)
 }
 

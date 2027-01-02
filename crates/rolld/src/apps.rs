@@ -2062,7 +2062,7 @@ impl AppsNode {
     pub async fn serve(&self) -> anyhow::Result<()> {
         let listener = crate::listen::bind(self.listen)?;
         let public = apps_control::public::router(self.apps.clone());
-        let main = axum::serve(listener, public.into_make_service_with_connect_info::<SocketAddr>()).into_future();
+        let main = axum::serve(listener, roll_auth::from_outside(public).into_make_service_with_connect_info::<SocketAddr>()).into_future();
         let ports = self.serve_ports();
         tokio::spawn(self.apps.clone().serve_tcp_ports(self.listen.ip()));
         tokio::spawn(self.apps.clone().serve_udp_ports(self.listen.ip()));
@@ -2105,7 +2105,7 @@ impl AppsNode {
                     Ok(l) => {
                         let r = apps_control::public::port_router(self.apps.clone(), svc, env);
                         bound.insert(port, tokio::spawn(async move {
-                            let _ = axum::serve(l, r.into_make_service_with_connect_info::<SocketAddr>()).await;
+                            let _ = axum::serve(l, roll_auth::from_outside(r).into_make_service_with_connect_info::<SocketAddr>()).await;
                         }));
                     }
                     Err(e) => warn!(port, error = %e, "apps: an environment's port couldn't be bound"),

@@ -347,7 +347,7 @@ async fn uses(guard: Guard, answer: impl Future<Output = Response>) -> Response 
 pub fn internal_router(control: Arc<Control>) -> axum::Router {
     let r = axum::Router::new().nest_service(REST_FORWARDED, rest_router(control.clone()));
     match control.cluster() {
-        Some(c) => r.layer(axum::middleware::from_fn_with_state(c.clone(), roll_cluster::accept_forwarded)),
+        Some(c) => r.layer(axum::middleware::from_fn_with_state(c.clone(), roll_cluster::require_signed)),
         None => r,
     }
 }
@@ -365,6 +365,7 @@ async fn rest_routes(State(control): State<Arc<Control>>, mut req: Request, next
     req.extensions_mut().insert(axum::extract::OriginalUri(forwarded));
     // (Whose token it is only the owner checks: until then anybody can have sent it.)
     req.extensions_mut().insert(roll_cluster::Visitor);
+    req.extensions_mut().insert(roll_cluster::Door(REST_FORWARDED));
     if !redis_server::http::only_reads(&original) {
         req.extensions_mut().insert(roll_cluster::Once);
     }

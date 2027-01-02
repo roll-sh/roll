@@ -159,6 +159,24 @@ async fn looping(State(s): State<AppState>, req: Request) -> Response {
     s.cluster.forward(&peer, req, hops).await
 }
 
+const OWN: &str = "/internal/own";
+
+/// What nodes answer each other on the one that has the key: the first who is asked thinks that's the other.
+async fn relay(State(s): State<AppState>, req: Request) -> Response {
+    match hops(&req) {
+        1 => s.cluster.forward(s.peer.get().unwrap(), req, 1).await,
+        _ => "there".into_response(),
+    }
+}
+
+/// Sends a client's request to what nodes answer each other, and says that it's the node's own.
+async fn sends_on(State(s): State<AppState>, mut req: Request) -> Response {
+    *req.uri_mut() = OWN.parse().unwrap();
+    req.extensions_mut().remove::<axum::extract::OriginalUri>();
+    req.extensions_mut().insert(roll_cluster::Own);
+    s.cluster.forward(s.peer.get().unwrap(), req, 0).await
+}
+
 async fn start(env: &Env, id: &str) -> TestNode {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -203,8 +221,19 @@ async fn start_at(env: &Env, id: &str, listener: tokio::net::TcpListener, addr: 
     let app = Router::new()
         .route("/r/{key}/{*rest}", any(routed))
         .route("/loop/{*rest}", any(looping))
+        .route("/sends-on", any(sends_on))
         .with_state(state.clone())
+        .merge(
+            Router::new()
+                .route(OWN, any(|| async { "own" }))
+                .route("/internal/relay", any(relay).with_state(state.clone()))
+                .route("/internal/door/{*path}", any(|| async { "door" }))
+                .route("/internal/door/own", any(|| async { "own, behind a door" }))
+                .route_layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::require_signed)),
+        )
         .merge(cluster.router())
+        // (Twice, as where a product has the layer inside rolld's.)
+        .layer(axum::middleware::from_fn_with_state(cluster.clone(), accept_forwarded))
         .layer(axum::middleware::from_fn_with_state(cluster.clone(), accept_forwarded));
     tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap() });
     TestNode { cluster, addr, flaky: state.flaky, loops: state.loops, peer: state.peer }
@@ -613,6 +642,58 @@ async fn rejects_unsigned_and_tampered_internal_requests() {
     assert_eq!(resp.text().await.unwrap(), "b");
     assert_eq!(a.cluster.ping(&b.cluster.node()).await.unwrap(), "b");
     assert_eq!(b.cluster.ping(&a.cluster.node()).await.unwrap(), "a");
+}
+
+/// What nodes answer each other answers no client's request, whoever passes it on and however: only a node's own call, and by a door what
+/// is behind it. One that doesn't say whose it is gets in for now and is counted, and so does one from a node that can't say it yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clients_request_gets_in_only_by_a_door() {
+    use roll_cluster::{Door, FromOutside, Own};
+    type Set = fn(&mut axum::http::Extensions);
+    // (As in service for now; the other one is as in tests, and from the next release on.)
+    let (_env, b, a) = pair_with("fwd_whose", |cfg| cfg.refuse_unsaid = false).await;
+    let (own, door, outside): (Set, Set, Set) = (|e| _ = e.insert(Own), |e| _ = e.insert(Door("/internal/door")), |e| _ = e.insert(FromOutside));
+    for (path, set, gets) in [
+        (OWN, own, 200),
+        (OWN, outside, 404),
+        (OWN, (|e| _ = (e.insert(FromOutside), e.insert(Own))) as Set, 404),
+        (OWN, door, 200), // (It isn't under that door, so it says nothing.)
+        (OWN, (|e| _ = (e.insert(FromOutside), e.insert(Door("/internal/door")))) as Set, 404),
+        ("/internal/door/a?b", (|e| _ = (e.insert(FromOutside), e.insert(Door("/internal/door")))) as Set, 200),
+        ("/internal/door/own", door, 404),
+        ("/internal/door/own", own, 200),
+        ("/internal/door/a", outside, 404),
+        ("/internal/nothing", outside, 404),
+    ] {
+        let mut req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        set(req.extensions_mut());
+        assert_eq!(a.cluster.forward(&b.cluster.node(), req, 0).await.status(), gets, "{path}");
+    }
+    let stats = b.cluster.stats();
+    assert_eq!((stats.unsaid, stats.from_before, stats.turned_away), (1, 0, 6));
+    assert_eq!(client().get(a.url("/sends-on")).send().await.unwrap().status(), 404);
+    let silent = Request::builder().uri(OWN).body(Body::empty()).unwrap();
+    assert_eq!((b.cluster.forward(&a.cluster.node(), silent, 0).await.status().as_u16(), a.cluster.stats().unsaid), (404, 1));
+
+    // From a node of the release before, which also passes on what it doesn't know of a hop before it.
+    let mut before = manual_sig(SECRET, "a", code_sql::now_ms(), "GET", OWN, "1", "");
+    for more in [&[][..], &[("x-roll-code-for", "passed"), ("x-roll-code-sig2", "00ff")]] {
+        before.extend(more.iter().map(|(k, v)| (axum::http::HeaderName::from_static(k), HeaderValue::from_static(v))));
+        assert_eq!(client().get(b.url(OWN)).headers(before.clone()).send().await.unwrap().status(), 200);
+    }
+    assert_eq!((b.cluster.stats().unsaid, b.cluster.stats().from_before), (1, 2));
+    // Whatever it was it stays on its way over more nodes.
+    let relayed = async |whose: Set| {
+        let mut req = Request::builder().uri("/internal/relay").body(Body::empty()).unwrap();
+        whose(req.extensions_mut());
+        b.cluster.forward(&a.cluster.node(), req, 0).await
+    };
+    assert_eq!((relayed(own).await.status().as_u16(), relayed(outside).await.status().as_u16()), (200, 404));
+    let before = manual_sig(SECRET, "c", code_sql::now_ms(), "GET", "/internal/relay", "1", "");
+    assert_eq!(client().get(a.url("/internal/relay")).headers(before).send().await.unwrap().status(), 200);
+    assert_eq!((a.cluster.stats().from_before, b.cluster.stats().from_before), (1, 3));
+    // No client says it of itself.
+    assert_eq!(client().get(b.url(OWN)).header("x-roll-code-for", "own").send().await.unwrap().status(), 401);
 }
 
 /// The owner's machine dies without a word while requests forwarded to it are open. None is left hanging: a WebSocket and an answer

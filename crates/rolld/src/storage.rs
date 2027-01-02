@@ -41,8 +41,8 @@ impl Storage {
     /// finish).
     pub fn serve(&mut self) -> impl std::future::Future<Output = std::io::Result<()>> + Send + 'static {
         let listeners = self.listeners.take();
-        let s3_router = self.node.router(Surface::S3).into_make_service_with_connect_info::<SocketAddr>();
-        let api_router = self.node.router(Surface::Api).into_make_service_with_connect_info::<SocketAddr>();
+        let s3_router = roll_auth::from_outside(self.node.router(Surface::S3)).into_make_service_with_connect_info::<SocketAddr>();
+        let api_router = roll_auth::from_outside(self.node.router(Surface::Api)).into_make_service_with_connect_info::<SocketAddr>();
         async move {
             let Some((s3, api)) = listeners else { return std::future::pending().await };
             tokio::select! {
