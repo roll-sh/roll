@@ -26,6 +26,7 @@ use search_index::util::tessellator::orient;
 
 use crate::error::Result;
 use crate::h3;
+use crate::bucket::shape_grid::Cells;
 use crate::shape_field::{GeoRelation, ShapeValue, normalize_lon};
 
 /// `H3CartesianUtil.MAX_ARRAY_SIZE`.
@@ -542,10 +543,11 @@ impl HexTiler<'_> {
         }
     }
 
-    fn maybe_add(h: u64, rel: GeoRelation, out: &mut Vec<i64>) {
+    fn maybe_add(h: u64, rel: GeoRelation, out: &mut Cells) -> Result<()> {
         if rel != GeoRelation::Disjoint {
-            out.push(h as i64);
+            out.push(h as i64)?;
         }
+        Ok(())
     }
 
     /// `boundsInSameCell`.
@@ -563,21 +565,20 @@ impl HexTiler<'_> {
     }
 
     /// `setValues`: the doc's cells (unsorted, duplicates possible).
-    pub fn cells(&self, v: &ShapeValue, out: &mut Vec<i64>) -> Result<()> {
-        out.clear();
+    pub fn cells(&self, v: &ShapeValue, out: &mut Cells) -> Result<()> {
         let b = v.bounding_box();
         if b.max_x() - b.min_x() < 180.0
             && let Some(cell) = Self::same_cell(v, self.precision)
         {
             let rel = self.relate(v, cell);
-            Self::maybe_add(cell, rel, out);
+            Self::maybe_add(cell, rel, out)?;
             if rel == GeoRelation::Contains {
                 return Ok(());
             }
             for i in 0..h3::ring::ring_size(cell) {
                 let n = h3::ring::ring(cell, i);
                 let rel = self.relate(v, n);
-                Self::maybe_add(n, rel, out);
+                Self::maybe_add(n, rel, out)?;
                 if rel == GeoRelation::Contains {
                     return Ok(());
                 }
@@ -587,57 +588,60 @@ impl HexTiler<'_> {
         if b.max_x() - b.min_x() < 180.0
             && let Some(cell) = Self::same_cell(v, 0)
         {
-            self.recurse(v, cell, 0, out);
+            self.recurse(v, cell, 0, out)?;
             for i in 0..h3::ring::ring_size(cell) {
-                self.recurse(v, h3::ring::ring(cell, i), 0, out);
+                self.recurse(v, h3::ring::ring(cell, i), 0, out)?;
             }
             return Ok(());
         }
         for cell in h3::ring::res0_cells() {
-            self.recurse(v, cell, 0, out);
+            self.recurse(v, cell, 0, out)?;
         }
         Ok(())
     }
 
-    fn recurse(&self, v: &ShapeValue, h: u64, res: i32, out: &mut Vec<i64>) {
+    fn recurse(&self, v: &ShapeValue, h: u64, res: i32, out: &mut Cells) -> Result<()> {
+        out.look()?;
         let rel = self.relate(v, h);
         if res == self.precision {
-            Self::maybe_add(h, rel, out);
-            return;
+            return Self::maybe_add(h, rel, out);
         }
         if rel == GeoRelation::Disjoint {
-            return;
+            return Ok(());
         }
         let mut i = 0;
         if rel == GeoRelation::Inside {
             // Only the center child is known to lie inside its parent.
             let inside = self.value_inside_bounds(v);
-            self.all_below(h3::ring::child(h, 0), res + 1, inside, out);
+            self.all_below(h3::ring::child(h, 0), res + 1, inside, out)?;
             i = 1;
         }
         for k in i..h3::ring::children_size(h) {
-            self.recurse(v, h3::ring::child(h, k), res + 1, out);
+            self.recurse(v, h3::ring::child(h, k), res + 1, out)?;
         }
         // Finer cells overlapping this one without being its children: visit them when their
         // own parent missed the shape.
         for k in 0..h3::ring::no_children_size(h) {
             let nc = h3::ring::no_child_intersecting(h, k);
             if self.relate(v, h3::ring::parent(nc)) == GeoRelation::Disjoint {
-                self.recurse(v, nc, res + 1, out);
+                self.recurse(v, nc, res + 1, out)?;
             }
         }
+        Ok(())
     }
 
     /// `setAllValuesByRecursion`.
-    fn all_below(&self, h: u64, res: i32, inside: bool, out: &mut Vec<i64>) {
+    fn all_below(&self, h: u64, res: i32, inside: bool, out: &mut Cells) -> Result<()> {
         if inside || self.intersects_bounds(h) {
             if res == self.precision {
-                out.push(h as i64);
+                out.push(h as i64)?;
             } else {
+                out.look()?;
                 for k in 0..h3::ring::children_size(h) {
-                    self.all_below(h3::ring::child(h, k), res + 1, inside, out);
+                    self.all_below(h3::ring::child(h, k), res + 1, inside, out)?;
                 }
             }
         }
+        Ok(())
     }
 }

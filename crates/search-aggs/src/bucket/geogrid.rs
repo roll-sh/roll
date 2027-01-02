@@ -22,7 +22,7 @@ use crate::json::Json;
 use crate::memory::MemTracker;
 use crate::request::{AggDef, PathElement};
 use crate::util::OrdMap;
-use crate::bucket::shape_grid::{HashTiler, TileTiler};
+use crate::bucket::shape_grid::{Cells, HashTiler, TileTiler};
 use crate::bucket::shape_hex::{HexBounds, HexTiler};
 use crate::shape_field::ShapeReader;
 use crate::values::{BoundVs, DocCounter, GeoReader, VsOpts, VsSpec, VsType, bind};
@@ -488,14 +488,15 @@ impl GridAgg {
             for i in 0..b.len() {
                 let doc = b.docs[i];
                 let Some(v) = shapes.get(doc)? else { continue };
+                let mut out = Cells::new(&mut cells, &mut self.tracker, self.ords.len() * 40);
                 match self.kind {
-                    GridKind::GeoTile => TileTiler { precision: self.precision, bounds: self.tile_bounds.as_ref() }.cells(v, &mut cells)?,
+                    GridKind::GeoTile => TileTiler { precision: self.precision, bounds: self.tile_bounds.as_ref() }.cells(v, &mut out)?,
                     GridKind::GeoHash => {
                         let hb = self.hash_bounds;
                         let valid = move |c: i64| hb.is_none_or(|h| h.valid_hash(c));
-                        HashTiler { precision: self.precision, valid: hb.is_some().then_some(&valid as &dyn Fn(i64) -> bool) }.cells(v, &mut cells)?
+                        HashTiler { precision: self.precision, valid: hb.is_some().then_some(&valid as &dyn Fn(i64) -> bool) }.cells(v, &mut out)?
                     }
-                    GridKind::GeoHex => HexTiler { precision: self.precision as i32, bounds: self.hex_bounds.as_ref() }.cells(v, &mut cells)?,
+                    GridKind::GeoHex => HexTiler { precision: self.precision as i32, bounds: self.hex_bounds.as_ref() }.cells(v, &mut out)?,
                 }
                 self.tracker.ensure(self.ords.len() * 40 + cells.capacity() * 8)?;
                 if cells.is_empty() {
