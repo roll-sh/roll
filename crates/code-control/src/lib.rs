@@ -32,6 +32,7 @@ pub mod github;
 pub mod hosts;
 pub mod inbox;
 mod files_room;
+pub mod places;
 mod intake;
 mod mcp_room;
 pub mod mine;
@@ -435,6 +436,9 @@ pub enum Error {
     /// while saving): a 503 to retry.
     #[error("{0}")]
     Unavailable(String),
+    /// As many of these are going as may at once, of this caller's or in all ([`places`]): a 429 to try again in a moment.
+    #[error("{0}")]
+    Busy(&'static str),
     /// A plan limit refused it (roll billing's spend cap: a 402, `code: spend_cap_reached`; a
     /// machines quota: 429 or 403), with the limit for the canvas to name and link to billing.
     #[error("{}", .0.describe())]
@@ -539,6 +543,11 @@ impl IntoResponse for Error {
                 tracing::warn!(error = %self, "code request: unavailable");
                 let mut r = (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": self.to_string() }))).into_response();
                 r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return r;
+            }
+            Error::Busy(why) => {
+                let mut r = (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": why, "code": "busy" }))).into_response();
+                r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
                 return r;
             }
             Error::PlanLimited(l) => {
@@ -688,6 +697,8 @@ pub struct Code {
     pub(crate) intake: intake::Intake,
     /// What files take while they're read and sent.
     pub(crate) files: Arc<files_room::Files>,
+    /// Places to look through a repo's history and folders.
+    pub(crate) looks: places::Places,
     /// What `/v1/code/mcp`'s requests take.
     pub(crate) messages: mcp_room::Messages,
     /// Pushes with too much for a delivery to read by itself.
@@ -927,6 +938,7 @@ impl Code {
             compare_lines: Cache::new(1024),
             release_previous: Cache::new(4096),
             trending: Default::default(),
+            looks: places::Places::new("The server is busy looking through repositories just now: try again in a moment"),
             previews: RwLock::new(None),
             runner: RwLock::new(None),
             github: std::sync::OnceLock::new(),

@@ -725,7 +725,7 @@ impl Client<'_> {
     }
     /// Status and JSON body, without failing on 204 or 409 (callers decide). A connection that
     /// can't be made and 502/503/504 are retried a few times (waiting what `Retry-After` asks, up
-    /// to 10 s); then it's [`fallback::Unreachable`].
+    /// to 10 s); then it's [`fallback::Unreachable`]. So is a 429 that says it's for a moment, which is the answer then.
     async fn send(&self, method: Method, path: &str, body: Option<Value>) -> anyhow::Result<(StatusCode, Value)> {
         let base_ms = std::env::var("ROLL_CODE_RETRY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(500);
         let mut wait = std::time::Duration::from_millis(base_ms);
@@ -741,6 +741,7 @@ impl Client<'_> {
                     None => return Err(e),
                 },
                 Ok((status, _)) if matches!(status.as_u16(), 502..=504) => why = format!("HTTP {status}"),
+                Ok((StatusCode::TOO_MANY_REQUESTS, v)) if v["code"] == "busy" && attempt < RETRIES => {}
                 Ok(r) => return Ok(r),
             }
             if let Some(after) = self.retry_after.lock().unwrap().take() {

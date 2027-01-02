@@ -147,6 +147,26 @@ describe("responses", () => {
     vi.useRealTimers();
   });
 
+  it("searches again when the server is busy, twice at most, and not while the index is built", async () => {
+    vi.useFakeTimers();
+    let busy = 1;
+    const calls = mockFetch(() => (busy-- > 0 ? json(429, { error: "busy", code: "busy" }, { "retry-after": "2" }) : json(200, { matches: [] })));
+    const api = createCodeApi("http://api");
+    const found = api.search("acme/web", { q: "x" });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await found).toEqual({ matches: [] });
+    busy = 9;
+    calls.length = 0;
+    const none = expect(api.search("acme/web", { q: "x" })).rejects.toMatchObject({ status: 429, message: "busy" });
+    await vi.advanceTimersByTimeAsync(5000);
+    await none;
+    expect(calls.length).toBe(3);
+    const indexing = mockFetch(() => json(503, { error: "not yet", indexing: true }, { "retry-after": "30" }));
+    await expect(api.search("acme/web", { q: "x" })).rejects.toMatchObject({ status: 503 });
+    expect(indexing.length).toBe(1);
+    vi.useRealTimers();
+  });
+
   it("reads raw blobs with the changeset header, null on 404", async () => {
     mockFetch((url) =>
       url.includes("missing") ? new Response(null, { status: 404 }) : new Response(new Uint8Array([0, 1, 2]), { status: 200, headers: { "x-roll-changeset": "cs_abc" } }),

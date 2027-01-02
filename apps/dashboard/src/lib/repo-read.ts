@@ -7,7 +7,8 @@
 
 import { newestVersionFirst } from "./versions";
 import { filterQuery, type CommitFilter } from "./commit-filter";
-import { ApiError, isIndexing, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
+import { patiently } from "./code-call";
+import { ApiError, isBusy, isIndexing, isNotFound, type ChangesetSummary, type CodeApi, type HistoryPage, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
 import { authorName } from "./code-names";
 import { topRepos } from "./owner-page";
 import type { ReleasesApi } from "./releases-api";
@@ -100,9 +101,16 @@ export interface DirectoryData {
   now: number;
 }
 
+/** The newest changeset at a path, for the line above it: a page has none while the server is busy. */
+const newest = (code: CodeApi, repo: string, rev: string, path?: string) =>
+  orNull(code.log(repo, { rev, path, limit: 1 })).catch((e) => {
+    if (isBusy(e)) return null;
+    throw e;
+  });
+
 /** A directory at a revision, its last change and its README; null when there's no such directory. */
 export async function readDirectory(code: CodeApi, repo: string, rev: string, path: string): Promise<DirectoryData | null> {
-  const [tree, log] = await Promise.all([orNull(code.tree(repo, rev, path, true)), orNull(code.log(repo, { rev, path: path || undefined, limit: 1 }))]);
+  const [tree, log] = await Promise.all([orNull(code.tree(repo, rev, path, true)), newest(code, repo, rev, path || undefined)]);
   if (!tree) return null;
   const entry = tree.entries.find((e) => e.kind === "file" && README.test(e.name));
   // At the root the API picks it, in GitHub's order: `.github/`'s, the root's, `docs/`'s.
@@ -169,7 +177,7 @@ export interface FileData {
 export async function readBlob(code: CodeApi, repo: string, rev: string, path: string, plain: boolean): Promise<FileData | null> {
   // What it is first (a HEAD): an image shows from its raw address and a file too big to show is
   // only said to be, so neither is downloaded here (a 1 GB binary is never pulled to be shown).
-  const [head, log] = await Promise.all([orNull(code.blobHead(repo, rev, path)), orNull(code.log(repo, { rev, path, limit: 1 }))]);
+  const [head, log] = await Promise.all([orNull(code.blobHead(repo, rev, path)), newest(code, repo, rev, path)]);
   if (!head) return null;
   const at = { changeset: head.changeset ?? log?.items[0]?.id ?? null, last: log?.items[0] ?? null, now: nowSeconds(), size: head.size };
   // A picture shows as one; an SVG's source is text too (Code: `?plain=1`).
@@ -236,10 +244,16 @@ export async function readRefsWithin(code: CodeApi, repo: string, path: string):
 
 export async function readCommits(code: CodeApi, repo: string, rev: string, path?: string, cursor?: string, filter: CommitFilter = {}) {
   // A path's history follows its renames (`path` is where this page starts: the cursor's name).
-  const page = await orNull(code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter), follow: path ? 1 : undefined }));
+  const asked = () => code.log(repo, { rev, path, limit: PAGE, cursor, ...filterQuery(filter), follow: path ? 1 : undefined });
+  let busy: string | undefined;
+  const page = await orNull(patiently(asked)).catch((e): HistoryPage => {
+    if (!isBusy(e)) throw e;
+    busy = e.message;
+    return { items: [], cursor: null };
+  });
   // Only the refs at this page's changesets (a repo can have tens of thousands of tags).
   const refs = page?.items.length ? await code.refs(repo, page.items.map((i) => i.id)).catch(() => null) : null;
-  return { page, now: nowSeconds(), limit: PAGE, marks: page && refs ? refMarks(page.items, refs) : {} };
+  return { page, now: nowSeconds(), limit: PAGE, busy, marks: page && refs ? refMarks(page.items, refs) : {} };
 }
 
 /** A ref at a changeset of a page: a branch, or a tag (its name without `refs/tags/`). */
@@ -396,6 +410,7 @@ export async function runSearch(code: CodeApi, repo: string, query: Query) {
     // A bad pattern, or a revision that doesn't exist: said on the page, not an error page.
     if (e instanceof ApiError && (e.status === 400 || (e.status === 404 && query.rev))) return { error: e.message };
     if (isIndexing(e)) return { indexing: true as const };
+    if (isBusy(e)) return { busy: e.message };
     throw e;
   }
 }

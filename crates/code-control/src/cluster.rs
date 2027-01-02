@@ -1062,8 +1062,10 @@ async fn internal_local(code: Arc<Code>, repo_id: String, what: &'static str, re
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let Some(q) = v["q"].as_str() else { return Error::Invalid("a search needs q".into()).into_response() };
             let per_repo = v["per_repo"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
+            // (A node from before this was said doesn't say it.)
+            let asker = crate::places::Asker::from_json(&v["for"]).unwrap_or_else(crate::places::Asker::roll);
             match code.repo_by_id(&repo_id) {
-                Ok(r) => match code.file_search_one(&r, q, per_repo).await {
+                Ok(r) => match code.file_search_one(&asker, &r, q, per_repo).await {
                     Ok(v) => axum::Json(v).into_response(),
                     Err(e) => e.into_response(),
                 },

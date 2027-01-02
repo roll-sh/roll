@@ -29,8 +29,8 @@ export const Route = createFileRoute("/$owner/$repo/commits/$rev")({
     const [data, filters] = await Promise.all([import("@/lib/repo-data"), import("@/lib/commit-filter")]);
     // Past a followed rename, the page goes on under the file's older name (`at`), with the cursor.
     const from = cursor && typeof at === "string" && at ? at : path;
-    const { page, now, limit, marks } = await data.commits(repo, rev, from, cursor, filters.readFilter(asked));
-    return { page: or404(page), now, limit, marks };
+    const { page, now, limit, marks, busy } = await data.commits(repo, rev, from, cursor, filters.readFilter(asked));
+    return { page: or404(page), now, limit, marks, busy };
   },
   head: ({ match, params: { rev } }) => {
     const path = match.search.path;
@@ -47,7 +47,7 @@ function Commits() {
   // The name this page started under (past a followed rename, the older one), and each row's own.
   const from = cursor && typeof at === "string" && at ? at : path;
   const filter = readFilter(asked);
-  const { page, now, limit, marks } = Route.useLoaderData();
+  const { page, now, limit, marks, busy } = Route.useLoaderData();
   const navigate = useNavigate();
   const filtered = filtering(filter);
 
@@ -81,7 +81,7 @@ function Commits() {
 
       {days.length === 0 ? (
         <p className="px-5 py-[10vh] text-center text-[13.5px] text-muted">
-          {page.cursor ? "None of the 20,000 changesets read for this page match. Older goes on looking." : filtered || path ? "No changesets match." : "No changesets."}
+          {busy ? busy : page.cursor ? "None of the 20,000 changesets read for this page match. Older goes on looking." : filtered || path ? "No changesets match." : "No changesets."}
         </p>
       ) : (
         days.map(([day, items]) => (

@@ -5,6 +5,7 @@
 //! never indexed is built on first use (a deep review, a search), file by file.
 
 use crate::model::RepoRow;
+use crate::places::Asker;
 use crate::{Code, Error, Result, cs_id};
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -27,8 +28,6 @@ const POST: usize = 20_000;
 /// After each step of its writing an index rests this many times as long as the step took: a build takes a
 /// third of one processor at most.
 const REST: u32 = 2;
-/// Code searches at once on a node: each has a thread of its own.
-pub(crate) const SEARCHES: usize = 4;
 /// How long a search looks before it answers with what it has, and where to go on.
 const SEARCH_TIME: Duration = Duration::from_secs(2);
 /// How long a request waits for an index built before to catch up, whatever it waits for a first
@@ -400,8 +399,8 @@ impl Code {
     /// that differ from the default head are searched directly at that revision and the index
     /// answers for the rest.
     #[allow(clippy::too_many_arguments)]
-    pub async fn search_code(&self, r: &RepoRow, q: &str, regex: bool, case_sensitive: bool, path: Option<&str>, limit: usize, rev: Option<&str>) -> Result<Value> {
-        self.search_code_with(r, q, regex, case_sensitive, path, limit, rev, 0, None).await
+    pub async fn search_code(&self, asker: &Asker, r: &RepoRow, q: &str, regex: bool, case_sensitive: bool, path: Option<&str>, limit: usize, rev: Option<&str>) -> Result<Value> {
+        self.search_code_with(asker, r, q, regex, case_sensitive, path, limit, rev, 0, None).await
     }
 
     /// `search_code` keeping `context` lines (at most 3) around each match (`before`, `after`), and
@@ -409,6 +408,7 @@ impl Code {
     #[allow(clippy::too_many_arguments)]
     pub async fn search_code_with(
         &self,
+        asker: &Asker,
         r: &RepoRow,
         q: &str,
         regex: bool,
@@ -438,7 +438,7 @@ impl Code {
         if head.is_some() && !self.index_ready(r, Duration::from_millis(self.config.search_index_wait_ms)).await.map_err(Error::Internal)? {
             return Err(Error::Indexing);
         }
-        let turn = self.ai.searches.clone().acquire_owned().await.map_err(|e| Error::Internal(e.into()))?;
+        let turn = self.ai.searches.take(asker, crate::places::WAITS).await?;
         let me = self.me.upgrade().ok_or_else(|| Error::Internal(anyhow::anyhow!("the server is stopping")))?;
         let (r, q) = (r.clone(), query(q, regex, case_sensitive, limit, context));
         let (path, after) = (path.map(str::to_string), after.map(str::to_string));

@@ -989,7 +989,7 @@ async fn search_and_fetch_read_your_own_repos() {
 
     // A scoped grant (the operator's caller, narrowed) keeps its repos before the page is cut: newer
     // matches elsewhere don't push its own out of a one-result page.
-    let narrowed = a.code.search_documents(&code_control::Caller::Admin, "login", None, 1, &|repo: &str| repo == "acme/api").await.unwrap();
+    let narrowed = a.code.search_documents(&code_control::Caller::Admin, &code_control::places::Asker::roll(), "login", None, 1, &|repo: &str| repo == "acme/api").await.unwrap();
     assert_eq!(narrowed["results"][0]["repo"], "acme/api", "{narrowed}");
     // Text whose lowercase is the same length but shifted (İ grows, ẞ shrinks) is still snippeted.
     ok("POST", "/v1/code/repos/acme/api/work".into(), json!({ "title": "unicode", "body": "İ éclair ẞ" })).await;

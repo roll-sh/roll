@@ -5,12 +5,25 @@
  * readable; a signed-in viewer's private repos are read in the browser (`repo-data.ts`).
  */
 
-import { createServerFn } from "@tanstack/react-start";
+import { createServerFn, createServerOnlyFn } from "@tanstack/react-start";
+import { getRequestHeader } from "@tanstack/react-start/server";
 import { createCodeApi, type Repo } from "./code-api";
 import { readDirectory, readOwner } from "./repo-read";
 import { serverApi } from "./roll-api";
 
-export const serverCode = () => createCodeApi(serverApi());
+/** Whom it asks for, as roll's edge names them: what takes long has places for each, and not for all visitors together
+ *  (docs/code/http-api.md, "Places"). */
+const visitor = createServerOnlyFn((): Record<string, string> => {
+  try {
+    const address = getRequestHeader("x-forwarded-for")?.split(",").at(-1)?.trim();
+    return address ? { "x-roll-visitor": address } : {};
+  } catch {
+    // Not in a request.
+    return {};
+  }
+});
+
+export const serverCode = () => createCodeApi(serverApi(), undefined, undefined, undefined, visitor);
 
 export type RepoLookup = { repo: Repo } | { redirect: string } | null;
 
