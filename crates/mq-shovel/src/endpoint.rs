@@ -385,7 +385,12 @@ impl Session {
                     Some(q) => l.vh.publish_to_queue(q, Arc::new(msg.as_sent()), Some(ticket)).await?,
                     None => {
                         let exchange = msg.exchange.clone();
-                        let out = l.vh.publish(&exchange, msg, Some(ticket)).await?;
+                        let out = match l.vh.publish(&exchange, msg, Some(ticket)).await {
+                            // Refused for what its routing takes, as it would be each time: it leads nowhere,
+                            // and the next ones don't wait behind it.
+                            Err(e) if e.code == mq_core::error::PRECONDITION_FAILED => return Ok(Box::pin(async { Ok(true) })),
+                            out => out?,
+                        };
                         // Unroutable messages are confirmed, like RabbitMQ.
                         if let Some(t) = out.confirm {
                             t.settle(true);

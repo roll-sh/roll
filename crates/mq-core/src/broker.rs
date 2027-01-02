@@ -1349,7 +1349,7 @@ impl Broker {
 
     pub async fn put_policy(&self, p: Policy, operator: bool) -> Result<()> {
         policy::validate_definition(&p.definition, operator).map_err(AmqpError::precondition)?;
-        regex::Regex::new(&p.pattern).map_err(|e| AmqpError::precondition(format!("invalid pattern: {e}")))?;
+        crate::auth::check_pattern(&p.pattern).map_err(|e| AmqpError::precondition(format!("invalid pattern: {e}")))?;
         let k = if operator { kind::OPERATOR_POLICY } else { kind::POLICY };
         self.put_row(k, &meta::key(&[&p.vhost, &p.name]), &p).await?;
         {
@@ -1688,7 +1688,7 @@ impl Broker {
         let vh_of = |v: &Value| only_vhost.map(String::from).unwrap_or_else(|| v["vhost"].as_str().unwrap_or("/").to_string());
         let ie = |e: anyhow::Error| AmqpError::internal(format!("{e:#}"));
         let mut report = ImportReport::default();
-        let invalid_re = |re: &str| regex::Regex::new(re).err().map(|e| format!("pattern '{re}' isn't supported: {}", last_line(&e.to_string())));
+        let invalid_re = |re: &str| crate::auth::check_pattern(re).err().map(|e| format!("pattern '{}' isn't supported: {}", crate::auth::shown(re), last_line(&e.to_string())));
         for u in arr("users") {
             let name = u["name"].as_str().unwrap_or_default().to_string();
             if name.is_empty() {

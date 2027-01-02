@@ -4,7 +4,7 @@ use crate::broker::{Bindings, Broker};
 use crate::deadletter;
 use crate::delayed::Delayed;
 use crate::error::{ACCESS_REFUSED, AmqpError, NOT_FOUND, PRECONDITION_FAILED, Result};
-use crate::exchange::{Binding, Dest, DestKind, Exchange, ExchangeKind, ExchangeRef};
+use crate::exchange::{Binding, Dest, DestKind, Exchange, ExchangeKind, ExchangeRef, TooMany, Work};
 use crate::gate::{Gate, Pass};
 use crate::message::{Message, MessageRef};
 use crate::meta::{self, kind};
@@ -150,6 +150,12 @@ fn now_and_then(warned: &AtomicU64) -> bool {
     let (now, last) = (crate::now_ms(), warned.load(Ordering::Relaxed));
     now.saturating_sub(last) >= WARN_EVERY_MS && warned.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
 }
+
+/// Why a message isn't routed that's beyond [`Work::MAX`].
+const TOO_MANY: &str = "too many bindings to go through for this routing key";
+
+/// Finding a message's queues took long from here on: others get the thread after it.
+const ROUTES_LONG: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// How long a queue has to store a message that waits elsewhere for that. Later it counts as not
 /// taken, and is sent again (RabbitMQ waits as long).
@@ -1332,13 +1338,36 @@ impl VHost {
     }
 
     /// Queues a message published to `ex` reaches (exchange-to-exchange bindings, CC/BCC and
-    /// alternate exchanges included).
-    pub fn route(&self, ex: &ExchangeRef, msg: &Message) -> Vec<String> {
-        let mut keys: Vec<String> = vec![msg.routing_key.clone()];
+    /// alternate exchanges included), or that it has too much to go through for that.
+    pub fn route(&self, ex: &ExchangeRef, msg: &Message) -> std::result::Result<Vec<String>, TooMany> {
+        self.find_queues(ex, msg, &mut Work::new()).inspect_err(|_| {
+            if now_and_then(&ex.stats.too_many_warned_ms) {
+                warn!(vhost = %self.name, exchange = %ex.name, "a message wasn't routed: it has too many bindings to go through");
+            }
+        })
+    }
+
+    /// [`VHost::route`], and others get the thread after one that took long.
+    async fn route_in_turn(&self, ex: &ExchangeRef, msg: &Message) -> std::result::Result<Vec<String>, TooMany> {
+        let began = std::time::Instant::now();
+        let found = self.route(ex, msg);
+        if began.elapsed() > ROUTES_LONG {
+            tokio::task::yield_now().await;
+        }
+        found
+    }
+
+    fn find_queues(&self, ex: &ExchangeRef, msg: &Message, work: &mut Work) -> std::result::Result<Vec<String>, TooMany> {
+        let mut keys: Vec<&str> = vec![&msg.routing_key];
         for h in ["CC", "BCC"] {
             if let Some(a) = msg.props.header(h).and_then(|v| v.as_array()) {
-                keys.extend(a.iter().filter_map(|v| v.as_str().map(String::from)));
+                work.take(a.len())?;
+                keys.extend(a.iter().filter_map(|v| v.as_str()));
             }
+        }
+        if keys.len() > 1 {
+            let mut seen = HashSet::new();
+            keys.retain(|k| seen.insert(*k));
         }
         let mut queues: Vec<String> = Vec::new();
         let mut seen_q: HashSet<String> = HashSet::new();
@@ -1349,23 +1378,27 @@ impl VHost {
             visited.insert(start.name.clone());
             let mut dests = Vec::new();
             while let Some(x) = stack.pop() {
-                for k in &keys {
+                // (As in RabbitMQ, an exchange that doesn't go by names is asked once for the message.)
+                for &k in if x.goes_by_names() { &keys[..] } else { &keys[..1] } {
                     dests.clear();
                     if x.is_default() {
                         if self.queues.read().contains_key(k) {
-                            dests.push(Dest::queue(k.clone()));
+                            dests.push(Dest::queue(k));
                         }
                     } else {
-                        x.route(msg, k, &mut dests);
+                        x.route(msg, k, &mut dests, work)?;
                     }
                     for d in dests.drain(..) {
                         match d.kind {
                             DestKind::Queue => {
                                 if seen_q.insert(d.name.clone()) {
                                     queues.push(d.name);
+                                } else {
+                                    work.take(1)?;
                                 }
                             }
                             DestKind::Exchange => {
+                                work.take(1)?;
                                 if visited.insert(d.name.clone())
                                     && let Some(next) = self.exchange(&d.name)
                                 {
@@ -1376,6 +1409,9 @@ impl VHost {
                     }
                 }
             }
+            if queues.is_empty() {
+                work.take(1 + self.broker().policies.read().len())?;
+            }
             if queues.is_empty()
                 && let Some(ae) = self.alternate_exchange(&start)
                 && !visited.contains(&ae)
@@ -1383,7 +1419,7 @@ impl VHost {
                 current = self.exchange(&ae);
             }
         }
-        queues
+        Ok(queues)
     }
 
     /// Publish to an exchange. Routing failures that RabbitMQ reports as errors (missing or
@@ -1456,7 +1492,8 @@ impl VHost {
 
     /// Route and enqueue.
     async fn publish_routed(&self, ex: &ExchangeRef, msg: Message, confirm: Option<ConfirmTicket>) -> Result<PublishOutcome> {
-        let names = self.route(ex, &msg);
+        // (Refused, so that nobody takes it for delivered.)
+        let names = self.route_in_turn(ex, &msg).await.map_err(|_| AmqpError::precondition(TOO_MANY))?;
         if names.is_empty() {
             ex.stats.unroutable.fetch_add(1, Ordering::Relaxed);
             self.stats.unroutable.fetch_add(1, Ordering::Relaxed);
@@ -1563,7 +1600,10 @@ impl VHost {
             if tokio::time::Instant::now() >= until {
                 break;
             }
-            let found = self.route(&ex, &l.msg);
+            let Ok(found) = self.route_in_turn(&ex, &l.msg).await else {
+                self.leads_nowhere(exchange, from_queue, TOO_MANY, l);
+                continue;
+            };
             let matched = !found.is_empty();
             // `from_queue` is in the history already, so cycles back to it are caught here too.
             let names: Vec<String> = found.into_iter().filter(|q| !deadletter::is_cycle(&l.msg, q)).collect();
@@ -1646,7 +1686,8 @@ impl VHost {
             if tokio::time::Instant::now() >= until {
                 break;
             }
-            let names = self.route(ex, &l.msg);
+            // (There's nobody to tell any more: one with too much to go through leads nowhere.)
+            let names = self.route_in_turn(ex, &l.msg).await.unwrap_or_default();
             if names.is_empty() {
                 ex.stats.unroutable.fetch_add(1, Ordering::Relaxed);
                 self.stats.unroutable.fetch_add(1, Ordering::Relaxed);
