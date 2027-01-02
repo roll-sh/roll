@@ -753,6 +753,18 @@ async fn settled(w: &World, svc: &str, env: &str, dep: &str) -> Value {
     panic!("{dep} didn't finish");
 }
 
+/// What was pushed so far is read: a service that's made from here on gets none of it as a landing of its own.
+async fn landings_read(w: &World) {
+    for _ in 0..1000 {
+        let all = w.code.landings.lock().len();
+        if w.apps.store.get_state("landings").unwrap().is_some_and(|at| at == all.to_string()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the landings weren't read");
+}
+
 fn host(url: &Value) -> String {
     url.as_str().unwrap().trim_start_matches("https://").trim_start_matches("http://").split(':').next().unwrap().to_string()
 }
@@ -1854,6 +1866,7 @@ async fn a_buildpacks_service_builds_with_the_lifecycle() {
     // The tree's own Dockerfile on another service's image: its build fails before it runs.
     let builds = w.fake.built.lock().len();
     w.code.push("d0d0d0d0d0d0", "a base of another's", &[("Dockerfile", "FROM node:22 AS deps\nFROM roll-apps-abc:dep_1\nCOPY --from=deps /a /a\n")]);
+    landings_read(&w).await;
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "df", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
     assert_eq!(st, StatusCode::CREATED, "{svc}");
     let d = settled(&w, svc["id"].as_str().unwrap(), "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
@@ -1861,6 +1874,7 @@ async fn a_buildpacks_service_builds_with_the_lifecycle() {
     assert!(w.fake.built.lock()[builds..].iter().all(|(_, df)| !df.contains("roll-apps-abc")), "never built");
     // An `ADD` of a URL, which BuildKit would fetch from the build server's network: the same.
     w.code.push("d1d1d1d1d1d1", "metadata", &[("Dockerfile", "FROM node:22\nADD http://169.254.169.254/x /x\n")]);
+    landings_read(&w).await;
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "df2", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
     assert_eq!(st, StatusCode::CREATED, "{svc}");
     let d = settled(&w, svc["id"].as_str().unwrap(), "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
