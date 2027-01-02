@@ -184,6 +184,10 @@ struct Group {
     delay_until: Option<Instant>,
     sync_deadline: Option<Instant>,
     next_order: u64,
+    /// While it's empty: when it was last in use.
+    used: Instant,
+    /// What there is to know of it once it's empty is stored.
+    stored: bool,
 }
 
 impl Group {
@@ -203,6 +207,8 @@ impl Group {
             delay_until: None,
             sync_deadline: None,
             next_order: 0,
+            used: Instant::now(),
+            stored: true,
         }
     }
 
@@ -554,7 +560,8 @@ impl Groups {
             g.assigned = None;
             g.protocol = None;
             g.leader = None;
-            let _ = b.store.save_group(stream, g.tenure, group_id, g.protocol_type.as_deref().unwrap_or(""), g.generation, now_secs());
+            g.used = now;
+            g.stored = b.store.save_group(stream, g.tenure, group_id, g.protocol_type.as_deref().unwrap_or(""), g.generation, now_secs()).is_ok();
             debug!(stream, group = group_id, generation = g.generation, "group is empty");
             return;
         }
@@ -759,6 +766,15 @@ impl Groups {
                     self.prepare_rebalance(b, &mut g);
                     self.maybe_complete_join(b, &stream, &group_id, &mut g, false);
                 }
+                // (Whoever wants it at this moment tries again, and it's read from the store.)
+                State::Empty if g.stored && g.members.is_empty() && g.pending.is_empty() && now.saturating_duration_since(g.used) > b.config.groups.empty_stays => {
+                    g.state = State::Dead;
+                    // (Not another one of that name, if the stream went and came back just now.)
+                    let (mut all, key) = (code_sql::lock(&self.groups), key(&stream, &group_id));
+                    if all.get(&key).is_some_and(|now| Arc::ptr_eq(now, &group)) {
+                        all.remove(&key);
+                    }
+                }
                 _ => {}
             }
         }
@@ -782,7 +798,10 @@ impl Groups {
         let mut g = code_sql::lock(&group);
         match g.state {
             State::Dead => Err(ResponseError::CoordinatorNotAvailable),
-            State::Empty if generation < 0 => Ok(()),
+            State::Empty if generation < 0 => {
+                g.used = Instant::now();
+                Ok(())
+            }
             State::CompletingRebalance => Err(ResponseError::RebalanceInProgress),
             _ => {
                 if let Some(e) = check_member(&g, member_id, instance_id, generation) {
@@ -891,6 +910,11 @@ impl Groups {
         topics.sort();
         topics.dedup();
         Some(topics)
+    }
+
+    /// How many are in memory.
+    pub fn in_memory(&self) -> usize {
+        code_sql::lock(&self.groups).len()
     }
 
     pub fn is_active(&self, stream: &str, group_id: &str) -> bool {
