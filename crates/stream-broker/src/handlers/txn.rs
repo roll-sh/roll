@@ -20,6 +20,7 @@ use kafka_protocol::messages::{
     AddOffsetsToTxnRequest, AddPartitionsToTxnRequest, DescribeProducersRequest, DescribeTransactionsRequest, EndTxnRequest,
     InitProducerIdRequest, ListTransactionsRequest, ProducerId, ResponseKind, TopicName, TransactionalId, TxnOffsetCommitRequest,
 };
+use std::collections::HashSet;
 
 pub fn init_producer_id(ctx: Ctx, req: InitProducerIdRequest) -> Handled {
     later(async move {
@@ -250,6 +251,8 @@ fn glob(pattern: &str, s: &str) -> bool {
 }
 
 pub fn describe_producers(ctx: &Ctx, req: DescribeProducersRequest) -> DescribeProducersResponse {
+    // (Each partition once: the answer has all its producers.)
+    let mut seen = HashSet::new();
     let topics = req
         .topics
         .into_iter()
@@ -258,6 +261,7 @@ pub fn describe_producers(ctx: &Ctx, req: DescribeProducersRequest) -> DescribeP
             let partitions = t
                 .partition_indexes
                 .into_iter()
+                .filter(|i| seen.insert((t.name.clone(), *i)))
                 .map(|i| {
                     let mut pr = PartitionResponse::default().with_partition_index(i);
                     match topic.as_ref().and_then(|x| x.partition(i).map(|p| (x.clone(), p))) {

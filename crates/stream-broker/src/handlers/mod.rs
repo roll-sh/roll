@@ -43,6 +43,12 @@ pub fn now(r: impl Into<ResponseKind>) -> Handled {
     Handled { reply: Reply::Now(r.into()), throttle_ms: 0 }
 }
 
+/// What a request names, each once: the answer says everything there is of it.
+pub fn once<T: Clone + Eq + std::hash::Hash>(names: impl IntoIterator<Item = T>) -> impl Iterator<Item = T> {
+    let mut seen = std::collections::HashSet::new();
+    names.into_iter().filter(move |n| seen.insert(n.clone()))
+}
+
 pub fn later(f: impl std::future::Future<Output = ResponseKind> + Send + 'static) -> Handled {
     Handled { reply: Reply::Later(Box::pin(f)), throttle_ms: 0 }
 }

@@ -1,7 +1,7 @@
 //! Metadata, DescribeCluster and DescribeTopicPartitions. Every stream looks like a one-broker
 //! cluster that leads all its partitions; durability comes from object storage, not replicas.
 
-use super::{Ctx, opt_s, s};
+use super::{Ctx, once, opt_s, s};
 use crate::broker::{Topic, validate_topic_name};
 use kafka_protocol::ResponseError;
 use kafka_protocol::messages::describe_cluster_response::{DescribeClusterBroker, DescribeClusterResponse};
@@ -60,10 +60,8 @@ pub fn metadata(ctx: &Ctx, req: MetadataRequest) -> MetadataResponse {
     let topics = if all {
         ctx.stream.topics().iter().map(|t| topic_response(ctx, t, ops)).collect()
     } else {
-        req.topics
-            .unwrap_or_default()
-            .into_iter()
-            .map(|rt| match rt.name {
+        once(req.topics.unwrap_or_default().into_iter().map(|t| (t.name, t.topic_id)))
+            .map(|(name, topic_id)| match name {
                 Some(name) => {
                     let found = ctx.stream.topic(&name).or_else(|| {
                         (allow_auto && validate_topic_name(&name).is_ok()).then(|| ctx.b.auto_create(&ctx.stream, &name)).flatten()
@@ -83,10 +81,10 @@ pub fn metadata(ctx: &Ctx, req: MetadataRequest) -> MetadataResponse {
                         }
                     }
                 }
-                None => match ctx.stream.topic_by_id(&rt.topic_id) {
+                None => match ctx.stream.topic_by_id(&topic_id) {
                     Some(t) => topic_response(ctx, &t, ops),
                     None => MetadataResponseTopic::default()
-                        .with_topic_id(rt.topic_id)
+                        .with_topic_id(topic_id)
                         .with_error_code(ResponseError::UnknownTopicId.code())
                         .with_topic_authorized_operations(OPS_OMITTED),
                 },
@@ -158,11 +156,12 @@ pub fn describe_quorum(ctx: &Ctx, req: DescribeQuorumRequest) -> DescribeQuorumR
 }
 
 pub fn describe_topic_partitions(ctx: &Ctx, req: DescribeTopicPartitionsRequest) -> DescribeTopicPartitionsResponse {
-    let limit = if req.response_partition_limit > 0 { req.response_partition_limit as usize } else { 2000 };
+    // (Kafka's own limit.)
+    let limit = if req.response_partition_limit > 0 { (req.response_partition_limit as usize).min(2000) } else { 2000 };
     let mut topics: Vec<Result<Arc<Topic>, TopicName>> = if req.topics.is_empty() {
         ctx.stream.topics().into_iter().map(Ok).collect()
     } else {
-        req.topics.into_iter().map(|t| ctx.stream.topic(&t.name).ok_or(t.name)).collect()
+        once(req.topics.into_iter().map(|t| t.name)).map(|n| ctx.stream.topic(&n).ok_or(n)).collect()
     };
     topics.sort_by(|a, b| {
         let n = |x: &Result<Arc<Topic>, TopicName>| match x {
