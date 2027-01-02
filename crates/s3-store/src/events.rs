@@ -89,10 +89,19 @@ pub fn event_matches(pattern: &str, name: &str) -> bool {
     }
 }
 
-/// Whether two event types can match the same event.
-fn events_overlap(a: &str, b: &str) -> bool {
-    let fam = |e: &str| e.strip_prefix("s3:").unwrap_or(e).split(':').next().unwrap_or_default().to_string();
-    a == b || (fam(a) == fam(b) && (a.ends_with(":*") || b.ends_with(":*")))
+/// The most notification configurations a bucket has, as on S3.
+const MAX_NOTIFICATIONS: usize = 100;
+
+/// An event type by its place in [`EVENT_TYPES`], and what it covers, a bit for each of them: two that share a bit can match the
+/// same event. `None`: there's no such type.
+fn event_type(event: &str) -> Option<(u32, u32)> {
+    const _: () = assert!(EVENT_TYPES.len() <= 32);
+    let at = EVENT_TYPES.iter().position(|e| *e == event)?;
+    let covers = match event.strip_suffix('*') {
+        Some(family) => EVENT_TYPES.iter().enumerate().filter(|(_, e)| e.starts_with(family)).fold(0, |bits, (i, _)| bits | 1 << i),
+        None => 1 << at,
+    };
+    Some((1 << at, covers))
 }
 
 // ---- Notification configuration ----
@@ -143,11 +152,13 @@ impl NotificationConfig {
     /// S3's rules: known event types, at least one per configuration, unique ids (missing ones
     /// are generated), filter values up to 1024 bytes, and no two configurations that could
     /// both match one event (a shared event type with overlapping prefix and suffix filters).
+    /// An event type named twice in one configuration is kept once.
     pub fn validate(&mut self) -> Result<(), String> {
-        if self.configurations.len() > 1000 {
-            return Err("at most 1000 notification configurations per bucket".into());
+        if self.configurations.len() > MAX_NOTIFICATIONS {
+            return Err(format!("at most {MAX_NOTIFICATIONS} notification configurations per bucket"));
         }
         let mut ids = std::collections::HashSet::new();
+        let mut covered = Vec::with_capacity(self.configurations.len());
         for t in &mut self.configurations {
             if t.id.is_empty() {
                 t.id = random_id("roll-");
@@ -167,11 +178,23 @@ impl NotificationConfig {
             if t.events.is_empty() {
                 return Err("every configuration needs at least one event".into());
             }
-            for e in &t.events {
-                if e == "s3:TestEvent" || !EVENT_TYPES.contains(&e.as_str()) {
-                    return Err(format!("The event is not supported for notifications: {e}"));
+            let (mut named, mut covers) = (0, 0);
+            let mut unknown = None;
+            t.events.retain(|e| match event_type(e) {
+                Some((this, its)) if e != "s3:TestEvent" => {
+                    let first = named & this == 0;
+                    (named, covers) = (named | this, covers | its);
+                    first
                 }
+                _ => {
+                    unknown.get_or_insert_with(|| e.clone());
+                    true
+                }
+            });
+            if let Some(e) = unknown {
+                return Err(format!("The event is not supported for notifications: {e}"));
             }
+            covered.push(covers);
             for v in [&t.prefix, &t.suffix].into_iter().flatten() {
                 if v.len() > 1024 {
                     return Err("a filter rule value is at most 1024 bytes".into());
@@ -182,8 +205,10 @@ impl NotificationConfig {
         }
         let cs = &self.configurations;
         for (i, a) in cs.iter().enumerate() {
-            for b in &cs[i + 1..] {
-                let events = a.events.iter().any(|x| b.events.iter().any(|y| events_overlap(x, y)));
+            for (j, b) in cs.iter().enumerate().skip(i + 1) {
+                if covered[i] & covered[j] == 0 {
+                    continue;
+                }
                 let prefixes = match (&a.prefix, &b.prefix) {
                     (Some(x), Some(y)) => x.starts_with(y.as_str()) || y.starts_with(x.as_str()),
                     _ => true,
@@ -192,7 +217,7 @@ impl NotificationConfig {
                     (Some(x), Some(y)) => x.ends_with(y.as_str()) || y.ends_with(x.as_str()),
                     _ => true,
                 };
-                if events && prefixes && suffixes {
+                if prefixes && suffixes {
                     return Err("Configurations overlap. Configurations on the same bucket cannot share a common event type.".into());
                 }
             }
@@ -1819,9 +1844,15 @@ mod tests {
         assert!(!event_matches("s3:ObjectRemoved:Delete", "ObjectRemoved:DeleteMarkerCreated"));
         assert!(!event_matches("ObjectCreated:*", "ObjectCreated:Put"));
         assert!(event_matches("s3:LifecycleTransition", "LifecycleTransition"));
-        assert!(events_overlap("s3:ObjectCreated:*", "s3:ObjectCreated:Put"));
-        assert!(!events_overlap("s3:ObjectCreated:Copy", "s3:ObjectCreated:Put"));
-        assert!(!events_overlap("s3:ObjectCreated:*", "s3:ObjectRemoved:*"));
+        let overlap = |a, b| event_type(a).unwrap().1 & event_type(b).unwrap().1 != 0;
+        // Two types share an event if they're the same, or of one family and one of them is all of it.
+        for a in EVENT_TYPES {
+            for b in EVENT_TYPES {
+                let family = |e: &str| e.split(':').nth(1).unwrap().to_string();
+                assert_eq!(overlap(a, b), a == b || (family(a) == family(b) && (a.ends_with(":*") || b.ends_with(":*"))), "{a} {b}");
+            }
+        }
+        assert!(event_type("s3:ObjectCreated:").is_none() && event_type("s3:Nope:*").is_none());
     }
 
     fn target(id: &str, events: &[&str], prefix: Option<&str>, suffix: Option<&str>) -> NotificationTarget {
@@ -1843,6 +1874,15 @@ mod tests {
         assert!(check(vec![target("a", &["s3:ObjectCreated:*"], None, Some(".jpg")), target("b", &["s3:ObjectCreated:*"], None, Some(".png"))]).is_ok());
         assert!(check(vec![target("a", &["s3:ObjectCreated:*"], None, None), target("b", &["s3:ObjectRemoved:*"], None, None)]).is_ok());
         assert!(check(vec![target("a", &["s3:Nope"], None, None)]).unwrap_err().contains("not supported"));
+        assert!(check(vec![target("a", &["s3:TestEvent"], None, None)]).unwrap_err().contains("not supported"));
+        // As many as S3 takes, and a type named again is kept once, in its first place.
+        let many = |n: usize| (0..n).map(|i| target(&format!("t{i}"), &["s3:ObjectCreated:*"], Some(&format!("{i:03}/")), None)).collect::<Vec<_>>();
+        assert!(check(many(100)).is_ok());
+        assert!(check(many(101)).unwrap_err().contains("at most 100 "));
+        let again = ["s3:ObjectRemoved:*", "s3:ObjectCreated:Put", "s3:ObjectRemoved:*", "s3:ObjectCreated:Put"];
+        let mut c = NotificationConfig { configurations: vec![target("a", &again, None, None)], event_bridge: false };
+        c.validate().unwrap();
+        assert_eq!(c.configurations[0].events, again[..2]);
         assert!(check(vec![target("a", &[], None, None)]).is_err());
         assert!(check(vec![target("a", &["s3:ObjectCreated:*"], None, None), target("a", &["s3:ObjectRemoved:*"], None, None)]).is_err());
         let mut c = NotificationConfig { configurations: vec![target("", &["s3:ObjectCreated:*"], Some(""), None)], event_bridge: false };
