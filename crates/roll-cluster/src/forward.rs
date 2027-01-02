@@ -252,6 +252,13 @@ fn path_and_query(uri: &axum::http::Uri, ext: &axum::http::Extensions) -> String
     uri.path_and_query().map_or("/", |p| p.as_str()).to_string()
 }
 
+/// The answer to a request for a host where somebody's own pages are (a preview, a sandbox), if its path is under `/internal`, which is roll's.
+pub fn kept_for_nodes(req: &Request) -> Option<Response> {
+    let path = path_and_query(req.uri(), req.extensions());
+    let path = path.split('?').next().unwrap_or_default();
+    (path == "/internal" || path.starts_with("/internal/")).then(|| plain(StatusCode::NOT_FOUND, "paths that begin with /internal/ can't be opened at this address\n"))
+}
+
 /// Where a request with this path and query goes on at `node` (its URL), and the path and query as they're sent. `None`: written as a
 /// URL they'd be another address than the one that was asked for. (A parser may write a character another way, `'` as `%27`; the
 /// address stays the same.)
@@ -994,6 +1001,21 @@ fn accept(req: &mut Request, f: Forwarded) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_of_somebodys_pages_has_no_path_of_the_nodes() {
+        let kept = |uri: &str| kept_for_nodes(&Request::builder().uri(uri).body(Body::empty()).unwrap()).map(|r| r.status());
+        for theirs in ["/", "/internals", "/a/internal/b", "/?a=/internal/b", "//internal/a", "/Internal/a", "http://a.example/internal-docs"] {
+            assert_eq!(kept(theirs), None, "{theirs}");
+        }
+        for ours in ["/internal", "/internal/", "/internal?a", "/internal/a/b?c", "http://a.example/internal/a"] {
+            assert_eq!(kept(ours), Some(StatusCode::NOT_FOUND), "{ours}");
+        }
+        // By the path it goes on with, whatever a router took off it.
+        let mut nested = Request::builder().uri("/a").body(Body::empty()).unwrap();
+        nested.extensions_mut().insert(OriginalUri("/internal/a".parse().unwrap()));
+        assert!(kept_for_nodes(&nested).is_some());
+    }
 
     /// What arrives is what was asked for, however a character of it is written; what would be another address isn't passed on.
     #[test]
