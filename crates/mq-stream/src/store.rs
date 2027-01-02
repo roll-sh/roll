@@ -5,6 +5,7 @@
 //! reads see pending values first, so clients can store offsets after every chunk without a
 //! metadata write each time. Entries go away with their stream.
 
+use mq_core::broker::{AtWork, Broker};
 use mq_core::meta::{self, MetaStore};
 use parking_lot::Mutex;
 use serde_json::json;
@@ -24,18 +25,22 @@ struct State {
     pending: HashMap<(&'static str, String), u64>,
     /// Being written right now.
     inflight: HashMap<(&'static str, String), u64>,
+    /// While anything is pending or being written: a node that drains waits for it.
+    at_work: Option<AtWork>,
     /// Streams that have entries, so deleting other queues costs nothing.
     streams: HashSet<(String, String)>,
 }
 
 pub struct Store {
+    broker: Arc<Broker>,
     meta: Arc<dyn MetaStore>,
     state: Mutex<State>,
     wake: Notify,
 }
 
 impl Store {
-    pub async fn open(meta: Arc<dyn MetaStore>) -> Arc<Store> {
+    pub async fn open(broker: Arc<Broker>) -> Arc<Store> {
+        let meta = broker.meta.clone();
         let mut st = State::default();
         for kind in [OFFSET_KIND, PUBLISHER_KIND] {
             match meta.list(kind).await {
@@ -49,7 +54,7 @@ impl Store {
                 Err(e) => warn!(error = %e, kind, "listing stream offsets failed"),
             }
         }
-        let store = Arc::new(Store { meta, state: Mutex::new(st), wake: Notify::new() });
+        let store = Arc::new(Store { broker, meta, state: Mutex::new(st), wake: Notify::new() });
         tokio::spawn(flusher(Arc::downgrade(&store)));
         store
     }
@@ -58,6 +63,7 @@ impl Store {
         let mut st = self.state.lock();
         st.pending.insert((kind, meta::key(&[vhost, stream, reference])), v);
         st.streams.insert((vhost.to_string(), stream.to_string()));
+        st.at_work.get_or_insert_with(|| self.broker.at_work());
         drop(st);
         self.wake.notify_one();
     }
@@ -135,6 +141,9 @@ impl Store {
                 st.inflight.remove(&k);
             }
         }
+        if st.pending.is_empty() && st.inflight.is_empty() {
+            st.at_work = None;
+        }
     }
 }
 
@@ -164,13 +173,14 @@ mod tests {
     #[tokio::test]
     async fn offsets_roundtrip_and_cleanup() {
         let meta = MemMeta::new();
-        let s = Store::open(meta.clone()).await;
+        let broker = Broker::start(Default::default(), meta.clone(), mq_core::log::MemStore::new()).await.unwrap();
+        let s = Store::open(broker.clone()).await;
         assert_eq!(s.query_offset("/", "s", "app").await, None);
         s.store_offset("/", "s", "app", 41);
         s.store_offset("/", "s", "app", 42);
         assert_eq!(s.query_offset("/", "s", "app").await, Some(42));
         s.flush().await;
-        let s2 = Store::open(meta.clone()).await;
+        let s2 = Store::open(broker).await;
         assert_eq!(s2.query_offset("/", "s", "app").await, Some(42));
         s2.store_sequence("/", "s", "p1", 9);
         s2.flush().await;

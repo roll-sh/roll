@@ -117,8 +117,9 @@ every queue and its logs are local.
   nodes may see up to a second apart.
 - **Draining** (SIGTERM: a deploy, scale-in, Spot): rolld's drain (`ROLL_DRAIN_TIMEOUT`) hands every
   queue off while the node keeps serving its clients through the moves; after the 15 s it keeps
-  serving for the load balancer, it closes its client connections spread over the rest of the
-  drain (5–10 s), so they reconnect through the edge to the other nodes, not all at once.
+  serving for the load balancer, it closes its client connections one after the other, 50 ms
+  apart or as the rest of the drain (5–10 s) allows, so they reconnect through the edge to the other
+  nodes, not all at once. It goes on once they're gone, or 5 s after the last was asked.
 - **Metadata store.** The system database (`ROLL_SYSTEM_DATABASE`), schema `mq`; one connection
   per node, re-established if it drops, or if it doesn't answer within 10 s (30 s for many rows, and
   for a write). A change a node reads of but can't apply is tried again until it can, first after a
