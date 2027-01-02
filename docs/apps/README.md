@@ -1149,6 +1149,10 @@ whole. The environment's log
   environment's log. The environment's `schedules` say when each is next due and the job it last
   started (Heroku Scheduler's "Next due"): Jobs shows both with a Run now (the same
   command as a job, its schedule untouched), `roll apps jobs` lists them.
+  A schedule that no date matches (`0 0 30 2 *`, the 30th of February) is refused where it's set, in
+  the API and in roll.toml, a cron service's too; one that was set before stays as it is and never
+  runs, which the environment's log says once. vercel.json's are left out of the deploy, its log
+  saying so.
 - **An environment whose schedules don't run** (Heroku review apps don't get the scheduler):
   `scheduled: false` on an environment skips what falls due on it, a cron service's schedule and
   `run.schedules` alike, and nothing is made up when it's turned back on. Deploys and Run now

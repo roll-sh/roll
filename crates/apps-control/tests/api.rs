@@ -17572,3 +17572,45 @@ async fn what_a_site_passes_on_keeps_its_length_or_breaks_off() {
         assert!(st == 200 && body.is_none(), "{path} breaks off");
     }
 }
+
+/// A schedule that no date matches (the 30th of February) is refused where it's set: in the API and in
+/// roll.toml. One that was set before that stays as it is, its service goes on, and its log says once why
+/// nothing runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schedule_that_never_comes_is_refused() {
+    let w = world().await;
+    let never = |name: &str, at: &str| json!({"name": name, "schedule": at, "command": "x"});
+    let why = |v: &Value| v["error"].as_str().unwrap_or_default().to_string();
+    let (st, e) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "nightly", "source": {"kind": "image", "image": "busybox:1.37"}, "run": {"type": "cron", "schedule": "0 0 30 2 *"} }))).await;
+    assert_eq!((st, why(&e).as_str()), (StatusCode::BAD_REQUEST, r#"run.schedule "0 0 30 2 *" never runs: no date matches it"#));
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let (at, env) = (format!("/v1/apps/services/{id}"), format!("/v1/apps/services/{id}/environments/production"));
+    let (st, e) = call(&w.api, "PATCH", &at, Some(json!({"run": {"schedules": [never("leap", "0 0 29 2 *"), never("odd", "0 0 31 4,6 *")]}}))).await;
+    assert_eq!((st, why(&e).as_str()), (StatusCode::BAD_REQUEST, r#"run.schedules.odd: "0 0 31 4,6 *" never runs: no date matches it"#));
+    // Set before it was asked.
+    let mut row = w.apps.store.service(&id).unwrap();
+    row.run.schedules = serde_json::from_value(json!([never("old", "0 0 30 2 *")])).unwrap();
+    w.apps.store.update_service(&row).unwrap();
+    let (st, e) = call(&w.api, "PATCH", &at, Some(json!({"run": {"concurrency": 7}}))).await;
+    assert_eq!((st, e["run"]["concurrency"].as_u64()), (StatusCode::OK, Some(7)), "{e}");
+    let (st, e) = call(&w.api, "PATCH", &at, Some(json!({"run": {"schedules": [never("renamed", "0 0 30 2 *"), never("new", "0 9 * * 1")]}}))).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    assert_eq!(call(&w.api, "PATCH", &at, Some(json!({"run": {"schedules": [never("renamed", "0 1 30 2 *")]}}))).await.0, StatusCode::BAD_REQUEST, "changed");
+    let (_, d) = call(&w.api, "POST", &format!("{env}/redeploy"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "production", d["id"].as_str().unwrap()).await["status"], "active");
+    let t = code_sql::now_ms();
+    for m in 0..4 {
+        w.apps.cron_pass(t + m * 60_000).await;
+    }
+    let (_, log) = call(&w.api, "GET", &format!("{env}/logs"), None).await;
+    assert_eq!(log.to_string().matches("never runs: no date matches it").count(), 1, "{log}");
+    let (_, e) = call(&w.api, "GET", &env, None).await;
+    let next = |n: &str| e["schedules"].as_array().unwrap().iter().find(|s| s["name"] == n).unwrap()["next_run_at"].clone();
+    assert!(next("renamed").is_null() && next("new").is_number(), "{e}");
+    // In the code: the deploy says so.
+    w.code.push("ecececececec", "a schedule", &[("roll.toml", "[[app.run.schedules]]\nname = \"odd\"\nschedule = \"0 0 30 2 *\"\ncommand = \"x\"\n")]);
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "code", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    let d = settled(&w, svc["id"].as_str().unwrap(), "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert!(d["status"] == "failed" && d["error"].as_str().is_some_and(|e| e.contains("roll.toml [app.run]: ") && e.contains("run.schedules.odd: \"0 0 30 2 *\" never runs")), "{d}");
+}

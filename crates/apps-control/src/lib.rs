@@ -855,6 +855,8 @@ pub struct Apps {
     /// Path schedules whose call is still out (`sched:<service>/<env>/<name>`): the next due
     /// time is skipped, as a command's is while its job runs.
     pub(crate) calling: Mutex<std::collections::HashSet<String>>,
+    /// Schedules that never come round, and whose log says so (`sched-never:<its key>`, its times).
+    pub(crate) never: Mutex<std::collections::HashSet<(String, String)>>,
     /// Environments a scheduled restart (`run.restart_every_h`) is replacing an instance of, or
     /// waits to try again after a failed one: until when (unix ms; `i64::MAX` while it goes).
     pub(crate) cycling: Mutex<HashMap<String, i64>>,
@@ -1409,6 +1411,7 @@ impl Apps {
             errors_seen: Mutex::new(HashMap::new()),
             rollout_waits: Mutex::new(HashMap::new()),
             calling: Mutex::new(std::collections::HashSet::new()),
+            never: Default::default(),
             cycling: Mutex::new(HashMap::new()),
             needs: Mutex::new(HashMap::new()),
             settings_gen: std::sync::atomic::AtomicU64::new(0),
@@ -1608,6 +1611,7 @@ impl Apps {
             Some(t) => Run::default().merged(Some(&t.run()))?.merged(o.get("run"))?,
             None => Run::default().merged(o.get("run"))?,
         };
+        run.schedules_come(&[])?;
         if let Some(t) = template {
             t.check_run(&name, &run)?;
         }
@@ -2432,7 +2436,9 @@ impl Apps {
         row.build.check()?;
         function::check_settings(&row.source, &row.build)?;
         let was_tcp = row.run.tcp;
-        row.run = row.run.merged(o.get("run"))?;
+        let run = row.run.merged(o.get("run"))?;
+        run.schedules_come(&[&row.run])?;
+        row.run = run;
         if let Some(t) = row.template.as_deref().and_then(|t| template::Template::parse(t).ok()) {
             t.check_run(&row.name, &row.run)?;
         }
