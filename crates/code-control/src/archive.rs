@@ -12,7 +12,7 @@
 //! Each archive holds a blocking thread while it's built, so they're bounded: at most
 //! [`MAX_BUILDING`] at once on a node, and each takes one of its caller's stream slots (the event
 //! streams' limits, `Code::stream_permit`); past either, a 429 with `Retry-After`. A client that
-//! stops reading for [`STALL`] ends its download, freeing the thread.
+//! stops reading for [`Config::archive_stall`](crate::Config::archive_stall) ends its download, freeing the thread.
 
 use crate::places::Asker;
 use crate::reads::walk;
@@ -39,8 +39,6 @@ pub const MAX_BYTES: u64 = 2 << 30;
 const CHUNK: usize = 256 << 10;
 /// Archives built at once on a node.
 pub const MAX_BUILDING: usize = 8;
-/// How long a chunk waits for the client to take it before the download ends.
-const STALL: std::time::Duration = std::time::Duration::from_secs(30);
 static BUILDING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_BUILDING);
 
 pub fn routes() -> Router<Arc<Code>> {
@@ -97,14 +95,16 @@ async fn archive(State(code): S, caller: Caller, parts: axum::http::request::Par
     // A name for the folder and the file: the repo and the rev as asked, `/` and odd characters dashed.
     let clean = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' }).collect::<String>();
     let root = format!("{}-{}", clean(&r.name), clean(rev));
-    let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(8);
+    let (tx, rx) = mpsc::channel::<Bytes>(8);
+    let broken = Broken::default();
+    let (tells, stall) = (broken.clone(), code.config.archive_stall);
     let (store, repo_id) = (code.store.clone(), r.id.clone());
     let handle = tokio::runtime::Handle::current();
     let prefix = root.clone();
     tokio::task::spawn_blocking(move || {
         // Held while the archive is written: the builder's place and the caller's slot.
         let _held = (building, slot);
-        let out = Chunks { tx: tx.clone(), buf: Vec::with_capacity(CHUNK), handle: handle.clone() };
+        let out = Chunks { tx: tx.clone(), buf: Vec::with_capacity(CHUNK), handle: handle.clone(), stall };
         let read = |oid: &Oid| -> std::io::Result<Bytes> {
             handle
                 .block_on(store.get_blob(&repo_id, oid))
@@ -116,16 +116,15 @@ async fn archive(State(code): S, caller: Caller, parts: axum::http::request::Par
             Format::TarGz => write_tar(out, &prefix, &items, read),
         };
         // A failure mid-way ends the body with an error: the client sees a broken download, never a
-        // short archive that looks whole.
-        if let Err(e) = done {
-            let _ = tx.blocking_send(Err(e));
-        }
+        // short archive that looks whole. (It hears that once it has read what came before.)
+        *tells.lock().unwrap_or_else(|e| e.into_inner()) = done.err();
+        drop(tx);
     });
     let (kind, ext) = match format {
         Format::Zip => ("application/zip", "zip"),
         Format::TarGz => ("application/gzip", "tar.gz"),
     };
-    let mut res = Body::from_stream(tokio_stream_of(rx)).into_response();
+    let mut res = Body::from_stream(stream_of(rx, broken)).into_response();
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
     // As a file's answer says it: a fork's change is its author's text.
@@ -138,8 +137,13 @@ async fn archive(State(code): S, caller: Caller, parts: axum::http::request::Par
     Ok(res)
 }
 
-fn tokio_stream_of(mut rx: mpsc::Receiver<std::io::Result<Bytes>>) -> impl futures::Stream<Item = std::io::Result<Bytes>> {
-    futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
+/// Why an archive ends before its time, once all that was made of it is read.
+type Broken = Arc<std::sync::Mutex<Option<std::io::Error>>>;
+
+fn stream_of(mut rx: mpsc::Receiver<Bytes>, broken: Broken) -> impl futures::Stream<Item = std::io::Result<Bytes>> {
+    futures::stream::poll_fn(move |cx| {
+        rx.poll_recv(cx).map(|chunk| chunk.map(Ok).or_else(|| broken.lock().unwrap_or_else(|e| e.into_inner()).take().map(Err)))
+    })
 }
 
 /// The files to archive, or a 413 when the tree is past the limits (before any blob is read).
@@ -221,9 +225,10 @@ fn write_zip(out: Chunks, root: &str, items: &[Item], read: impl Fn(&Oid) -> std
 /// The archive's bytes, sent to the response a chunk at a time (back-pressure: a slow client
 /// slows the writer, never grows a buffer).
 struct Chunks {
-    tx: mpsc::Sender<std::io::Result<Bytes>>,
+    tx: mpsc::Sender<Bytes>,
     buf: Vec<u8>,
     handle: tokio::runtime::Handle,
+    stall: std::time::Duration,
 }
 
 impl Write for Chunks {
@@ -239,7 +244,7 @@ impl Write for Chunks {
             return Ok(());
         }
         let chunk = Bytes::from(std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK)));
-        match self.handle.block_on(tokio::time::timeout(STALL, self.tx.send(Ok(chunk)))) {
+        match self.handle.block_on(tokio::time::timeout(self.stall, self.tx.send(chunk))) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(std::io::Error::other("the download was closed")),
             Err(_) => Err(std::io::Error::other("the download stalled")),

@@ -24,7 +24,7 @@ use crate::backend::{
 use crate::budget::{BudgetError, CancelOnDrop, Charge, Lease, LeaseMeter, MemoryBudget};
 use crate::object::{Object, ObjectId};
 use crate::pack::{self, Limits, Meter};
-use crate::places::{AHEAD, LOOKUPS, Asked, Place, Places, Planned, Who, plans_of, sends_of};
+use crate::places::{AHEAD, LOOKUPS, RECEIVES, Asked, Place, Places, Planned, Who, plans_of, sends_of};
 use crate::cost::{Cost, Most};
 use crate::planning::{Made, Planning, Unplanned, asked};
 use crate::pktline::{self, BAND_DATA, BAND_ERROR, BAND_PROGRESS, Pkt, PktError, Reader};
@@ -70,6 +70,10 @@ pub struct ServerConfig {
     /// While others wait in line, a client that takes fewer bytes a second than this, for so long, or nothing for as long, gives its place
     /// to them. With room for everybody nobody is cut off for being slow. Default 8 KiB for two minutes.
     pub slowest: (u64, Duration),
+    /// How long a push may send nothing at all, also while nobody waits for its place. Default five minutes. git begins to send once its
+    /// pack is prepared (or a MiB of it) and then goes on as fast as it reads and compresses files, and what gets lost on the way is sent
+    /// again within seconds, two minutes at most: a line that works, however slow, brings something long before that.
+    pub silent: Duration,
     /// What planning one fetch may take.
     pub plans: Most,
     /// A budget to use instead of one built from the three fields above: to share one between
@@ -90,6 +94,7 @@ impl Default for ServerConfig {
             reader_wait: Duration::from_secs(30 * 60),
             takes_within: TAKES_WITHIN,
             slowest: (8 << 10, Duration::from_secs(120)),
+            silent: Duration::from_secs(5 * 60),
             plans: Most::default(),
             memory_budget: None,
         }
@@ -368,6 +373,8 @@ enum BodyError {
     BadGzip,
     /// The client went away or sent a broken body.
     Io,
+    /// It stopped sending, or sends next to nothing while others wait.
+    Slow,
     Memory(BudgetError),
 }
 
@@ -377,6 +384,7 @@ impl BodyError {
             BodyError::TooLarge(max) => (StatusCode::PAYLOAD_TOO_LARGE, format!("request larger than {max} bytes\n")).into_response(),
             BodyError::BadGzip => (StatusCode::BAD_REQUEST, "bad gzip body\n").into_response(),
             BodyError::Io => (StatusCode::BAD_REQUEST, "error reading the request body\n").into_response(),
+            BodyError::Slow => (StatusCode::REQUEST_TIMEOUT, "the request stopped arriving, or arrives too slowly while others wait\n").into_response(),
             BodyError::Memory(e) => memory_response(e),
         }
     }
@@ -393,10 +401,15 @@ struct BodyReader {
     max: u64,
     total: u64,
     lease: Arc<Lease>,
+    /// [`ServerConfig::silent`] and [`ServerConfig::slowest`].
+    silent: Duration,
+    slowest: (u64, Duration),
+    /// What came since others could wait for the place it's read in, and how long it took.
+    pace: Pace,
 }
 
 impl BodyReader {
-    fn new(headers: &HeaderMap, body: Body, max: u64, lease: Arc<Lease>) -> Self {
+    fn new(headers: &HeaderMap, body: Body, max: u64, lease: Arc<Lease>, config: &ServerConfig) -> Self {
         let gzip = headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("gzip") || v.eq_ignore_ascii_case("x-gzip"));
         BodyReader {
             stream: body.into_data_stream(),
@@ -406,12 +419,50 @@ impl BodyReader {
             max,
             total: 0,
             lease,
+            silent: config.silent,
+            slowest: config.slowest,
+            pace: Pace::default(),
+        }
+    }
+
+    /// What comes next from the client, while `wanted` says whether somebody waits for the place that it's read in.
+    async fn arrives(&mut self, wanted: impl Fn() -> bool) -> Result<Option<Bytes>, BodyError> {
+        const LOOK: Duration = Duration::from_secs(1);
+        let (least, long) = self.slowest;
+        let began = tokio::time::Instant::now();
+        loop {
+            let came = tokio::time::timeout(LOOK.min(self.silent), self.stream.next()).await;
+            let waited = began.elapsed();
+            match came {
+                Ok(came) => {
+                    let came = came.transpose().map_err(|_| BodyError::Io)?;
+                    if self.pace.waited + waited >= long && !self.pace.is_slow(waited, least) {
+                        self.pace = Pace::default();
+                    }
+                    self.pace.bytes += came.as_ref().map_or(0, |b| b.len() as u64);
+                    self.pace.waited += waited;
+                    return Ok(came);
+                }
+                Err(_) => {
+                    // (Nothing at all for that long counts whatever came before: it may be gone.)
+                    let slow = (waited >= long || self.pace.waited + waited >= long && self.pace.is_slow(waited, least)) && wanted();
+                    if slow || waited >= self.silent {
+                        tracing::info!(came = self.total, waited_s = waited.as_secs(), slow, "a client sent nothing, or next to nothing while others wait: given up");
+                        return Err(BodyError::Slow);
+                    }
+                }
+            }
         }
     }
 
     /// The next chunk, charged to the lease; `None` at the end.
     async fn next(&mut self) -> Result<Option<(Bytes, Charge)>, BodyError> {
-        let Some(b) = self.next_raw().await? else { return Ok(None) };
+        self.next_while(|| false).await
+    }
+
+    /// The same in a place that somebody else may have `wanted`.
+    async fn next_while(&mut self, wanted: impl Fn() -> bool) -> Result<Option<(Bytes, Charge)>, BodyError> {
+        let Some(b) = self.raw_while(wanted).await? else { return Ok(None) };
         let charge = Charge::new(&self.lease, b.len() as u64).await.map_err(BodyError::Memory)?;
         Ok(Some((b, charge)))
     }
@@ -446,6 +497,10 @@ impl BodyReader {
     }
 
     async fn next_raw(&mut self) -> Result<Option<Bytes>, BodyError> {
+        self.raw_while(|| false).await
+    }
+
+    async fn raw_while(&mut self, wanted: impl Fn() -> bool) -> Result<Option<Bytes>, BodyError> {
         loop {
             if let Some(gz) = &mut self.gzip
                 && !self.compressed.is_empty()
@@ -463,10 +518,9 @@ impl BodyReader {
             if self.ended {
                 return Ok(None);
             }
-            match self.stream.next().await {
-                Some(Ok(b)) if self.gzip.is_some() => self.compressed = b,
-                Some(Ok(b)) => return self.count(b),
-                Some(Err(_)) => return Err(BodyError::Io),
+            match self.arrives(&wanted).await? {
+                Some(b) if self.gzip.is_some() => self.compressed = b,
+                Some(b) => return self.count(b),
                 None => {
                     self.ended = true;
                     let Some(gz) = &mut self.gzip else { return Ok(None) };
@@ -503,7 +557,7 @@ async fn post_handler(State(s): State<Arc<Server>>, Path(path): Path<String>, ex
             }
             let turn = Turn { asked: ext.get::<Asked>().cloned(), who: ext.get::<Who>().cloned().unwrap_or(Who::Unknown), until: tokio::time::Instant::now() + s.config.line_wait, planned: ext.get::<Planned>().cloned() };
             let lease = Arc::new(s.budget.lease());
-            let (body, charge) = match BodyReader::new(&headers, body, s.config.max_request_bytes, lease.clone()).read_all().await {
+            let (body, charge) = match BodyReader::new(&headers, body, s.config.max_request_bytes, lease.clone(), &s.config).read_all().await {
                 Ok(b) => b,
                 Err(e) => return e.response(),
             };
@@ -527,7 +581,8 @@ async fn post_handler(State(s): State<Arc<Server>>, Path(path): Path<String>, ex
                 Ok(p) => p,
                 Err(e) => return error_response(e),
             };
-            receive_pack(&s, &repo, &headers, body, pusher, creds).await
+            let who = ext.get::<Who>().cloned().unwrap_or(Who::Unknown);
+            receive_pack(&s, &repo, &who, &headers, body, pusher, creds).await
         }
     }
 }
@@ -556,12 +611,7 @@ pub fn offload<T: Send + 'static>(
 pub fn aside<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> tokio::sync::oneshot::Receiver<T> {
     let (mut send, receive) = tokio::sync::oneshot::channel();
     let runtime = tokio::runtime::Handle::current();
-    let run = move || {
-        #[cfg(target_os = "linux")]
-        // SAFETY: on Linux this sets the calling thread's own niceness, and touches no memory.
-        unsafe {
-            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-        }
+    own_thread(move || {
         runtime.block_on(async {
             tokio::select! {
                 biased;
@@ -569,12 +619,24 @@ pub fn aside<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) 
                 out = work => { let _ = send.send(out); }
             }
         })
+    });
+    receive
+}
+
+/// `work` on a thread of its own that gives way to everything else the process does. Without a thread `work` is dropped, and whoever
+/// waits for something of it hears that.
+fn own_thread(work: impl FnOnce() + Send + 'static) {
+    let run = move || {
+        #[cfg(target_os = "linux")]
+        // SAFETY: on Linux this sets the calling thread's own niceness, and touches no memory.
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        }
+        work()
     };
-    // (Without a thread the sender is gone, and whoever waits hears that.)
     if let Err(e) = std::thread::Builder::new().name("git pack".into()).stack_size(8 << 20).spawn(run) {
         tracing::error!(error = %e, "no thread for a git pack");
     }
-    receive
 }
 
 pub fn busy_response() -> Response {
@@ -1554,7 +1616,7 @@ fn parse_commands(buf: &[u8]) -> Result<Commands, GitError> {
     Ok(Commands { updates, caps, options })
 }
 
-/// Unpacks a pushed pack from `chunks` as they arrive (on a blocking thread). Returns the
+/// Unpacks a pushed pack from `chunks` as they arrive (on a thread that may wait for the client). Returns the
 /// objects and the meter that still accounts for them; no chunks means no pack.
 fn unpack<F>(mut chunks: mpsc::Receiver<(Bytes, Charge)>, limits: Limits, meter: Box<dyn Meter>, lookup: F) -> anyhow::Result<(Vec<Object>, Box<dyn Meter>)>
 where
@@ -1576,11 +1638,61 @@ where
     }
 }
 
-async fn receive_pack(s: &Arc<Server>, repo: &str, headers: &HeaderMap, body: Body, pusher: Option<String>, credentials: Option<Credentials>) -> Response {
+/// A place to unpack a push in, for which it waits as long as for memory. (The line is short, and a push has no second try of its own: who
+/// finds it full asks again.)
+async fn place_to_unpack(s: &Server, who: &Who) -> Option<Place> {
+    const AGAIN: Duration = Duration::from_millis(100);
+    let (places, until) = (&s.budget.gate().receives, tokio::time::Instant::now() + s.config.memory_wait);
+    loop {
+        let place = places.enter(who, RECEIVES.1, until).await;
+        if place.is_some() || places.is_closed() || tokio::time::Instant::now() + AGAIN >= until {
+            return place;
+        }
+        tokio::time::sleep(AGAIN).await;
+    }
+}
+
+type Unpacked = anyhow::Result<(Vec<Object>, Box<dyn Meter>)>;
+
+/// A pack that is unpacked as it arrives. It ends, and gives its place back, when this is dropped or it's all there.
+struct Unpacking {
+    tx: mpsc::Sender<(Bytes, Charge)>,
+    /// Its thread has it.
+    place: std::sync::Weak<Place>,
+    out: tokio::sync::oneshot::Receiver<Unpacked>,
+}
+
+impl Unpacking {
+    fn begin(s: &Server, repo: &str, lease: &Arc<Lease>, place: Place) -> Unpacking {
+        let (tx, rx) = mpsc::channel(4);
+        let (send, out) = tokio::sync::oneshot::channel();
+        let handle = tokio::runtime::Handle::current();
+        let meter = Box::new(LeaseMeter::new(lease.clone(), handle.clone()));
+        let (backend, repo, limits, place) = (s.backend.clone(), repo.to_string(), s.config.limits, Arc::new(place));
+        let held = Arc::downgrade(&place);
+        own_thread(move || {
+            let unpacked = unpack(rx, limits, meter, |id| handle.block_on(backend.read_object(&repo, &id)).map_err(anyhow::Error::from));
+            drop(place);
+            let _ = send.send(unpacked);
+        });
+        Unpacking { tx, place: held, out }
+    }
+
+    fn is_wanted(&self) -> bool {
+        self.place.upgrade().is_some_and(|p| p.is_wanted())
+    }
+
+    /// That was all of the pack.
+    fn ends(self) -> tokio::sync::oneshot::Receiver<Unpacked> {
+        self.out
+    }
+}
+
+async fn receive_pack(s: &Arc<Server>, repo: &str, who: &Who, headers: &HeaderMap, body: Body, pusher: Option<String>, credentials: Option<Credentials>) -> Response {
     let lease = Arc::new(s.budget.lease());
     // If this request is dropped (the client went away), unpacking stops waiting for memory.
     let _cancel = CancelOnDrop(lease.clone());
-    let mut body = BodyReader::new(headers, body, s.config.limits.max_pack_bytes + (1 << 20), lease.clone());
+    let mut body = BodyReader::new(headers, body, s.config.limits.max_pack_bytes + (1 << 20), lease.clone(), &s.config);
 
     // The commands come first; the pack follows them. Without memory for them, up to
     // `UNCHARGED_COMMANDS` are still read, so git gets a report saying why (it doesn't show the
@@ -1634,50 +1746,54 @@ async fn receive_pack(s: &Arc<Server>, repo: &str, headers: &HeaderMap, body: Bo
     let first = head.split_off(end).freeze();
     drop(head);
 
-    // Unpack on a blocking thread as the pack arrives.
-    let (tx, rx) = mpsc::channel::<(Bytes, Charge)>(4);
-    let job = {
-        let handle = tokio::runtime::Handle::current();
-        let meter = Box::new(LeaseMeter::new(lease.clone(), handle.clone()));
-        let backend = s.backend.clone();
-        let repo = repo.to_string();
-        let limits = s.config.limits;
-        tokio::task::spawn_blocking(move || {
-            unpack(rx, limits, meter, |id| handle.block_on(backend.read_object(&repo, &id)).map_err(anyhow::Error::from))
-        })
-    };
+    // The pack is unpacked as it arrives, on a thread of its own and in a place, as packs for clones are made. Who finds none hears that
+    // from git.
     let mut next = refused.is_none().then_some((first, head_charge));
+    let mut refused = refused.map(|e| e.to_string());
+    let mut job = None;
     while refused.is_none() {
         let item = match next.take() {
             Some(item) => item,
-            None => match body.next().await {
+            None => match body.next_while(|| job.as_ref().is_some_and(Unpacking::is_wanted)).await {
                 Ok(Some(item)) => item,
                 Ok(None) => break,
                 Err(BodyError::Memory(e)) => {
-                    refused = Some(e);
+                    refused = Some(e.to_string());
                     break;
                 }
-                // The job ends when `tx` is dropped with this function.
+                // (What is unpacked ends with this function.)
                 Err(e) => return e.response(),
             },
         };
-        if tx.send(item).await.is_err() {
+        // (Nothing of a pack yet, or there is none: what only deletes refs needs no place.)
+        if item.0.is_empty() {
+            continue;
+        }
+        if job.is_none() {
+            let Some(place) = place_to_unpack(s, who).await else {
+                refused = Some("the git server is busy (too many pushes at once); try again in a moment".into());
+                break;
+            };
+            job = Some(Unpacking::begin(s, repo, &lease, place));
+        }
+        if job.as_ref().expect("just begun").tx.send(item).await.is_err() {
             break; // unpacking failed
         }
     }
-    drop(tx);
+    drop(next);
+    let unpacked = job.map(Unpacking::ends);
     // Read and drop whatever unpacking didn't take, so git reads the report rather than a
     // connection closed under it.
     if let Err(e) = body.discard().await {
         return e.response();
     }
-    let unpacked = match job.await {
-        Ok(r) => r,
-        Err(e) => Err(anyhow::anyhow!("unpacking failed: {e}")),
+    let unpacked = match unpacked {
+        Some(unpacked) => unpacked.await.unwrap_or_else(|_| Err(anyhow::anyhow!("unpacking failed"))),
+        None => Ok((Vec::new(), Box::new(LeaseMeter::new(lease.clone(), tokio::runtime::Handle::current())) as Box<dyn Meter>)),
     };
     // The objects are accounted for until the backend is done with them.
     let (unpack, objects, counted) = match (refused, unpacked) {
-        (Some(e), _) => (Err(e.to_string()), Vec::new(), Counted::default()),
+        (Some(e), _) => (Err(e), Vec::new(), Counted::default()),
         (None, Ok((objects, meter))) => (Ok(()), objects, Counted::by(meter)),
         (None, Err(e)) => (Err(e.to_string()), Vec::new(), Counted::default()),
     };

@@ -102,6 +102,31 @@ pub(crate) fn whose(code: &Code, req: &axum::extract::Request) -> Option<Who> {
     Some(Who::Token(id.into()))
 }
 
+/// Whose push it is, for the places that an account has: the same whichever of its tokens it comes with. A person's are their session, the
+/// tokens they made, their bots and their machines. An org's are its own tokens, its bots and its machines (a member's own token counts
+/// with the member). All of the operator's are one.
+pub(crate) fn pushes_for(code: &Code, req: &axum::extract::Request) -> Who {
+    let account = |id: &str| Who::Token(format!("account:{id}").into());
+    if let Some(user) = req.extensions().get::<roll_auth::SignedIn>() {
+        return account(user.code_owner.as_deref().unwrap_or(&user.user));
+    }
+    if let Some(g) = roll_auth::Grant::on(req.extensions()) {
+        return account(g.user.as_deref().unwrap_or("operator"));
+    }
+    let of = |token: &str| {
+        if token.starts_with(crate::agents::GRANT_PREFIX) {
+            return Some(account(&grant_of(code, "", token).ok()?.owner_id));
+        }
+        match code.caller(Some(token)).ok()? {
+            Caller::Admin => Some(account("operator")),
+            // (A bot's caller has its owner's id.)
+            Caller::Owner { id, .. } => Some(account(&id)),
+            Caller::App { .. } | Caller::Anonymous => None,
+        }
+    };
+    crate::credential(req.headers()).and_then(|token| of(&token)).unwrap_or_else(|| address(req))
+}
+
 pub struct GitAdapter {
     code: Arc<Code>,
     /// Packs ask the database one after the other, however many are under way: a landing or a page always finds a connection.

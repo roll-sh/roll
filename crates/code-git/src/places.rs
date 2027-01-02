@@ -30,6 +30,9 @@ const SENDS_FIRST: usize = 6;
 const SENDS_UNSIGNED: usize = 12;
 /// Those of them whose address isn't known count as one caller, who has as many as there are besides the last ones.
 const SENDS_UNKNOWN: usize = SENDS - SENDS_FIRST;
+/// Packs unpacked at once as they arrive, of them one caller's, and those for callers who have none. Each has a thread for as long as its
+/// client takes to send it.
+pub(crate) const RECEIVES: (usize, usize, usize) = (32, 8, 8);
 /// Requests passed on to another node, of them one address's, and those for addresses that have none.
 const PASSES: (usize, usize, usize) = (64, 32, 16);
 /// Packs planned at once, of them one caller's, and those whose caller isn't known. Planning mostly waits for the database, so it's no
@@ -53,6 +56,7 @@ pub struct Gate {
     pub asks: Places,
     pub lookups: Places,
     pub sends: Places,
+    pub receives: Places,
     pub passes: Places,
     pub plans: Places,
     closed: AtomicBool,
@@ -67,6 +71,7 @@ impl Gate {
             asks: Places::new(ASKS.0, ASKS.2),
             lookups: Places::new(LOOKUPS.0, LOOKUPS.2),
             sends: Places(Arc::new(Inner { unsigned: SENDS_UNSIGNED, ..Inner::new(SENDS, SENDS_FIRST) })),
+            receives: Places::new(RECEIVES.0, RECEIVES.2),
             passes: Places::new(PASSES.0, PASSES.2),
             plans: Places(Arc::new(Inner { unsigned: PLANS_UNSIGNED, short: PLANS_SHORT, ..Inner::new(PLANS.0, 0) })),
             closed: AtomicBool::new(false),
@@ -78,7 +83,7 @@ impl Gate {
     /// begun, and no other node could go on with it.)
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        [&self.asks, &self.lookups, &self.sends, &self.passes].into_iter().for_each(Places::close);
+        [&self.asks, &self.lookups, &self.sends, &self.receives, &self.passes].into_iter().for_each(Places::close);
     }
 
     pub fn is_closed(&self) -> bool {
