@@ -122,8 +122,6 @@ fn reads_free_at_a_spend_cap() {
     }
 }
 
-/// A disconnect stops a search and anything else that only reads; every write, an inference
-/// call and a `DELETE` of a scroll or a point in time complete, as on Elasticsearch.
 /// The list that says so is read by an API's number.
 #[test]
 fn what_only_describes_or_waits_stays_on_the_reactor() {
@@ -133,6 +131,8 @@ fn what_only_describes_or_waits_stays_on_the_reactor() {
     }
 }
 
+/// A disconnect stops a search and anything else that only reads; every write, an inference
+/// call and a `DELETE` of a scroll or a point in time complete, as on Elasticsearch.
 #[test]
 fn what_a_disconnect_stops() {
     let (es, os) = (Dialect::Elasticsearch, Dialect::OpenSearch);
