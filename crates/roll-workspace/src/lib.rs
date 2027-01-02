@@ -1305,6 +1305,29 @@ mod tests {
         ws.delete(Scope::All, &id, &request).unwrap();
     }
 
+    /// What moves to another owner's project is on its canvas, out of an operator's project too, whose own
+    /// card stays; once, wherever the new owner has one already. Within one owner's projects no card moves
+    /// by itself, and a first home places none.
+    #[test]
+    fn what_moves_to_another_owner_is_on_their_canvas() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_or_test(&Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
+        let ws = Workspace::new(db).unwrap();
+        let made = |owner: &str, name: &str| ws.create(owner, name, "", None).unwrap().id;
+        let (ours, adas, other, bobs) = (made("", "ours"), made("usr_ada", "web"), made("usr_ada", "other"), made("usr_bob", "team"));
+        let home = |to: &str, r: &str, first: bool| ws.set_home(&Actor::operator(), to, Kind::Redis, r, first).unwrap();
+        let on = |r: &str| [&ours, &adas, &other, &bobs].map(|p| ws.get(Scope::All, p).unwrap().resources.iter().filter(|c| c.r#ref == r).count());
+        ws.place(Scope::All, &ours, Kind::Redis, "cache", 0.0, 0.0).unwrap();
+        home(&ours, "cache", true);
+        for (to, cards) in [(&adas, [1, 1, 0, 0]), (&bobs, [1, 0, 0, 1]), (&ours, [1, 0, 0, 0]), (&adas, [1, 1, 0, 0]), (&other, [1, 1, 0, 0])] {
+            home(to, "cache", false);
+            assert_eq!(on("cache"), cards, "to {to}");
+        }
+        home(&adas, "first", true);
+        home(&bobs, "first", true);
+        assert_eq!(on("first"), [0; 4]);
+    }
+
     /// Nothing is put in a project of what isn't on yet; a card that is there already still moves.
     #[test]
     fn what_isnt_on_yet_goes_in_no_project() {

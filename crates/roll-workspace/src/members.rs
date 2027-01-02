@@ -932,10 +932,11 @@ impl Workspace {
         // A person's own resource at home in a project (one being settled) moves only with them.
         let persons = !owns && self.owners.get().is_some_and(|o| o.has_person_owner(kind, r#ref));
         let now = self.db.now_ms()?;
-        // The canvas its card left (the write may run again).
-        let mut left = None;
+        // The canvas its card left, and whether the new project got one (the write may run again).
+        let (mut left, mut placed) = (None, false);
         let changed = self.db.write(|c| {
-            left = None;
+            (left, placed) = (None, false);
+            let mut new_owner = false;
             let owner = owner_of(c, actor.scope(), project)?;
             crate::leaving::held(c, &actor.fixed, crate::Way::Home { project, kind, r#ref })?;
             let current: Option<String> = c.query_row("SELECT project_id FROM homes WHERE kind = ? AND ref = ?", [kind.as_str(), r#ref], |r| r.get(0)).optional()?;
@@ -954,6 +955,8 @@ impl Workspace {
                         return Err(Error::Forbidden(format!("{} {} is still a person's own: only they or the operator move its home", kind.as_str(), r#ref)));
                     }
                     c.execute("UPDATE homes SET project_id = ?, set_by = ?, set_at = ? WHERE kind = ? AND ref = ?", params![project, actor.id, now, kind.as_str(), r#ref])?;
+                    let before: Option<String> = c.query_row("SELECT owner FROM projects WHERE id = ?", [from.as_str()], |r| r.get(0)).optional()?;
+                    new_owner = before.as_deref() != Some(owner.as_str());
                     // Another owner's from here on, so its card goes along (one owner's projects hand it
                     // on themselves, `Workspace::place`; the operator's stand for whatever is on them).
                     let off = "DELETE FROM resources WHERE project_id = ?1 AND kind = ?2 AND ref = ?3 AND owner NOT IN ('', ?4)";
@@ -972,12 +975,13 @@ impl Workspace {
                 }
             }
             crate::thing_shares::moved(c, now, actor, kind, r#ref, project)?;
-            // (Unless the new owner has a card of it on a canvas already.)
-            if left.is_some() && c.query_row("SELECT 1 FROM resources WHERE owner = ? AND kind = ? AND ref = ?", [owner.as_str(), kind.as_str(), r#ref], |r| r.get::<_, i64>(0)).optional()?.is_none() {
+            // Its new owner sees it: on this canvas, unless they have a card of it on one already.
+            if new_owner && c.query_row("SELECT 1 FROM resources WHERE owner = ? AND kind = ? AND ref = ?", [owner.as_str(), kind.as_str(), r#ref], |r| r.get::<_, i64>(0)).optional()?.is_none() {
                 let Spot { x, y } = crate::thing_shares::free(c, project)?;
                 c.execute("INSERT INTO resources (owner, kind, ref, project_id, x, y, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)", params![owner, kind.as_str(), r#ref, project, x, y, now])?;
                 let data = json!({ "kind": kind, "ref": r#ref, "x": x, "y": y, "added_at": now, "moved": true, "provisioning": events::provisioning_of(c, kind.as_str(), r#ref)? });
                 events::emit(c, project, now, Event::ResourcePlaced, &format!("{}:{ref}", kind.as_str()), &actor.id, data)?;
+                placed = true;
             }
             record(c, now, "home.set", project, actor, None, json!({ "kind": kind.as_str(), "ref": r#ref }))?;
             Ok(true)
@@ -988,8 +992,10 @@ impl Workspace {
             }
             self.run_events();
         }
-        if let Some(from) = left {
-            self.canvas_changed(&from);
+        if let Some(from) = &left {
+            self.canvas_changed(from);
+        }
+        if placed || left.is_some() {
             self.canvas_changed(project);
         }
         Ok(())
