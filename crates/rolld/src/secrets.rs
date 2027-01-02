@@ -2414,7 +2414,7 @@ impl roll_secrets::health::CodeRefs for CodeRefs {
                 // Not found only once every file was looked at.
                 let mut after = None::<String>;
                 loop {
-                    let v = self.code.search_code_with(&r, k, false, true, None, 1, None, 0, after.as_deref()).await.ok()?;
+                    let v = self.code.search_code_with(&code_control::places::Asker::roll(), &r, k, false, true, None, 1, None, 0, after.as_deref()).await.ok()?;
                     if v["matches"].as_array().is_some_and(|m| !m.is_empty()) {
                         found.insert(k.clone());
                         break;

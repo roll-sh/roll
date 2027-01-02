@@ -11,6 +11,8 @@ use serde::Serialize;
 pub const MAX_BLAME_BYTES: usize = 1 << 20;
 /// Changesets walked looking for ones that touch the path.
 const MAX_SCAN: usize = 200_000;
+/// After so many it looks up.
+const PAUSE: usize = 256;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct BlameRange {
@@ -24,20 +26,22 @@ pub struct BlameRange {
 pub struct Blame {
     pub lines: u64,
     pub ranges: Vec<BlameRange>,
-    /// False when the walk stopped early (`max_changesets` or the scan budget): the lines left
+    /// False when the walk stopped early (`max_changesets`, the scan budget or its time): the lines left
     /// are attributed to the oldest changeset reached, which changed them or something older did.
     pub complete: bool,
+    /// It was the time: another one may get further.
+    pub late: bool,
     pub binary: bool,
 }
 
 impl Store {
     /// Blame `path` at `at`. `None` when there's no file there. `max_changesets` bounds how many
-    /// changesets that touch the path are diffed.
-    pub async fn blame(&self, repo: &str, at: &ChangesetId, path: &str, max_changesets: usize) -> anyhow::Result<Option<Blame>> {
+    /// changesets that touch the path are diffed, and `until` how long it goes back: the lines left then are said to be of where it is.
+    pub async fn blame(&self, repo: &str, at: &ChangesetId, path: &str, max_changesets: usize, until: std::time::Instant) -> anyhow::Result<Option<Blame>> {
         let rp = RepoPath::new(path.trim_matches('/'))?;
         let Some(file) = self.read_file(repo, at, rp.as_str()).await? else { return Ok(None) };
         if git::is_binary(&file.data) || file.data.len() > MAX_BLAME_BYTES {
-            return Ok(Some(Blame { lines: 0, ranges: Vec::new(), complete: true, binary: true }));
+            return Ok(Some(Blame { lines: 0, ranges: Vec::new(), complete: true, late: false, binary: true }));
         }
         let text = String::from_utf8_lossy(&file.data).into_owned();
         let n = split_lines(&text).len();
@@ -49,22 +53,29 @@ impl Store {
         let mut complete = true;
         let mut steps = 0;
         let mut scanned = 0;
+        let (mut ahead, mut late) = (crate::Ahead::default(), false);
         while !tracked.is_empty() {
             // The next changeset at or below `cur` on the first-parent chain that touches the path.
             let touching = loop {
                 scanned += 1;
+                if scanned % PAUSE == 0 {
+                    // (Whoever asked may be gone: it ends here then.)
+                    tokio::task::yield_now().await;
+                    late = std::time::Instant::now() >= until;
+                }
+                self.read_ahead(repo, &cur, &mut ahead)?;
                 let m = self.meta_or_404(repo, &cur)?;
                 if m.cs.files.contains_key(&rp) {
                     break Some(m);
                 }
                 match m.cs.parents.first() {
-                    Some(p) if scanned < MAX_SCAN => cur = *p,
+                    Some(p) if scanned < MAX_SCAN && !late => cur = *p,
                     _ => break None,
                 }
             };
             let Some(m) = touching else {
                 // Ran out of history (or budget) without finding where the lines came from.
-                complete = scanned < MAX_SCAN && complete;
+                complete = scanned < MAX_SCAN && !late && complete;
                 for (orig, _) in tracked.drain(..) {
                     owner[orig] = Some(cur);
                 }
@@ -107,7 +118,8 @@ impl Store {
             }
             tracked = next;
             let Some(p) = parent else { break };
-            if steps >= max_changesets.max(1) && !tracked.is_empty() {
+            late = late || std::time::Instant::now() >= until;
+            if (late || steps >= max_changesets.max(1)) && !tracked.is_empty() {
                 complete = false;
                 for (orig, _) in tracked.drain(..) {
                     owner[orig] = Some(id);
@@ -126,7 +138,7 @@ impl Store {
                 _ => ranges.push(BlameRange { start: line, end: line, changeset: cs }),
             }
         }
-        Ok(Some(Blame { lines: n as u64, ranges, complete, binary: false }))
+        Ok(Some(Blame { lines: n as u64, ranges, complete, late: late && !complete, binary: false }))
     }
 }
 

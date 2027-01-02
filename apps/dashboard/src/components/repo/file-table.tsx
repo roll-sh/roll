@@ -88,7 +88,9 @@ export function FileTable({ repo, rev, tree, now, header, flat = false }: { repo
         <p className={`border-t border-line text-[11.5px] text-subtle ${cell}`}>
           {tree.last_change_limit === "entries"
             ? "Last changes aren't looked up in a folder of more than 200 entries."
-            : "Entries without a last change were last changed before the newest 5,000 changesets."}
+            : tree.last_change_limit === "busy"
+              ? "roll is busy, so some entries are without their last change just now."
+              : "Entries without a last change were last changed before the newest 5,000 changesets."}
         </p>
       )}
     </section>

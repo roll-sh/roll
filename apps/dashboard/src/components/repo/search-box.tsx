@@ -2,7 +2,7 @@ import { ArrowRight, CircleDot, File, GitCommitHorizontal, GitPullRequest, Searc
 import { useNavigate } from "@tanstack/react-router";
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { highlightRanges, searchLinkRev, splitHighlights } from "@/lib/ai-review";
-import { codeApi, INDEXING, isIndexing, type SearchResult } from "@/lib/code-api";
+import { codeApi, INDEXING, isBusy, isIndexing, type SearchResult } from "@/lib/code-api";
 import { linesHash, parseLines, splitLine } from "@/lib/line-spec";
 import { Connecting } from "../loading";
 import { useModal } from "../use-modal";
@@ -26,7 +26,7 @@ function useCode(repo: string, q: string, rev: string | undefined) {
     const id = setTimeout(() => {
       codeApi.search(repo, { q, rev, limit: LINES }).then(
         (result) => alive && set({ q, result }),
-        (e) => alive && set({ q, wrong: isIndexing(e) ? INDEXING : "The code couldn't be searched. Type on to try again." }),
+        (e) => alive && set({ q, wrong: isIndexing(e) ? INDEXING : isBusy(e) ? e.message : "The code couldn't be searched. Type on to try again." }),
       );
     }, 180);
     return () => {

@@ -2,6 +2,7 @@
 
 use crate::git::GitAdapter;
 use crate::model::*;
+use crate::places::Asker;
 use crate::render;
 use crate::service::{WriteFiles, short_ref};
 use crate::{Caller, Code, Error, Result, cs_id};
@@ -658,12 +659,12 @@ struct SearchQuery {
 
 /// Changes and work items in the caller's own repos that mention `q`: the `search` tool's route
 /// (ChatGPT's deep research), each result with its id for `GET /v1/code/documents/{id}`.
-async fn search_documents(State(code): S, caller: Caller, ext: axum::http::Extensions, Q(q): Q<SearchQuery>) -> Result<Json<Value>> {
+async fn search_documents(State(code): S, caller: Caller, parts: Parts, Q(q): Q<SearchQuery>) -> Result<Json<Value>> {
     // A scoped grant (the operator's caller here, narrowed by the gate) keeps only the repos it may
     // read before the page is cut.
-    let reader = code.grant_reach.get().and_then(|r| r.reader(&ext));
+    let reader = code.grant_reach.get().and_then(|r| r.reader(&parts.extensions));
     let reads = |repo: &str| reader.as_ref().is_none_or(|r| r(repo));
-    Ok(Json(code.search_documents(&caller, &q.q, q.kinds.as_deref(), q.limit.unwrap_or(20), &reads).await?))
+    Ok(Json(code.search_documents(&caller, &Asker::of(&caller, &parts), &q.q, q.kinds.as_deref(), q.limit.unwrap_or(20), &reads).await?))
 }
 
 /// One change (`chg_…`) or work item (`wi_…`) of the caller's own repos as a document: the
@@ -759,28 +760,28 @@ struct TreeQuery {
     fold: Option<String>,
 }
 
-async fn tree_root(State(code): S, caller: Caller, ext: axum::http::Extensions, Path((owner, repo, rev)): Path<(String, String, String)>, Q(q): Q<TreeQuery>) -> Result<Response> {
-    tree_at(code, caller, ext, owner, repo, rev, String::new(), q).await
+async fn tree_root(State(code): S, caller: Caller, parts: Parts, Path((owner, repo, rev)): Path<(String, String, String)>, Q(q): Q<TreeQuery>) -> Result<Response> {
+    tree_at(code, caller, parts, owner, repo, rev, String::new(), q).await
 }
 
 async fn tree(
     State(code): S,
     caller: Caller,
-    ext: axum::http::Extensions,
+    parts: Parts,
     Path((owner, repo, rev, path)): Path<(String, String, String, String)>,
     Q(q): Q<TreeQuery>,
 ) -> Result<Response> {
-    tree_at(code, caller, ext, owner, repo, rev, path, q).await
+    tree_at(code, caller, parts, owner, repo, rev, path, q).await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn tree_at(code: Arc<Code>, caller: Caller, ext: axum::http::Extensions, owner: String, repo: String, rev: String, path: String, q: TreeQuery) -> Result<Response> {
+async fn tree_at(code: Arc<Code>, caller: Caller, parts: Parts, owner: String, repo: String, rev: String, path: String, q: TreeQuery) -> Result<Response> {
     let r = code.readable(&caller, &owner, &repo)?;
     // A long list has its room before it's made.
     let cs = code.resolve_rev(&r, &rev)?;
     let bytes = code.store.folder_bytes(&r.id, &cs, &path)?.unwrap_or(0);
-    let room = code.files.folder(&caller, client_ip(&ext), bytes).await?;
-    let mut v = code.tree_view(&r, &rev, &path, matches!(q.fold.as_deref(), Some("1" | "true"))).await?;
+    let room = code.files.folder(&caller, client_ip(&parts.extensions), bytes).await?;
+    let mut v = code.tree_view(&Asker::of(&caller, &parts), &r, &rev, &path, matches!(q.fold.as_deref(), Some("1" | "true"))).await?;
     // A fork's tree names its own files (MCP's lockdown), the root's too.
     let cs = v["changeset"].as_str().map(str::to_string);
     let outside = code.mark_at(&r, cs.as_deref(), &mut v, &["entries"], None);
@@ -790,8 +791,8 @@ async fn tree_at(code: Arc<Code>, caller: Caller, ext: axum::http::Extensions, o
     let list = serde_json::to_vec(&v).map_err(|e| Error::Internal(e.into()))?;
     drop(v);
     let n = list.len();
-    needs_no_repo(&ext);
-    let mut resp = code.files.send(list.into(), room, within(&ext)).into_response();
+    needs_no_repo(&parts.extensions);
+    let mut resp = code.files.send(list.into(), room, within(&parts.extensions)).into_response();
     // (It's sent in pieces, which nobody looks into for the mark.)
     if outside {
         resp.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, HeaderValue::from_static("true"));
@@ -930,10 +931,11 @@ fn blob_cache(r: &RepoRow, rev: &str) -> HeaderValue {
 async fn blame(
     State(code): S,
     caller: Caller,
+    parts: Parts,
     Path((owner, repo, rev, path)): Path<(String, String, String, String)>,
 ) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    let mut v = code.blame_view(&r, &rev, &path).await?;
+    let mut v = code.blame_view(&Asker::of(&caller, &parts), &r, &rev, &path).await?;
     // A fork's lines and its changesets' messages are its author's (MCP's lockdown).
     let cs = v["changeset"].as_str().map(str::to_string);
     code.mark_at(&r, cs.as_deref(), &mut v, &[], Some(("ranges", "changeset")));
@@ -1055,9 +1057,9 @@ async fn notebook(
     Ok(Json(code.notebook(&r, &rev, &path).await?))
 }
 
-async fn paths(State(code): S, caller: Caller, Path((owner, repo, rev)): Path<(String, String, String)>) -> Result<Json<Value>> {
+async fn paths(State(code): S, caller: Caller, parts: Parts, Path((owner, repo, rev)): Path<(String, String, String)>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    Ok(Json(code.paths(&r, &rev).await?))
+    Ok(Json(code.paths(&Asker::of(&caller, &parts), &r, &rev).await?))
 }
 
 #[derive(Deserialize)]
@@ -1077,7 +1079,7 @@ struct LogQuery {
     follow: Option<String>,
 }
 
-async fn log(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Q(q): Q<LogQuery>) -> Result<Json<Value>> {
+async fn log(State(code): S, caller: Caller, parts: Parts, Path((owner, repo)): Path<(String, String)>, Q(q): Q<LogQuery>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     let follow = matches!(q.follow.as_deref(), Some("1" | "true"));
     let author_emails = match q.author.as_deref() {
@@ -1085,7 +1087,7 @@ async fn log(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, 
         None => Vec::new(),
     };
     let filter = code_store::LogQuery { author: q.author.clone(), author_emails, text: q.q.clone(), since: q.since, until: q.until, follow, ..Default::default() };
-    let mut v = code.log_view(&r, q.rev.as_deref(), q.path.as_deref(), q.limit.unwrap_or(0), q.cursor.as_deref(), filter).await?;
+    let mut v = code.log_view(&Asker::of(&caller, &parts), &r, q.rev.as_deref(), q.path.as_deref(), q.limit.unwrap_or(0), q.cursor.as_deref(), filter).await?;
     // A fork's own changesets' messages are its author's (MCP's lockdown); landed ones aren't.
     code.mark_at(&r, q.rev.as_deref(), &mut v, &[], Some(("items", "id")));
     code.name_authors(&r, &mut v).await;
@@ -1111,6 +1113,7 @@ struct FormatQuery {
 async fn compare(
     State(code): S,
     caller: Caller,
+    parts: Parts,
     Path((owner, repo, spec)): Path<(String, String, String)>,
     Q(q): Q<FormatQuery>,
 ) -> Result<Response> {
@@ -1120,7 +1123,7 @@ async fn compare(
         Some((b, h)) => (b, h, true),
         None => spec.split_once("..").map(|(b, h)| (b, h, false)).ok_or_else(|| Error::Invalid("compare takes base...head or base..head".into()))?,
     };
-    let mut v = code.compare_view(&r, base, head, three).await?;
+    let mut v = code.compare_view(&Asker::of(&caller, &parts), &r, base, head, three).await?;
     // A fork's head: its patches and its own changesets' messages are its author's (MCP's lockdown).
     // Either side: a fork's head, or a fork's revision as the base (its lines come back removed).
     let (to, from) = (v["head"].as_str().map(str::to_string), v["base"].as_str().map(str::to_string));

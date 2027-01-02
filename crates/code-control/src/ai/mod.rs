@@ -180,8 +180,8 @@ pub struct Ai {
     pub(crate) building: parking_lot::Mutex<std::collections::HashMap<String, index::Done>>,
     /// Those that failed: how often in a row, and when the next may start.
     pub(crate) build_failed: parking_lot::Mutex<std::collections::HashMap<String, (u32, std::time::Instant)>>,
-    /// Code searches at once on this node; the others wait their turn.
-    pub(crate) searches: Arc<tokio::sync::Semaphore>,
+    /// Places for code searches on this node: each has a thread of its own.
+    pub(crate) searches: crate::places::Places,
 }
 
 /// Spend (and possibly one of the month's free public reviews) held for a running job in an
@@ -330,7 +330,7 @@ impl Ai {
             first_builds: tokio::sync::Semaphore::new(1),
             building: parking_lot::Mutex::new(Default::default()),
             build_failed: parking_lot::Mutex::new(Default::default()),
-            searches: Arc::new(tokio::sync::Semaphore::new(index::SEARCHES)),
+            searches: crate::places::Places::new("roll has as many code searches going as it can just now: try again in a moment"),
         }
     }
 }

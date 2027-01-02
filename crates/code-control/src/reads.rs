@@ -3,6 +3,7 @@
 
 use crate::diff_room::{self, Full, ROOM};
 use crate::model::RepoRow;
+use crate::places::{Asker, Place, SHORTLY, WAITS};
 use crate::render::{self, LinkBase};
 use crate::service::short_ref;
 use crate::{Code, Error, Result, cs_id};
@@ -14,6 +15,12 @@ use std::sync::Arc;
 
 /// First-parent changesets scanned to find the last change of each tree entry.
 const LAST_CHANGE_SCAN: usize = 5_000;
+/// So much of a history is read for anybody: a page of it that nothing is left out of is no more. What goes on from there has a place
+/// ([`crate::places`]), and looks after every so many whether anybody still waits for it.
+const LOOK_FREE: usize = 1_000;
+const LOOK_STEP: usize = 1_000;
+/// So long a blame goes back at most.
+const BLAME_TIME: std::time::Duration = std::time::Duration::from_secs(8);
 /// Entries a directory listing finds last changes for.
 const LAST_CHANGE_ENTRIES: usize = 200;
 /// Tree entries walked to count languages.
@@ -120,6 +127,46 @@ pub(crate) struct Summary {
     head: ChangesetId,
     languages: Arc<BTreeMap<String, u64>>,
     contributors: Arc<HashSet<String>>,
+}
+
+/// [`Code::last_changes`] under way.
+struct LastChanges {
+    names: HashSet<String>,
+    prefix: String,
+    found: HashMap<String, Value>,
+    cur: Option<ChangesetId>,
+    scanned: usize,
+    ahead: code_store::Ahead,
+}
+
+impl LastChanges {
+    fn done(&self) -> bool {
+        self.cur.is_none() || self.found.len() >= self.names.len() || self.scanned >= LAST_CHANGE_SCAN
+    }
+
+    /// `most` changesets on.
+    fn step(mut self, store: &Store, repo: &str, most: usize) -> anyhow::Result<LastChanges> {
+        let end = self.scanned + most;
+        while !self.done()
+            && self.scanned < end
+            && let Some(id) = self.cur
+        {
+            self.scanned += 1;
+            let Some(m) = store.meta(repo, &id)? else {
+                self.cur = None;
+                break;
+            };
+            for f in m.cs.files.keys() {
+                let Some(rest) = f.as_str().strip_prefix(self.prefix.as_str()) else { continue };
+                let name = rest.split('/').next().unwrap_or(rest);
+                if self.names.contains(name) && !self.found.contains_key(name) {
+                    self.found.insert(name.to_string(), json!({ "changeset": cs_id(&id), "message": m.cs.summary(), "time": m.cs.author.time() }));
+                }
+            }
+            self.cur = store.line_ahead(repo, &id, &mut self.ahead)?;
+        }
+        Ok(self)
+    }
 }
 
 enum Lookup {
@@ -364,7 +411,7 @@ impl Code {
 
     /// `GET /blame/{rev}/{*path}`: which changeset last changed each line, following first-parent
     /// history (`git blame --first-parent`). Cached per (head, path).
-    pub async fn blame_view(&self, r: &RepoRow, rev: &str, path: &str) -> Result<Value> {
+    pub async fn blame_view(&self, asker: &Asker, r: &RepoRow, rev: &str, path: &str) -> Result<Value> {
         let cs = self.resolve_rev(r, rev)?;
         let path = path.trim_matches('/').to_string();
         let key = (r.id.clone(), cs, path.clone());
@@ -373,7 +420,9 @@ impl Code {
             v["rev"] = json!(rev);
             return Ok(v);
         }
-        let b = self.store.blame(&r.id, &cs, &path, BLAME_MAX_CHANGESETS).await?.ok_or_else(|| Error::NotFound(format!("file {path}")))?;
+        let _place = self.looks.take(asker, WAITS).await?;
+        let until = std::time::Instant::now() + BLAME_TIME;
+        let b = self.store.blame(&r.id, &cs, &path, BLAME_MAX_CHANGESETS, until).await?.ok_or_else(|| Error::NotFound(format!("file {path}")))?;
         let mut infos: HashMap<ChangesetId, Value> = HashMap::new();
         let mut ranges = Vec::with_capacity(b.ranges.len());
         for x in &b.ranges {
@@ -432,7 +481,9 @@ impl Code {
             "binary": b.binary,
             "ranges": ranges,
         });
-        self.blames.put(key, Arc::new(v.clone()));
+        if !b.late {
+            self.blames.put(key, Arc::new(v.clone()));
+        }
         Ok(v)
     }
 
@@ -462,16 +513,16 @@ impl Code {
         Ok(found.iter().map(ref_json).collect())
     }
 
-    pub async fn tree_view(&self, r: &RepoRow, rev: &str, path: &str, fold: bool) -> Result<Value> {
+    pub async fn tree_view(&self, asker: &Asker, r: &RepoRow, rev: &str, path: &str, fold: bool) -> Result<Value> {
         let cs = self.resolve_rev(r, rev)?;
         let path = path.trim_matches('/');
         let entries = self.store.list_tree(&r.id, &cs, path)?.ok_or_else(|| Error::NotFound(format!("directory {path}")))?;
-        let last = if entries.len() <= LAST_CHANGE_ENTRIES { Some(self.last_changes(r, cs, path).await?) } else { None };
-        // Why some entries have no last change: a folder too big to look them up, or entries older
-        // than the history the scan reads.
+        let last = if entries.len() <= LAST_CHANGE_ENTRIES { Some(self.last_changes(asker, r, cs, path).await?) } else { None };
+        // Why some entries have no last change: a folder too big to look them up, entries older
+        // than the history the scan reads, or no place to read so far just now.
         let limit = match &last {
             None if !entries.is_empty() => Some("entries"),
-            Some(l) if entries.iter().any(|e| !l.contains_key(&e.name)) => Some("history"),
+            Some((l, whole)) if entries.iter().any(|e| !l.contains_key(&e.name)) => Some(if *whole { "history" } else { "busy" }),
             _ => None,
         };
         // A folder holding only a folder folds into it (GitHub's `src/main/java`): the path past it,
@@ -511,7 +562,7 @@ impl Code {
                     "kind": entry_kind(e.kind),
                     "mode": mode_str(e),
                     "size": e.size,
-                    "last_change": last.as_ref().and_then(|l| l.get(&e.name)).cloned(),
+                    "last_change": last.as_ref().and_then(|(l, _)| l.get(&e.name)).cloned(),
                 });
                 if let Some(f) = folds.get(&e.name) {
                     v["fold"] = json!(f);
@@ -529,45 +580,36 @@ impl Code {
     }
 
     /// The newest first-parent changeset touching each entry of `dir` at `cs`, in one pass over
-    /// history (bounded; entries older than the scan get no last change).
-    async fn last_changes(&self, r: &RepoRow, cs: ChangesetId, dir: &str) -> Result<Arc<HashMap<String, Value>>> {
+    /// history (bounded; entries older than the scan get no last change). Whether it's all that the scan has: where no place comes free
+    /// soon, a page has what was found so far.
+    async fn last_changes(&self, asker: &Asker, r: &RepoRow, cs: ChangesetId, dir: &str) -> Result<(Arc<HashMap<String, Value>>, bool)> {
         let key = (r.id.clone(), cs, dir.to_string());
         if let Some(v) = self.last_changes.get(&key) {
-            return Ok(v);
+            return Ok((v, true));
         }
         let (store, repo, d) = (self.store.clone(), r.id.clone(), dir.to_string());
-        let found = tokio::task::spawn_blocking(move || -> anyhow::Result<HashMap<String, Value>> {
-            let names: HashSet<String> =
-                store.list_tree(&repo, &cs, &d)?.unwrap_or_default().into_iter().map(|e| e.name).collect();
+        let mut look = tokio::task::spawn_blocking(move || -> anyhow::Result<LastChanges> {
+            let names = store.list_tree(&repo, &cs, &d)?.unwrap_or_default().into_iter().map(|e| e.name).collect();
             let prefix = if d.is_empty() { String::new() } else { format!("{d}/") };
-            let mut found = HashMap::new();
-            let mut cur = Some(cs);
-            let mut scanned = 0;
-            while let Some(id) = cur {
-                if found.len() >= names.len() || scanned >= LAST_CHANGE_SCAN {
-                    break;
-                }
-                scanned += 1;
-                let Some(m) = store.meta(&repo, &id)? else { break };
-                for f in m.cs.files.keys() {
-                    let Some(rest) = f.as_str().strip_prefix(prefix.as_str()) else { continue };
-                    let name = rest.split('/').next().unwrap_or(rest);
-                    if names.contains(name) && !found.contains_key(name) {
-                        found.insert(
-                            name.to_string(),
-                            json!({ "changeset": cs_id(&id), "message": m.cs.summary(), "time": m.cs.author.time() }),
-                        );
-                    }
-                }
-                cur = m.cs.parents.first().copied();
-            }
-            Ok(found)
+            LastChanges { names, prefix, found: HashMap::new(), cur: Some(cs), scanned: 0, ahead: Default::default() }.step(&store, &repo, LOOK_FREE)
         })
         .await
         .map_err(|e| Error::Internal(e.into()))??;
-        let found = Arc::new(found);
+        let mut place = None;
+        while !look.done() {
+            if place.is_none() {
+                match self.looks.take(asker, SHORTLY).await {
+                    Ok(got) => place = Some(got),
+                    Err(_) => return Ok((Arc::new(look.found), false)),
+                }
+            }
+            let (store, repo, held) = (self.store.clone(), r.id.clone(), place.take());
+            let (went, held) = tokio::task::spawn_blocking(move || (look.step(&store, &repo, LOOK_STEP), held)).await.map_err(|e| Error::Internal(e.into()))?;
+            (look, place) = (went?, held);
+        }
+        let found = Arc::new(look.found);
         self.last_changes.put(key, found.clone());
-        Ok(found)
+        Ok((found, true))
     }
 
     /// A file, once there's room for it, which is known by its size before any of it is read.
@@ -709,10 +751,12 @@ impl Code {
         Ok(json!({ "path": path, "cells": cells }))
     }
 
-    pub async fn paths(&self, r: &RepoRow, rev: &str) -> Result<Value> {
+    pub async fn paths(&self, asker: &Asker, r: &RepoRow, rev: &str) -> Result<Value> {
         let cs = self.resolve_rev(r, rev)?;
         let (store, repo, max) = (self.store.clone(), r.id.clone(), self.config.max_paths);
+        let place = self.looks.take(asker, WAITS).await?;
         let (paths, truncated) = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<String>, bool)> {
+            let _place = place;
             let mut paths = Vec::new();
             let mut more = false;
             let truncated = walk(&store, &repo, &cs, max.saturating_mul(2), |e| {
@@ -775,7 +819,8 @@ impl Code {
     /// Following a file, a rename with edits is followed too: where the file was added with no
     /// file of the same bytes deleted beside it, the deleted files' bytes are compared
     /// (`Store::similar_source`) and history goes on under the one it came from.
-    pub async fn log_view(&self, r: &RepoRow, rev: Option<&str>, path: Option<&str>, limit: usize, cursor: Option<&str>, filter: LogQuery) -> Result<Value> {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn log_view(&self, asker: &Asker, r: &RepoRow, rev: Option<&str>, path: Option<&str>, limit: usize, cursor: Option<&str>, filter: LogQuery) -> Result<Value> {
         let from = match rev.filter(|s| !s.is_empty()) {
             Some(rev) => self.resolve_rev(r, rev)?,
             None => match self.head(r)? {
@@ -791,26 +836,41 @@ impl Code {
         let path = path.map(|p| p.trim_matches('/').to_string()).filter(|p| !p.is_empty());
         let mut items = Vec::new();
         let (mut cursor, mut at) = (cursor, path.clone());
-        let (mut next, mut next_path) = (None, None);
+        let (mut next, mut next_path);
         // A page reads on past a few renames with edits at most (each a store page of its own),
-        // 20,000 changesets in all, as one page does.
-        let mut scan = code_store::LOG_SCAN;
-        for round in 0..=SIMILAR_ROUNDS {
-            let q = LogQuery { path: at.clone(), limit: limit - items.len(), cursor, scan, ..filter.clone() };
-            let (store, repo) = (self.store.clone(), r.id.clone());
-            // A filtered page can read 20,000 changesets (the store's synchronous reads): off the async threads.
-            let page = tokio::task::spawn_blocking(move || store.log_page(&repo, &from, &q)).await.map_err(|e| Error::Internal(e.into()))??;
+        // 20,000 changesets in all, a step at a time.
+        let (mut scan, mut round) = (code_store::LOG_SCAN, 0);
+        let mut place: Option<Place> = None;
+        loop {
+            let free = LOOK_FREE.saturating_sub(code_store::LOG_SCAN - scan);
+            if free == 0 && place.is_none() {
+                place = Some(self.looks.take(asker, WAITS).await?);
+            }
+            let step = scan.min(if free > 0 { free } else { LOOK_STEP });
+            let q = LogQuery { path: at.clone(), limit: limit - items.len(), cursor, scan: step, ..filter.clone() };
+            let (store, repo, held) = (self.store.clone(), r.id.clone(), place.take());
+            // The store's reads are synchronous: off the async threads, which keep the place to the step's end.
+            let page = tokio::task::spawn_blocking(move || (store.log_page(&repo, &from, &q), held)).await.map_err(|e| Error::Internal(e.into()))?;
+            let page = { place = page.1; page.0? };
             let mut paths = page.paths.into_iter();
             items.extend(page.items.into_iter().map(|info| (info, paths.next())));
             (next, next_path) = (page.next, page.next_path);
             scan = scan.saturating_sub(page.scanned);
-            let Some(added) = page.added else { break };
+            let Some(added) = page.added else {
+                if items.len() >= limit || next.is_none() || scan == 0 {
+                    break;
+                }
+                cursor = next;
+                at = next_path.clone().or(at);
+                continue;
+            };
             if let Some(from) = self.store.similar_source(&r.id, &added.blob, &added.candidates).await? {
                 next_path = Some(from.clone());
                 at = Some(from);
             }
             cursor = Some(added.at);
-            if items.len() >= limit || round == SIMILAR_ROUNDS || scan == 0 {
+            round += 1;
+            if items.len() >= limit || round > SIMILAR_ROUNDS || scan == 0 {
                 break;
             }
         }
@@ -988,7 +1048,7 @@ impl Code {
 
     /// Where `h` left `b` and head's own line down to it, remembered by the two ids (they never
     /// change): the walk can read 200,000 changesets, and a compare page is read again and again.
-    async fn compare_line(&self, r: &RepoRow, b: ChangesetId, h: ChangesetId) -> Result<Arc<CompareLine>> {
+    async fn compare_line(&self, asker: &Asker, r: &RepoRow, b: ChangesetId, h: ChangesetId) -> Result<Arc<CompareLine>> {
         let key = (r.id.clone(), b, h);
         if let Some(line) = self.compare_lines.get(&key) {
             return Ok(line);
@@ -1000,12 +1060,22 @@ impl Code {
         } else {
             // Not reviews' limit on head's own commits: a release branch against a main 5,000 ahead is
             // still a compare (its list stops at 250 anyway); only the total bounds the work.
-            let (store, repo) = (self.store.clone(), r.id.clone());
-            Some(
-                tokio::task::spawn_blocking(move || store.meet(&repo, &b, &h, crate::review::MAX_MEET_VISITS, crate::review::MAX_MEET_VISITS))
-                    .await
-                    .map_err(|e| Error::Internal(e.into()))??,
-            )
+            // (Most are near each other. What goes on from there has a place.)
+            let meet = async |most: usize, place: Option<Place>| {
+                let (store, repo) = (self.store.clone(), r.id.clone());
+                tokio::task::spawn_blocking(move || {
+                    let _place = place;
+                    store.meet(&repo, &b, &h, most, most)
+                })
+                .await
+                .map_err(|e| Error::Internal(e.into()))?
+                .map_err(Error::from)
+            };
+            let mut met = meet(LOOK_FREE, None).await?;
+            if met.too_far {
+                met = meet(crate::review::MAX_MEET_VISITS, Some(self.looks.take(asker, WAITS).await?)).await?;
+            }
+            Some(met)
         };
         let (mb, missing) = match &meeting {
             None => (Some(b), None),
@@ -1050,9 +1120,9 @@ impl Code {
     /// three-dot compare) or `{base}..{head}` (base's tree against head's). The changesets are
     /// head's first-parent line down to base's history either way. Where the two meet is one walk
     /// down both histories ([`crate::Code::meet`], bounded), off the async runtime.
-    pub async fn compare_view(&self, r: &RepoRow, base: &str, head: &str, three: bool) -> Result<Value> {
+    pub async fn compare_view(&self, asker: &Asker, r: &RepoRow, base: &str, head: &str, three: bool) -> Result<Value> {
         let (b, h) = (self.resolve_rev(r, base)?, self.resolve_rev(r, head)?);
-        let line = self.compare_line(r, b, h).await?;
+        let line = self.compare_line(asker, r, b, h).await?;
         let (mb, missing, behind, truncated) = (line.merge_base, line.missing, line.behind, line.truncated);
         let from = if three { mb.unwrap_or(b) } else { b };
         // Up to 250 changesets and every folder that differs, a database read each: off the async threads.

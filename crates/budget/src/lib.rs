@@ -313,6 +313,13 @@ impl Budget {
         Arc::new(b)
     }
 
+    /// One for which so many may wait at a time, and so many of one owner's. To be said before anybody has something of it.
+    pub fn with_waiting(self: Arc<Self>, most: usize, each: usize) -> Arc<Self> {
+        let mut b = Arc::into_inner(self).expect("nobody has it yet");
+        b.waiting = (most, each);
+        Arc::new(b)
+    }
+
     /// To be called before the lock is taken: [`free::Free::look`].
     fn see(&self) {
         self.free.iter().for_each(|f| f.look());

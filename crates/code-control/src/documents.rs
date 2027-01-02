@@ -10,6 +10,7 @@
 //! (`Code::to_owner`, an internal request), a few at a time, under per-repo and overall deadlines,
 //! and every repo that wasn't searched is said in `skipped` (docs/code/search.md).
 
+use crate::places::Asker;
 use crate::model::RepoRow;
 use crate::{Caller, Code, Error, Result};
 use base64::Engine;
@@ -149,7 +150,7 @@ impl Code {
     /// Changes and work items in the caller's repos whose title or text holds `q` (any case),
     /// most recently updated first, then (with `kinds` naming `files`) files whose content holds
     /// it, interleaved by repo. `reads` keeps the repos a scoped grant may read (all otherwise).
-    pub async fn search_documents(&self, caller: &Caller, q: &str, kinds: Option<&str>, limit: usize, reads: &(dyn Fn(&str) -> bool + Sync)) -> Result<Value> {
+    pub async fn search_documents(&self, caller: &Caller, asker: &Asker, q: &str, kinds: Option<&str>, limit: usize, reads: &(dyn Fn(&str) -> bool + Sync)) -> Result<Value> {
         let q = q.trim();
         if q.is_empty() || q.chars().count() > 200 {
             return Err(Error::Invalid("q is 1-200 characters".into()));
@@ -218,7 +219,7 @@ impl Code {
         if !kinds.files {
             return Ok(json!({ "results": results }));
         }
-        let (files, skipped) = self.file_hits(&repos, q).await;
+        let (files, skipped) = self.file_hits(asker, &repos, q).await;
         results.extend(files);
         results.truncate(limit);
         Ok(json!({ "results": results, "skipped": skipped }))
@@ -227,7 +228,7 @@ impl Code {
     /// Files whose content holds `q` in up to [`FILE_REPOS`] of `repos` (the most recently
     /// changed first), each repo's matches from its owner's index, interleaved by repo; and every
     /// repo not searched, with why.
-    async fn file_hits(&self, repos: &[RepoRow], q: &str) -> (Vec<Value>, Vec<Value>) {
+    async fn file_hits(&self, asker: &Asker, repos: &[RepoRow], q: &str) -> (Vec<Value>, Vec<Value>) {
         let mut order: Vec<&RepoRow> = repos.iter().collect();
         order.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
         let (take, rest) = order.split_at(order.len().min(FILE_REPOS));
@@ -240,7 +241,7 @@ impl Code {
             .enumerate()
             .map(|(i, r)| -> Part<'_> {
                 let r = *r;
-                Box::pin(async move { (i, tokio::time::timeout(REPO_BUDGET, self.repo_file_search(r, q)).await.unwrap_or(Err("timeout"))) })
+                Box::pin(async move { (i, tokio::time::timeout(REPO_BUDGET, self.repo_file_search(asker, r, q)).await.unwrap_or(Err("timeout"))) })
             })
             .collect();
         let run = futures::stream::iter(parts)
@@ -306,7 +307,7 @@ impl Code {
     /// One repo's part of a file search, here (its owner): its index's answer. A repo never
     /// indexed is skipped as indexing, and only a couple of builds start at once: one search across
     /// hundreds of repos never builds them all together.
-    pub(crate) async fn file_search_one(&self, r: &RepoRow, q: &str, per_repo: usize) -> Result<Value> {
+    pub(crate) async fn file_search_one(&self, asker: &Asker, r: &RepoRow, q: &str, per_repo: usize) -> Result<Value> {
         if self.ai.index.is_none() {
             return Err(Error::Unprocessable("code search is off on this server".into()));
         }
@@ -316,19 +317,20 @@ impl Code {
             }
             return Err(Error::Indexing);
         }
-        self.search_code(r, q, false, false, None, per_repo, None).await
+        self.search_code(asker, r, q, false, false, None, per_repo, None).await
     }
 
     /// One repo's file search, on its owner: its index's answer, or why there's none.
-    async fn repo_file_search(&self, r: &RepoRow, q: &str) -> std::result::Result<Value, &'static str> {
+    async fn repo_file_search(&self, asker: &Asker, r: &RepoRow, q: &str) -> std::result::Result<Value, &'static str> {
         if self.cluster().is_none() {
-            return self.file_search_one(r, q, PER_REPO).await.map_err(|e| match e {
+            return self.file_search_one(asker, r, q, PER_REPO).await.map_err(|e| match e {
                 Error::Indexing => "indexing",
                 Error::Unprocessable(_) => "off",
+                Error::Busy(_) | Error::Unavailable(_) => "unavailable",
                 _ => "error",
             });
         }
-        let body = bytes::Bytes::from(json!({ "q": q, "per_repo": PER_REPO }).to_string());
+        let body = bytes::Bytes::from(json!({ "q": q, "per_repo": PER_REPO, "for": asker.json() }).to_string());
         let resp = self.to_owner(&r.id, "search", body).await;
         let status = resp.status();
         let read = axum::body::to_bytes(resp.into_body(), 256 << 10).await.ok();
@@ -337,7 +339,7 @@ impl Code {
             s if s.is_success() => Ok(v),
             axum::http::StatusCode::SERVICE_UNAVAILABLE if v["indexing"] == true => Err("indexing"),
             axum::http::StatusCode::UNPROCESSABLE_ENTITY => Err("off"),
-            axum::http::StatusCode::SERVICE_UNAVAILABLE | axum::http::StatusCode::BAD_GATEWAY | axum::http::StatusCode::GATEWAY_TIMEOUT | axum::http::StatusCode::LOOP_DETECTED => Err("unavailable"),
+            axum::http::StatusCode::TOO_MANY_REQUESTS | axum::http::StatusCode::SERVICE_UNAVAILABLE | axum::http::StatusCode::BAD_GATEWAY | axum::http::StatusCode::GATEWAY_TIMEOUT | axum::http::StatusCode::LOOP_DETECTED => Err("unavailable"),
             _ => Err("error"),
         }
     }

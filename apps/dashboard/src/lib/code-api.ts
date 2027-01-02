@@ -7,7 +7,7 @@
  */
 
 import { getToken, requestSignIn } from "./code-token";
-import { ApiError, codeCall } from "./code-call";
+import { ApiError, codeCall, patiently } from "./code-call";
 import { withReauth } from "./reauth";
 import { ROLL_API } from "./roll-api";
 import type { WorkPerson } from "./bots-api";
@@ -492,7 +492,7 @@ export interface Tree {
   path: string;
   entries: TreeEntry[];
   /** Why some entries have no last change: a folder of more than 200, or older than the scan. */
-  last_change_limit?: "entries" | "history" | null;
+  last_change_limit?: "entries" | "history" | "busy" | null;
 }
 
 export interface Readme {
@@ -2606,7 +2606,7 @@ export interface CodeEvents {
 
 // ── client ──
 
-export { ApiError, INDEXING, isIndexing } from "./code-call";
+export { ApiError, INDEXING, isBusy, isIndexing } from "./code-call";
 
 const enc = encodeURIComponent;
 /** `owner/name` → `/v1/code/repos/owner/name`. */
@@ -2636,8 +2636,9 @@ export function createCodeApi(
   token?: string | (() => string | undefined),
   before?: () => Promise<unknown>,
   onUnauthorized?: () => void,
+  more?: () => Record<string, string>,
 ) {
-  const { auth, request, call, prefetch } = codeCall(base, token, before, onUnauthorized);
+  const { auth, request, call, prefetch } = codeCall(base, token, before, onUnauthorized, more);
 
   /**
    * Landing answers 409 with the conflicting paths and 422 with blockers; those are results, not
@@ -2750,13 +2751,13 @@ export function createCodeApi(
     /** A notebook's markdown cells rendered (math, pictures), one per cell shown; null for the others. */
     notebook: (repo: string, rev: string, path: string) =>
       call<{ path: string; cells: (string | null)[] }>("GET", `${rp(repo)}/notebook/${enc(rev)}${qs({ path })}`),
-    paths: (repo: string, rev: string) => call<Paths>("GET", `${rp(repo)}/paths/${enc(rev)}`),
+    paths: (repo: string, rev: string) => patiently(() => call<Paths>("GET", `${rp(repo)}/paths/${enc(rev)}`)),
     /** `author`: the author's name or email holds it; `q`: the message holds it; `since`/`until`: unix
      *  seconds. A page short of `limit` with a cursor stopped at the API's read cap (20,000). */
     log: (repo: string, q: { rev?: string; path?: string; limit?: number; cursor?: string | null; author?: string; q?: string; since?: number; until?: number; follow?: 1 } = {}) =>
       call<HistoryPage>("GET", `${rp(repo)}/log${qs(q)}`),
     changeset: (repo: string, id: string) => call<Changeset>("GET", `${rp(repo)}/changesets/${enc(id)}`),
-    blame: (repo: string, rev: string, path: string) => call<Blame>("GET", `${rp(repo)}/blame/${enc(rev)}/${filePath(path)}`),
+    blame: (repo: string, rev: string, path: string) => patiently(() => call<Blame>("GET", `${rp(repo)}/blame/${enc(rev)}/${filePath(path)}`)),
     compare: (repo: string, base: string, head: string) =>
       call<Compare>("GET", `${rp(repo)}/compare/${enc(base)}...${enc(head)}`),
     /** Tree to tree (`base..head`): what differs between two revisions, not since one left the other. */
@@ -2958,9 +2959,11 @@ export function createCodeApi(
     addLearning: (repo: string, body: { text: string; path?: string }) => call<Learning>("POST", `${rp(repo)}/learnings`, body),
     deleteLearning: (repo: string, id: string) => call<null>("DELETE", `${rp(repo)}/learnings/${enc(id)}`),
     search: (repo: string, q: SearchQuery) =>
-      call<SearchResult>(
-        "GET",
-        `${rp(repo)}/search${qs({ q: q.q, regex: q.regex ? "true" : undefined, case: q.case ? "true" : undefined, path: q.path, limit: q.limit, rev: q.rev, context: q.context || undefined, after: q.after })}`,
+      patiently(() =>
+        call<SearchResult>(
+          "GET",
+          `${rp(repo)}/search${qs({ q: q.q, regex: q.regex ? "true" : undefined, case: q.case ? "true" : undefined, path: q.path, limit: q.limit, rev: q.rev, context: q.context || undefined, after: q.after })}`,
+        ),
       ),
     pricing: () => call<Pricing>("GET", "/v1/code/pricing"),
     /** Null when the owner uses roll's hosted reviewer. */

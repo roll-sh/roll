@@ -1759,7 +1759,7 @@ impl Code {
         if let Some(v) = UNMATCHED.lock().get(&key) {
             return Ok((**v).clone());
         }
-        let listing = self.paths(r, &cs_id(&head)).await?;
+        let listing = self.paths(&crate::places::Asker::roll(), r, &cs_id(&head)).await?;
         let files: Vec<String> = listing["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
         let truncated = listing["truncated"].as_bool().unwrap_or(false);
         let mut patterns: Vec<(String, String)> = Vec::new();
