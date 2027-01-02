@@ -148,7 +148,8 @@ These are differences we accept on purpose.
   verify bytecode), and an aggregate's or a hook's error never crashes the database (ScyllaDB
   2026.3.3 segfaults on a non-string error object or on a non-table returned as a set, map or
   UDT; roll answers `lua execution failed: (error object is a table value)` and
-  `value is not a table`).
+  `value is not a table`). A `decimal` or `varint` of more
+  than 10,000 digits (or a scale beyond ±10,000) can't be used in a call.
 - **ScyllaDB's WASM UDFs** (`LANGUAGE wasm`, WebAssembly text) run on the `wasmi` interpreter
   with ScyllaDB's ABI (versions 1 and 2, native and serialized arguments, `_scylla_malloc` /
   `_scylla_free`). A call is bounded by fuel (about 10^8 instructions) instead of ScyllaDB's
