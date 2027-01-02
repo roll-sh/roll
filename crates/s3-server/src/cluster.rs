@@ -60,6 +60,11 @@ const LENGTH_HEADER: &str = "x-roll-storage-content-length";
 /// (`?bucket=`; roll's flow guard).
 const PUBLIC_PATH: &str = "/internal/storage/public";
 
+/// Said, signed, of a control-plane request without credentials of its own that came in by [`StorageNode::front`]: behind the gate of the
+/// node it came to (an admin's session, a sign-in, anybody's where nothing needs credentials), or roll's own in process. It says no more
+/// than that. The metadata's owner asks for it ([`roll_cluster::Mark`]).
+const LET_IN: &str = "storage: let in";
+
 /// A commit that the metadata's last owner hands to this one (`?sha256=` of the body: a hop's signature covers the address, not
 /// the body).
 const COMMIT_PATH: &str = "/internal/storage/commit";
@@ -749,6 +754,10 @@ impl StorageNode {
             Ok(r) => r,
             Err(r) => return *r,
         };
+        let mut req = req;
+        if surface == Surface::Control && !req.headers().contains_key(header::AUTHORIZATION) {
+            req.extensions_mut().insert(roll_cluster::Mark(LET_IN.into()));
+        }
         let resp = self.ride(surface, req).await;
         if unavailable_for(&resp).is_some() {
             return retry_later(surface, &resp);
@@ -929,6 +938,9 @@ impl StorageNode {
     /// A request another node forwarded: run it here, or pass it on if the metadata moved. That
     /// node may still be sending the body when the answer is there, so what's left of it is read.
     async fn forwarded(self: Arc<Self>, surface: Surface, req: Request) -> Response {
+        if surface == Surface::Control && !is_let_in(&req) {
+            return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "storage's API needs credentials" }))).into_response();
+        }
         let from = from(&req);
         let _held = small(req.body()).map(|_| self.count_in());
         let (parts, body) = req.into_parts();
@@ -1160,6 +1172,13 @@ impl StorageNode {
         // (None of storage's answers goes on for ever.)
         stay.until_sent(resp)
     }
+}
+
+/// Whether a control-plane request from another node has credentials, which are looked at here, or was let in there ([`LET_IN`]). (A node
+/// of the release before doesn't say it.)
+fn is_let_in(req: &Request) -> bool {
+    let said = |f: &Forwarded| f.mark.as_deref() == Some(LET_IN) || f.whose == roll_cluster::Whose::Before;
+    req.headers().contains_key(header::AUTHORIZATION) || req.extensions().get::<Forwarded>().is_some_and(said)
 }
 
 /// The node that forwarded `req`, if one did.

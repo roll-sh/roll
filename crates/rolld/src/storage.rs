@@ -234,6 +234,7 @@ mod tests {
 
     const OPERATOR: &str = "operator-token-0123456789abcdef-0123";
     const ADMIN: &str = "rls_root";
+    const SECRET: &[u8] = b"0123456789abcdef0123";
 
     /// One admin, signed in.
     struct Root;
@@ -261,7 +262,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (l, u) = (leases.clone(), url.clone());
-        let cluster = tokio::task::spawn_blocking(move || Cluster::join(Box::new(Memory::new(l)), ClusterConfig::for_tests(id, u, "0123456789abcdef0123")).unwrap()).await.unwrap();
+        let cluster = tokio::task::spawn_blocking(move || Cluster::join(Box::new(Memory::new(l)), ClusterConfig::for_tests(id, u, SECRET)).unwrap()).await.unwrap();
         let mut cfg = s3_store::StoreConfig::new(dir.join(id)).manual();
         cfg.node = id.into();
         cfg.commit_ms = 2;
@@ -325,6 +326,27 @@ mod tests {
             assert!(Instant::now() < until, "nobody owns the metadata");
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
+
+        // What another node's gate let in says so, and the owner asks for it.
+        let hop = async |set: fn(&mut axum::http::Extensions)| {
+            let mut req = axum::http::Request::get("/internal/storage/control").header("x-roll-storage-uri", "/v1/storage").body(axum::body::Body::empty()).unwrap();
+            set(req.extensions_mut());
+            away.cluster.forward(&owner.cluster.node(), req, 0).await.status().as_u16()
+        };
+        assert_eq!(hop(|e| _ = e.insert(roll_cluster::Door("/internal/storage/control"))).await, 401);
+        assert_eq!(hop(|e| _ = e.insert(roll_cluster::FromOutside)).await, 404);
+        assert_eq!(away.call(true, Method::GET, "/v1/storage", Value::Null).await.0, 200);
+        // A node of the release before can't say it, and what it sends still gets there, also by way of a third.
+        for to in [owner, away] {
+            use roll_crypto::hmac::{Hmac, Mac};
+            let (path, at) = ("/internal/storage/control", code_sql::now_ms());
+            let mut mac = <Hmac<roll_crypto::sha2::Sha256> as Mac>::new_from_slice(SECRET).unwrap();
+            mac.update(format!("roll-code-sig-v1\nbefore\n{at}\nGET\n{path}\n1\n").as_bytes());
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let req = http.get(format!("{}{path}", to.url)).header("x-roll-storage-uri", "/v1/storage").header("x-roll-code-node", "before").header("x-roll-code-hop", "1");
+            let r = req.header("x-roll-code-ts", at).header("x-roll-code-sig", mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>()).send().await.unwrap();
+            assert_eq!(r.status(), 200, "by {}", to.id);
+        }
 
         for b in ["logs", "media", "copies"] {
             assert_eq!(away.call(false, Method::POST, "/v1/storage/buckets", json!({ "name": b })).await.0, 200);
