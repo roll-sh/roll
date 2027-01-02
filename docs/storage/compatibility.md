@@ -716,7 +716,8 @@ returned but not applied. The target bucket must belong to the source bucket's a
 with wildcards (`s3:ObjectCreated:*`), `Filter`/`S3Key`/`FilterRule` `prefix` and `suffix`, and
 `Id` (generated when missing). S3's rules apply: unknown event types, two rules of the same
 name, and configurations that overlap (a shared event type with overlapping prefix and suffix
-filters) are `InvalidArgument`. An empty configuration removes it.
+filters) are `InvalidArgument`, and so are more than 100 configurations. An event type named twice
+in one configuration is kept once. An empty configuration removes it.
 
 **Events.** Every change S3 notifies about records its event in the same metadata transaction as
 the change, so an event exists if and only if the write was acknowledged:
