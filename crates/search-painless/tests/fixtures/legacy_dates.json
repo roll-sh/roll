@@ -4696,13 +4696,13 @@
  {
   "request": {
    "script": {
-    "source": "SimpleDateFormat f = new SimpleDateFormat('MM/dd/yy'); f.setTimeZone(TimeZone.getTimeZone('UTC')); return [f.parse('01/02/03').getTime(), f.parse('01/02/2003').getTime(), f.parse('01/02/003').getTime(), f.parse('01/02/-3').getTime(), f.parse('01/02/45').getTime(), f.parse('01/02/47').getTime(), f.parse('01/02/146').getTime()]",
+    "source": "SimpleDateFormat f = new SimpleDateFormat('MM/dd/yy'); f.setTimeZone(TimeZone.getTimeZone('UTC')); return [f.parse('01/02/03').getTime(), f.parse('01/02/2003').getTime(), f.parse('01/02/003').getTime(), f.parse('01/02/-3').getTime(), f.parse('01/02/45').getTime(), f.parse('01/02/99').getTime(), f.parse('01/02/146').getTime()]",
     "lang": "painless"
    }
   },
   "status": 200,
   "response": {
-   "result": "[1041465600000, 1041465600000, -62072611200000, -62261913600000, 2366928000000, -725760000000, -57559852800000]"
+   "result": "[1041465600000, 1041465600000, -62072611200000, -62261913600000, 2366928000000, 915235200000, -57559852800000]"
   }
  },
  {
