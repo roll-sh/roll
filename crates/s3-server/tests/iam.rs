@@ -740,3 +740,62 @@ async fn requester_pays() {
     assert_eq!(rows.len(), 1);
     assert_eq!((rows[0].bucket_id.as_str(), rows[0].class_b, rows[0].egress_internal), (bucket.id.as_str(), 1, 10_000));
 }
+
+/// A Select's rows, or its error's code.
+async fn select(c: &aws_sdk_s3::Client, version: Option<&str>) -> Result<String, String> {
+    use aws_sdk_s3::types::{CsvInput, CsvOutput, ExpressionType, InputSerialization, OutputSerialization, SelectObjectContentEventStream};
+    let ask = c.select_object_content().bucket("books").key("rows.csv").expression("select _1 from s3object").expression_type(ExpressionType::Sql);
+    let ask = ask.input_serialization(InputSerialization::builder().csv(CsvInput::builder().build()).build()).output_serialization(OutputSerialization::builder().csv(CsvOutput::builder().build()).build());
+    // (The SDK has no field for the version.)
+    let version = version.map(|v| format!("&versionId={v}")).unwrap_or_default();
+    let of = move |r: &mut aws_sdk_s3::config::http::HttpRequest| {
+        let uri = format!("{}{version}", r.uri());
+        r.set_uri(uri).unwrap();
+    };
+    let mut answer = ask.customize().mutate_request(of).send().await.map_err(|e| e.code().unwrap_or("?").to_string())?.payload;
+    let mut rows = Vec::new();
+    while let Some(e) = answer.recv().await.unwrap() {
+        if let SelectObjectContentEventStream::Records(r) = e {
+            rows.extend_from_slice(r.payload().unwrap().as_ref());
+        }
+    }
+    Ok(String::from_utf8(rows).unwrap())
+}
+
+/// The bucket `books` with two versions of `rows.csv`; the first one's id.
+async fn books(t: &TestServer) -> String {
+    t.client.create_bucket().bucket("books").send().await.unwrap();
+    let on = aws_sdk_s3::types::VersioningConfiguration::builder().status(aws_sdk_s3::types::BucketVersioningStatus::Enabled).build();
+    t.client.put_bucket_versioning().bucket("books").versioning_configuration(on).send().await.unwrap();
+    let mut first = None;
+    for rows in ["old,1\n", "new,2\n"] {
+        let put = t.client.put_object().bucket("books").key("rows.csv").body(ByteStream::from(rows.as_bytes().to_vec())).send().await.unwrap();
+        first = first.or(put.version_id().map(String::from));
+    }
+    first.unwrap()
+}
+
+/// As on S3, a Select needs what reading the object does.
+#[tokio::test]
+async fn a_select_needs_get_object() {
+    let e = env().await;
+    let (t, root) = (&e.t, Creds::root());
+    let first = books(t).await;
+    let on = "arn:aws:s3:::books/*";
+    for (name, actions, now, then) in [("reads", "s3:GetObject", true, false), ("looks-back", "s3:GetObjectVersion", false, true), ("lists", "s3:ListBucket", false, false)] {
+        root.ok(&e, &[("Action", "CreateUser"), ("UserName", name)]).await;
+        let doc = json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": actions, "Resource": on }] }).to_string();
+        root.ok(&e, &[("Action", "PutUserPolicy"), ("UserName", name), ("PolicyName", "p"), ("PolicyDocument", &doc)]).await;
+        let c = access_key(&root.ok(&e, &[("Action", "CreateAccessKey"), ("UserName", name)]).await).s3(t);
+        let want = |may: bool, rows: &str| if may { Ok(rows.to_string()) } else { Err("AccessDenied".to_string()) };
+        assert_eq!(select(&c, None).await, want(now, "new\n"), "{name}");
+        assert_eq!(select(&c, Some(&first)).await, want(then, "old\n"), "{name}, a version");
+    }
+    // Keys with roll's own levels: what reads may.
+    for (level, may) in [(s3_store::Permission::Read, true), (s3_store::Permission::Write, true), (s3_store::Permission::Admin, true)] {
+        let key = t.store.create_key(&format!("{level:?}"), level, None).await.unwrap();
+        let c = client(&t.endpoint, &key.id, &key.secret);
+        assert_eq!(select(&c, None).await.is_ok(), may, "{level:?}");
+        assert_eq!(select(&c, Some(&first)).await.is_ok(), may, "{level:?}, a version");
+    }
+}

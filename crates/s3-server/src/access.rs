@@ -510,6 +510,10 @@ pub(crate) fn action_of(ctx: &Ctx) -> &'static str {
     if ctx.key.is_some() {
         let versioned = ctx.has("versionId");
         return match () {
+            // (Where `object::route` goes on to a Select.)
+            _ if *m == Method::POST && ctx.has("select") && !["uploads", "uploadId", "restore"].iter().any(|s| ctx.has(s)) => {
+                if versioned { "s3:GetObjectVersion" } else { "s3:GetObject" }
+            }
             _ if ctx.has("tagging") => {
                 if read {
                     if versioned { "s3:GetObjectVersionTagging" } else { "s3:GetObjectTagging" }
