@@ -144,9 +144,13 @@ fn of_repo(code: &Code, token: &str, path: &str) -> Result<(Option<String>, Opti
     Ok((Some(r.full_name()), None))
 }
 
+/// So long a request looks for that at most. Past it, what it hasn't looked at counts as work from outside.
+const LOOKS: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Whether a ref that git serves of `r` is work from outside that isn't on its default branch: by its newest commit.
 fn holds_outside(code: &Code, r: &RepoRow) -> Result<bool> {
     let at: Vec<_> = code.store.refs(&r.id)?.into_iter().map(|i| i.changeset).collect();
     let outside = code.db.outside_of(&r.id, &at.iter().map(crate::cs_id).collect::<Vec<_>>())?;
-    Ok(!outside.is_empty() && at.iter().any(|cs| outside.contains(&crate::cs_id(cs)) && !code.on_default(r, cs)))
+    let began = std::time::Instant::now();
+    Ok(!outside.is_empty() && at.iter().any(|cs| outside.contains(&crate::cs_id(cs)) && (began.elapsed() > LOOKS || code.apart_now(r, cs).map_or(true, |a| a.lacks(cs)))))
 }

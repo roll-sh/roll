@@ -19,7 +19,7 @@ pub struct Meeting {
     /// smaller id, to be stable). `None` with no common history or when the walk stopped.
     pub base: Option<ChangesetId>,
     /// The walk stopped before it knew: `b` had more than `own_limit` commits `a` lacks, or it
-    /// read more than `visit_limit` commits in all. Nothing may act as if `base` were known.
+    /// looked at more than `visit_limit` in all, a commit's further parents too. Nothing may act as if `base` were known.
     pub too_far: bool,
     /// How many of `b`'s commits `a` lacks the walk read (all of them, when it finished).
     pub own: usize,
@@ -32,6 +32,11 @@ impl Meeting {
     /// Is `id` (a commit the walk read) one `a` has? `None` for a commit it didn't read.
     pub fn a_has(&self, id: &ChangesetId) -> Option<bool> {
         self.reached.get(id).map(|f| f & A != 0)
+    }
+
+    /// `b`'s commits that `a` lacks: all of them, unless it's `too_far`.
+    pub fn of_b_alone(&self) -> impl Iterator<Item = &ChangesetId> {
+        self.reached.iter().filter(|(_, f)| **f == B).map(|(id, _)| id)
     }
 }
 
@@ -64,7 +69,8 @@ impl Store {
                 continue;
             }
             done.insert(id, f);
-            visits += 1;
+            let meta = self.meta_or_404(repo, &id)?;
+            visits += meta.cs.parents.len().max(1);
             if f == BOTH {
                 // The first shared commit out of the queue is the newest: everything newer came out first.
                 out.base.get_or_insert(id);
@@ -78,7 +84,7 @@ impl Store {
                 out.base = None;
                 break;
             }
-            for p in self.meta_or_404(repo, &id)?.cs.parents.iter() {
+            for p in meta.cs.parents.iter() {
                 let was = reached.get(p).copied().unwrap_or(0);
                 let now = was | f;
                 if now != was {

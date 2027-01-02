@@ -14,6 +14,7 @@
 //! streams' limits, `Code::stream_permit`); past either, a 429 with `Retry-After`. A client that
 //! stops reading for [`STALL`] ends its download, freeing the thread.
 
+use crate::places::Asker;
 use crate::reads::walk;
 use crate::{Caller, Code, Error, Result};
 use axum::body::Body;
@@ -82,7 +83,7 @@ async fn archive(State(code): S, caller: Caller, parts: axum::http::request::Par
     let r = code.readable(&caller, &owner, &repo)?;
     let (rev, format) = parse(&spec).ok_or_else(|| Error::Invalid("an archive is <rev>.zip or <rev>.tar.gz".into()))?;
     let cs = code.resolve_rev(&r, rev)?;
-    let outside = code.outside_at(&r, &cs);
+    let outside = code.outside_at(&Asker::of(&caller, &parts), &r, &cs).await?;
     // Bounded before any work: the node's builders, then the caller's slots.
     let Ok(building) = BUILDING.try_acquire() else {
         return Ok(*crate::streams::too_many(&format!("the server is building {MAX_BUILDING} archives; try again shortly")));

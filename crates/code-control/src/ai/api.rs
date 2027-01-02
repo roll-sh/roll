@@ -111,7 +111,7 @@ async fn search(State(code): S, caller: Caller, parts: axum::http::request::Part
     // Matches at a fork's revision are its author's lines (MCP's lockdown).
     if q.rev.is_some() {
         let rev = v["rev"].as_str().map(str::to_string);
-        code.mark_at(&r, rev.as_deref(), &mut v, &["matches"], None);
+        code.mark_at(&Asker::of(&caller, &parts), &r, rev.as_deref(), &mut v, &["matches"]).await?;
     }
     Ok(Json(v))
 }
