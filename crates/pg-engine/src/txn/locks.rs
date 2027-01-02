@@ -2292,7 +2292,8 @@ impl LockManager {
     /// `holder`'s own, into the main table). Some(true): taken now; Some(false): not taken,
     /// `holder`'s compact set holds it (one probe of that set for both); None: not taken.
     /// `row_key`: the entry's heap tuple (named by the CONTEXT of a wait for it).
-    /// `xact_held`: the holder's transaction lock is in the main table already (`hold_xact`).
+    /// `xact_held`: the holder's transaction lock is in the main table already (`hold_xact`). Err: nothing done, as its set would grow
+    /// by so many bytes, for which nobody has asked yet (`may_grow`).
     #[allow(clippy::too_many_arguments)]
     pub fn hold_compact_unique_key(
         &self,
@@ -2303,22 +2304,69 @@ impl LockManager {
         xid: u64,
         row_key: Option<&[u8]>,
         xact_held: bool,
-    ) -> Option<bool> {
+        may_grow: bool,
+    ) -> std::result::Result<Option<bool>, usize> {
         let mut s = self.state.lock();
         if s.locks.contains_key(key)
             || s.bulk.iter().any(|(o, b)| b.segs.iter().any(|g| (*o != owner || g.holder != holder) && g.ukeys.get(key).is_some()))
         {
-            return None;
+            return Ok(None);
         }
         if !xact_held {
             Self::hold_xact(&mut s, holder, owner, proc, xid);
         }
         let b = s.bulk.entry(owner).or_insert_with(|| BulkLocks { proc, segs: Vec::new() });
-        let new = b.seg(holder, xid).ukeys.insert_new_with(key, 0, compact_row_payload(key, row_key));
+        let keys = &mut b.seg(holder, xid).ukeys;
+        if !may_grow && let n @ 1.. = keys.grows_by(1) {
+            return Err(n);
+        }
+        let new = keys.insert_new_with(key, 0, compact_row_payload(key, row_key));
         if new == Some(true) {
             COMPACT_HOLDS.fetch_add(1, Ordering::Relaxed);
         }
-        new
+        Ok(new)
+    }
+
+    /// Unique key `key`, whose lock `owner` took the usual way, stands from now on for (sub)transaction `holder`'s in-progress index
+    /// entry, its speculative insertion being over: it moves into the compact set (`hold_compact_unique_key`, whose arguments these
+    /// are). Ok(false): it stays where it is, as somebody waits for it, or it was taken more than once. Asked and done under one hold
+    /// of the mutex, so nobody who comes for the key misses it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_compact_unique_key(
+        &self,
+        key: &[u8],
+        owner: u64,
+        proc: u64,
+        holder: u64,
+        xid: u64,
+        row_key: Option<&[u8]>,
+        may_grow: bool,
+    ) -> std::result::Result<bool, usize> {
+        let mut s = self.state.lock();
+        let alone = s.locks.get(key).is_some_and(|e| {
+            let once = |h: &Hold| h.owner == owner && h.proc == proc && h.mode == LockMode::Exclusive && h.count == 1 && !h.fastpath;
+            e.queue.is_empty() && matches!(&e.holds[..], [h] if once(h))
+        });
+        if !alone {
+            return Ok(false);
+        }
+        let b = s.bulk.entry(owner).or_insert_with(|| BulkLocks { proc, segs: Vec::new() });
+        let keys = &mut b.seg(holder, xid).ukeys;
+        if !may_grow && let n @ 1.. = keys.grows_by(1) {
+            return Err(n);
+        }
+        if keys.insert_new_with(key, 0, compact_row_payload(key, row_key)).is_none() {
+            return Ok(false);
+        }
+        COMPACT_HOLDS.fetch_add(1, Ordering::Relaxed);
+        Self::hold_xact(&mut s, holder, owner, proc, xid);
+        s.locks.remove(key);
+        Ok(true)
+    }
+
+    /// The bytes transaction `owner`'s compact row locks take at once with one of the next `rows` (`KeySet::grows_by`).
+    pub fn compact_rows_grow_by(&self, owner: u64, rows: usize) -> usize {
+        self.state.lock().bulk.get(&owner).map_or(0, |b| b.segs.iter().map(|g| g.rows.grows_by(rows)).max().unwrap_or(0))
     }
 
     /// Move all of `owner`'s compact locks into the main tables (PREPARE TRANSACTION: they

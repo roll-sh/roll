@@ -179,6 +179,98 @@ fn compact_unique_keys_wait_for_their_writer() {
     });
 }
 
+/// The keys an INSERT .. ON CONFLICT entered: compact once each row is in, and seen by others as any.
+#[test]
+fn compact_keys_of_on_conflict() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        let (mut a, mut b) = setup(&e);
+        ok(&mut b, "SET lock_timeout = '150ms'");
+        let before = compact_holds();
+        ok(&mut a, "BEGIN");
+        ok(&mut a, "INSERT INTO t SELECT g, g, 0 FROM generate_series(5001, 15000) g ON CONFLICT DO NOTHING");
+        assert!(compact_holds() >= before + 2 * 6900, "the late keys are compact");
+        let waits = |b: &mut Session, id: i32| {
+            for how in ["", " ON CONFLICT DO NOTHING", " ON CONFLICT (id) DO UPDATE SET v = 9"] {
+                assert_eq!(q(b, &format!("INSERT INTO t VALUES ({id}, -{id}, 1){how}")), Err("55P03".into()), "{id}{how}");
+            }
+            assert_eq!(q(b, &format!("INSERT INTO t VALUES (-{id}, {id}, 1)")), Err("55P03".into()), "k {id}");
+        };
+        waits(&mut b, 6001);
+        waits(&mut b, 14000);
+        // Whoever waits meets a row once A commits.
+        let waiter = |sql: &'static str, pid| {
+            let e = e.clone();
+            std::thread::Builder::new().stack_size(64 << 20).spawn(move || q(&mut e.connect(pid, "postgres", "postgres", "c").unwrap(), sql)).unwrap()
+        };
+        let plain = waiter("INSERT INTO t VALUES (14500, -14500, 1)", 3);
+        let nothing = waiter("INSERT INTO t VALUES (14600, -14600, 1) ON CONFLICT DO NOTHING RETURNING id", 4);
+        let update = waiter("INSERT INTO t VALUES (14700, -14700, 1) ON CONFLICT (id) DO UPDATE SET v = t.v + 5 RETURNING v", 5);
+        std::thread::sleep(Duration::from_millis(300));
+        ok(&mut a, "COMMIT");
+        assert_eq!(plain.join().unwrap(), Err("23505".into()));
+        assert_eq!(nothing.join().unwrap(), Ok(vec![]));
+        assert_eq!(update.join().unwrap(), Ok(vec!["[Int4(5)]".into()]));
+        // A savepoint's keys are free once it is rolled back, and stay if it is released.
+        ok(&mut a, "BEGIN; INSERT INTO t SELECT g, g, 0 FROM generate_series(20001, 24000) g ON CONFLICT (k) DO NOTHING; SAVEPOINT s");
+        ok(&mut a, "INSERT INTO t SELECT g, g, 0 FROM generate_series(24001, 28000) g ON CONFLICT (id) DO UPDATE SET v = 1");
+        waits(&mut b, 27000);
+        ok(&mut a, "ROLLBACK TO s");
+        ok(&mut b, "INSERT INTO t VALUES (27000, 27000, 1); DELETE FROM t WHERE id = 27000");
+        waits(&mut b, 23000);
+        ok(&mut a, "INSERT INTO t SELECT g, g, 0 FROM generate_series(24001, 28000) g ON CONFLICT (id) DO UPDATE SET v = 1; RELEASE s");
+        waits(&mut b, 27000);
+        // Its own keys again: met as rows; one it deleted goes in anew.
+        assert_eq!(ok(&mut a, "INSERT INTO t VALUES (27000, 1, 1) ON CONFLICT (id) DO UPDATE SET v = t.v + 3 RETURNING v"), ["[Int4(3)]"]);
+        ok(&mut a, "DELETE FROM t WHERE id = 27001");
+        assert_eq!(ok(&mut a, "INSERT INTO t VALUES (27001, 27001, 8) ON CONFLICT DO NOTHING RETURNING v"), ["[Int4(8)]"]);
+        assert_eq!(q(&mut a, "INSERT INTO t VALUES (27002, 2, 1)"), Err("23505".into()));
+        ok(&mut a, "ROLLBACK");
+        assert_eq!(ok(&mut b, "SELECT count(*) FROM t WHERE id > 20000"), ["[Int8(0)]"]);
+    });
+}
+
+/// Four sessions upsert the same keys at once, each a part of them in its own order and some of it rolled back: each key is there once,
+/// and counts every row that was committed.
+#[test]
+fn upserts_of_the_same_keys_at_once() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(dir.path());
+        ok(&mut e.connect(1, "postgres", "postgres", "a").unwrap(), "CREATE TABLE c (id int PRIMARY KEY, n int)");
+        let committed: i64 = std::thread::scope(|sc| {
+            let work = |w: i32| {
+                let e = e.clone();
+                move || {
+                    let mut s = e.connect(10 + w, "postgres", "postgres", "w").unwrap();
+                    let mut rows = 0;
+                    for round in 0..6 {
+                        let from = (w * 1500 + round * 700) % 5000;
+                        ok(&mut s, "BEGIN");
+                        // (In the keys' order: no deadlock.)
+                        ok(&mut s, &format!("INSERT INTO c SELECT g, 1 FROM generate_series({from}, {from} + 3999) g ON CONFLICT (id) DO UPDATE SET n = c.n + 1"));
+                        if (w + round) % 3 == 0 {
+                            ok(&mut s, "ROLLBACK");
+                        } else {
+                            ok(&mut s, "COMMIT");
+                            rows += 4000;
+                        }
+                    }
+                    rows
+                }
+            };
+            let all: Vec<_> = (0..4).map(|w| std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(sc, work(w)).unwrap()).collect();
+            all.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        let mut s = e.connect(1, "postgres", "postgres", "a").unwrap();
+        assert_eq!(ok(&mut s, "SELECT sum(n) FROM c"), [format!("[Int8({committed})]")]);
+        assert_eq!(ok(&mut s, "SELECT count(*) = count(DISTINCT id) FROM c"), ["[Bool(true)]"]);
+        ok(&mut s, "SET enable_seqscan = off; SET enable_bitmapscan = off");
+        assert_eq!(ok(&mut s, "SELECT sum(n) FROM c WHERE id >= 0"), [format!("[Int8({committed})]")]);
+    });
+}
+
 #[test]
 fn compact_locks_prepare_and_finish() {
     on_thread(|| {

@@ -207,6 +207,18 @@ pub fn set_models_ahead_bytes(bytes: usize) {
     crate::exec::sizing::kept::set_ahead_bytes(bytes);
 }
 
+/// Size models are let go as the server's memory (`configuration::server_memory`) runs short.
+pub fn bound_models_by_memory() {
+    crate::exec::sizing::packed::set_bounded();
+}
+
+/// Empty the shared caches: memory is short.
+pub(crate) fn let_all_go() {
+    crate::sql::parse::let_parsed_go();
+    crate::sql::literals::let_templates_go();
+    crate::plpgsql::let_compiled_go();
+}
+
 /// Every shared cache's footprint, by name.
 pub fn footprints() -> Vec<(&'static str, Footprint)> {
     let [compiled, texts] = crate::plpgsql::footprints();

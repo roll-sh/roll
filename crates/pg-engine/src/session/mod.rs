@@ -996,6 +996,7 @@ impl Session {
     /// transaction block the transaction it began is over, and what runs outside such a call
     /// reads the clock itself again.
     fn api_ends(&self, api: bool) {
+        crate::exec::sizing::packed::after_each_statement(&self.state.db);
         if api {
             self.stmt_start.set(0);
             if self.txn.is_none() && self.status == TxnStatus::Idle {

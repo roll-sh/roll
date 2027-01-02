@@ -19,6 +19,7 @@ crc32fast.workspace = true
 crossbeam-skiplist.workspace = true
 getrandom.workspace = true
 hashbrown = "0.17"
+allocator-api2 = "0.2"
 hmac.workspace = true
 icu_casemap = { workspace = true, optional = true }
 icu_collator = { workspace = true, optional = true }

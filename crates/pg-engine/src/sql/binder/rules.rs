@@ -2564,6 +2564,12 @@ pub(crate) struct WrittenThrough {
 }
 
 impl WrittenThrough {
+    /// The statement came through no view.
+    pub fn is_empty(&self) -> bool {
+        let WrittenThrough { needs, barriers, checks, defaults, cascaded } = self;
+        needs.is_none() && barriers.is_empty() && checks.is_empty() && defaults.is_empty() && !cascaded
+    }
+
     pub fn checks(&self) -> Vec<(String, Node)> {
         self.checks.clone()
     }

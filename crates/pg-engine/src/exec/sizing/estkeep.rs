@@ -605,7 +605,7 @@ pub(crate) fn before_truncate(t: &Table, ctx: &ExecCtx) {
 fn save_layout(t: &Table, ctx: &ExecCtx, reloading: bool) {
     let db = &ctx.sess.db;
     let oid = t.oid;
-    let mut rf = db.relfiles.of(oid).write();
+    let mut rf = db.models(oid).write();
     let mut heap = rf.estimated.remove(&oid);
     if heap.is_none() && !rf.dropped.contains(&oid) && !rf.heaps.contains_key(&oid) {
         // First use after open. There may be no in-memory layout yet.
@@ -614,7 +614,7 @@ fn save_layout(t: &Table, ctx: &ExecCtx, reloading: bool) {
         if let Some((h, _, _)) = &mut restored {
             estlocks::loaded(db, oid, h);
         }
-        rf = db.relfiles.of(oid).write();
+        rf = db.models(oid).write();
         if let Some((h, indexes, saved)) = restored {
             heap = Some(h);
             rf.est_btrees.extend(indexes);
@@ -640,7 +640,7 @@ fn save_layout(t: &Table, ctx: &ExecCtx, reloading: bool) {
 pub(crate) fn finish(db: &Database, undo: &mut Vec<Replaced>, keep: usize, commit: bool) {
     for old in undo.drain(keep..).rev() {
         let oid = old.oid;
-        let mut rf = db.relfiles.of(oid).write();
+        let mut rf = db.models(oid).write();
         if old.first {
             rf.est_replacing.remove(&oid);
         }

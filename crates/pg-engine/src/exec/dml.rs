@@ -759,6 +759,7 @@ fn lock_leaf(routing: &PartRouting, i: usize, ctx: &ExecCtx) -> Result<()> {
         txn.lock_relation(table.oid, crate::txn::locks::LockMode::RowExclusive, WaitPolicy::Block, &|| table.name.clone())?;
         routing.over >= txn.locked_at()
     };
+    super::sizing::opens(table.oid, ctx)?;
     // (Open until the statement ends, as in ExecInitPartitionInfo: no DDL on it by a function that the statement calls.)
     ctx.sess.uses_too(table.oid);
     if current || ctx.routes_now.borrow().as_ref().is_some_and(|n| n.leaves.contains_key(&(routing.id, i))) {
@@ -4930,13 +4931,11 @@ pub fn insert_prepared(
                 false => {
                     // The speculative insertion is complete: its entries stand for the
                     // transaction from now on.
-                    for k in &vals.entered {
-                        ctx.txn.borrow_mut().hold_unique_key(k, None, shared.clone(), Some(&p.dkey));
-                    }
+                    let settled = vals.entered.iter().try_for_each(|k| ctx.txn.borrow_mut().settle_unique_key(k, shared.clone(), Some(&p.dkey)));
                     for &con in &vals.excl {
                         ctx.txn.borrow().settle_exclusion_entry(con, &p.dkey);
                     }
-                    Some(store_inserted(rules, p.clone(), &vals, after, ctx))
+                    Some(settled.and_then(|_| store_inserted(rules, p.clone(), &vals, after, ctx)))
                 }
             },
             Err(e) => Some(Err(e)),
@@ -6056,6 +6055,7 @@ impl InsertNode {
         for &e in Self::events(&plan) {
             trigger::statement(&rules.triggers, &rules.table, true, e, &conflict_cols, ctx)?;
         }
+        super::sizing::opens(rules.table.oid, ctx)?;
         let source = source(&plan, ctx)?;
         let last_table = plan.rules.table.oid;
         let copied = plan.copy.as_ref().filter(|_| !rules.view && rules.table.partkey.is_none());
@@ -8765,6 +8765,7 @@ impl DeleteNode {
         let mut newer: Vec<(usize, Row)> = Vec::new();
         let mut placed = Vec::with_capacity(n);
         let mut i = 0;
+        ctx.txn.borrow().room_for_row_locks(n)?;
         while i < n {
             placed.clear();
             let fast = ctx.txn.borrow_mut().lock_rows_compact(keys[i..].iter().copied(), mode, &mut placed);

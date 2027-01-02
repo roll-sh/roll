@@ -10,6 +10,7 @@
 //! index's, most of a primary key's pages) is kept plain: each item its TID and key, back to
 //! back, no flags, count or place (`Leaf::stride`). Appending more such items preserves it.
 
+use crate::catalog::modelmem::MVec;
 use super::{Item, KeyBytes, Tid, maxalign};
 
 /// A packed item, borrowed.
@@ -77,8 +78,8 @@ const HEAD: usize = 3;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Leaf {
-    buf: Vec<u8>,
-    at: Vec<u32>,
+    buf: MVec<u8>,
+    at: MVec<u32>,
     /// On a small packed page receiving out-of-order inserts, the top half of each
     /// offset holds two bytes of the first attribute following this prefix.
     prefix: Option<[u8; 7]>,
@@ -114,7 +115,7 @@ impl Leaf {
         if n > u16::MAX as usize || self.iter().any(|it| it.tids.len() != 1 || 6 + it.key.as_bytes().len() != n) {
             return;
         }
-        let mut buf = Vec::with_capacity(n * self.len());
+        let mut buf = MVec::with_capacity(n * self.len());
         for it in self.iter() {
             buf.extend_from_slice(it.tids.0);
             buf.extend_from_slice(it.key.as_bytes());
@@ -140,7 +141,7 @@ impl Leaf {
         Some(Self {
             stride: stride as u32,
             live: u32::try_from(bytes.len() / stride).ok()?,
-            buf: bytes.to_vec(),
+            buf: bytes.into(),
             ..Self::default()
         })
     }
@@ -152,7 +153,7 @@ impl Leaf {
             return None;
         }
         Some(Leaf {
-            buf: self.buf[range.start * n..range.end * n].to_vec(),
+            buf: self.buf[range.start * n..range.end * n].into(),
             live: range.len() as u32,
             stride: self.stride,
             ..Leaf::default()
@@ -167,8 +168,8 @@ impl Leaf {
         }
         let old = std::mem::take(&mut self.buf);
         self.stride = 0;
-        self.buf = Vec::with_capacity(old.len() + old.len() / n * HEAD + 64);
-        self.at = Vec::with_capacity(old.len() / n);
+        self.buf = MVec::with_capacity(old.len() + old.len() / n * HEAD + 64);
+        self.at = MVec::with_capacity(old.len() / n);
         for item in old.chunks_exact(n) {
             self.at.push(self.buf.len() as u32);
             self.buf.push(0);
@@ -378,7 +379,7 @@ impl Leaf {
     /// An empty page laid out item by item, with room for `bytes` of items and `n` items: a
     /// pass that lays a page out anew (deduplication, a split) appends to it, then `plain`.
     pub fn with_capacity(bytes: usize, n: usize) -> Leaf {
-        Leaf { buf: Vec::with_capacity(bytes), at: Vec::with_capacity(n), ..Leaf::default() }
+        Leaf { buf: MVec::with_capacity(bytes), at: MVec::with_capacity(n), ..Leaf::default() }
     }
 
     /// The bytes its items take laid out item by item (`with_capacity` for a copy).
@@ -465,8 +466,8 @@ impl Leaf {
     pub fn put(&mut self, items: &[Item]) {
         let bytes: usize = items.iter().map(|it| HEAD + 6 * it.tids.len() + it.key.as_bytes().len()).sum();
         *self = Leaf {
-            buf: Vec::with_capacity(bytes),
-            at: Vec::with_capacity(items.len()),
+            buf: MVec::with_capacity(bytes),
+            at: MVec::with_capacity(items.len()),
             ..Leaf::default()
         };
         for it in items {
@@ -548,7 +549,7 @@ impl Leaf {
         if self.live as usize != self.at.len() {
             return None;
         }
-        let (mut buf, mut n) = (Vec::new(), 0);
+        let (mut buf, mut n) = (MVec::new(), 0);
         let (mut removed, mut left, mut used) = (0, 0, 0);
         for it in self.iter() {
             // (A posting list may be left one TID, an UPDATE's row's.)
@@ -591,7 +592,7 @@ impl Leaf {
         if self.stride != 0 {
             return;
         }
-        let mut buf = Vec::with_capacity(self.buf.len() - self.garbage + 64);
+        let mut buf = MVec::with_capacity(self.buf.len() - self.garbage + 64);
         for i in 0..self.len() {
             let (a, b) = self.span(i);
             self.at[i] = buf.len() as u32;
@@ -602,11 +603,47 @@ impl Leaf {
         self.garbage = 0;
     }
 
+    /// Without the bytes no item holds, and plain if it can be: its smallest form, the same items.
+    pub fn tidy(&mut self) {
+        if self.garbage > 0 {
+            self.compact();
+        }
+        self.plain();
+    }
+
+    /// All of it, for a place out of memory (`cell`), and back.
+    pub fn to_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.stride.to_le_bytes());
+        out.extend_from_slice(&self.live.to_le_bytes());
+        out.extend_from_slice(&(self.garbage as u32).to_le_bytes());
+        out.extend_from_slice(&(self.at.len() as u32).to_le_bytes());
+        out.push(self.prefix.is_some() as u8);
+        out.extend_from_slice(&self.prefix.unwrap_or_default());
+        self.at.iter().for_each(|a| out.extend_from_slice(&a.to_le_bytes()));
+        out.extend_from_slice(&self.buf);
+    }
+
+    pub fn from_bytes(b: &[u8]) -> Option<Leaf> {
+        let (head, b) = b.split_at_checked(24)?;
+        let n = |i: usize| u32::from_le_bytes(head[4 * i..4 * i + 4].try_into().expect("four bytes"));
+        let (at, buf) = b.split_at_checked(4 * n(3) as usize)?;
+        Some(Leaf {
+            stride: n(0),
+            live: n(1),
+            garbage: n(2) as usize,
+            prefix: (head[16] != 0).then(|| head[17..24].try_into().expect("seven bytes")),
+            at: at.as_chunks::<4>().0.iter().map(|a| u32::from_le_bytes(*a)).collect(),
+            buf: buf.into(),
+        })
+    }
+
     /// The bytes it holds (for memory accounting).
     pub fn bytes(&self) -> usize {
         self.buf.capacity() + size_of::<u32>() * self.at.capacity()
     }
 }
+
+crate::catalog::pack::pack_struct!(Leaf { buf, at, prefix, garbage, live, stride });
 
 #[cfg(test)]
 mod tests {
