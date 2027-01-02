@@ -53,6 +53,10 @@ fn error_response(e: &SelectError) -> Reply {
 }
 
 pub(crate) async fn select(ctx: &mut Ctx, bucket: &Bucket, body: Body) -> Reply {
+    // (As on S3, also where anybody may get the object.)
+    if matches!(ctx.who(), crate::access::Who::Anonymous) {
+        return Err(S3Error::msg(Code::AccessDenied, "S3 Select needs a signed request."));
+    }
     ctx.require_object_read(bucket)?;
     if ctx.q("select-type").is_some_and(|t| t != "2") {
         return Err(S3Error::msg(Code::InvalidArgument, "select-type must be 2").with("ArgumentName", "select-type"));

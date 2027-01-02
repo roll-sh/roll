@@ -791,6 +791,12 @@ async fn a_select_needs_get_object() {
         assert_eq!(select(&c, None).await, want(now, "new\n"), "{name}");
         assert_eq!(select(&c, Some(&first)).await, want(then, "old\n"), "{name}, a version");
     }
+    // Without signing in nobody may, as on S3, also where anybody may get it.
+    let anyone = json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": on }] });
+    t.client.put_bucket_policy().bucket("books").policy(anyone.to_string()).send().await.unwrap();
+    let (http, url) = (reqwest::Client::new(), format!("{}/books/rows.csv", t.endpoint));
+    assert_eq!(http.get(&url).send().await.unwrap().status(), 200);
+    assert_eq!(http.post(format!("{url}?select&select-type=2")).body("").send().await.unwrap().status(), 403);
     // Keys with roll's own levels: what reads may.
     for (level, may) in [(s3_store::Permission::Read, true), (s3_store::Permission::Write, true), (s3_store::Permission::Admin, true)] {
         let key = t.store.create_key(&format!("{level:?}"), level, None).await.unwrap();
