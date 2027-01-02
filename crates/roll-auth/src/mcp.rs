@@ -289,6 +289,12 @@ pub fn check_unknown(tool: &str, schema: &Value, args: &Value) -> Option<String>
 /// The candidate closest to `word` by edit distance, when it's close enough to be a slip (a third
 /// of the word's length, at least 2): "stauts" finds "status", "lmit" finds "limit".
 pub fn nearest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let long = word.chars().count();
+    let most = (long / 3).max(2);
+    // One whose length differs by more is further away than that: only the others are compared, and
+    // a word far longer than every name isn't even read.
+    let mut close = candidates.into_iter().filter(|c| c.chars().count().abs_diff(long) <= most).peekable();
+    close.peek()?;
     let w: Vec<char> = word.to_lowercase().chars().collect();
     let distance = |b: &str| {
         let b: Vec<char> = b.to_lowercase().chars().collect();
@@ -304,8 +310,7 @@ pub fn nearest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) ->
         }
         row[b.len()]
     };
-    let most = (w.len() / 3).max(2);
-    candidates.into_iter().map(|c| (distance(c), c)).filter(|(d, _)| *d <= most).min_by_key(|(d, c)| (*d, c.len())).map(|(_, c)| c)
+    close.map(|c| (distance(c), c)).filter(|(d, _)| *d <= most).min_by_key(|(d, c)| (*d, c.len())).map(|(_, c)| c)
 }
 
 /// The first argument in `args` whose type its tool's `inputSchema` doesn't allow

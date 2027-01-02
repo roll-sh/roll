@@ -3926,7 +3926,7 @@ https://roll.sh/oauth/authorize?client_id=https://acme.com&redirect_uri=https://
   path parameter, or an argument named `*_id`) adds one line, "Find it by name with roll_find
   (query: \"prj_nope\")", for a connection that has `roll_find`, the query left out when the id is
   named like a secret. A tool the connection doesn't have is one too (`unknown_tool`, naming the nearest
-  one it has, as `?tools=` does for a name it doesn't know), as the official SDKs answer it and
+  one it has for the first three in a request, as `?tools=` does for names it doesn't know), as the official SDKs answer it and
   SEP-2145 writes down; roll code's own server (`/v1/code/mcp`) answers the same. Only arguments
   that aren't an object are a JSON-RPC error. A refusal's text is what the product said in any of its shapes: `error` as text, search's
   Elasticsearch error object (`type: reason; caused by …`, the object itself kept as

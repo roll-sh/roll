@@ -267,6 +267,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         client: None,
         connection: None,
         names: Default::default(),
+        unknown: Default::default(),
         envelope: None,
         place: Default::default(),
     };
@@ -300,7 +301,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     let person = ext.get::<roll_auth::SignedIn>();
     let tries = person.is_none_or(|p| p.admin);
     let (upstream, items, held) = offered(&m, &Wants::All, roll_auth::Grant::on(&ext), person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let ctx = Ctx { m, upstream, items, held, upstream_held: Default::default(), turn: false, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, tries, names: Default::default(), envelope: None, place: Default::default() };
+    let ctx = Ctx { m, upstream, items, held, upstream_held: Default::default(), turn: false, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, tries, names: Default::default(), unknown: Default::default(), envelope: None, place: Default::default() };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -392,6 +393,9 @@ const ANSWERS: usize = 32 << 20;
 /// The longest body of a request to `/v1/mcp`.
 const MAX_MESSAGE: usize = 2 << 20;
 
+/// The unknown tools a request is told the nearest name of ([`tools::nearest`]), at most, in a batch too: each is compared with every tool.
+const SUGGESTED: usize = 3;
+
 /// The products a connection asked to see tools for (`?toolsets=` or `X-MCP-Toolsets`, comma
 /// separated; `None`: all). The access tools (approvals, `access_check`) are always listed.
 fn toolsets(uri: &axum::http::Uri, headers: &HeaderMap) -> Result<Option<Vec<String>>, String> {
@@ -479,6 +483,12 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     if !origin_ok(&m.config, &headers) {
         return http_error(StatusCode::FORBIDDEN, "Origin not allowed");
     }
+    // First who asks: for anyone else nothing is looked at, neither what the connection asks for nor the body.
+    let principal = match roll_auth::Grant::on(&ext) {
+        Some(g) => Principal::Grant(g.clone()),
+        None if roll_auth::Operator::on(&ext) || !m.config.locked => Principal::Operator,
+        None => return unauthorized(&m.config),
+    };
     let toolsets = match toolsets(&uri, &headers) {
         Ok(t) => t,
         Err(e) => return http_error(StatusCode::BAD_REQUEST, &e),
@@ -526,16 +536,11 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
             unknown.retain(|n| !n.contains(roll_access::upstreams::SEPARATOR));
         }
         if !unknown.is_empty() {
-            let near: Vec<String> = unknown.iter().filter_map(|u| tools::nearest(u, known.iter().map(String::as_str)).map(|n| format!("{u} → {n}"))).collect();
+            let near: Vec<String> = unknown.iter().take(SUGGESTED).filter_map(|u| tools::nearest(u, known.iter().map(String::as_str)).map(|n| format!("{u} → {n}"))).collect();
             let hint = if near.is_empty() { String::new() } else { format!(" (did you mean: {})", near.join(", ")) };
             return http_error(StatusCode::BAD_REQUEST, &format!("no tool named {}{hint}: tools/list says which there are", unknown.join(", ")));
         }
     }
-    let principal = match roll_auth::Grant::on(&ext) {
-        Some(g) => Principal::Grant(g.clone()),
-        None if roll_auth::Operator::on(&ext) || !m.config.locked => Principal::Operator,
-        None => return unauthorized(&m.config),
-    };
     // The operator's policy can take agents only with scoped credentials (roll-access's
     // `mcp_require_grant`, as Stripe's MCP server refuses full-access keys): the admin token, an
     // admin's session and an open daemon get OAuth's challenge, so a client connects as a grant
@@ -676,7 +681,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     }
     // A stream that stays open for long keeps nothing of the messages.
     let stays = modern && !batch && messages.len() == 1 && matches!(messages[0]["method"].as_str(), Some("subscriptions/listen" | "events/stream"));
-    let ctx = Arc::new(Ctx { m, upstream, items, held, upstream_held: Default::default(), turn, fronts, headers, principal, ip, as_user, tries: !as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), envelope, place: std::sync::Mutex::new((!stays).then_some(place)) });
+    let ctx = Arc::new(Ctx { m, upstream, items, held, upstream_held: Default::default(), turn, fronts, headers, principal, ip, as_user, tries: !as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), unknown: Default::default(), envelope, place: std::sync::Mutex::new((!stays).then_some(place)) });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -990,6 +995,8 @@ struct Ctx {
     /// The names of the tools it's offered, worked out once per request (prompts, completions and
     /// read-only checks ask for them).
     names: std::sync::OnceLock<Vec<String>>,
+    /// The unknown tools it named so far ([`SUGGESTED`]).
+    unknown: std::sync::atomic::AtomicUsize,
     /// A token's request that is one tool call: its `POST /v1/mcp` row, which this server took from
     /// the gate (`roll_auth::EnvelopeRow`): the call's own rows stand for it, or [`envelope_row`].
     envelope: Option<roll_auth::EnvelopeRow>,
@@ -1038,6 +1045,7 @@ impl Ctx {
             client: self.client.clone(),
             connection: self.connection.clone(),
             names: Default::default(),
+            unknown: Default::default(),
             envelope: None,
             place: Default::default(),
         }
@@ -2908,8 +2916,12 @@ fn unknown_tool(ctx: &Ctx, name: &str) -> Value {
     if let Some(h) = ctx.held_tool(name) {
         return held_error(h);
     }
-    let listed = ctx.usable_tools();
-    let near = tools::nearest(name, listed.iter().filter(|t| !destroys(t)).filter_map(|t| t["name"].as_str())).map(|n| format!(": did you mean {n:?}?")).unwrap_or_default();
+    let near = if ctx.unknown.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < SUGGESTED {
+        let listed = ctx.usable_tools();
+        tools::nearest(name, listed.iter().filter(|t| !destroys(t)).filter_map(|t| t["name"].as_str())).map(|n| format!(": did you mean {n:?}?")).unwrap_or_default()
+    } else {
+        String::new()
+    };
     tool_error(format!("unknown tool {name:?}{near}"), json!({ "code": "unknown_tool" }))
 }
 

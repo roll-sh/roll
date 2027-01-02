@@ -458,6 +458,11 @@ async fn tools_follow_the_tokens_rules() {
     let slip = d.tool(&reader, "postgres_lst_projects", json!({})).await;
     assert_eq!((slip["isError"].as_bool(), slip["structuredContent"]["code"].as_str()), (Some(true), Some("unknown_tool")), "{slip}");
     assert!(slip["content"][0]["text"].as_str().unwrap().contains("did you mean \"postgres_list_projects\""), "{slip}");
+    // In a batch for the first three.
+    let slips: Vec<Value> = (0..4).map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "tools/call", "params": { "name": "postgres_lst_projects" } })).collect();
+    let (_, _, all) = d.http(&reader, Method::POST, "/v1/mcp", Some(json!(slips))).await;
+    let told: Vec<bool> = all.as_array().unwrap().iter().map(|r| r["result"]["content"][0]["text"].as_str().unwrap().contains("did you mean")).collect();
+    assert_eq!(told, [true, true, true, false], "{all}");
 
     // Ask: the call comes back pending, and runs once approved when called again with it.
     let asker = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }])).await;
