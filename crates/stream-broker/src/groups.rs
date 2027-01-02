@@ -12,7 +12,7 @@
 
 use crate::broker::Broker;
 use crate::ids::{new_uuid, now, now_ms};
-use budget::{Budget, Hold, Share, Who};
+use budget::{Budget, Full, Hold, Share, Who};
 use bytes::Bytes;
 use kafka_protocol::ResponseError;
 use std::collections::{BTreeMap, HashMap};
@@ -147,7 +147,7 @@ impl Member {
     fn brings(&mut self, protocols: Vec<(String, Bytes)>) -> Result<(), ResponseError> {
         let (size, had) = (size_of_all(&protocols), self.hold.size());
         if size > had {
-            self.hold.grow(size - had).map_err(|_| ResponseError::GroupMaxSizeReached)?;
+            self.hold.grow(size - had).map_err(|full| no_room(full, ResponseError::GroupMaxSizeReached))?;
         } else {
             self.hold.shrink_to(size);
         }
@@ -285,6 +285,15 @@ pub struct Groups {
 impl Default for Groups {
     fn default() -> Self {
         Self { groups: Mutex::default(), idle: Mutex::default(), room: Budget::new(ROOM) }
+    }
+}
+
+/// Why a group gets no more room. If it has all that a group may have, that's `its_own`, and clients give up. If others
+/// have the room it passes: after this error Java's client and librdkafka pause, look for the coordinator and join anew.
+fn no_room(full: Full, its_own: ResponseError) -> ResponseError {
+    match full {
+        Full::Database => its_own,
+        Full::Owner | Full::Node => ResponseError::CoordinatorNotAvailable,
     }
 }
 
@@ -464,7 +473,7 @@ impl Groups {
 
     #[allow(clippy::too_many_arguments)]
     fn add_member(&self, g: &mut Group, stream: &str, id: &str, req: &JoinRequest, session: Duration, rebalance: Duration, now: Instant) -> Result<(), ResponseError> {
-        let hold = self.room.take(&who(stream, &req.group_id), size_of_all(&req.protocols)).map_err(|_| ResponseError::GroupMaxSizeReached)?;
+        let hold = self.room.take(&who(stream, &req.group_id), size_of_all(&req.protocols)).map_err(|full| no_room(full, ResponseError::GroupMaxSizeReached))?;
         g.next_order += 1;
         let order = g.next_order;
         if g.members.is_empty() {
@@ -643,10 +652,10 @@ impl Groups {
                     // What they had goes first.
                     g.members.values_mut().for_each(|m| m.assignment = Bytes::new());
                     g.assigned = None;
-                    let Ok(hold) = self.room.take(&who(stream, &req.group_id), assignments.values().map(|a| a.len()).sum()) else {
-                        return Ok(SyncResult::error(ResponseError::UnknownServerError));
-                    };
-                    g.assigned = Some(hold);
+                    match self.room.take(&who(stream, &req.group_id), assignments.values().map(|a| a.len()).sum()) {
+                        Ok(hold) => g.assigned = Some(hold),
+                        Err(full) => return Ok(SyncResult::error(no_room(full, ResponseError::UnknownServerError))),
+                    }
                 }
                 let (tx, rx) = oneshot::channel();
                 g.members.get_mut(&req.member_id).unwrap().sync_waiter = Some(tx);

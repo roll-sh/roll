@@ -438,7 +438,9 @@ These are planned work, not design limits:
   minutes is disconnected.
 - 128 MiB of a stream's chunks and 256 MiB of a node's are loaded from object storage at a time.
 - A group's member brings 50 protocols and 1 MiB at most. What members bring and are assigned is 32 MiB
-  of a group, 128 MiB of a stream's groups and 256 MiB of a node's.
+  of a group, 128 MiB of a stream's groups and 256 MiB of a node's. A group that's past its own gets GROUP_MAX_SIZE_REACHED (or
+  UNKNOWN_SERVER_ERROR for what its leader assigns), which clients take as final; where others have the room it's
+  COORDINATOR_NOT_AVAILABLE, and they try again after a pause.
 - A name that a request repeats is answered once (or with an error, where Kafka does that).
 
 ## Code map
