@@ -433,7 +433,7 @@ impl Code {
         // Nothing landed yet: a revision's files are searched directly.
         let head = self.head(r)?;
         if head.is_none() && at.is_none() {
-            return Ok(json!({ "matches": [], "files_scanned": 0, "truncated": false, "head": null, "rev": null, "overlay": null }));
+            return Ok(json!({ "matches": [], "files_scanned": 0, "long_lines": 0, "truncated": false, "head": null, "rev": null, "overlay": null }));
         }
         if head.is_some() && !self.index_ready(r, Duration::from_millis(self.config.search_index_wait_ms)).await.map_err(Error::Internal)? {
             return Err(Error::Indexing);

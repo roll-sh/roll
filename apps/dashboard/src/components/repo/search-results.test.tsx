@@ -16,6 +16,7 @@ it("never says there are no matches before every file was looked at", () => {
   const { rerender } = render(<SearchResults repo="acme/web" result={result} query={{ q: "needle" }} rest="?q=needle&after=0%3Ab.ts" />);
   expect(screen.queryByText(/No matches/)).toBeNull();
   expect(screen.getByRole("link", { name: "look further" })).toHaveAttribute("href", "?q=needle&after=0%3Ab.ts");
-  rerender(<SearchResults repo="acme/web" result={{ ...result, truncated: false, next: null }} query={{ q: "needle" }} />);
+  rerender(<SearchResults repo="acme/web" result={{ ...result, truncated: false, next: null, long_lines: 2 }} query={{ q: "needle", regex: true }} />);
   expect(screen.getByText(/No matches/)).toBeInTheDocument();
+  expect(screen.getByText(/2 lines are too long/)).toBeInTheDocument();
 });

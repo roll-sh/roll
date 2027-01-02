@@ -2126,6 +2126,8 @@ export interface SearchMatch {
 export interface SearchResult {
   matches: SearchMatch[];
   files_scanned: number;
+  /** Lines in those files that are too long for the expression, and weren't matched with it. Absent on older servers. */
+  long_lines?: number;
   /** It stopped before it had looked at everything (at its limit, or its time): there may be more. */
   truncated: boolean;
   /** Then: `after` for the same search to go on. Absent on older servers. */
