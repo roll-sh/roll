@@ -24,6 +24,8 @@ const MAX_LEN_DEFAULT: usize = 256;
 const BREAKPOINTS_MAX: usize = 64;
 /// `LDB_MAX_VALUES_DEPTH` (`LUA_MINSTACK / 2`).
 const MAX_VALUES_DEPTH: usize = 10;
+/// And so many values in all, where a text counts as one for each hundred bytes: one can be in a table many times.
+const MAX_VALUES: usize = 100_000;
 
 /// What SCRIPT DEBUG set for a client.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -385,12 +387,13 @@ fn human(o: &mut Vec<u8>, r: &[u8], p: usize) -> usize {
 pub(crate) unsafe fn cat_value(out: &mut Vec<u8>, l: *mut lua_State, idx: c_int) {
     unsafe {
         let idx = if idx < 0 && idx > LUA_REGISTRYINDEX { lua_gettop(l) + idx + 1 } else { idx };
-        cat_value_rec(out, l, idx, 0)
+        cat_value_rec(out, l, idx, 0, &mut { MAX_VALUES })
     }
 }
 
-unsafe fn cat_value_rec(out: &mut Vec<u8>, l: *mut lua_State, idx: c_int, level: usize) {
-    if level == MAX_VALUES_DEPTH {
+unsafe fn cat_value_rec(out: &mut Vec<u8>, l: *mut lua_State, idx: c_int, level: usize, left: &mut usize) {
+    *left = left.saturating_sub(1);
+    if level == MAX_VALUES_DEPTH || *left == 0 {
         out.extend_from_slice(b"<max recursion level reached! Nested table?>");
         return;
     }
@@ -398,7 +401,11 @@ unsafe fn cat_value_rec(out: &mut Vec<u8>, l: *mut lua_State, idx: c_int, level:
     unsafe {
         let t = lua_type(l, idx);
         match t {
-            LUA_TSTRING => out.extend_from_slice(to_bytes(l, idx).unwrap_or_default()),
+            LUA_TSTRING => {
+                let s = to_bytes(l, idx).unwrap_or_default();
+                *left = left.saturating_sub(s.len() / 100);
+                out.extend_from_slice(s)
+            }
             LUA_TBOOLEAN => out.extend_from_slice(if lua_toboolean(l, idx) != 0 { b"true" } else { b"false" }),
             LUA_TNUMBER => out.extend_from_slice(fmt_g(lua_tonumber(l, idx)).as_bytes()),
             LUA_TNIL => out.extend_from_slice(b"nil"),
@@ -409,16 +416,20 @@ unsafe fn cat_value_rec(out: &mut Vec<u8>, l: *mut lua_State, idx: c_int, level:
                 let (mut as_array, mut full) = (Vec::new(), Vec::new());
                 lua_pushnil(l);
                 while lua_next(l, idx) != 0 {
+                    if *left == 0 {
+                        lua_pop(l, 2);
+                        break;
+                    }
                     let (k, v) = (lua_gettop(l) - 1, lua_gettop(l));
                     if is_array && (lua_type(l, k) != LUA_TNUMBER || lua_tonumber(l, k) != expected) {
                         is_array = false;
                     }
-                    cat_value_rec(&mut as_array, l, v, level);
+                    cat_value_rec(&mut as_array, l, v, level, left);
                     as_array.extend_from_slice(b"; ");
                     full.push(b'[');
-                    cat_value_rec(&mut full, l, k, level);
+                    cat_value_rec(&mut full, l, k, level, left);
                     full.extend_from_slice(b"]=");
-                    cat_value_rec(&mut full, l, v, level);
+                    cat_value_rec(&mut full, l, v, level, left);
                     full.extend_from_slice(b"; ");
                     lua_pop(l, 1);
                     expected += 1.0;

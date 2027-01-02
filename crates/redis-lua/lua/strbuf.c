@@ -28,6 +28,7 @@
 #include <string.h>
 #include <stdint.h>
 
+#include "lauxlib.h"
 #include "strbuf.h"
 
 static void die(const char *fmt, ...)
@@ -58,6 +59,7 @@ void strbuf_init(strbuf_t *s, size_t len)
     s->dynamic = 0;
     s->reallocs = 0;
     s->debug = 0;
+    s->l = NULL;
 
     s->buf = malloc(size);
     if (!s->buf)
@@ -159,18 +161,25 @@ static size_t calculate_new_size(strbuf_t *s, size_t len)
 void strbuf_resize(strbuf_t *s, size_t len)
 {
     size_t newsize;
+    char *buf;
 
     newsize = calculate_new_size(s, len);
+    if (newsize > STRBUF_MAX_LENGTH + 1 && len <= STRBUF_MAX_LENGTH)
+        newsize = STRBUF_MAX_LENGTH + 1;
 
     if (s->debug > 1) {
         fprintf(stderr, "strbuf(%lx) resize: %zd => %zd\n",
                 (long)s, s->size, newsize);
     }
 
-    s->size = newsize;
-    s->buf = realloc(s->buf, s->size);
-    if (!s->buf)
+    buf = realloc(s->buf, newsize);
+    if (!buf) {
+        if (s->l)
+            luaL_error(s->l, "not enough memory");
         die("Out of memory, len: %zu", len);
+    }
+    s->buf = buf;
+    s->size = newsize;
     s->reallocs++;
 }
 

@@ -93,6 +93,7 @@ void memrevifle(void *ptr, size_t len) {
 typedef struct mp_buf {
     unsigned char *b;
     size_t len, free;
+    size_t values; /* roll: encoded so far */
 } mp_buf;
 
 void *mp_realloc(lua_State *L, void *target, size_t osize,size_t nsize) {
@@ -112,14 +113,26 @@ mp_buf *mp_buf_new(lua_State *L) {
 
     buf->b = NULL;
     buf->len = buf->free = 0;
+    buf->values = 0;
     return buf;
 }
 
+void mp_buf_free(lua_State *L, mp_buf *buf);
+
+/* roll: a value can be in another many times, which needn't ever end */
+#define PACK_MAX_LENGTH ((size_t)256 * 1024 * 1024)
+#define PACK_MAX_VALUES (10 * 1000 * 1000)
+
+static void mp_too_long(lua_State *L, mp_buf *buf) {
+    mp_buf_free(L, buf);
+    luaL_error(L, "MessagePack pack: the result is too long");
+}
+
 void mp_buf_append(lua_State *L, mp_buf *buf, const unsigned char *s, size_t len) {
+    if (len > PACK_MAX_LENGTH - buf->len) mp_too_long(L, buf);
     if (buf->free < len) {
-        size_t newsize = buf->len+len;
-        if (newsize < buf->len || newsize >= SIZE_MAX/2) abort();
-        newsize *= 2;
+        size_t newsize = (buf->len+len)*2;
+        if (newsize > PACK_MAX_LENGTH) newsize = PACK_MAX_LENGTH;
 
         buf->b = (unsigned char*)mp_realloc(L, buf->b, buf->len + buf->free, newsize);
         buf->free = newsize - buf->len;
@@ -484,6 +497,8 @@ void mp_encode_lua_null(lua_State *L, mp_buf *buf) {
 
 void mp_encode_lua_type(lua_State *L, mp_buf *buf, int level) {
     int t = lua_type(L,-1);
+
+    if (++buf->values > PACK_MAX_VALUES) mp_too_long(L, buf);
 
     /* Limit the encoding of nested tables to a specified maximum depth, so that
      * we survive when called against circular references in tables. */

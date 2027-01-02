@@ -65,6 +65,10 @@
 #define DEFAULT_SPARSE_RATIO 2
 #define DEFAULT_SPARSE_SAFE 10
 #define DEFAULT_ENCODE_MAX_DEPTH 1000
+/* roll: a value can be in another many times, which needn't ever end */
+#define ENCODE_MAX_VALUES (10 * 1000 * 1000)
+/* roll: a buffer that became larger isn't kept */
+#define ENCODE_KEEP_SIZE (1024 * 1024)
 #define DEFAULT_DECODE_MAX_DEPTH 1000
 #define DEFAULT_ENCODE_INVALID_NUMBERS 0
 #define DEFAULT_DECODE_INVALID_NUMBERS 1
@@ -118,6 +122,7 @@ typedef struct {
     /* encode_buf is only allocated and used when
      * encode_keep_buffer is set */
     strbuf_t encode_buf;
+    int encode_values;      /* roll: of the text being made */
 
     int encode_sparse_convert;
     int encode_sparse_ratio;
@@ -445,11 +450,21 @@ static void json_create_config(lua_State *l)
 
 /* ===== ENCODING ===== */
 
+/* roll: the text is done, or won't be */
+static void json_encode_end(json_config_t *cfg, strbuf_t *json)
+{
+    if (!cfg->encode_keep_buffer) {
+        strbuf_free(json);
+    } else if (json->size > ENCODE_KEEP_SIZE) {
+        strbuf_free(json);
+        strbuf_init(json, 0);
+    }
+}
+
 static void json_encode_exception(lua_State *l, json_config_t *cfg, strbuf_t *json, int lindex,
                                   const char *reason)
 {
-    if (!cfg->encode_keep_buffer)
-        strbuf_free(json);
+    json_encode_end(cfg, json);
     luaL_error(l, "Cannot serialise %s: %s",
                   lua_typename(l, lua_type(l, lindex)), reason);
 }
@@ -460,16 +475,26 @@ static void json_encode_exception(lua_State *l, json_config_t *cfg, strbuf_t *js
  * - String (Lua stack index)
  *
  * Returns nothing. Doesn't remove string from Lua stack */
-static void json_append_string(lua_State *l, strbuf_t *json, int lindex)
+static void json_append_string(lua_State *l, json_config_t *cfg, strbuf_t *json, int lindex)
 {
     const char *escstr;
     const char *str;
-    size_t i, len;
+    size_t i, len, left, size;
 
     str = lua_tolstring(l, lindex, &len);
 
-    if (len > SIZE_MAX - 3)
-        abort(); /* Overflow check */
+    /* roll: as long as it gets, with one character as up to six, before any of it is written */
+    left = strbuf_length(json) < STRBUF_MAX_LENGTH ? STRBUF_MAX_LENGTH - strbuf_length(json) : 0;
+    size = len + 2;
+    if (size <= left && size > left / 6) {
+        for (i = 0; i < len; i++) {
+            escstr = char2escape[(unsigned char)str[i]];
+            if (escstr)
+                size += strlen(escstr) - 1;
+        }
+    }
+    if (size > left)
+        json_encode_exception(l, cfg, json, lindex, "the text is too long");
     strbuf_ensure_empty_length(json, len + 2);
 
     strbuf_append_char_unsafe(json, '\"');
@@ -549,8 +574,7 @@ static void json_check_encode_depth(lua_State *l, json_config_t *cfg,
     if (current_depth <= cfg->encode_max_depth && lua_checkstack(l, 3) && roll_room())
         return;
 
-    if (!cfg->encode_keep_buffer)
-        strbuf_free(json);
+    json_encode_end(cfg, json);
 
     luaL_error(l, "Cannot serialise, excessive nesting (%d)",
                current_depth);
@@ -639,7 +663,7 @@ static void json_append_object(lua_State *l, json_config_t *cfg,
             json_append_number(l, cfg, json, -2);
             strbuf_append_mem(json, "\":", 2);
         } else if (keytype == LUA_TSTRING) {
-            json_append_string(l, json, -2);
+            json_append_string(l, cfg, json, -2);
             strbuf_append_char(json, ':');
         } else {
             json_encode_exception(l, cfg, json, -2,
@@ -662,9 +686,13 @@ static void json_append_data(lua_State *l, json_config_t *cfg,
 {
     int len;
 
+    /* (A little is left for what isn't a string, and for the ends of what is open.) */
+    if (++cfg->encode_values > ENCODE_MAX_VALUES || strbuf_length(json) + 4096 > STRBUF_MAX_LENGTH)
+        json_encode_exception(l, cfg, json, -1, "the text is too long");
+
     switch (lua_type(l, -1)) {
     case LUA_TSTRING:
-        json_append_string(l, json, -1);
+        json_append_string(l, cfg, json, -1);
         break;
     case LUA_TNUMBER:
         json_append_number(l, cfg, json, -1);
@@ -717,16 +745,17 @@ static int json_encode(lua_State *l)
     } else {
         /* Reuse existing buffer */
         encode_buf = &cfg->encode_buf;
+        json_encode_end(cfg, encode_buf);
         strbuf_reset(encode_buf);
     }
+    encode_buf->l = l;
 
+    cfg->encode_values = 0;
     json_append_data(l, cfg, 0, encode_buf);
     json = strbuf_string(encode_buf, &len);
 
     lua_pushlstring(l, json, len);
-
-    if (!cfg->encode_keep_buffer)
-        strbuf_free(encode_buf);
+    json_encode_end(cfg, encode_buf);
 
     return 1;
 }
