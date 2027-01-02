@@ -25,8 +25,7 @@ impl Schedule {
                 let c = CronParser::builder().seconds(Seconds::Optional).build().parse(pattern).map_err(|e| format!("bad cron pattern {pattern:?}: {e}"))?;
                 // A pattern no date matches (`0 9 31 2 *`, the 31st of February) would be saved
                 // and never run: refused, as a typo should be.
-                let now = tz.from_utc_datetime(&Utc::now().naive_utc());
-                if c.find_next_occurrence(&now, false).is_err() {
+                if !roll_cron::comes(&c, tz, Utc::now().timestamp_millis()) {
                     return Err(format!("cron pattern {pattern:?} never runs: no date matches it"));
                 }
                 Ok(Some(Schedule::Cron(Box::new(c), tz)))
@@ -100,5 +99,10 @@ mod tests {
             assert!(Schedule::of(&Trigger::Schedule { cron: cron.into(), timezone: "UTC".into() }).is_ok_and(|s| s.is_some()), "{cron}");
         }
         assert!(Schedule::of(&Trigger::Schedule { cron: "0 9 31 2 *".into(), timezone: "UTC".into() }).err().unwrap().contains("never runs"));
+        // One with a year runs in that year, and is refused once it's over.
+        let (now, year) = (Utc::now(), chrono::Datelike::year(&Utc::now()));
+        let of = |year: i32| Schedule::of(&Trigger::Schedule { cron: format!("0 0 9 1 6 * {year}"), timezone: "UTC".into() });
+        assert_eq!(of(year + 1).unwrap().unwrap().next_after(now.timestamp_millis(), 0), Some(ms(&format!("{}-06-01T09:00:00Z", year + 1))));
+        assert!(of(year - 1).is_err());
     }
 }

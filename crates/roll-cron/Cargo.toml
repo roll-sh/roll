@@ -1,0 +1,13 @@
+[package]
+name = "roll-cron"
+description = "Whether any date matches a cron pattern"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+chrono-tz.workspace = true
+croner.workspace = true
+steps.workspace = true

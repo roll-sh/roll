@@ -34,6 +34,7 @@ chrono-tz.workspace = true
 clap.workspace = true
 code-sql = { workspace = true, optional = true }
 croner.workspace = true
+roll-cron.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 humantime.workspace = true

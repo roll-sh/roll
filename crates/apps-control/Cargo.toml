@@ -35,6 +35,7 @@ chrono.workspace = true
 code-sql.workspace = true
 steps.workspace = true
 croner.workspace = true
+roll-cron.workspace = true
 flate2.workspace = true
 futures.workspace = true
 libc.workspace = true
