@@ -57,6 +57,12 @@ fn pools_to_one_server_share_its_connection_cap() {
         Ok(())
     }).unwrap();
     drop(placement);
+    // One that hands over has one place left beside placement's, and it isn't LISTEN that has it.
+    cap.stop_listening();
+    cap.resize(2);
+    for db in &pools {
+        assert_eq!(db.query_row(&count, (), |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
     for (i, db) in pools.iter().enumerate() {
         db.write(|c| c.execute_batch(&format!("DROP SCHEMA {prefix}_{i} CASCADE"))).unwrap();
     }

@@ -373,6 +373,22 @@ async fn three_swapping_nodes_share_twenty_one_sessions() {
     for r in slow {
         r.await.unwrap().unwrap().error_for_status().unwrap();
     }
+    // At no moment of the swaps have the two processes of a node more than its seven together.
+    let sampling = tokio::spawn({
+        let (url, stop) = (url.clone(), stop.clone());
+        async move {
+            let (db, driver) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(driver);
+            let mut most = 0i64;
+            while !stop.load(Ordering::SeqCst) {
+                // (Without this test's own two.)
+                let row = db.query_one("SELECT count(*) - 2 FROM pg_stat_activity WHERE datname=current_database() AND backend_type='client backend'", &[]).await.unwrap();
+                most = most.max(row.get(0));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            most
+        }
+    });
     let mut flipped = json!({});
     for n in &nodes {
         flipped[&n.id] = json!("new");
@@ -384,6 +400,8 @@ async fn three_swapping_nodes_share_twenty_one_sessions() {
         assert!(!probe.await.unwrap().is_empty());
     }
     assert_eq!(failures.load(Ordering::SeqCst), 0);
+    let most = sampling.await.unwrap();
+    assert!(most <= 21, "{most} client sessions at some point");
 }
 
 /// A deploy, on a node with the edge on as on the fleet (every product but Postgres): `next`
