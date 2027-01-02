@@ -3,6 +3,7 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde_json::{Map, Number, Value};
+use std::collections::HashMap;
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,12 +39,43 @@ pub struct FieldTable(pub Vec<(String, FieldValue)>);
 #[error("malformed frame: {0}")]
 pub struct DecodeError(pub &'static str);
 
+/// Up to so many entries are looked through one by one.
+const FEW: usize = 32;
+
 /// How deep tables and arrays may be nested in what a client sends (as with AMQP 1.0).
 const MAX_DEPTH: usize = 64;
 
 pub type DecodeResult<T> = Result<T, DecodeError>;
 
+impl FieldTable {
+    /// What it takes of memory beside itself. (On the wire an entry may be a few bytes.)
+    pub fn takes(&self) -> usize {
+        self.0.capacity() * size_of::<(String, FieldValue)>() + self.0.iter().map(|(k, v)| k.capacity() + v.takes()).sum::<usize>()
+    }
+
+    /// What a copy of those entries takes, here and as it's stored.
+    pub fn weighs(&self, which: impl Fn(&str) -> bool) -> usize {
+        let mut stored = BytesMut::new();
+        let here = self.0.iter().filter(|(k, _)| which(k)).map(|(k, v)| {
+            put_shortstr(&mut stored, k);
+            v.encode(&mut stored);
+            size_of::<(String, FieldValue)>() + k.len() + v.takes()
+        });
+        here.sum::<usize>() + stored.len()
+    }
+}
+
 impl FieldValue {
+    fn takes(&self) -> usize {
+        match self {
+            FieldValue::ShortStr(s) => s.capacity(),
+            FieldValue::Table(t) => t.takes(),
+            FieldValue::Array(a) => a.capacity() * size_of::<FieldValue>() + a.iter().map(FieldValue::takes).sum::<usize>(),
+            // (A part of what was read.)
+            _ => 0,
+        }
+    }
+
     pub fn str(s: impl Into<String>) -> Self {
         FieldValue::LongStr(Bytes::from(s.into()))
     }
@@ -295,6 +327,24 @@ impl FieldTable {
             None => self.0.push((key, value)),
         }
     }
+    /// The same for many, as a client may send them: what each costs doesn't depend on how many there are.
+    pub fn insert_all<K: Into<String>>(&mut self, entries: impl IntoIterator<Item = (K, FieldValue)>) {
+        let mut at = HashMap::new();
+        for (i, (k, _)) in self.0.iter().enumerate() {
+            at.entry(k.clone()).or_insert(i);
+        }
+        for (k, v) in entries {
+            let k = k.into();
+            match at.get(&k) {
+                Some(&i) => self.0[i].1 = v,
+                None => {
+                    at.insert(k.clone(), self.0.len());
+                    self.0.push((k, v));
+                }
+            }
+        }
+    }
+
     pub fn remove(&mut self, key: &str) -> Option<FieldValue> {
         let i = self.0.iter().position(|(k, _)| k == key)?;
         Some(self.0.remove(i).1)
@@ -311,7 +361,18 @@ impl FieldTable {
 
     /// Same keys with equivalent values, ignoring order.
     pub fn equivalent(&self, other: &FieldTable) -> bool {
-        self.len() == other.len() && self.iter().all(|(k, v)| other.get(k).is_some_and(|o| v.equivalent(o)))
+        // (Most that differ do so early on. Only for many that don't it's worth to make a map.)
+        if self.len() != other.len() || !self.iter().take(FEW).all(|(k, v)| other.get(k).is_some_and(|o| v.equivalent(o))) {
+            return false;
+        }
+        if self.len() <= FEW {
+            return true;
+        }
+        let mut of = HashMap::new();
+        for (k, v) in other.iter() {
+            of.entry(k).or_insert(v);
+        }
+        self.iter().skip(FEW).all(|(k, v)| of.get(k).is_some_and(|o| v.equivalent(o)))
     }
 
     pub fn encode(&self, out: &mut BytesMut) {
@@ -448,6 +509,31 @@ mod tests {
         let mut bytes = b.freeze();
         assert_eq!(FieldTable::decode(&mut bytes).unwrap(), t);
         assert!(!bytes.has_remaining());
+    }
+
+    /// Many at once are as one after the other.
+    #[test]
+    fn many_are_taken_as_one_after_the_other() {
+        let all = [("a", 1i64), ("b", 2), ("a", 3), ("c", 4), ("b", 5), ("d", 6)];
+        let (mut one, mut many) = (FieldTable::new(), FieldTable::new());
+        for t in [&mut one, &mut many] {
+            t.insert("c", 0i64);
+        }
+        all.iter().for_each(|(k, v)| one.insert(*k, *v));
+        many.insert_all(all.map(|(k, v)| (k, v.into())));
+        assert_eq!(one, many);
+        let large = |from: i64| -> FieldTable { (0..100).map(|i| (i.to_string(), FieldValue::I64(i + from))).collect() };
+        let turned = FieldTable(large(0).0.into_iter().rev().collect());
+        assert!(large(0).equivalent(&turned) && !large(0).equivalent(&large(1)));
+    }
+
+    #[test]
+    fn what_a_copy_takes() {
+        let long = FieldTable::from_iter([("x-opt-a", FieldValue::LongStr(Bytes::from(vec![7; 1000])))]);
+        assert!((1000..1200).contains(&long.weighs(|_| true)) && long.weighs(|k| k != "x-opt-a") == 0);
+        // (A byte or two each on the wire.)
+        let many = FieldTable::from_iter([("x-opt-a", FieldValue::Array(vec![FieldValue::Void; 1000]))]);
+        assert!(many.weighs(|_| true) > 1000 * size_of::<FieldValue>());
     }
 
     /// A table with `depth` more, or arrays, in each other, as bytes. (Built from the inside: nothing here goes that deep.)

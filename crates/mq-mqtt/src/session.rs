@@ -306,6 +306,11 @@ pub(crate) async fn run<S: Stream>(broker: Arc<Broker>, stream: S, peer: SocketA
             write_raw(&mut wr, &Packet::ConnAck { session_present: false, code: 1, props: Props::default() }, V311).await;
             bail!("unsupported MQTT protocol version {v}");
         }
+        Ok(Err(ReadError::Decode(e @ DecodeError::TooMany))) => {
+            // (Only version 5 has any.)
+            write_raw(&mut wr, &connack(V5, false, e.reason_code(), Props::default()), V5).await;
+            bail!("{e}");
+        }
         Ok(Err(ReadError::Decode(e))) => bail!("{e}"),
         Ok(Err(ReadError::Io(e))) => return Err(e.into()),
         Ok(Err(ReadError::Closed | ReadError::GivesWay)) => return Ok(()),

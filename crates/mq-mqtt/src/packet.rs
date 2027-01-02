@@ -52,6 +52,8 @@ pub mod rc {
 pub enum DecodeError {
     Malformed(&'static str),
     Protocol(&'static str),
+    /// More user properties than a packet may have.
+    TooMany,
     /// Remaining length over the allowed maximum.
     TooLarge(usize),
     UnsupportedVersion(u8),
@@ -62,6 +64,7 @@ impl DecodeError {
         match self {
             DecodeError::Malformed(_) => rc::MALFORMED,
             DecodeError::Protocol(_) => rc::PROTOCOL_ERROR,
+            DecodeError::TooMany => rc::QUOTA_EXCEEDED,
             DecodeError::TooLarge(_) => rc::PACKET_TOO_LARGE,
             DecodeError::UnsupportedVersion(_) => rc::UNSUPPORTED_PROTOCOL_VERSION,
         }
@@ -73,6 +76,7 @@ impl std::fmt::Display for DecodeError {
         match self {
             DecodeError::Malformed(m) => write!(f, "malformed packet: {m}"),
             DecodeError::Protocol(m) => write!(f, "protocol error: {m}"),
+            DecodeError::TooMany => write!(f, "more than {USER_PROPERTIES} user properties"),
             DecodeError::TooLarge(n) => write!(f, "packet of {n} bytes exceeds the maximum packet size"),
             DecodeError::UnsupportedVersion(v) => write!(f, "unsupported protocol version {v}"),
         }
@@ -253,6 +257,9 @@ fn put_bin(out: &mut BytesMut, b: &[u8]) {
 
 // ── properties ──
 
+/// So many user properties a packet may have, and its will as many.
+pub const USER_PROPERTIES: usize = 1_000;
+
 impl Props {
     pub fn is_empty(&self) -> bool {
         *self == Props::default()
@@ -295,6 +302,9 @@ impl Props {
                 0x24 => out.maximum_qos = Some(get_u8(&mut p)?),
                 0x25 => out.retain_available = Some(get_u8(&mut p)?),
                 0x26 => {
+                    if out.user.len() >= USER_PROPERTIES {
+                        return Err(DecodeError::TooMany);
+                    }
                     let k = get_str(&mut p)?;
                     let v = get_str(&mut p)?;
                     out.user.push((k, v));

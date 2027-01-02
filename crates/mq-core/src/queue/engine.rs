@@ -278,6 +278,8 @@ struct Inflight {
     copies: Vec<(u64, u64)>,
 }
 
+/// What a message's annotations may take after an outcome has changed them.
+const ANNOTATIONS: usize = 64 << 10;
 /// Writes a classic queue may have waiting for fsync before it waits for the oldest.
 const MAX_INFLIGHT: usize = 64;
 
@@ -1504,10 +1506,11 @@ impl Engine {
             let msg = &u.entry.msg;
             let mut props = msg.props.clone();
             let headers = props.headers.get_or_insert_with(FieldTable::new);
-            for (k, v) in m.annotations.iter() {
-                headers.insert(k, v.clone());
+            headers.insert_all(m.annotations.iter().map(|(k, v)| (k, v.clone())));
+            // (However often it's given back with others, it doesn't get longer and longer: then it stays as it is.)
+            if headers.weighs(|k| k.starts_with("x-opt-")) <= ANNOTATIONS {
+                u.entry.msg = Arc::new(msg.with_props(&msg.exchange, &msg.routing_key, props));
             }
-            u.entry.msg = Arc::new(msg.with_props(&msg.exchange, &msg.routing_key, props));
         }
         if m.undeliverable_here {
             if !m.annotations.is_empty() && self.persisted.contains_key(&seq) {
