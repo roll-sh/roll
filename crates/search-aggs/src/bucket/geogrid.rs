@@ -498,18 +498,19 @@ impl GridAgg {
                     }
                     GridKind::GeoHex => HexTiler { precision: self.precision as i32, bounds: self.hex_bounds.as_ref() }.cells(v, &mut out)?,
                 }
-                self.tracker.ensure(self.ords.len() * 40 + cells.capacity() * 8)?;
                 if cells.is_empty() {
                     continue;
                 }
+                // Each of them may be a bucket of its own.
+                self.tracker.ensure((self.ords.len() + cells.len()) * 40 + cells.capacity() * 8)?;
                 cells.sort_unstable();
                 cells.dedup();
                 let inc = self.doc_counter.count(doc);
                 for &c in &cells {
+                    thread_time::spend(1).map_err(search_index::Error::from)?;
                     let (ord, new) = self.ords.add(b.ords[i], c as u64);
                     if new {
                         grow(&mut self.counts, ord, 0);
-                        self.tracker.ensure(self.ords.len() * 40 + cells.capacity() * 8)?;
                     }
                     self.counts[ord as usize] += inc;
                     self.subs.push(doc, ord, b.score(i))?;
