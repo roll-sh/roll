@@ -111,7 +111,7 @@ pub struct Whose(pub(crate) Who);
 
 impl Whose {
     /// As the gate said; an admin's session, which it lets through by itself, is that person's; else the operator's.
-    fn of(ext: &axum::http::Extensions) -> Who {
+    pub fn of(ext: &axum::http::Extensions) -> Who {
         let admin = || ext.get::<roll_auth::SignedIn>().map(|p| Who::new(&p.user, &p.user));
         ext.get::<Whose>().map(|w| w.0.clone()).or_else(admin).unwrap_or_else(operator)
     }

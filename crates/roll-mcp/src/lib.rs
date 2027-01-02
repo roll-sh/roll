@@ -50,6 +50,7 @@ pub mod skills;
 pub mod tasks;
 pub mod text;
 pub mod tools;
+mod turns;
 pub mod ui;
 
 use axum::body::Body;
@@ -156,6 +157,7 @@ struct Mcp {
     sets: Arc<Vec<Fronted>>,
     /// What is read of bodies where no `Access` counts it ([`Config::access`]).
     bodies: Arc<roll_access::body::Bodies>,
+    turns: Arc<turns::Turns>,
 }
 
 /// A fronted set and its definitions, read once when the route is made: they're static, and
@@ -184,7 +186,7 @@ impl Mcp {
 
 /// The `/v1/mcp` route. `api` is rolld's gated API router: tool calls go through it.
 pub fn routes(api: Router, config: Config, sets: Vec<Arc<dyn ToolSet>>) -> Router {
-    let state = Mcp { api, config: Arc::new(config), sets: Arc::new(sets.into_iter().map(Fronted::new).collect()), bodies: Arc::default() };
+    let state = Mcp { api, config: Arc::new(config), sets: Arc::new(sets.into_iter().map(Fronted::new).collect()), bodies: Arc::default(), turns: Arc::default() };
     Router::new()
         .route("/v1/mcp", post(handle).get(not_here).delete(not_here))
         .route("/v1/access/tokens/{id}/tools", axum::routing::get(seen_by))
@@ -237,6 +239,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
     let (upstream, items, held) = offered(&m, &Wants::All, Some(&grant), grant.user.as_deref(), None).await;
     let turn = turn_grant(&m, Some(&grant), None).await;
     let ctx = Ctx {
+        who: roll_access::body::Whose::of(&ext),
         m,
         upstream,
         items,
@@ -268,18 +271,23 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         connection: None,
         names: Default::default(),
         unknown: Default::default(),
+        searches: Default::default(),
         envelope: None,
         place: Default::default(),
     };
-    let tools = ctx.tools();
-    let cost: usize = tools.iter().map(context_tokens).sum();
-    let listed: Vec<Value> = tools
-        .iter()
-        .map(|t| json!({ "name": t["name"], "title": t["title"], "product": t["_meta"]["roll/product"], "read_only": t["annotations"]["readOnlyHint"], "destructive": t["annotations"]["destructiveHint"] }))
-        .collect();
-    let prompts = prompts::list(&tool_names(&ctx))["prompts"].clone();
-    // What the list costs an agent's context before it does anything.
-    Json(json!({ "tools": listed, "prompts": prompts, "context_tokens": cost, "live": true })).into_response()
+    let (turns, who) = (ctx.m.turns.clone(), ctx.who.clone());
+    let seen = turns.take(&who, move || {
+        let tools = ctx.tools();
+        let cost: usize = tools.iter().map(context_tokens).sum();
+        let listed: Vec<Value> = tools
+            .iter()
+            .map(|t| json!({ "name": t["name"], "title": t["title"], "product": t["_meta"]["roll/product"], "read_only": t["annotations"]["readOnlyHint"], "destructive": t["annotations"]["destructiveHint"] }))
+            .collect();
+        let prompts = prompts::list(&tool_names(&ctx))["prompts"].clone();
+        // What the list costs an agent's context before it does anything.
+        json!({ "tools": listed, "prompts": prompts, "context_tokens": cost, "live": true })
+    });
+    seen.await.map_or_else(no_turn, |seen| Json(seen).into_response())
 }
 
 /// What a tool costs a model's context: what a client sends it (name, description, input
@@ -301,41 +309,45 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     let person = ext.get::<roll_auth::SignedIn>();
     let tries = person.is_none_or(|p| p.admin);
     let (upstream, items, held) = offered(&m, &Wants::All, roll_auth::Grant::on(&ext), person.map(|p| p.user.as_str()), person.and_then(gateway::request_session)).await;
-    let ctx = Ctx { m, upstream, items, held, upstream_held: Default::default(), turn: false, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, tries, names: Default::default(), unknown: Default::default(), envelope: None, place: Default::default() };
-    let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
-    for t in ctx.tools() {
-        let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
-        e.0 += 1;
-        e.1 += usize::from(t["annotations"]["readOnlyHint"].as_bool() == Some(true));
-        e.2 += context_tokens(&t);
-    }
-    // Each area of a product that has them (`?toolsets=apps.observe`): its own tools and the lookups
-    // every area lists.
-    let mut areas = Vec::new();
-    for (product, names) in tools::AREAS {
-        for area in *names {
-            let defs: Vec<&Value> = tools::all()
-                .iter()
-                .filter(|t| t.product == *product && ctx.usable(t) && (t.area() == tools::Area::Every || t.area() == tools::Area::One(area)))
-                .map(|t| t.definition_ref())
-                .collect();
-            areas.push(json!({
-                "toolset": format!("{product}.{area}"),
-                "tools": defs.len(),
-                "read_only": defs.iter().filter(|t| t["annotations"]["readOnlyHint"] == true).count(),
-                "context_tokens": defs.iter().map(|t| context_tokens(t)).sum::<usize>(),
-            }));
+    let ctx = Ctx { m, who: roll_access::body::Whose::of(&ext), upstream, items, held, upstream_held: Default::default(), turn: false, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: None, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, etags: false, resolve: false, ui: false, client: None, connection: None, as_user: false, tries, names: Default::default(), unknown: Default::default(), searches: Default::default(), envelope: None, place: Default::default() };
+    let (turns, who) = (ctx.m.turns.clone(), ctx.who.clone());
+    let costs = turns.take(&who, move || {
+        let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
+        for t in ctx.tools() {
+            let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
+            e.0 += 1;
+            e.1 += usize::from(t["annotations"]["readOnlyHint"].as_bool() == Some(true));
+            e.2 += context_tokens(&t);
         }
-    }
-    // Search mode's own tools (`?tools=search`): listed in place of every product's, `roll_find` too.
-    let mut meta: Vec<Value> = ctx.search_tools(&[]).into_iter().filter(|t| t["name"].as_str().is_some_and(|n| n == search::FIND || search::is_run(n))).collect();
-    meta.push(find::definition());
-    let search = json!({
-        "tools": meta.len(),
-        "read_only": meta.iter().filter(|t| t["annotations"]["readOnlyHint"] == true).count(),
-        "context_tokens": meta.iter().map(context_tokens).sum::<usize>(),
+        // Each area of a product that has them (`?toolsets=apps.observe`): its own tools and the lookups
+        // every area lists.
+        let mut areas = Vec::new();
+        for (product, names) in tools::AREAS {
+            for area in *names {
+                let defs: Vec<&Value> = tools::all()
+                    .iter()
+                    .filter(|t| t.product == *product && ctx.usable(t) && (t.area() == tools::Area::Every || t.area() == tools::Area::One(area)))
+                    .map(|t| t.definition_ref())
+                    .collect();
+                areas.push(json!({
+                    "toolset": format!("{product}.{area}"),
+                    "tools": defs.len(),
+                    "read_only": defs.iter().filter(|t| t["annotations"]["readOnlyHint"] == true).count(),
+                    "context_tokens": defs.iter().map(|t| context_tokens(t)).sum::<usize>(),
+                }));
+            }
+        }
+        // Search mode's own tools (`?tools=search`): listed in place of every product's, `roll_find` too.
+        let mut meta: Vec<Value> = ctx.search_tools(&[]).into_iter().filter(|t| t["name"].as_str().is_some_and(|n| n == search::FIND || search::is_run(n))).collect();
+        meta.push(find::definition());
+        let search = json!({
+            "tools": meta.len(),
+            "read_only": meta.iter().filter(|t| t["annotations"]["readOnlyHint"] == true).count(),
+            "context_tokens": meta.iter().map(context_tokens).sum::<usize>(),
+        });
+        json!({ "products": by.into_iter().map(|(p, (n, ro, tok))| json!({ "product": p, "tools": n, "read_only": ro, "context_tokens": tok })).collect::<Vec<_>>(), "areas": areas, "search": search })
     });
-    Json(json!({ "products": by.into_iter().map(|(p, (n, ro, tok))| json!({ "product": p, "tools": n, "read_only": ro, "context_tokens": tok })).collect::<Vec<_>>(), "areas": areas, "search": search })).into_response()
+    costs.await.map_or_else(no_turn, |costs| Json(costs).into_response())
 }
 
 fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
@@ -392,6 +404,8 @@ const MAX_BATCH: usize = 100;
 const ANSWERS: usize = 32 << 20;
 /// The longest body of a request to `/v1/mcp`.
 const MAX_MESSAGE: usize = 2 << 20;
+/// Who gets no turn ([`turns`]) is told to come back after so many seconds.
+const RETRY_AFTER: u64 = 5;
 
 /// The unknown tools a request is told the nearest name of ([`tools::nearest`]), at most, in a batch too: each is compared with every tool.
 const SUGGESTED: usize = 3;
@@ -681,7 +695,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     }
     // A stream that stays open for long keeps nothing of the messages.
     let stays = modern && !batch && messages.len() == 1 && matches!(messages[0]["method"].as_str(), Some("subscriptions/listen" | "events/stream"));
-    let ctx = Arc::new(Ctx { m, upstream, items, held, upstream_held: Default::default(), turn, fronts, headers, principal, ip, as_user, tries: !as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), unknown: Default::default(), envelope, place: std::sync::Mutex::new((!stays).then_some(place)) });
+    let ctx = Arc::new(Ctx { m, who: roll_access::body::Whose::of(&ext), upstream, items, held, upstream_held: Default::default(), turn, fronts, headers, principal, ip, as_user, tries: !as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, etags, resolve, ui, client, connection: Some(connection.clone()), names: Default::default(), unknown: Default::default(), searches: Default::default(), envelope, place: std::sync::Mutex::new((!stays).then_some(place)) });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -726,6 +740,10 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
             let mut r = (StatusCode::FORBIDDEN, Json(responses.pop().unwrap_or(Value::Null))).into_response();
             r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
             return r;
+        }
+        // One that got no turn is an HTTP 429 as well, for a client that waits by itself then.
+        if !batch && responses.len() == 1 && responses[0]["error"]["data"]["status"] == 429 {
+            return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, RETRY_AFTER.to_string())], Json(responses.pop().unwrap_or(Value::Null))).into_response();
         }
         // An experimental ETag (early::ETAGS) goes in the header too, private to this caller.
         let etag = (!batch && responses.len() == 1).then(|| responses[0]["result"]["_meta"][early::META].as_str().and_then(|t| HeaderValue::from_str(t).ok())).flatten();
@@ -932,6 +950,8 @@ async fn offered(m: &Mcp, wants: &Wants, grant: Option<&roll_auth::Grant>, perso
 
 struct Ctx {
     m: Mcp,
+    /// Whose turn it takes ([`turns`]).
+    who: budget::Who,
     /// The upstream MCP servers' tools the gateway offers now ([`gateway::Gateway::offered`]):
     /// what the caller may use of them is decided per tool, as for roll's own.
     upstream: Arc<Vec<gateway::Offered>>,
@@ -997,6 +1017,8 @@ struct Ctx {
     names: std::sync::OnceLock<Vec<String>>,
     /// The unknown tools it named so far ([`SUGGESTED`]).
     unknown: std::sync::atomic::AtomicUsize,
+    /// What its searches of the tools have in common.
+    searches: std::sync::Mutex<search::Searches>,
     /// A token's request that is one tool call: its `POST /v1/mcp` row, which this server took from
     /// the gate (`roll_auth::EnvelopeRow`): the call's own rows stand for it, or [`envelope_row`].
     envelope: Option<roll_auth::EnvelopeRow>,
@@ -1016,6 +1038,7 @@ impl Ctx {
     fn as_now(&self, g: roll_auth::Grant, session: Option<roll_auth::Grant>) -> Ctx {
         Ctx {
             m: self.m.clone(),
+            who: self.who.clone(),
             upstream: self.upstream.clone(),
             items: self.items.clone(),
             held: self.held.clone(),
@@ -1046,6 +1069,7 @@ impl Ctx {
             connection: self.connection.clone(),
             names: Default::default(),
             unknown: Default::default(),
+            searches: Default::default(),
             envelope: None,
             place: Default::default(),
         }
@@ -1328,6 +1352,24 @@ fn writes_repo(product: &str, actions: &[Action]) -> bool {
     product == "code" && actions.iter().any(|a| matches!(a, Action::Write | Action::Deploy))
 }
 
+/// The answer to a request that got no turn ([`turns`]), or broke off.
+fn no_turn(why: turns::Not) -> Response {
+    let (status, code) = match why {
+        turns::Not::Busy => (StatusCode::TOO_MANY_REQUESTS, "busy"),
+        turns::Not::Done => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    };
+    let body = json!({ "error": not_done(Value::Null, why)["error"]["message"], "code": code });
+    (status, [(header::RETRY_AFTER, RETRY_AFTER.to_string())], Json(body)).into_response()
+}
+
+/// The answer to a message that got no turn, or broke off.
+fn not_done(id: Value, why: turns::Not) -> Value {
+    match why {
+        turns::Not::Busy => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "too many searches and lists of roll's tools of yours wait already: try again in a moment", "data": { "code": "busy", "status": 429, "retry_after": RETRY_AFTER } } }),
+        turns::Not::Done => rpc_error(id, -32603, "this broke off: send it again"),
+    }
+}
+
 async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
     let mut responses = Vec::new();
     let started = std::time::Instant::now();
@@ -1335,6 +1377,8 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
     let called = ctx.envelope.as_ref().and_then(|_| messages.first()).map(envelope_call);
     let mut answers = roll_auth::mcp::Answers::new(ANSWERS);
     for msg in messages {
+        // (Whoever else this thread serves has a turn between a batch's messages.)
+        tokio::task::yield_now().await;
         if let Some(full) = answers.not_run(&msg) {
             responses.push(full);
             continue;
@@ -1426,37 +1470,52 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
             "tools/list" => {
                 // Search mode lists the tools this token ran lately too, so its everyday calls take
                 // no search first (each still only if it may use it now).
-                let mut tools = if ctx.search { ctx.search_tools(&used_lately(ctx).await) } else { ctx.tools() };
-                // On the whole list too: the model's way to roll's workflows, which clients offer
-                // only as slash commands a person types.
-                if !ctx.search && ctx.pick.keeps(search::FIND) {
-                    let def = search::definition(&search::products(&tools), false);
-                    tools.push(def);
-                }
-                // In search mode too: finding a resource by name is what a client with few tools needs.
-                if ctx.pick.keeps(find::NAME) {
-                    let mut def = find::definition();
-                    // Loaded upfront with search mode's own tools by clients that defer tools.
-                    if ctx.search {
-                        def["_meta"] = json!({ "anthropic/alwaysLoad": true });
+                let used = if ctx.search { used_lately(ctx).await } else { Vec::new() };
+                let of = ctx.clone();
+                let listed = ctx.m.turns.take(&ctx.who, move || {
+                    let ctx = of;
+                    let mut tools = if ctx.search { ctx.search_tools(&used) } else { ctx.tools() };
+                    // On the whole list too: the model's way to roll's workflows, which clients offer
+                    // only as slash commands a person types.
+                    if !ctx.search && ctx.pick.keeps(search::FIND) {
+                        let def = search::definition(&search::products(&tools), false);
+                        tools.push(def);
                     }
-                    tools.push(def);
+                    // In search mode too: finding a resource by name is what a client with few tools needs.
+                    if ctx.pick.keeps(find::NAME) {
+                        let mut def = find::definition();
+                        // Loaded upfront with search mode's own tools by clients that defer tools.
+                        if ctx.search {
+                            def["_meta"] = json!({ "anthropic/alwaysLoad": true });
+                        }
+                        tools.push(def);
+                    }
+                    // A host that renders MCP Apps shows the tools that answer rows in roll's table.
+                    if ctx.ui && !ctx.search {
+                        ui::attach(&mut tools);
+                    }
+                    // A 2026-07-28 client may run code against the tools: it gets their answers' shape.
+                    if ctx.modern && !ctx.search {
+                        output::attach(&mut tools);
+                        modern::annotate(&mut tools);
+                    }
+                    tools
+                });
+                match listed.await {
+                    Ok(tools) => rpc_result(id, json!({ "tools": tools })),
+                    Err(why) => not_done(id, why),
                 }
-                // A host that renders MCP Apps shows the tools that answer rows in roll's table.
-                if ctx.ui && !ctx.search {
-                    ui::attach(&mut tools);
-                }
-                // A 2026-07-28 client may run code against the tools: it gets their answers' shape.
-                if ctx.modern && !ctx.search {
-                    output::attach(&mut tools);
-                    modern::annotate(&mut tools);
-                }
-                rpc_result(id, json!({ "tools": tools }))
             }
             // Full definitions by name (the progressive-disclosure WG's proposal), only of tools
             // this caller's `tools/list` would show: any other name resolves to nothing.
             "tools/resolve" if ctx.resolve => match early::names(&params) {
-                Ok(names) => rpc_result(id, json!({ "tools": resolve_tools(ctx, &names) })),
+                Ok(names) => {
+                    let of = ctx.clone();
+                    match ctx.m.turns.take(&ctx.who, move || resolve_tools(&of, &names)).await {
+                        Ok(tools) => rpc_result(id, json!({ "tools": tools })),
+                        Err(why) => not_done(id, why),
+                    }
+                }
                 Err(e) => rpc_error(id, -32602, e),
             },
             "tools/call" => {
@@ -1483,7 +1542,12 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                     // answer object (SEP-2322).
                     rpc_error(id, -32602, "inputResponses is an object of the answers (each an object), keyed by each input request's name")
                 } else if name == search::FIND && (ctx.search || ctx.pick.keeps(search::FIND)) {
-                    rpc_result(id, search::find(&ctx.tools(), &ctx.held_definitions(), ctx.search, &args))
+                    let of = ctx.clone();
+                    let found = ctx.m.turns.take(&ctx.who, move || search::find(&mut of.searches.lock().unwrap(), &of.tools(), &of.held_definitions(), of.search, &args));
+                    match found.await {
+                        Ok(found) => rpc_result(id, found),
+                        Err(why) => not_done(id, why),
+                    }
                 } else if !args.is_object() {
                     rpc_error(id, -32602, "arguments must be an object")
                 } else if name == find::NAME && ctx.pick.keeps(find::NAME) {

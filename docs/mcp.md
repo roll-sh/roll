@@ -3644,6 +3644,11 @@ https://roll.sh/oauth/authorize?client_id=https://acme.com&redirect_uri=https://
   take 32 MiB together. Each request after that is answered with error `-32000`, its `data`
   `{"code": "batch_full", "ran": false}`: it did nothing, so send it again in another batch.
   Everything before the first of those ran.
+- A search of the tools (`roll_find_tools`), `tools/list` and `tools/resolve` go through every tool, so a node does one at a
+  time and in turn for all who ask; an account's own wait for each other. Past 200 of an account that wait,
+  or after 30 s, the message is answered with error `-32000`, its `data`
+  `{"code": "busy", "status": 429, "retry_after": 5}`, and a request that is only this message with HTTP 429
+  and `Retry-After`.
 - **2026-07-28, the stateless core** (`roll_mcp::modern`): a request whose `_meta` names
   `io.modelcontextprotocol/protocolVersion` is served on its own, with no `initialize` and no
   session; what the client offers (`clientCapabilities`, `clientInfo`, for the audit log) comes
