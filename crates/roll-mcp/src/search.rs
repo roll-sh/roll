@@ -350,7 +350,8 @@ pub fn find(all: &[Value], held: &[Value], search: bool, args: &Value) -> Value 
     }
     let workflows = crate::prompts::list(&names)["prompts"].as_array().cloned().unwrap_or_default();
     let mut found = tools(all, held, search, args);
-    let query = args["query"].as_str().unwrap_or("").trim();
+    let query = asked_for(args);
+    let query = query.trim();
     let matched: Vec<Value> = if query.is_empty() {
         workflows.iter().map(|w| json!({ "name": w["name"], "title": w["title"] })).collect()
     } else {
@@ -405,6 +406,11 @@ fn workflow(name: &str, arguments: &Value, tools: &[String], search: bool) -> Va
         content.push(json!({ "type": "text", "text": format!("Run each tool it names with {RUN_READ} (a read-only one), {RUN} (one that changes things) or {RUN_DESTRUCTIVE} (one that deletes, deploys, reveals a secret or changes access or settings): {{\"tool\": its name, \"arguments\": {{…}}}}. The wrong one is refused with the one to use.") }));
     }
     json!({ "content": content, "structuredContent": { "workflow": name, "description": got["description"], "text": text }, "isError": false })
+}
+
+/// What a search asks for: the start of its query, as each of its words is looked for in every tool's.
+fn asked_for(args: &Value) -> String {
+    args["query"].as_str().unwrap_or("").chars().take(300).collect()
 }
 
 /// The query's words that say which (stop words out), and two words a name has as one ("roll
@@ -474,7 +480,7 @@ fn tools(all: &[Value], held: &[Value], search: bool, args: &Value) -> Value {
     let held_of = |t: &Value| t["_meta"]["roll/held"].as_str().map(str::to_string);
     let with_held: Vec<&Value> = pool.iter().copied().chain(held.iter().filter(|t| only.is_none_or(|p| product(t) == p))).collect();
     let mut held_found: Vec<Value> = Vec::new();
-    let query: String = args["query"].as_str().unwrap_or("").chars().take(300).collect();
+    let query = asked_for(args);
     let limit = args["limit"].as_u64().map_or(DEFAULT_FOUND, |n| (n as usize).clamp(1, MAX_FOUND));
     let entry = |t: &Value| {
         let mut e = json!({ "name": t["name"], "title": t["title"], "read_only": is_read_only(t) });
