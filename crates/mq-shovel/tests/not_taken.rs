@@ -65,7 +65,7 @@ async fn reason(name: &str, prefetch: u32, then: fn(u16) -> Vec<u8>) -> String {
     });
     let a = Node::start(name).await;
     let def = json!({ "src-uri": uri, "src-queue": "orders", "dest-uri": "amqp://", "dest-queue": "dst", "src-prefetch-count": prefetch });
-    a.broker.put_parameter("shovel", "/", "link", def).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "link", def).await.unwrap();
     let mut why = String::new();
     until(30, "the link says why", async || {
         let s = a.shovels.status().into_iter().find(|s| s["name"] == "link").unwrap_or_default();

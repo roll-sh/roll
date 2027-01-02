@@ -217,6 +217,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MetaStore for Store {
+        async fn write_of(&self, _: &meta::Of, _: &str, _: &str, _: Option<&Value>, _: Option<Option<i64>>) -> anyhow::Result<meta::Wrote> {
+            unimplemented!()
+        }
         async fn histories(&self, _: &str, keys: &[String]) -> anyhow::Result<HashMap<String, History>> {
             let question = self.questions.fetch_add(1, Ordering::SeqCst) + 1;
             self.lets.acquire().await?.forget();

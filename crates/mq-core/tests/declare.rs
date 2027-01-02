@@ -23,6 +23,9 @@ struct Meta {
 
 #[async_trait::async_trait]
 impl MetaStore for Meta {
+    async fn write_of(&self, of: &mq_core::meta::Of, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<mq_core::meta::Wrote> {
+        self.all.write_of(of, kind, key, value, expected).await
+    }
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<Value>> {
         let row = self.all.get(kind, key).await;
         if self.slow.load(Ordering::SeqCst) {

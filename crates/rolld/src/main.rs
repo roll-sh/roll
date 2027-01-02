@@ -1566,7 +1566,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     let platform_products = mcp_products.clone();
     let mcp_config = roll_mcp::Config { api_url: access::api_url(&args), web_url: args.web_url.clone(), locked: auth.enforcing(), products: mcp_products, trial: trial_products, access: Some(access.clone()), inspector: access::mcp_inspector(), gateway };
-    let gated = auth.layer(router.clone());
+    let mut gated = auth.layer(router.clone());
+    if let Some(q) = &queues {
+        gated = gated.layer(axum::middleware::from_fn_with_state(q.broker.clone(), mq_control::api::which_vhost));
+    }
     door.set_gated(gated.clone());
     // roll secrets' links act through the gate as whoever asked (a Postgres link's rotation
     // through roll apps).
@@ -1611,6 +1614,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         .merge(auth.counted(roll_access::oauth::public_router(access.clone())))
         .merge(auth.gate("api", router))
         .layer(axum::middleware::from_fn(zero_bytes::front));
+    let router = match &queues {
+        Some(q) => router.layer(axum::middleware::from_fn_with_state(q.broker.clone(), mq_control::api::which_vhost)),
+        None => router,
+    };
     // The home of several regions: each write's answer, roll secrets' and those of the products a
     // read region's reads rest on (a new token, a session, a member), carries the beacon `seq` of
     // the beat after it, so the caller's reads in a read region wait for it

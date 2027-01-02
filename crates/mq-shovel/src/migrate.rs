@@ -100,7 +100,7 @@ pub async fn migrate_body(broker: &Arc<Broker>, body: Value) -> anyhow::Result<V
 pub async fn stop_migration(broker: &Broker) -> anyhow::Result<Vec<String>> {
     let mut stopped = Vec::new();
     for (_, vhost, name, _) in broker.parameters(Some("shovel"), None) {
-        if name.starts_with(MIGRATION_PREFIX) && broker.delete_parameter("shovel", &vhost, &name).await? {
+        if name.starts_with(MIGRATION_PREFIX) && broker.delete_parameter("shovel", &broker.of(&vhost)?, &name).await? {
             stopped.push(name);
         }
     }
@@ -189,7 +189,8 @@ pub async fn migrate(broker: &Arc<Broker>, req: MigrateRequest) -> anyhow::Resul
                 // Streams aren't drained by consuming; copy them from the start.
                 def["src-consumer-args"] = json!({"x-stream-offset": "first"});
             }
-            broker.put_parameter("shovel", &vhost, &shovel, def).await?;
+            let of = report.vhosts.get(&vhost).ok_or_else(|| anyhow!("no vhost '{vhost}'"))?;
+            broker.put_parameter("shovel", of, &shovel, def).await?;
             shovels.push(shovel);
         }
         info!(source = %base, shovels = shovels.len(), "migration shovels started");

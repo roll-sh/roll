@@ -64,6 +64,9 @@ impl Meta {
 
 #[async_trait::async_trait]
 impl MetaStore for Meta {
+    async fn write_of(&self, of: &mq_core::meta::Of, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<mq_core::meta::Wrote> {
+        self.all.write_of(of, kind, key, value, expected).await
+    }
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<Value>> {
         self.read("get", kind, key).await?;
         let row = self.all.get(kind, key).await;
@@ -673,7 +676,7 @@ async fn permissions_given_anew_outlive_the_vhost_that_was_deleted() {
     take(&mut n, changes);
     tokio::time::sleep(Duration::from_millis(100)).await;
     n._other.create_vhost(VHostInfo { name: "shop".into(), ..Default::default() }).await.unwrap();
-    n._other.set_permission("shop", "guest", all()).await.unwrap();
+    n._other.set_permission(&n._other.of("shop").unwrap(), "guest", all()).await.unwrap();
     let changes = new(&n).await;
     take(&mut n, changes);
     tokio::time::sleep(Duration::from_secs(20)).await;
@@ -690,7 +693,7 @@ async fn a_queue_that_is_being_opened_gets_the_policy_that_comes_meanwhile() {
     take(&mut n, changes);
     tokio::time::sleep(Duration::from_millis(100)).await;
     let short = Policy { vhost: "/".into(), name: "short".into(), pattern: ".*".into(), apply_to: "queues".into(), definition: serde_json::json!({ "max-length": 1 }), priority: 0 };
-    n._other.put_policy(short, false).await.unwrap();
+    n._other.put_policy(&n._other.of("/").unwrap(), short, false).await.unwrap();
     let changes = new(&n).await;
     take(&mut n, changes);
     tokio::time::sleep(Duration::from_secs(20)).await;
@@ -713,9 +716,9 @@ async fn a_rows_fields_that_a_node_does_not_know_stay() {
     let policy = |n: i64| -> Policy { serde_json::from_value(serde_json::json!({"vhost": "shop", "name": "p", "pattern": ".*", "definition": {"max-length": n}})).unwrap() };
     b.create_vhost(shop("first")).await.unwrap();
     b.put_user(user("one")).await.unwrap();
-    b.set_permission("shop", "ann", may("a")).await.unwrap();
-    b.put_policy(policy(1), false).await.unwrap();
-    b.put_policy(policy(1), true).await.unwrap();
+    b.set_permission(&b.of("shop").unwrap(), "ann", may("a")).await.unwrap();
+    b.put_policy(&b.of("shop").unwrap(), policy(1), false).await.unwrap();
+    b.put_policy(&b.of("shop").unwrap(), policy(1), true).await.unwrap();
     let of_shop = mq_core::meta::key(&["shop", "ann"]);
     let its_policy = mq_core::meta::key(&["shop", "p"]);
     let rows = [(kind::VHOST, "shop"), (kind::USER, "ann"), (kind::PERMISSION, &*of_shop), (kind::POLICY, &*its_policy), (kind::OPERATOR_POLICY, &*its_policy)];
@@ -724,14 +727,14 @@ async fn a_rows_fields_that_a_node_does_not_know_stay() {
         row["later"] = kind.into();
         meta.put(kind, key, &row).await.unwrap();
     }
-    b.set_vhost_limits("shop", [("max-queues".to_string(), 7)].into_iter().collect()).await.unwrap();
+    b.change_vhost_limits(&b.of("shop").unwrap(), |l| _ = l.insert("max-queues".into(), 7)).await.unwrap();
     let row = meta.get(kind::VHOST, "shop").await.unwrap().unwrap();
     assert_eq!((&row["later"], &row["limits"]["max-queues"]), (&kind::VHOST.into(), &7.into()));
     b.create_vhost(shop("second")).await.unwrap();
     b.put_user(user("two")).await.unwrap();
-    b.set_permission("shop", "ann", may("b")).await.unwrap();
-    b.put_policy(policy(2), false).await.unwrap();
-    b.put_policy(policy(2), true).await.unwrap();
+    b.set_permission(&b.of("shop").unwrap(), "ann", may("b")).await.unwrap();
+    b.put_policy(&b.of("shop").unwrap(), policy(2), false).await.unwrap();
+    b.put_policy(&b.of("shop").unwrap(), policy(2), true).await.unwrap();
     for (kind, key) in rows {
         assert_eq!(meta.get(kind, key).await.unwrap().unwrap()["later"], kind, "{kind}");
     }

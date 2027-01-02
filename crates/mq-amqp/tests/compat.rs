@@ -378,7 +378,7 @@ async fn default_exchange_is_checked_as_amq_default() {
     declare(&ch, "inbox", FieldTable::default()).await;
     for (user, write, allowed) in [("empty", "", false), ("all", ".*", true), ("named", "^amq\\.default$", true)] {
         h.broker.put_user(User::new(user, "pw", vec![])).await.unwrap();
-        h.broker.set_permission("/", user, Permission { configure: "".into(), write: write.into(), read: "".into() }).await.unwrap();
+        h.broker.set_permission(&h.broker.of("/").unwrap(), user, Permission { configure: "".into(), write: write.into(), read: "".into() }).await.unwrap();
         let c = Connection::connect(&h.url.replace("guest:guest", &format!("{user}:pw")), ConnectionProperties::default()).await.unwrap();
         let uch = c.create_channel().await.unwrap();
         uch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();

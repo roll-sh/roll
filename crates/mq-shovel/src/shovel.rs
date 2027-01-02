@@ -216,6 +216,8 @@ enum Finished {
 /// with backoff after failures.
 pub async fn run(broker: Arc<Broker>, vhost: String, name: String, def: ShovelDef, stops: Arc<Stops>) {
     let status = &stops.status;
+    // The one this definition is in. Once the shovel is done, the next one of its name may have another like it.
+    let of = broker.of(&vhost);
     if def.src_protocol != "amqp091" || def.dest_protocol != "amqp091" {
         status.set(State::Terminated, Some("AMQP 1.0 shovel endpoints are not supported by roll queues; use amqp091".into()));
         return;
@@ -230,7 +232,11 @@ pub async fn run(broker: Arc<Broker>, vhost: String, name: String, def: ShovelDe
             Ok(Finished::Done) => {
                 info!(%vhost, shovel = %name, forwarded = status.forwarded(), "shovel finished, deleting it");
                 status.set(State::Terminated, Some("completed".into()));
-                if let Err(e) = broker.delete_parameter("shovel", &vhost, &name).await {
+                let deleted = match &of {
+                    Ok(of) => broker.delete_parameter("shovel", of, &name).await.map_err(|e| e.reply_text()),
+                    Err(e) => Err(e.reply_text()),
+                };
+                if let Err(e) = deleted {
                     warn!(%vhost, shovel = %name, error = %e, "failed to delete finished shovel");
                 }
                 return;

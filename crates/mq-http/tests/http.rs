@@ -429,7 +429,7 @@ async fn token_scopes() {
 
     // A user without permissions can't use a token beyond them.
     h.broker.put_user(mq_core::auth::User::new("bob", "pw", vec![])).await.unwrap();
-    h.broker.set_permission("/", "bob", mq_core::auth::Permission { configure: "".into(), write: "".into(), read: "^orders$".into() }).await.unwrap();
+    h.broker.set_permission(&h.broker.of("/").unwrap(), "bob", mq_core::auth::Permission { configure: "".into(), write: "".into(), read: "^orders$".into() }).await.unwrap();
     let (s, bt) = h.send(h.http.post(h.url("/v1/tokens")).basic_auth("bob", Some("pw")).json(&json!({"name": "b", "vhost": "/", "scopes": ["publish:.*", "consume:.*"]}))).await;
     assert_eq!(s, StatusCode::CREATED);
     let btoken = bt["token"].as_str().unwrap();
@@ -577,7 +577,7 @@ async fn management_permissions_and_scopes() {
 
     // Users get AMQP's checks: configure to declare/delete, write+read to bind, read to purge.
     h.broker.put_user(mq_core::auth::User::new("bob", "pw", vec![])).await.unwrap();
-    h.broker.set_permission("/", "bob", mq_core::auth::Permission { configure: "^bob\\.".into(), write: "^orders$".into(), read: "^orders".into() }).await.unwrap();
+    h.broker.set_permission(&h.broker.of("/").unwrap(), "bob", mq_core::auth::Permission { configure: "^bob\\.".into(), write: "^orders$".into(), read: "^orders".into() }).await.unwrap();
     let bob = |m: reqwest::Method, path: &str| h.http.request(m, h.url(path)).basic_auth("bob", Some("pw"));
     let (s, _) = h.send(bob(reqwest::Method::PUT, "/v1/vhosts/%2F/exchanges/x").json(&json!({"type": "direct"}))).await;
     assert_eq!(s, StatusCode::FORBIDDEN);

@@ -597,6 +597,8 @@ pub async fn put(State(api): State<Arc<HttpApi>>, auth: Auth, P((vhost, name)): 
         return Err(ApiError::bad_request("webhook names are 1-255 printable characters"));
     }
     spec.validate(api.config.webhooks_allow_private).map_err(ApiError::bad_request)?;
+    // (Before the caller's rights are looked at: it's the vhost they're about.)
+    let of = api.broker.of(&vhost)?;
     authorize(&api, &auth, &vhost, &spec.queue).await?;
     let k = key(&vhost, &name);
     let previous: Option<Stored> = api.broker.meta.get(kind::WEBHOOK, &k).await?.and_then(|v| serde_json::from_value(v).ok());
@@ -611,7 +613,7 @@ pub async fn put(State(api): State<Arc<HttpApi>>, auth: Auth, P((vhost, name)): 
     }
     let now = mq_core::now_ms() / 1000;
     let stored = Stored { vhost, name, owner: auth.user.name.clone(), created_at: previous.as_ref().map(|p| p.created_at).unwrap_or(now), updated_at: now, spec };
-    api.broker.meta.put(kind::WEBHOOK, &k, &serde_json::to_value(&stored).map_err(ApiError::internal)?).await?;
+    api.broker.write_of(&of, kind::WEBHOOK, &k, Some(&serde_json::to_value(&stored).map_err(ApiError::internal)?), None).await?;
     let r = start(&api, stored);
     let status = if previous.is_some() { StatusCode::OK } else { StatusCode::CREATED };
     Ok((status, Json(r.view(true))).into_response())
@@ -636,10 +638,11 @@ pub async fn list(State(api): State<Arc<HttpApi>>, auth: Auth, P(vhost): P<Strin
 
 /// `DELETE /v1/vhosts/{vhost}/webhooks/{name}` — stops it; held messages return to the queue.
 pub async fn delete(State(api): State<Arc<HttpApi>>, auth: Auth, P((vhost, name)): P<(String, String)>) -> ApiResult<StatusCode> {
+    let of = api.broker.of(&vhost)?;
     api.vhost(&auth, &vhost).await?;
     let r = runner(&api, &vhost, &name)?;
     api.allow(&auth, &vhost, Op::Manage, "queue", &r.stored.spec.queue, None)?;
-    api.broker.meta.delete(kind::WEBHOOK, &key(&vhost, &name)).await?;
+    api.broker.write_of(&of, kind::WEBHOOK, &key(&vhost, &name), None, None).await?;
     if let Some(r) = api.webhooks.lock().remove(&key(&vhost, &name)) {
         r.stop.send_replace(true);
     }

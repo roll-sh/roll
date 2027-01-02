@@ -66,7 +66,9 @@ impl VHostInfo {
 pub const OPERATOR: &str = "operator";
 /// One for a workspace project.
 pub const PROJECT: &str = "project";
-/// Any other: a narrower token, a client of the management API, a file with definitions, a preview.
+/// roll previews, with roll's own operator token: a copy for a change.
+pub const PREVIEW: &str = "preview";
+/// Any other: a narrower token, a client of the management API, a file with definitions.
 pub const OTHER: &str = "other";
 
 pub(crate) fn new_id() -> String {
@@ -415,6 +417,11 @@ const ROW_TRIED_FOR: std::time::Duration = std::time::Duration::from_secs(3);
 const ROW_GONE_WITHIN: std::time::Duration = std::time::Duration::from_secs(45);
 
 impl VHost {
+    /// This one, for what's written into it ([`meta::MetaStore::write_of`]).
+    pub fn of(&self) -> meta::Of {
+        meta::Of { vhost: self.name.clone(), id: self.info.read().id.clone() }
+    }
+
     pub(crate) fn new(broker: Weak<Broker>, info: VHostInfo) -> Arc<Self> {
         let own = broker.upgrade().map(|b| b.config.vhost_own).unwrap_or_default();
         let vh = Arc::new_cyclic(|me| {
