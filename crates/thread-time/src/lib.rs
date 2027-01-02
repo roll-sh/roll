@@ -46,17 +46,26 @@ thread_local! {
 pub struct Said {
     before: Until,
     over: Option<Over>,
+    #[cfg(debug_assertions)]
+    thread: std::thread::ThreadId,
 }
 
 /// From now on, the thread's work may go on until `until`, whatever was said before.
 pub fn until(until: Until) -> Said {
     let before = UNTIL.replace(until);
     look_soon();
-    Said { before, over: OVER.take() }
+    Said {
+        before,
+        over: OVER.take(),
+        #[cfg(debug_assertions)]
+        thread: std::thread::current().id(),
+    }
 }
 
 impl Drop for Said {
     fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        assert!(std::thread::panicking() || self.thread == std::thread::current().id(), "said on one thread, taken back on another");
         UNTIL.replace(std::mem::take(&mut self.before));
         OVER.set(self.over);
         look_soon();

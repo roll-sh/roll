@@ -1862,8 +1862,11 @@ Checked against Elasticsearch 9.5.5 (captures in
   - **Writes** aren't cut off. The cap counts what is computed for a request's documents, all
     together: ingest pipelines, `_update` scripts, index-time scripts and analysis, but no
     waiting (an inference endpoint, a disk). A document that doesn't get done in what is left
-    fails with a 400 `time_exceeded_exception`, in a `_bulk` as its item's error, and nothing
-    of it is written, whatever its pipeline's `ignore_failure` and `on_failure` say. In a by-query
+    fails, in a `_bulk` as its item's error, and nothing of it is written, whatever its
+    pipeline's `ignore_failure` and `on_failure` say: with a 400 `time_exceeded_exception` when it
+    took the time itself (sent again, it would take as long), and with a 429
+    `es_rejected_execution_exception` when the documents before it did, so that clients send it
+    again, as they do what a full queue refused. In a by-query
     run, and in a watch, each document's (each condition's) script has a cap of its own.
   - **What counts:** everything a script does, its library calls too (streams, `BigInteger`,
     `equals` of nested lists), and every step of a pattern that backtracks (`pattern_replace`,

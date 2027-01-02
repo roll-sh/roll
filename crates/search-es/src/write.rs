@@ -1028,7 +1028,10 @@ pub fn apply_index(cluster: &Cluster, p: Prepared, args: &WriteArgs, auto_id: bo
                 log_op(&p.shard, &LoggedOp::NoOp { seq_no, primary_term })?;
             }
             let e = convert::index_error(e);
-            return Err(if over.is_some() { crate::computing::late(cluster, Some(e)) } else { e });
+            return Err(match over {
+                Some(why) => crate::computing::late(why, Some(e)),
+                None => e,
+            });
         }
     };
     p.shard.wrote();

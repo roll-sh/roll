@@ -124,6 +124,15 @@ fn reads_free_at_a_spend_cap() {
 
 /// A disconnect stops a search and anything else that only reads; every write, an inference
 /// call and a `DELETE` of a scroll or a point in time complete, as on Elasticsearch.
+/// The list that says so is read by an API's number.
+#[test]
+fn what_only_describes_or_waits_stays_on_the_reactor() {
+    assert!(routes::ALL_APIS.iter().enumerate().all(|(i, a)| *a as usize == i));
+    for (api, stays) in [(Api::Info, true), (Api::Get, true), (Api::ClusterHealth, true), (Api::InferenceInference, true), (Api::Index, true), (Api::Search, false), (Api::Bulk, false), (Api::ScriptsPainlessExecute, false), (Api::IndicesAnalyze, false), (Api::RenderSearchTemplate, false), (Api::IngestSimulate, false)] {
+        assert_eq!(super::stays_on_reactor(api), stays, "{}", api.name());
+    }
+}
+
 #[test]
 fn what_a_disconnect_stops() {
     let (es, os) = (Dialect::Elasticsearch, Dialect::OpenSearch);

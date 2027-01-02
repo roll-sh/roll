@@ -904,7 +904,7 @@ pub(crate) fn can_block_in_place() -> bool {
 async fn dispatch_off_reactor(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let reads = only_reads(ctx.method.as_str(), ctx.api);
     let handled = Box::pin(async {
-        if reads || runs_by_query(ctx.api) { crate::api::dispatch(ctx).await } else { crate::computing::shared(ctx.cluster, crate::api::dispatch(ctx)).await }
+        if reads || runs_by_query(ctx.api) { crate::api::dispatch(ctx).await } else { crate::computing::shared(ctx.cluster, matches!(ctx.api, Api::Bulk), crate::api::dispatch(ctx)).await }
     });
     if stays_on_reactor(ctx.api) || !can_block_in_place() {
         let _task = crate::tasks::RequestTask::start(ctx);
