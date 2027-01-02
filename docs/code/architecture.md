@@ -1039,12 +1039,15 @@ A request that can't get memory fails cleanly and leaves nothing behind:
 - **Fetch.** Running out before the response starts gives `503` with `Retry-After: 5`. Once the
   pack has started, the client gets a side-band error.
 
-Packs of pushes are unpacked in places of their own, as packs for clones are sent in theirs: 32 on a node, of them 8 for one
-account, and the last 8 only for accounts that have none. A person's session, tokens, bots and machines count as one account, and an
-org's own tokens, bots and machines as another. A push that only deletes refs needs no place. Who finds none waits as long as for
-memory, and then gets `unpack the git server is busy (too many pushes at once) …`. A push over a slow line has the time it needs: it
-ends only if nothing at all comes for five minutes, or if others wait for its place while it sends less than 8 KiB a second for two
-minutes.
+Packs of pushes are unpacked in places of their own, as packs for clones are sent in theirs: 64
+on a node, of them 16 for one account, and the last 16 only for accounts that have none. What
+they hold is in the memory budget. A person's session, tokens, bots and machines count as one
+account, and an org's own tokens, bots and machines as another. A push that only deletes refs
+needs no place. Who finds none waits as long as for memory, and then gets `unpack the git server
+is busy (too many pushes at once) …`. A push over a slow line has the time it needs: it ends
+only if nothing at all comes for five minutes, or if others wait for its place while it sends
+less than 8 KiB a second for two minutes. In line, as among the places, some room is kept for
+accounts that have none.
 
 With the defaults, a push can hold at most 768 MiB. That's less than `Limits::max_unpacked_bytes`
 (2 GiB), so a push that unpacks to more fails unless the budget is raised. In a cluster the

@@ -96,7 +96,8 @@ async fn archive(State(code): S, caller: Caller, parts: axum::http::request::Par
     let clean = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' }).collect::<String>();
     let root = format!("{}-{}", clean(&r.name), clean(rev));
     let (tx, rx) = mpsc::channel::<Bytes>(8);
-    let broken = Broken::default();
+    // (So it stays if whoever makes it ends before that's done.)
+    let broken: Broken = Arc::new(std::sync::Mutex::new(Some(std::io::Error::other("the archive wasn't finished"))));
     let (tells, stall) = (broken.clone(), code.config.archive_stall);
     let (store, repo_id) = (code.store.clone(), r.id.clone());
     let handle = tokio::runtime::Handle::current();
@@ -104,7 +105,7 @@ async fn archive(State(code): S, caller: Caller, parts: axum::http::request::Par
     tokio::task::spawn_blocking(move || {
         // Held while the archive is written: the builder's place and the caller's slot.
         let _held = (building, slot);
-        let out = Chunks { tx: tx.clone(), buf: Vec::with_capacity(CHUNK), handle: handle.clone(), stall };
+        let out = Chunks { tx: tx.clone(), buf: Vec::with_capacity(CHUNK), handle: handle.clone(), stall, ended: false };
         let read = |oid: &Oid| -> std::io::Result<Bytes> {
             handle
                 .block_on(store.get_blob(&repo_id, oid))
@@ -229,10 +230,15 @@ struct Chunks {
     buf: Vec<u8>,
     handle: tokio::runtime::Handle,
     stall: std::time::Duration,
+    /// Nobody takes any more of it.
+    ended: bool,
 }
 
 impl Write for Chunks {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.ended {
+            return Err(std::io::Error::other("the download has ended"));
+        }
         self.buf.extend_from_slice(data);
         if self.buf.len() >= CHUNK {
             self.flush()?;
@@ -244,7 +250,9 @@ impl Write for Chunks {
             return Ok(());
         }
         let chunk = Bytes::from(std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK)));
-        match self.handle.block_on(tokio::time::timeout(self.stall, self.tx.send(chunk))) {
+        let sent = self.handle.block_on(tokio::time::timeout(self.stall, self.tx.send(chunk)));
+        self.ended = !matches!(sent, Ok(Ok(())));
+        match sent {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(std::io::Error::other("the download was closed")),
             Err(_) => Err(std::io::Error::other("the download stalled")),
