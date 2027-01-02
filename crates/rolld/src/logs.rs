@@ -1078,8 +1078,8 @@ pub struct Memory {
 }
 
 /// Every minute (JSON logs only): what this process holds of the node's memory, and which products hold how much of it. What none of them counts is
-/// `rest_mb`: a node that is short of memory says by this whom to ask.
-pub fn watch_memory(node: String, all: Memory) {
+/// `rest_mb`: a node that is short of memory says by this whom to ask. And how much the disk `home` is on has free.
+pub fn watch_memory(node: String, home: std::path::PathBuf, all: Memory) {
     if !json_on() {
         return;
     }
@@ -1089,14 +1089,14 @@ pub fn watch_memory(node: String, all: Memory) {
         loop {
             tick.tick().await;
             let Some(own) = crate::supervise::own_memory(std::process::id()) else { return };
-            let system = (crate::supervise::available_memory(), all.more.as_ref().and_then(|(_, more)| more()));
+            let system = (crate::supervise::available_memory(), all.more.as_ref().and_then(|(_, more)| more()), crate::supervise::free_disk(&home));
             write_line(line("INFO", "metrics", "memory", memory_fields(&node, own, system, &now(&all.held), &now(&all.beside))));
         }
     });
 }
 
-/// `system`: what the machine has for anybody, and what of it the databases may still have.
-fn memory_fields(node: &str, own: u64, system: (Option<u64>, Option<u64>), held: &[(&str, u64)], beside: &[(&str, u64)]) -> Map<String, Value> {
+/// `system`: what the machine has for anybody, what of it the databases may still have, and what its disk has free.
+fn memory_fields(node: &str, own: u64, system: (Option<u64>, Option<u64>, Option<u64>), held: &[(&str, u64)], beside: &[(&str, u64)]) -> Map<String, Value> {
     let counted: u64 = held.iter().map(|(_, n)| n).sum();
     let kb = |parts: &[(&str, u64)]| Value::from(parts.iter().map(|(name, n)| (name.to_string(), Value::from(n >> 10))).collect::<Map<_, _>>());
     let mut f = Map::new();
@@ -1105,6 +1105,7 @@ fn memory_fields(node: &str, own: u64, system: (Option<u64>, Option<u64>), held:
     f.insert("rest_mb".into(), (own.saturating_sub(counted) >> 20).into());
     f.insert("available_mb".into(), system.0.map(|n| n >> 20).into());
     f.insert("databases_more_mb".into(), system.1.map(|n| n >> 20).into());
+    f.insert("free_disk_mb".into(), system.2.map(|n| n >> 20).into());
     f.insert("held_kb".into(), kb(held));
     f.insert("beside_kb".into(), kb(beside));
     f
@@ -1153,11 +1154,11 @@ mod tests {
     #[test]
     fn the_memorys_line_says_what_nobody_counts() {
         let mb = |n: u64| n << 20;
-        let f = memory_fields("n1", mb(900), (Some(mb(1_500)), Some(mb(200))), &[("redis", mb(100)), ("search", mb(250) + 4096)], &[("sqlite_workers", mb(300))]);
-        assert_eq!(["own_mb", "available_mb", "databases_more_mb", "rest_mb"].map(|k| f[k].as_u64().unwrap()), [900, 1_500, 200, 549]);
+        let f = memory_fields("n1", mb(900), (Some(mb(1_500)), Some(mb(200)), Some(mb(9_000))), &[("redis", mb(100)), ("search", mb(250) + 4096)], &[("sqlite_workers", mb(300))]);
+        assert_eq!(["own_mb", "available_mb", "databases_more_mb", "free_disk_mb", "rest_mb"].map(|k| f[k].as_u64().unwrap()), [900, 1_500, 200, 9_000, 549]);
         assert_eq!((&f["held_kb"], &f["beside_kb"]), (&json!({ "redis": 102_400, "search": 256_004 }), &json!({ "sqlite_workers": 307_200 })));
         // (What is counted twice, or isn't in memory, isn't less than nothing.)
-        assert_eq!(memory_fields("n1", mb(9), (None, None), &[("redis", mb(10))], &[])["rest_mb"], 0);
+        assert_eq!(memory_fields("n1", mb(9), (None, None, None), &[("redis", mb(10))], &[])["rest_mb"], 0);
     }
 
     #[test]

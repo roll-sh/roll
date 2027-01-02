@@ -539,6 +539,23 @@ pub fn available_memory() -> Option<u64> {
     field(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemAvailable").map(|kb| kb << 10)
 }
 
+/// Bytes that the disk `path` is on has for this process, as `df` says (what is kept for root isn't among them).
+pub fn free_disk(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: a NUL-terminated path, and a struct that's read only once the call filled it.
+    let s = unsafe {
+        if libc::statvfs(path.as_ptr(), s.as_mut_ptr()) != 0 {
+            return None;
+        }
+        s.assume_init()
+    };
+    // The fields' types differ by platform.
+    #[allow(clippy::unnecessary_cast)]
+    Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+}
+
 /// Bytes of its own process `pid` holds: what the kernel can't take back. The pages of its program are files', which count as free
 /// ([`memory`]), and the next build has its own. Where the kernel doesn't tell them apart: all it holds.
 pub fn own_memory(pid: u32) -> Option<u64> {
@@ -1549,6 +1566,7 @@ mod tests {
         {
             let held = vec![1u8; 32 << 20];
             assert!(own_memory(std::process::id()).unwrap() >= held.len() as u64);
+            assert!(free_disk(&std::env::temp_dir()).is_some() && free_disk(Path::new("/nowhere/at/all")).is_none());
             let status = std::fs::read_to_string("/proc/self/status").unwrap();
             // (A sandbox's kernel, as gVisor, may not tell them apart.)
             let (own, all) = (own_in(&status).unwrap(), field(&status, "VmRSS").unwrap() << 10);
