@@ -43,6 +43,9 @@ impl Spec {
                 Some(anchor + n * ms)
             }
             Spec::Cron(cron, tz) => {
+                if !roll_cron::comes(cron, *tz) {
+                    return None;
+                }
                 // Whole seconds, so fire times land exactly on the second.
                 let after = after.div_euclid(1000) * 1000;
                 let start = tz.from_utc_datetime(&Utc.timestamp_millis_opt(after).single()?.naive_utc());
@@ -95,6 +98,16 @@ mod tests {
         assert_eq!(spec.next_after(at("2026-01-01T10:15:00Z") + 1, 0), Some(at("2026-01-01T10:30:00Z")));
         let five = spec.upcoming(at("2026-01-01T10:07:00Z") + 431, 0, 5);
         assert!(five.iter().all(|t| t % 1000 == 0), "{five:?}");
+    }
+
+    /// A seventh field is the year: a saved one goes on through its years, and then no more.
+    #[test]
+    fn a_pattern_with_years() {
+        let (now, year) = (Utc::now().timestamp_millis(), chrono::Datelike::year(&Utc::now()));
+        let spec = parse(&format!("0 0 9 1 6 * {}-{}", year + 1, year + 2), None).unwrap();
+        let of = |year: i32| at(&format!("{year}-06-01T09:00:00Z"));
+        assert_eq!(spec.upcoming(now, 0, 5), [of(year + 1), of(year + 2)]);
+        assert_eq!(parse(&format!("0 0 9 * * * {}", year - 1), None).unwrap().next_after(now, 0), None);
     }
 
     #[test]

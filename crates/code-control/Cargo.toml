@@ -43,6 +43,7 @@ code-store.workspace = true
 comrak.workspace = true
 pulldown-latex.workspace = true
 croner.workspace = true
+roll-cron.workspace = true
 diffy.workspace = true
 futures.workspace = true
 tokio-util = { workspace = true, features = ["io", "rt"] }

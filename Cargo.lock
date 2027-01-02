@@ -380,6 +380,7 @@ dependencies = [
  "roll-access",
  "roll-auth",
  "roll-cluster",
+ "roll-cron",
  "roll-crypto",
  "roll-fetch",
  "roll-intercept",
@@ -2280,6 +2281,7 @@ dependencies = [
  "roll-auth",
  "roll-billing",
  "roll-cluster",
+ "roll-cron",
  "roll-crypto",
  "roll-fetch",
  "roll-keyring",
@@ -9325,6 +9327,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "roll-cron"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "croner",
+ "steps",
+]
+
+[[package]]
 name = "roll-crypto"
 version = "0.1.0"
 dependencies = [
@@ -12120,6 +12132,7 @@ dependencies = [
  "reqwest",
  "roll-auth",
  "roll-cluster",
+ "roll-cron",
  "roll-crypto",
  "roll-net",
  "rusqlite",

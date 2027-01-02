@@ -212,6 +212,7 @@ serde_yaml_ng = "0.10"
 jsonwebtoken = { version = "11", default-features = false, features = ["use_pem", "rust_crypto"] }
 code-sql = { path = "crates/code-sql" }
 roll-cluster = { path = "crates/roll-cluster" }
+roll-cron = { path = "crates/roll-cron" }
 roll-accounts = { path = "crates/roll-accounts" }
 roll-auth = { path = "crates/roll-auth" }
 roll-workspace = { path = "crates/roll-workspace" }
