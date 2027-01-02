@@ -290,6 +290,8 @@ async fn retained_messages() {
     let mut p = v4::connect(&h, "rp", |_| {}).await.unwrap();
     p.pub_ack("r/1", v4::QoS::AtLeastOnce, true, b"hello").await;
     p.pub_ack("r/2", v4::QoS::AtMostOnce, true, b"zero").await;
+    // (Nobody says when that one is stored. Once the next is confirmed it is: a connection's messages are taken in order.)
+    p.pub_ack("other", v4::QoS::AtLeastOnce, false, b"").await;
     let mut s1 = v4::connect(&h, "rs1", |_| {}).await.unwrap();
     s1.sub("r/1", v4::QoS::AtLeastOnce).await;
     let m = s1.publish().await;
@@ -500,9 +502,9 @@ async fn auth_failures() {
 async fn vhost_in_username_and_permissions() {
     let h = Harness::start().await;
     h.broker.create_vhost(VHostInfo { name: "iot".into(), ..Default::default() }).await.unwrap();
-    h.broker.set_permission("iot", "guest", Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
+    h.broker.set_permission(&h.broker.of("iot").unwrap(), "guest", Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await.unwrap();
     h.broker
-        .set_topic_permission("iot", "guest", TopicPermission { exchange: "amq.topic".into(), write: "^dev\\.{client_id}\\.".into(), read: ".*".into() })
+        .set_topic_permission(&h.broker.of("iot").unwrap(), "guest", TopicPermission { exchange: "amq.topic".into(), write: "^dev\\.{client_id}\\.".into(), read: ".*".into() })
         .await
         .unwrap();
     let mut sub = v4::connect(&h, "watch", |o| {
