@@ -64,11 +64,20 @@ enum Out {
     /// (`_until` is let go once it's written.)
     Response { correlation_id: i32, api: ApiKey, version: i16, body: Body, _until: Option<Arc<()>> },
     /// A fetch's. Once it's `written` the connection's next one begins.
-    Fetched { correlation_id: i32, version: i16, answer: JoinHandle<(ResponseKind, Option<budget::Hold>)>, written: oneshot::Sender<()> },
+    Fetched { correlation_id: i32, version: i16, answer: Fetching, written: oneshot::Sender<()> },
     Raw(Bytes),
     Close,
     /// Write what's queued and hand the transport back (the connection is spliced elsewhere).
     Detach,
+}
+
+/// A fetch's answer to come. Nothing is read or waited for once nobody wants it any more.
+struct Fetching(JoinHandle<(ResponseKind, Option<budget::Hold>)>);
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -441,7 +450,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                         Err(_) => (ResponseKind::Fetch(Default::default()), None),
                     }
                 });
-                Out::Fetched { correlation_id, version, answer, written }
+                Out::Fetched { correlation_id, version, answer: Fetching(answer), written }
             }
             Reply::None => continue,
             Reply::Close => Out::Close,
@@ -653,16 +662,16 @@ async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::R
                 buf.put_u32(data.len() as u32);
                 buf.put_slice(&data);
             }
-            Out::Fetched { correlation_id, version, answer, written } => {
+            Out::Fetched { correlation_id, version, mut answer, written } => {
                 // What's ready doesn't wait for what isn't.
-                if !answer.is_finished() && !buf.is_empty() {
+                if !answer.0.is_finished() && !buf.is_empty() {
                     if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
                         return false;
                     }
                     buf.clear();
                     has = None;
                 }
-                let (resp, hold) = match answer.await {
+                let (resp, hold) = match (&mut answer.0).await {
                     Ok(r) => r,
                     Err(e) => {
                         warn!(error = %e, "a fetch failed");

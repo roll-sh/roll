@@ -102,6 +102,9 @@ const MAX_ANSWER: usize = 55 << 20;
 /// However little room there is, an answer may have so much.
 const ALWAYS: usize = 1 << 20;
 
+/// The longest that a fetch waits, whatever the request says.
+const MAX_WAIT: Duration = Duration::from_secs(300);
+
 /// What answers hold until they're written: of all streams on a node, and of one.
 pub fn budget() -> Arc<Budget> {
     Budget::new(Share { node: 256 << 20, owner: 128 << 20, database: 128 << 20 })
@@ -152,7 +155,7 @@ async fn run(ctx: Ctx, req: FetchRequest) -> (FetchResponse, Option<Hold>) {
     }
     let committed = req.isolation_level == 1;
     let max_answer = if req.max_bytes > 0 { (req.max_bytes as usize).min(MAX_ANSWER) } else { MAX_ANSWER };
-    let deadline = Instant::now() + Duration::from_millis(req.max_wait_ms.max(0) as u64);
+    let deadline = Instant::now() + Duration::from_millis(req.max_wait_ms.max(0) as u64).min(MAX_WAIT);
     let min_bytes = req.min_bytes.max(0) as usize;
 
     let mut named = HashSet::new();
