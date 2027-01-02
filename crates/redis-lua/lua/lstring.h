@@ -25,6 +25,10 @@
 
 LUAI_FUNC void luaS_resize (lua_State *L, int newsize);
 LUAI_FUNC Udata *luaS_newudata (lua_State *L, size_t s, Table *e);
+/* roll: reading or copying long strings counts as work, like instructions do, so that the hook comes as often (glue.c). */
+#define luaS_worked(L,l)	{ if ((l) >= 1024 && (L)->hookcount > 1) \
+	{ size_t w = (l) / 32; (L)->hookcount = w < (size_t)(L)->hookcount ? (L)->hookcount - (int)w : 1; } }
+
 LUAI_FUNC TString *luaS_newlstr (lua_State *L, const char *str, size_t l);
 
 

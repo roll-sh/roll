@@ -929,12 +929,19 @@ impl Follower {
             // (A large one takes a while, and others need this thread. Nobody asks from `applied` meanwhile: only
             // a stop ends this wait, there's no next link of this follower's then, and another's waits for the
             // engine first, see [`Follower::follow_redis`].)
-            let here = if whole.raw.len() > LARGE { Err(whole) } else { self.apply_here(whole) };
+            let here = if whole.raw.len() > LARGE || whole.may_last() { Err(whole) } else { self.apply_here(whole) };
             let looked = match here {
                 Ok(done) => done?,
                 Err(whole) => {
                     let me = self.clone();
-                    tokio::task::spawn_blocking(move || me.apply_whole(me.db.engine(0), whole)).await??
+                    tokio::task::spawn_blocking(move || {
+                        // (Before any of it is applied: it isn't in our log either then.)
+                        let cfg = me.db.engine(0).cfg.clone();
+                        redis_engine::commands::scripting::loads_end(&whole.effects, &cfg, super::LIBRARY_MS, super::LIBRARIES_MS)
+                            .map_err(|e| Refused(format!("the primary's function libraries can't be loaded here: {e}")))?;
+                        me.apply_whole(me.db.engine(0), whole)
+                    })
+                    .await??
                 }
             };
             (room.used, room.max) = (looked.used, looked.max);
@@ -999,6 +1006,13 @@ struct Whole {
     raw: Bytes,
     effects: Vec<redis_engine::Effect>,
     db: u16,
+}
+
+impl Whole {
+    /// What leaves its core's thread for a client too, and libraries of functions.
+    fn may_last(&self) -> bool {
+        self.effects.iter().any(|e| crate::conn::may_last(&e.args) || e.args.first().is_some_and(|n| eq(n, "function")))
+    }
 }
 
 impl Held {

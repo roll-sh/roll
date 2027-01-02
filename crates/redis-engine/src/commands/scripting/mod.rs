@@ -190,8 +190,9 @@ pub struct Library {
 /// Only EVAL scripts count towards this; the oldest are dropped first.
 const MAX_EVAL_SCRIPTS: usize = 500;
 const LOAD_TIMEOUT_MS: u64 = 500;
-/// All libraries of one FUNCTION RESTORE, in a hosted database.
-const RESTORE_TIMEOUT_MS: u64 = 1000;
+/// All libraries that are loaded and restored while somebody has the engine once (an EXEC, a pipeline), in a hosted database.
+const LOADS_MS: u64 = 1000;
+const TIMEOUT: &str = "Error registering functions: ERR FUNCTION LOAD timeout";
 /// A script during which Lua had more than this is logged.
 const LOGGED: usize = 40 << 20;
 
@@ -215,6 +216,8 @@ pub struct Scripting {
     /// The most bytes Lua had during a script, as far as it was much and isn't logged yet, and what was last logged.
     most: usize,
     logged: Option<(Instant, usize)>,
+    /// How long libraries took to load since somebody has the engine ([`LOADS_MS`]).
+    loads: Duration,
 }
 
 /// The running script, as command dispatch needs to see it.
@@ -252,6 +255,11 @@ impl Scripting {
         }
         self.logged = Some((Instant::now(), self.most));
         Some(std::mem::take(&mut self.most))
+    }
+
+    /// Whoever has the engine lets go of it.
+    pub(crate) fn let_go(&mut self) {
+        self.loads = Duration::ZERO;
     }
 
     /// Collect what scripts and functions left behind, if it may be much. Not while one runs.
@@ -1185,6 +1193,50 @@ fn function_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     ]))
 }
 
+/// Load libraries in what's left of [`LOADS_MS`] (in milliseconds, at least one).
+fn loads<T>(cx: &mut Cx, load: impl FnOnce(&mut Scripting, u64) -> Result<T, String>) -> Result<T, String> {
+    let s = &mut cx.eng.scripting;
+    let left = match LOADS_MS.saturating_sub(s.loads.as_millis() as u64) {
+        _ if cx.eng.cfg.maxmemory_cap == 0 => LOADS_MS,
+        0 => return Err(TIMEOUT.into()),
+        left => left,
+    };
+    let began = Instant::now();
+    let r = load(s, left);
+    s.loads += began.elapsed();
+    r
+}
+
+/// Whether the code of all libraries that these commands of another server load comes to an end: each within `each_ms`, and all
+/// within `all_ms`. (What else may be wrong with one is found when it's applied.)
+pub fn loads_end(effects: &[crate::Effect], cfg: &crate::Config, each_ms: u64, all_ms: u64) -> Result<(), String> {
+    let (mut tried, began) = (Scripting::default(), Instant::now());
+    for e in effects {
+        let [name, sub, .., last] = &e.args[..] else { continue };
+        if !eq(name, "function") {
+            continue;
+        }
+        let codes = if eq(sub, "load") {
+            vec![last.clone()]
+        } else if eq(sub, "restore") {
+            crate::rdb::restore_functions(&e.args[2], cfg, false).unwrap_or_default().into_iter().map(Bytes::from).collect()
+        } else {
+            continue;
+        };
+        for code in codes {
+            if began.elapsed().as_millis() as u64 >= all_ms {
+                return Err("the function libraries take too long to load".into());
+            }
+            if let Err(e) = tried.load_library(&code, true, each_ms)
+                && e.ends_with(TIMEOUT)
+            {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Mark the dataset changed so the command replicates and persists.
 fn changed(cx: &mut Cx) {
     cx.eng.sig.dirty += 1;
@@ -1201,8 +1253,13 @@ fn function_load(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         }
         return Err(Error::msg(format!("ERR Unknown option given: {}", redis_proto::escape(&args[pos]))));
     }
-    let timeout = if cx.client.internal || cx.mode == Mode::Replay { 0 } else { LOAD_TIMEOUT_MS };
-    let name = cx.eng.scripting.load_library(&args[pos], replace, timeout).map_err(|e| Error::msg(format!("ERR {e}")))?;
+    let stored = cx.client.internal || cx.mode == Mode::Replay;
+    let name = if stored {
+        cx.eng.scripting.load_library(&args[pos], replace, 0)
+    } else {
+        loads(cx, |s, left| s.load_library(&args[pos], replace, left.min(LOAD_TIMEOUT_MS)))
+    };
+    let name = name.map_err(|e| Error::msg(format!("ERR {e}")))?;
     changed(cx);
     Ok(Reply::bulk(name))
 }
@@ -1245,8 +1302,12 @@ fn function_restore(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         crate::rdb::FunctionsPayloadError::Message(m) => Error::msg(format!("ERR {m}")),
     })?;
     let stored = cx.client.internal || cx.mode == Mode::Replay || cx.cfg().maxmemory_cap == 0;
-    let (each, all) = if stored { (0, 0) } else { (LOAD_TIMEOUT_MS, RESTORE_TIMEOUT_MS) };
-    cx.eng.scripting.restore_libraries_within(&codes, policy, each, all).map_err(|e| Error::msg(format!("ERR {e}")))?;
+    let restored = if stored {
+        cx.eng.scripting.restore_libraries(&codes, policy)
+    } else {
+        loads(cx, |s, left| s.restore_libraries_within(&codes, policy, left.min(LOAD_TIMEOUT_MS), left))
+    };
+    restored.map_err(|e| Error::msg(format!("ERR {e}")))?;
     changed(cx);
     Ok(Reply::Ok)
 }

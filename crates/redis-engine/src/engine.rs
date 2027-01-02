@@ -508,6 +508,7 @@ impl Engine {
     /// meanwhile. Call after each batch of commands and from the cron.
     pub fn before_sleep(&mut self) {
         self.clients.broadcast();
+        self.scripting.let_go();
     }
 
     /// Would this command propagate writes (`is_may_replicate_command`): write and
