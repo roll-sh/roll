@@ -25,7 +25,7 @@ impl Schedule {
                 let c = CronParser::builder().seconds(Seconds::Optional).build().parse(pattern).map_err(|e| format!("bad cron pattern {pattern:?}: {e}"))?;
                 // A pattern no date matches (`0 9 31 2 *`, the 31st of February) would be saved
                 // and never run: refused, as a typo should be.
-                if !roll_cron::comes(&c, tz) {
+                if !roll_cron::comes(&c, tz, Utc::now().timestamp_millis()) {
                     return Err(format!("cron pattern {pattern:?} never runs: no date matches it"));
                 }
                 Ok(Some(Schedule::Cron(Box::new(c), tz)))

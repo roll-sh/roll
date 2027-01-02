@@ -38,7 +38,8 @@ impl Schedule {
 
     /// Whether any date matches it: none does `0 0 30 2 *`, the 30th of February.
     pub fn comes(&self) -> bool {
-        !NEVER.lock().contains(&self.key()) && roll_cron::comes(&self.0, self.1)
+        // (Five fields name no year, so when it is asked makes no difference.)
+        !NEVER.lock().contains(&self.key()) && roll_cron::comes(&self.0, self.1, 0)
     }
 
     fn key(&self) -> (String, chrono_tz::Tz) {

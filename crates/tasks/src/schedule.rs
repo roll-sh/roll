@@ -43,11 +43,11 @@ impl Spec {
                 Some(anchor + n * ms)
             }
             Spec::Cron(cron, tz) => {
-                if !roll_cron::comes(cron, *tz) {
-                    return None;
-                }
                 // Whole seconds, so fire times land exactly on the second.
                 let after = after.div_euclid(1000) * 1000;
+                if !roll_cron::comes(cron, *tz, after) {
+                    return None;
+                }
                 let start = tz.from_utc_datetime(&Utc.timestamp_millis_opt(after).single()?.naive_utc());
                 let next = cron.find_next_occurrence(&start, false).ok()?;
                 Some(next.timestamp_millis())
@@ -107,7 +107,8 @@ mod tests {
         let spec = parse(&format!("0 0 9 1 6 * {}-{}", year + 1, year + 2), None).unwrap();
         let of = |year: i32| at(&format!("{year}-06-01T09:00:00Z"));
         assert_eq!(spec.upcoming(now, 0, 5), [of(year + 1), of(year + 2)]);
-        assert_eq!(parse(&format!("0 0 9 * * * {}", year - 1), None).unwrap().next_after(now, 0), None);
+        let over = parse(&format!("0 0 9 1 6 * {}", year - 1), None).unwrap();
+        assert_eq!((over.next_after(now, 0), over.next_after(of(year - 1) - 1000, 0)), (None, Some(of(year - 1))), "one that was due is still made up for");
     }
 
     #[test]
