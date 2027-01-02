@@ -1,6 +1,8 @@
 //! Expression evaluation: operators with SQL's three-valued logic (MISSING and NULL propagate),
 //! LIKE, CAST and the scalar functions.
 
+use std::cell::Cell;
+
 use crate::ast::*;
 use crate::error::{Result, SelectError};
 use crate::ts::{DatePart, Timestamp};
@@ -8,6 +10,12 @@ use crate::value::{Num, Value, compare, equal, parse_bool, parse_num, strict_equ
 
 /// AWS's limit on a record (input or output), and so on any value built from one.
 pub const MAX_RECORD_BYTES: usize = 1 << 20;
+
+/// The most that the values kept at a time may take in memory while an expression is worked out, and that the running MIN and MAX of a query may
+/// together (OverMaxRecordSize). A CSV field is as long as its text ...
+pub const MAX_HELD_CSV: usize = 4 * MAX_RECORD_BYTES;
+/// ... but a JSON record of 1 MiB may be more than 16 MiB as values.
+pub const MAX_HELD_JSON: usize = 32 * MAX_RECORD_BYTES;
 
 /// A CSV record's fields: `data[ends[i-1]..ends[i]]` is field `i`.
 #[derive(Default, Debug)]
@@ -49,6 +57,42 @@ pub(crate) enum Row<'a> {
 pub(crate) struct Ctx<'a> {
     pub now: &'a Timestamp,
     pub aggs: &'a [Value],
+    /// What is kept right now ([`Kept`]), and the most that may be.
+    pub held: Cell<usize>,
+    pub most: usize,
+}
+
+/// Values an expression keeps while it works out another. They count until this is dropped.
+struct Kept<'c> {
+    held: &'c Cell<usize>,
+    most: usize,
+    bytes: usize,
+}
+
+impl<'c> Kept<'c> {
+    fn new(cx: &'c Ctx<'_>) -> Self {
+        Kept { held: &cx.held, most: cx.most, bytes: 0 }
+    }
+
+    fn keep(&mut self, v: &Value) -> Result<()> {
+        let bytes = v.memory();
+        self.bytes += bytes;
+        self.held.set(self.held.get() + bytes);
+        if self.held.get() > self.most { Err(too_long()) } else { Ok(()) }
+    }
+
+    /// `e`'s value, which is kept from now on.
+    fn eval(&mut self, e: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
+        let v = eval(e, row, cx)?;
+        self.keep(&v)?;
+        Ok(v)
+    }
+}
+
+impl Drop for Kept<'_> {
+    fn drop(&mut self) {
+        self.held.set(self.held.get() - self.bytes);
+    }
 }
 
 fn data_type(what: impl std::fmt::Display) -> SelectError {
@@ -543,14 +587,16 @@ fn eval_not(a: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
 
 #[inline(never)]
 fn eval_arith(op: ArithOp, a: &Expr, b: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
-    let x = eval(a, row, cx)?;
+    let mut kept = Kept::new(cx);
+    let x = kept.eval(a, row, cx)?;
     let y = eval(b, row, cx)?;
     arith(op, &x, &y)
 }
 
 #[inline(never)]
 fn eval_cmp(op: CmpOp, a: &Expr, b: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
-    let x = eval(a, row, cx)?;
+    let mut kept = Kept::new(cx);
+    let x = kept.eval(a, row, cx)?;
     let y = eval(b, row, cx)?;
     Ok(cmp(op, &x, &y))
 }
@@ -583,7 +629,8 @@ fn eval_or(a: &Expr, b: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
 
 #[inline(never)]
 fn eval_concat(a: &Expr, b: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
-    let x = eval(a, row, cx)?;
+    let mut kept = Kept::new(cx);
+    let x = kept.eval(a, row, cx)?;
     let y = eval(b, row, cx)?;
     if let Some(v) = absent2(&x, &y) {
         return Ok(v);
@@ -597,8 +644,9 @@ fn eval_concat(a: &Expr, b: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> 
 
 #[inline(never)]
 fn eval_like(expr: &Expr, pattern: &Expr, escape: Option<&Expr>, negated: bool, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
-    let v = eval(expr, row, cx)?;
-    let p = eval(pattern, row, cx)?;
+    let mut kept = Kept::new(cx);
+    let v = kept.eval(expr, row, cx)?;
+    let p = kept.eval(pattern, row, cx)?;
     let esc = escape.map(|x| eval(x, row, cx)).transpose()?;
     if let Some(a) = absent2(&v, &p) {
         return Ok(a);
@@ -623,8 +671,9 @@ fn eval_like(expr: &Expr, pattern: &Expr, escape: Option<&Expr>, negated: bool, 
 
 #[inline(never)]
 fn eval_between(expr: &Expr, low: &Expr, high: &Expr, negated: bool, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
-    let v = eval(expr, row, cx)?;
-    let lo = eval(low, row, cx)?;
+    let mut kept = Kept::new(cx);
+    let v = kept.eval(expr, row, cx)?;
+    let lo = kept.eval(low, row, cx)?;
     let hi = eval(high, row, cx)?;
     if let Some(a) = absent2(&v, &lo).or_else(|| absent2(&v, &hi)) {
         return Ok(a);
@@ -637,7 +686,8 @@ fn eval_between(expr: &Expr, low: &Expr, high: &Expr, negated: bool, row: Row<'_
 
 #[inline(never)]
 fn eval_in(expr: &Expr, list: &[Expr], negated: bool, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
-    let v = eval(expr, row, cx)?;
+    let mut kept = Kept::new(cx);
+    let v = kept.eval(expr, row, cx)?;
     if v.is_absent() {
         return Ok(Value::Null);
     }
@@ -667,7 +717,9 @@ fn eval_is(expr: &Expr, what: IsWhat, negated: bool, row: Row<'_>, cx: &Ctx<'_>)
 
 #[inline(never)]
 fn eval_case(operand: Option<&Expr>, whens: &[(Expr, Expr)], otherwise: Option<&Expr>, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
-    let op = operand.map(|o| eval(o, row, cx)).transpose()?;
+    let mut kept = Kept::new(cx);
+    let op = operand.map(|o| kept.eval(o, row, cx)).transpose()?;
+    let mut then = otherwise;
     for (w, t) in whens {
         let wv = eval(w, row, cx)?;
         let hit = match &op {
@@ -675,11 +727,13 @@ fn eval_case(operand: Option<&Expr>, whens: &[(Expr, Expr)], otherwise: Option<&
             None => truth(&wv, "CASE WHEN")? == Some(true),
         };
         if hit {
-            return eval(t, row, cx);
+            then = Some(t);
+            break;
         }
     }
-    match otherwise {
-        Some(o) => eval(o, row, cx),
+    drop((op, kept));
+    match then {
+        Some(t) => eval(t, row, cx),
         None => Ok(Value::Null),
     }
 }
@@ -691,7 +745,8 @@ fn eval_cast(a: &Expr, ty: CastType, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value
 
 #[inline(never)]
 fn eval_trim(mode: TrimMode, chars: Option<&Expr>, expr: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
-    let s = eval(expr, row, cx)?;
+    let mut kept = Kept::new(cx);
+    let s = kept.eval(expr, row, cx)?;
     let c = chars.map(|c| eval(c, row, cx)).transpose()?;
     if s.is_absent() {
         return Ok(s);
@@ -714,7 +769,8 @@ fn eval_extract(part: DatePart, a: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result<
 
 #[inline(never)]
 fn eval_date_add(part: DatePart, n: &Expr, t: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
-    let n = eval(n, row, cx)?;
+    let mut kept = Kept::new(cx);
+    let n = kept.eval(n, row, cx)?;
     let t = eval(t, row, cx)?;
     if let Some(a) = absent2(&n, &t) {
         return Ok(a);
@@ -724,7 +780,8 @@ fn eval_date_add(part: DatePart, n: &Expr, t: &Expr, row: Row<'_>, cx: &Ctx<'_>)
 
 #[inline(never)]
 fn eval_date_diff(part: DatePart, a: &Expr, b: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
-    let a = eval(a, row, cx)?;
+    let mut kept = Kept::new(cx);
+    let a = kept.eval(a, row, cx)?;
     let b = eval(b, row, cx)?;
     if let Some(x) = absent2(&a, &b) {
         return Ok(x);
@@ -734,11 +791,11 @@ fn eval_date_diff(part: DatePart, a: &Expr, b: &Expr, row: Row<'_>, cx: &Ctx<'_>
 
 #[inline(never)]
 fn call(f: Func, args: &[Expr], row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
-    let ev = |x: &Expr| eval(x, row, cx);
+    let mut kept = Kept::new(cx);
     match f {
         Func::Coalesce => {
             for a in args {
-                let v = ev(a)?;
+                let v = eval(a, row, cx)?;
                 if !v.is_absent() {
                     return Ok(v);
                 }
@@ -746,13 +803,13 @@ fn call(f: Func, args: &[Expr], row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
             return Ok(Value::Null);
         }
         Func::NullIf => {
-            let (a, b) = (ev(&args[0])?, ev(&args[1])?);
+            let (a, b) = (kept.eval(&args[0], row, cx)?, eval(&args[1], row, cx)?);
             return Ok(if a.is_absent() || (!b.is_absent() && strict_equal(&a, &b)) { Value::Null } else { a });
         }
         Func::UtcNow => return Ok(Value::Timestamp(*cx.now)),
         _ => {}
     }
-    let vals = args.iter().map(ev).collect::<Result<Vec<_>>>()?;
+    let vals = args.iter().map(|a| kept.eval(a, row, cx)).collect::<Result<Vec<_>>>()?;
     if vals.iter().any(|v| matches!(v, Value::Missing)) {
         return Ok(Value::Missing);
     }
@@ -795,7 +852,7 @@ mod tests {
             f.ends.push(f.data.len());
         }
         let now = Timestamp::parse("2020-01-02T03:04:05.678Z").unwrap();
-        eval(&b.columns[0].1, Row::Csv(&f), &Ctx { now: &now, aggs: &[] })
+        eval(&b.columns[0].1, Row::Csv(&f), &Ctx { now: &now, aggs: &[], held: Cell::new(0), most: MAX_HELD_CSV })
     }
 
     fn v(expr: &str) -> Value {
@@ -1004,7 +1061,7 @@ mod tests {
         let q = parse("select s.a.b[1].c, s.\"x y\", s.a.b[5], s.dup, s.\"DUP\", _1, s.a.B[0] from s3object[*] s").unwrap();
         let b = bind(&q, &Schema::Json { aliases: vec![Name { text: "s".into(), quoted: false }] }).unwrap();
         let now = Timestamp::now();
-        let cx = Ctx { now: &now, aggs: &[] };
+        let cx = Ctx { now: &now, aggs: &[], held: Cell::new(0), most: MAX_HELD_JSON };
         let r = |i: usize| eval(&b.columns[i].1, Row::Json(&row), &cx);
         assert_eq!(r(0).unwrap(), Value::Int(3));
         assert_eq!(r(1).unwrap(), Value::Int(1));

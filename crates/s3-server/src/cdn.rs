@@ -390,7 +390,7 @@ pub(crate) fn purge_items(s: &CdnSettings, host: &str, task: &PurgeTask, key: &s
 /// bucket without it and one there isn't get the same answer.
 pub(crate) fn check_key(ctx: &Ctx, scheme: Scheme) -> Result<(), S3Error> {
     let link = scheme == Scheme::V4 && !ctx.headers.contains_key("authorization");
-    let opens = matches!(ctx.method, Method::GET | Method::HEAD) && ctx.key.is_some() && matches!(crate::access::action_of(ctx), "s3:GetObject" | "s3:GetObjectVersion");
+    let opens = matches!(ctx.method, Method::GET | Method::HEAD) && ctx.key.is_some() && matches!(crate::access::action_of(ctx), Some("s3:GetObject" | "s3:GetObjectVersion"));
     if !link || !opens || ctx.access_point.is_some() || crate::accesspoint::control::is_control(ctx) {
         return Err(S3Error::msg(Code::AccessDenied, "The CDN's key only signs links that open a file."));
     }

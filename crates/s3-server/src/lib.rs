@@ -39,6 +39,7 @@ mod multipart;
 mod notification;
 pub mod notify;
 mod object;
+mod op;
 mod owner;
 mod password;
 mod x509;

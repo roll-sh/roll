@@ -3,17 +3,20 @@
 
 use crate::ast::*;
 use crate::error::{Result, SelectError};
+use crate::eval::Fields;
 use crate::value::Value;
 
 /// Depth limit for the bound tree (alias inlining can deepen it).
 pub const MAX_BOUND_DEPTH: usize = 250;
 /// Node limit for the bound tree (alias inlining can multiply it).
 pub const MAX_BOUND_NODES: usize = 100_000;
+/// Limit for the text in it, literals and names: four times the longest expression's.
+pub const MAX_BOUND_TEXT: usize = 1 << 20;
 
 pub(crate) enum Schema<'a> {
     Csv {
         /// The header's names (FileHeaderInfo USE).
-        header: Option<&'a [String]>,
+        header: Option<&'a Fields>,
         /// FileHeaderInfo NONE/IGNORE: no column has a name, so a double-quoted name that isn't
         /// `_N` or an alias is read as a string literal (Ceph's dialect).
         quoted_literals: bool,
@@ -42,7 +45,7 @@ pub(crate) struct Bound {
 }
 
 pub(crate) fn bind(q: &Select, schema: &Schema<'_>) -> Result<Bound> {
-    let mut b = Binder { q, schema, aggs: Vec::new(), alias_stack: Vec::new(), depth: 0, nodes: 0, in_agg: false, allow_agg: true, row_outside_agg: false, has_agg: false };
+    let mut b = Binder { q, schema, aggs: Vec::new(), alias_stack: Vec::new(), depth: 0, nodes: 0, text: 0, in_agg: false, allow_agg: true, row_outside_agg: false, has_agg: false };
     let mut columns = Vec::new();
     let mut aggregate = false;
     let mut mixed = false;
@@ -116,6 +119,7 @@ struct Binder<'a> {
     alias_stack: Vec<usize>,
     depth: usize,
     nodes: usize,
+    text: usize,
     in_agg: bool,
     allow_agg: bool,
     row_outside_agg: bool,
@@ -137,8 +141,8 @@ impl Binder<'_> {
     fn column(&self, name: &Name) -> Result<Option<usize>> {
         if let Schema::Csv { header: Some(h), .. } = self.schema {
             let mut found = None;
-            for (i, col) in h.iter().enumerate() {
-                if name.matches(col) {
+            for i in 0..h.len() {
+                if h.text(i)?.is_some_and(|col| name.matches(col)) {
                     if found.is_some() {
                         return Err(SelectError::new(
                             "AmbiguousFieldName",
@@ -257,8 +261,14 @@ impl Binder<'_> {
 
     fn bind(&mut self, e: &Expr) -> Result<Expr> {
         self.depth += 1;
-        self.nodes += 1;
-        if self.depth > MAX_BOUND_DEPTH || self.nodes > MAX_BOUND_NODES {
+        self.nodes += if let Expr::Path(_, steps) = e { 1 + steps.len() } else { 1 };
+        self.text += match e {
+            Expr::Lit(Value::Str(s)) => s.len(),
+            Expr::Ident(n) => n.text.len(),
+            Expr::Path(_, steps) => steps.iter().map(|s| if let Step::Name(n) = s { n.text.len() } else { 0 }).sum(),
+            _ => 0,
+        };
+        if self.depth > MAX_BOUND_DEPTH || self.nodes > MAX_BOUND_NODES || self.text > MAX_BOUND_TEXT {
             return Err(Self::too_complex());
         }
         let r = self.bind_inner(e);
@@ -396,7 +406,15 @@ mod tests {
 
     fn csv(sql: &str, header: Option<&[String]>, quoted_literals: bool) -> Result<Bound> {
         let q = parse(sql).unwrap();
-        bind(&q, &Schema::Csv { header, quoted_literals, alias: q.from.alias.as_ref() })
+        let header = header.map(|names| {
+            let mut h = Fields::default();
+            for n in names {
+                h.data.extend_from_slice(n.as_bytes());
+                h.ends.push(h.data.len());
+            }
+            h
+        });
+        bind(&q, &Schema::Csv { header: header.as_ref(), quoted_literals, alias: q.from.alias.as_ref() })
     }
 
     fn json(sql: &str, aliases: &[&str]) -> Result<Bound> {

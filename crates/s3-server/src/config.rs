@@ -22,7 +22,7 @@ use s3_store::{Bucket, Class, PublicAccessBlock, StoreError};
 use serde::{Deserialize, Serialize};
 
 /// The bucket subresources handled here.
-const SUBRESOURCES: [&str; 17] = [
+pub(crate) const SUBRESOURCES: [&str; 17] = [
     "tagging",
     "policyStatus",
     "policy",
