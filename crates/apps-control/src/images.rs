@@ -10,8 +10,9 @@
 //! path of the environment's own (`/…`, never a URL elsewhere), so it can't be made to fetch
 //! another host. What it makes is kept on the node ([`ImageCache`], keyed by the environment, its
 //! live deployment, the host, the path and the plan, so a deploy changes the key), within
-//! [`CACHE_BYTES`], when it's the same for every visitor ([`for_everyone`]), and each request for a
-//! kept one is let in as one for the source is. At most [`AT_ONCE`] transforms run at once on the node.
+//! [`CACHE_BYTES`], when it's the same for every visitor ([`for_everyone`], and nothing between the
+//! gates and the source looks at who asks, `public::ALIKE`), and each request for a kept one is let in
+//! as one for the source is. At most [`AT_ONCE`] transforms run at once on the node.
 
 use crate::Apps;
 use axum::body::Body;
@@ -140,7 +141,14 @@ fn source(req: &Request, url: &str) -> Option<Request> {
 }
 
 /// What a source that isn't answered is answered with.
-fn refused(status: StatusCode) -> Response {
+fn refused(src: &Response) -> Response {
+    let status = src.status();
+    // One that says when to come back (its service moves, or is in maintenance) says it here too.
+    if let (StatusCode::SERVICE_UNAVAILABLE, Some(after)) = (status, src.headers().get(header::RETRY_AFTER)) {
+        let mut r = answer(status, "the image's path answered 503");
+        r.headers_mut().insert(header::RETRY_AFTER, after.clone());
+        return r;
+    }
     answer(if status.is_server_error() { StatusCode::BAD_GATEWAY } else { status }, &format!("the image's path answered {}", status.as_u16()))
 }
 
@@ -165,7 +173,7 @@ fn said_so(h: &HeaderMap) -> bool {
 /// isn't. Asked for by somebody it may know (`asked`: the request's headers), it has to say that it is.
 fn for_everyone(asked: &HeaderMap, h: &HeaderMap) -> bool {
     let its_own = says(h, &["cache-control", "cdn-cache-control"]).iter().any(|d| matches!(d.as_str(), "private" | "no-store" | "no-cache"));
-    let varies = says(h, &["vary"]).iter().any(|n| !matches!(n.as_str(), "" | "accept" | "accept-encoding" | "origin"));
+    let varies = says(h, &["vary"]).iter().any(|n| !matches!(n.as_str(), "" | "accept" | "accept-encoding" | "origin" | "access-control-request-method" | "access-control-request-headers"));
     !its_own && !varies && !h.contains_key(header::SET_COOKIE) && (!tells_who(asked) || said_so(h))
 }
 
@@ -193,29 +201,31 @@ pub(crate) async fn serve(apps: Arc<Apps>, service: String, env: String, req: Re
         return answer(StatusCode::BAD_REQUEST, "url is the image's path on this host (/hero.jpg)");
     };
     // (Who may be somebody to the app only gets what it said is everyone's: strangers may have been shown another.)
-    if let Some(k) = apps.images.get(&key).filter(|k| k.said || !tells_who(req.headers())) {
-        crate::public::mark_ask(&mut inner);
-        let r = crate::public::serve(apps.clone(), service, env, None, inner).await;
-        if !r.status().is_success() {
-            return refused(r.status());
-        }
+    let kept = apps.images.get(&key).filter(|k| k.said || !tells_who(req.headers()));
+    crate::public::mark_ask(&mut inner, kept.is_some());
+    let src = crate::public::serve(apps.clone(), service, env, None, inner).await;
+    // Only this says that the kept one may go out. Any other answer is the source's, as if none were kept.
+    if let (Some(k), StatusCode::NO_CONTENT) = (kept, src.status()) {
         // (Kept before the environment closed: no longer everyone's.)
-        let closed = says(r.headers(), &["cache-control"]).iter().any(|d| d == "private");
+        let closed = says(src.headers(), &["cache-control"]).iter().any(|d| d == "private");
         let mut made = respond(k, "hit");
         if closed {
             crate::public::visitors_own(made.headers_mut());
         }
         return made;
     }
-    let src = crate::public::serve(apps.clone(), service, env, None, inner).await;
     if src.status() != StatusCode::OK {
-        return refused(src.status());
+        return refused(&src);
     }
     let is_image = src.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("image/"));
     if !is_image {
         return answer(StatusCode::UNSUPPORTED_MEDIA_TYPE, "the url isn't an image (its Content-Type isn't image/*)");
     }
-    let (shared, said) = (for_everyone(req.headers(), src.headers()), said_so(src.headers()));
+    // Kept where the deployment that's in its key says that it answers everybody alike. (An older node says nothing,
+    // and while a deploy goes live, or for a page from before it, an earlier one answers.)
+    let alike = src.headers().get(crate::public::ALIKE).is_some_and(|d| d.as_bytes() == live.as_bytes());
+    let shared = alike && for_everyone(req.headers(), src.headers());
+    let said = said_so(src.headers());
     // The source's own caching (a site's files are its); else a minute, in others' caches too when it's everyone's.
     let cache_control = src.headers().get(header::CACHE_CONTROL).cloned().unwrap_or_else(|| HeaderValue::from_static(if shared { "public, max-age=60" } else { "private, max-age=60" }));
     let mut vary: Vec<HeaderValue> = if shared { Vec::new() } else { src.headers().get_all(header::VARY).iter().cloned().collect() };

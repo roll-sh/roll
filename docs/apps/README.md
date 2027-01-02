@@ -4325,12 +4325,14 @@ site's files and an app's answers both work; only a path of its own, never a URL
 only an answer that says it's an image. What's made is kept on the node (64 MiB, the newest
 kept; `x-roll-image: hit`), keyed by the environment, its live deployment, the host, the path and
 the plan, so a deploy never answers an old file's image; it carries the source's own
-`Cache-Control`, or a minute. Kept is what's the same for every visitor: a site's files are, and an
-app's answer unless it says `private`, `no-store` or `no-cache`, sets a cookie or varies by anything
-but `Accept`, `Accept-Encoding` and `Origin`. For a visitor with a cookie or `Authorization` the app
-says so itself, with `public` or `s-maxage`; without, the image is made for each of their requests,
-so an app with many pictures does well to send `Cache-Control: public`. A kept image counts against
-the environment's rate limit as its source would. At most two transforms run at once on a node. `images.rs`'s tests.
+`Cache-Control`, or a minute. Kept is what's the same for every visitor: nothing where an edge
+function runs, a site's rule has a condition or sends the path elsewhere, traffic is split or a
+rollout is under way; else a site's files are, and an app's answer unless it says `private`,
+`no-store` or `no-cache`, sets a cookie or varies by anything but `Accept`, `Accept-Encoding` and
+`Origin`. For a visitor with a cookie or `Authorization` the app says so itself, with `public` or
+`s-maxage`; without, the image is made for each of their requests, so an app with many pictures
+does well to send `Cache-Control: public`. A kept image counts against the environment's rate
+limit as its source would. At most two transforms run at once on a node. `images.rs`'s tests.
 
 ## Views
 
