@@ -163,12 +163,23 @@ fn fixed_int(ty: &CqlType, s: &str, dialect: Dialect) -> Result<Bytes, MarshalEr
     }))
 }
 
-/// ScyllaDB's varint text: decimal, or octal with a leading zero (`-00012` is -10).
+/// ScyllaDB's varint text: decimal, octal with a leading zero (`-00012` is -10), or hexadecimal after `0x`.
 fn scylla_varint(s: &str) -> Option<num_bigint::BigInt> {
     let (neg, d) = match s.strip_prefix('-') {
         Some(d) => (true, d),
-        None => (false, s.strip_prefix('+').unwrap_or(s)),
+        None if s.starts_with('+') => return None,
+        None => (false, s),
     };
+    if let Some(h) = d.strip_prefix("0x").or_else(|| d.strip_prefix("0X")) {
+        if h.is_empty() {
+            return Some(num_bigint::BigInt::from(0));
+        }
+        if h.len() as u64 > crate::num::MOST_DIGITS || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let v = num_bigint::BigInt::parse_bytes(h.as_bytes(), 16)?;
+        return Some(if neg { -v } else { v });
+    }
     if d.len() > 1 && d.starts_with('0') {
         if !d.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
             return None;
