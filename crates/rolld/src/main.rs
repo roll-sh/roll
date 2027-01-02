@@ -773,7 +773,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let weak = std::sync::Arc::downgrade(&s.control);
         holds.push(("search", Box::new(move || Some(weak.upgrade()?.node.held_bytes()))));
     }
-    logs::watch_memory(cluster.node_id().to_string(), memory);
+    logs::watch_memory(cluster.node_id().to_string(), home.clone(), memory);
 
     // Workspace projects: always on (docs/workspace.md); roll apps places its services there.
     let workspace = workspace::open(&args, &home)?;
