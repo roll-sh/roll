@@ -665,6 +665,10 @@ pub struct Apps {
     lives: Mutex<HashMap<String, Arc<EnvLive>>>,
     queues: Mutex<HashMap<String, Arc<Notify>>>,
     cancels: Mutex<HashMap<String, CancellationToken>>,
+    /// What's on this node's disk of uploaded images ([`image_upload::Room`]).
+    images_unpacked: image_upload::Room,
+    /// The deployments run here, each with its run's id ([`Store::begin_deploy_run`]).
+    deploy_runs: Mutex<HashMap<String, String>>,
     /// Jobs running on this node: id → its environment (`env_key`). Bounded per environment and
     /// per node, and canceled when the environment goes from this node.
     running_jobs: Mutex<HashMap<String, String>>,
@@ -1324,6 +1328,8 @@ impl Apps {
             lives: Mutex::new(HashMap::new()),
             queues: Mutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
+            images_unpacked: Default::default(),
+            deploy_runs: Default::default(),
             running_jobs: Mutex::new(HashMap::new()),
             copies: Mutex::default(),
             copy_logins: Mutex::default(),

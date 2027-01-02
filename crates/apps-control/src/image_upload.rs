@@ -7,9 +7,15 @@
 //! read from the config blob the manifest names, so one built for another processor (an Apple
 //! Silicon Mac's arm64) is refused before it's started rather than failing with "exec format
 //! error".
+//!
+//! It's unpacked to the node's disk, one at a time and [`UNPACKED_MAX`] at most, and all that are there at once take
+//! half of what the disk would have free without them ([`Room`]).
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tar::EntryType;
 
 /// The names an OCI index may carry for an image.
@@ -24,6 +30,124 @@ const NAME_MAX: usize = 4 << 10;
 /// Files and directories in an archive (one of a hundred layers has a few hundred).
 const ENTRIES_MAX: usize = 10_000;
 
+/// An archive unpacked, with all that it says of its files.
+pub const UNPACKED_MAX: u64 = 10 << 30;
+/// How much of one is written before the disk is looked at again.
+const LOOKS_AGAIN: u64 = 16 << 20;
+/// How long one waits for another to be unpacked.
+const WAITS: Duration = Duration::from_secs(300);
+
+/// What a node unpacks of uploaded images: one at a time, and the bytes of all that are still on its disk.
+pub struct Room {
+    one: Arc<tokio::sync::Semaphore>,
+    held: Arc<AtomicU64>,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Room { one: Arc::new(tokio::sync::Semaphore::new(1)), held: Arc::default() }
+    }
+}
+
+/// An archive without names on this node's disk. It goes from there with this.
+pub struct Archive {
+    path: tempfile::TempPath,
+    _held: Held,
+}
+
+impl Archive {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Bytes on the disk, counted until it's let go.
+struct Held {
+    all: Arc<AtomicU64>,
+    mine: u64,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.all.fetch_sub(self.mine, Ordering::SeqCst);
+    }
+}
+
+impl Held {
+    /// `n` more, where `free` is what the disk has now. What's held is on it already, so it would have both without them.
+    fn more(&mut self, n: u64, free: u64) -> bool {
+        let fits = |held: u64| held.checked_add(n).filter(|h| *h <= free.saturating_add(held) / 2);
+        let ok = self.all.try_update(Ordering::SeqCst, Ordering::SeqCst, fits).is_ok();
+        if ok {
+            self.mine += n;
+        }
+        ok
+    }
+}
+
+/// The unpacked archive as it's written: room for it is taken before.
+struct Written {
+    file: std::fs::File,
+    held: Held,
+    /// Taken and not written yet.
+    left: u64,
+    dir: PathBuf,
+}
+
+impl Write for Written {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        while self.left < b.len() as u64 {
+            let free = roll_uploads::disk_room(&self.dir).unwrap_or(u64::MAX);
+            if !self.held.more(LOOKS_AGAIN, free) {
+                tracing::warn!(free_mib = free >> 20, held_mib = self.held.all.load(Ordering::SeqCst) >> 20, "apps: no room on this node's disk for an uploaded image");
+                return Err(std::io::Error::other("this server's disk has no room for the image now: deploy it again in a moment"));
+            }
+            self.left += LOOKS_AGAIN;
+        }
+        let n = self.file.write(b)?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// What's read of an archive, up to a limit.
+struct UpTo<R> {
+    from: R,
+    left: u64,
+}
+
+impl<R: Read> Read for UpTo<R> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.from.read(b)?;
+        self.left = self.left.checked_sub(n as u64).ok_or_else(|| std::io::Error::other(format!("the image is over {} GiB unpacked", UNPACKED_MAX >> 30)))?;
+        Ok(n)
+    }
+}
+
+impl Room {
+    /// `input` unpacked to the new file `out` without its names, and the image's platform.
+    pub(crate) async fn unpack(&self, input: impl Read + Send + 'static, out: PathBuf) -> anyhow::Result<(Archive, Option<String>)> {
+        let one = tokio::time::timeout(WAITS, self.one.clone().acquire_owned()).await.map_err(|_| anyhow::anyhow!("this server is unpacking other images: deploy it again in a moment"))??;
+        let held = Held { all: self.held.clone(), mine: 0 };
+        // (It goes on if nobody waits for it any more, and all of it is let go when it ends.)
+        tokio::task::spawn_blocking(move || {
+            let _one = one;
+            let dir = out.parent().unwrap_or(Path::new("/")).to_path_buf();
+            std::fs::create_dir_all(&dir)?;
+            let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&out)?;
+            let path = tempfile::TempPath::try_from_path(&out)?;
+            let mut out = Written { file, held, left: 0, dir };
+            let platform = untagged(input, &mut out)?;
+            Ok((Archive { path, _held: out.held }, platform))
+        })
+        .await?
+    }
+}
+
 /// An image's config, as far as it's looked at.
 #[derive(serde::Deserialize)]
 struct Config {
@@ -35,16 +159,15 @@ struct Config {
 
 /// `input` (a `docker save` archive) written to `out` without any name in it; the image's
 /// platform (`linux/arm64`) when its config says.
-pub fn untagged(input: impl Read, out: &Path) -> anyhow::Result<Option<String>> {
+fn untagged(input: impl Read, out: impl Write) -> anyhow::Result<Option<String>> {
     let mut input = std::io::BufReader::with_capacity(256 << 10, input);
     let mut start = Vec::new();
     (&mut input).take(2).read_to_end(&mut start)?;
     let zipped = start == [0x1f, 0x8b];
     let input = std::io::Cursor::new(start).chain(input);
     let reader: Box<dyn Read + '_> = if zipped { Box::new(flate2::read::GzDecoder::new(input)) } else { Box::new(input) };
-    let mut archive = tar::Archive::new(reader);
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(out)?;
-    let mut builder = tar::Builder::new(std::io::BufWriter::new(file));
+    let mut archive = tar::Archive::new(UpTo { from: reader, left: UNPACKED_MAX });
+    let mut builder = tar::Builder::new(std::io::BufWriter::with_capacity(256 << 10, out));
     let mut manifest = false;
     // The manifest names its config; `docker save` writes the blobs first.
     let mut config: Option<String> = None;
@@ -82,9 +205,17 @@ pub fn untagged(input: impl Read, out: &Path) -> anyhow::Result<Option<String>> 
         let path = (long.take(), pax.take());
         let path = path.0.or(path.1).unwrap_or_else(|| entry.path_bytes().into_owned());
         anyhow::ensure!(path.len() <= NAME_MAX, "a name in the archive is longer than {} KiB", NAME_MAX >> 10);
-        let path = Path::new(std::str::from_utf8(&path).map_err(|_| anyhow::anyhow!("a name in the archive isn't UTF-8"))?);
-        let name = path.to_string_lossy().trim_start_matches("./").to_string();
-        anyhow::ensure!(!path.is_absolute() && !path.components().any(|c| matches!(c, std::path::Component::ParentDir)), "the archive names {name:?}");
+        let path = std::str::from_utf8(&path).map_err(|_| anyhow::anyhow!("a name in the archive isn't UTF-8"))?;
+        // Only in its plain form (`./a` is `a`, a directory may end in `/`): whoever loads the archive may read another as
+        // one that's looked at here.
+        let mut name = path.trim_start_matches("./").to_string();
+        if kind.is_dir() {
+            name.truncate(name.trim_end_matches('/').len());
+            if matches!(name.as_str(), "" | ".") && !path.starts_with('/') {
+                continue;
+            }
+        }
+        anyhow::ensure!(!name.split('/').any(|p| matches!(p, "" | "." | "..")) && !name.chars().any(char::is_control), "the archive names {path:?}");
         anyhow::ensure!(kind.is_file() || kind.is_dir(), "{name} isn't a file or a directory");
         match name.as_str() {
             "repositories" => continue,
@@ -136,10 +267,9 @@ pub fn untagged(input: impl Read, out: &Path) -> anyhow::Result<Option<String>> 
 fn strip_names(v: &mut serde_json::Value) {
     match v {
         serde_json::Value::Object(o) => {
-            if let Some(serde_json::Value::Object(a)) = o.get_mut("annotations") {
-                for k in NAME_ANNOTATIONS {
-                    a.remove(k);
-                }
+            // (Wherever they are: Docker reads `Annotations` as `annotations`.)
+            for k in NAME_ANNOTATIONS {
+                o.remove(k);
             }
             for x in o.values_mut() {
                 strip_names(x);
@@ -153,6 +283,10 @@ fn strip_names(v: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use std::io::Read;
+
+    fn untagged(input: &[u8], out: &std::path::Path) -> anyhow::Result<Option<String>> {
+        super::untagged(input, std::fs::File::create(out)?)
+    }
 
     fn archive(files: &[(&str, &str)]) -> Vec<u8> {
         let mut b = tar::Builder::new(Vec::new());
@@ -181,7 +315,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("a.tar");
         // Its platform, from the config the manifest names.
-        assert_eq!(super::untagged(input.as_slice(), &out).unwrap().as_deref(), Some("linux/arm64"));
+        assert_eq!(untagged(&input, &out).unwrap().as_deref(), Some("linux/arm64"));
         let mut seen = std::collections::BTreeMap::new();
         for e in tar::Archive::new(std::fs::File::open(&out).unwrap()).entries().unwrap() {
             let mut e = e.unwrap();
@@ -196,6 +330,13 @@ mod tests {
         // Names longer than a header holds, said before their entries in either way.
         let (gnu, pax) = (format!("layers/{}", "g".repeat(200)), format!("layers/{}", "p".repeat(200)));
         let mut b = tar::Builder::new(Vec::new());
+        // (`tar c .` begins with `./` itself.)
+        let mut h = tar::Header::new_gnu();
+        h.as_old_mut().name[..2].copy_from_slice(b"./");
+        h.set_size(0);
+        h.set_entry_type(tar::EntryType::Directory);
+        h.set_cksum();
+        b.append(&h, &b""[..]).unwrap();
         let header = || {
             let mut h = tar::Header::new_gnu();
             h.set_size(5);
@@ -208,11 +349,29 @@ mod tests {
         b.append_data(&mut header(), "short", &b"other"[..]).unwrap();
         b.append_data(&mut { let mut h = header(); h.set_size(2); h }, "manifest.json", &b"[]"[..]).unwrap();
         let out = dir.path().join("d.tar");
-        super::untagged(b.into_inner().unwrap().as_slice(), &out).unwrap();
+        untagged(&b.into_inner().unwrap(), &out).unwrap();
         let named: Vec<String> = tar::Archive::new(std::fs::File::open(&out).unwrap()).entries().unwrap().map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(named, [gnu.as_str(), pax.as_str(), "manifest.json"]);
         // Not an image archive at all.
-        assert!(super::untagged(&*archive(&[("hello.txt", "hi")]), &dir.path().join("b.tar")).is_err());
-        assert!(super::untagged(&*archive(&[("../x", "hi"), ("manifest.json", "[]")]), &dir.path().join("c.tar")).is_err());
+        assert!(untagged(&archive(&[("hello.txt", "hi")]), &dir.path().join("b.tar")).is_err());
+        assert!(untagged(&archive(&[("../x", "hi"), ("manifest.json", "[]")]), &dir.path().join("c.tar")).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_archive_is_on_the_disk_while_somebody_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = std::sync::Arc::new(super::Room::default());
+        let held = || room.held.load(std::sync::atomic::Ordering::SeqCst);
+        let (a, b) = (dir.path().join("files/a"), dir.path().join("files/b"));
+        let image = || std::io::Cursor::new(archive(&[("manifest.json", "[]")]));
+        let ((one, _), (two, _)) = tokio::try_join!(room.unpack(image(), a.clone()), room.unpack(image(), b.clone())).unwrap();
+        assert!(one.path() == a && a.exists() && b.exists() && held() > 0);
+        let both = held();
+        drop(one);
+        assert!(!a.exists() && held() == both / 2);
+        drop(two);
+        // One that isn't an image leaves nothing either.
+        assert!(room.unpack(std::io::Cursor::new(archive(&[("hello.txt", "hi")])), a.clone()).await.is_err());
+        assert!(!a.exists() && !b.exists() && held() == 0);
     }
 }

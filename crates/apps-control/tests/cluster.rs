@@ -461,6 +461,50 @@ async fn a_deploy_in_flight_on_a_killed_owner_finishes_on_the_node_left() {
     }
 }
 
+/// A deploy whose node dies under it is begun again by the next one, but not for ever: after the third it
+/// fails and says why. Nodes that stop in good order don't count, however many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deploy_whose_nodes_keep_dying_ends_and_one_that_is_handed_on_goes_on() {
+    let run = async |die: bool, nodes: usize| {
+        let mut f = fleet(nodes).await;
+        let (id, dep) = f.upload(&f.nodes[0], &[("package.json", r#"{"name":"web","scripts":{"start":"node ."}}"#), ("index.js", ""), ("SLOW_BUILD", if die { "60000" } else { "4000" })]).await;
+        let path = format!("/v1/apps/services/{id}/environments/production/deploys/{dep}");
+        let mut gone = Vec::new();
+        while f.nodes.len() > 1 {
+            // (A node builds it: it has begun there.)
+            let builds = |f: &Fleet| f.nodes.iter().position(|n| n.apps.owns(&id) && Fake::count(&n.fake.counts.builds) > 0);
+            for _ in 0..600 {
+                call(&f.nodes[0].api, "GET", &path, None).await;
+                if builds(&f).is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let node = f.nodes.remove(builds(&f).expect("begun by the next owner"));
+            if die {
+                node.server.abort();
+                node.apps.deps.cluster.fault_kill();
+            } else {
+                node.apps.deps.cluster.drain(Duration::from_secs(5)).await;
+            }
+            gone.push(node);
+        }
+        let mut d = Value::Null;
+        for _ in 0..600 {
+            d = call(&f.nodes[0].api, "GET", &path, None).await.1;
+            if d["status"] == "active" || d["status"] == "failed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        (d, Fake::count(&f.nodes[0].fake.counts.builds))
+    };
+    let ((died, built), (moved, _)) = tokio::join!(run(true, 4), run(false, 5));
+    assert_eq!((died["status"].as_str(), built), (Some("failed"), 0), "{died}");
+    assert!(died["error"].as_str().unwrap().starts_with("the server it ran on stopped 3 times"), "{died}");
+    assert_eq!(moved["status"], "active", "{moved}");
+}
+
 /// The node before may move a deploy on to `building` just as the next owner takes the service, too
 /// late for the owner to have queued it again: the owner builds it all the same. (Here the other
 /// node writes that while the deploy waits behind another in its owner's queue.)

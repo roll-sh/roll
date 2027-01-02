@@ -2271,6 +2271,8 @@ impl Store {
         db.add_column("deployments", "retired_at", "INTEGER")?;
         db.add_column("deployments", "error_detail", "TEXT")?;
         db.add_column("deployments", "build_key", "TEXT")?;
+        // Its runs that began and whose node hasn't said they ended, each by its id, with spaces between ([`Store::begin_deploy_run`]).
+        db.add_column("deployments", "runs", "TEXT NOT NULL DEFAULT ''")?;
         // A failed deployment's explanation from a model (`explain::Explanation` as JSON).
         db.add_column("deployments", "explanation", "TEXT")?;
         // Whether the environment was protected when its person deployed it (none: not known, an
@@ -5193,6 +5195,31 @@ impl Store {
             c.execute("UPDATE deployments SET status = ?, finished_at = COALESCE(?, finished_at) WHERE id = ?", params![DeployStatus::Ready.as_str(), (!DeployStatus::Ready.pending()).then_some(now), id])?;
             insert_event(c, now, "deploy.ready", service, env, Some(id), data)?;
             Ok(true)
+        })
+    }
+
+    /// A run of a deployment begins on a node: how many before it were never ended, as their node died with them.
+    pub fn begin_deploy_run(&self, id: &str, run: &str) -> Result<usize> {
+        self.write(|c| {
+            let runs: Option<String> = c.query_row("SELECT runs FROM deployments WHERE id = ?", [id], |r| r.get(0)).optional()?;
+            let runs = runs.unwrap_or_default();
+            c.execute("UPDATE deployments SET runs = ? WHERE id = ?", params![format!("{runs} {run}").trim(), id])?;
+            Ok(runs.split_whitespace().count())
+        })
+    }
+
+    /// A deployment's runs that haven't ended, as far as their nodes said.
+    pub fn deploy_runs(&self, id: &str) -> Result<usize> {
+        Ok(self.db.query_row("SELECT runs FROM deployments WHERE id = ?", [id], |r| r.get::<_, String>(0))?.split_whitespace().count())
+    }
+
+    /// It ended, or its node gives the service back in good order, maybe after the next one began.
+    pub fn end_deploy_run(&self, id: &str, run: &str) -> Result<()> {
+        self.write(|c| {
+            let Some(runs) = c.query_row("SELECT runs FROM deployments WHERE id = ?", [id], |r| r.get::<_, String>(0)).optional()? else { return Ok(()) };
+            let left: Vec<&str> = runs.split_whitespace().filter(|r| *r != run).collect();
+            c.execute("UPDATE deployments SET runs = ? WHERE id = ?", params![left.join(" "), id])?;
+            Ok(())
         })
     }
 

@@ -161,8 +161,8 @@ impl Drop for Sent {
     }
 }
 
-/// How much more uploads may write to the disk `path` is on ([`DISK_LEFT`]).
-fn disk_room(path: &Path) -> Option<u64> {
+/// How much more uploads may write to the disk `path` is on ([`DISK_LEFT`]). None if it can't be told.
+pub fn disk_room(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
