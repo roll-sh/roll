@@ -236,6 +236,11 @@ impl Group {
     }
 }
 
+/// The most assignment protocols a member may name (clients name one to five), and the most bytes of
+/// metadata it may have for all of them.
+const MAX_PROTOCOLS: usize = 50;
+const MAX_METADATA: usize = 1 << 20;
+
 type Key = (String, String);
 type Idle = (Option<i64>, HashMap<String, Instant>);
 
@@ -289,7 +294,15 @@ impl Groups {
         code_sql::lock(&self.idle).remove(stream);
     }
 
-    pub async fn join(&self, b: &Broker, stream: &str, req: JoinRequest) -> JoinResult {
+    pub async fn join(&self, b: &Broker, stream: &str, mut req: JoinRequest) -> JoinResult {
+        let metadata: usize = req.protocols.iter().map(|(_, m)| m.len()).sum();
+        if req.protocols.len() > MAX_PROTOCOLS || metadata > MAX_METADATA {
+            return JoinResult::error(ResponseError::InconsistentGroupProtocol, &req.member_id);
+        }
+        // (A member stays for long. A slice would keep the whole request it came with.)
+        for (_, m) in &mut req.protocols {
+            *m = Bytes::copy_from_slice(m);
+        }
         let rx = match self.join_now(b, stream, req) {
             Ok(r) => return r,
             Err(rx) => rx,
@@ -576,7 +589,7 @@ impl Groups {
                     g.sync_deadline = None;
                     let ids: Vec<String> = g.members.keys().cloned().collect();
                     for id in ids {
-                        let a = assignments.get(&id).cloned().unwrap_or_default();
+                        let a = assignments.get(&id).map(|a| Bytes::copy_from_slice(a)).unwrap_or_default();
                         let result = ok(&g, a.clone());
                         let m = g.members.get_mut(&id).unwrap();
                         m.assignment = a;

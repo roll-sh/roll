@@ -134,7 +134,7 @@ pub async fn produce_records(api: &Api, stream: &Arc<Stream>, topic: &Arc<Topic>
             Ok(batches)
         })();
         let result = match batches {
-            Ok(batches) => produce::check(topic, &batches).await.and_then(|()| produce::append(b, stream, topic, &partition, &batches)),
+            Ok(batches) => produce::check(stream, topic, &batches).await.and_then(|()| produce::append(b, stream, topic, &partition, &batches)),
             Err(e) => Err(e),
         };
         match result {
@@ -531,9 +531,9 @@ impl Serialize for Records {
 }
 
 /// An answer with records, of `size` bytes or so. A large one takes a while to write, as unpacking does.
-pub async fn answer(a: impl Serialize + Send + 'static, size: usize) -> ApiResult<Response> {
+pub async fn answer(stream: &Stream, a: impl Serialize + Send + 'static, size: usize) -> ApiResult<Response> {
     let write = move || serde_json::to_vec(&a);
-    let body = records::apart(size > TIDY, write).await.map_err(KafkaError::internal)?;
+    let body = records::apart(&stream.unpacking, size > TIDY, write).await.map_err(KafkaError::storage)?;
     let json = [(header::CONTENT_TYPE, "application/json")];
     Ok((json, body.map_err(KafkaError::internal)?).into_response())
 }
@@ -627,7 +627,7 @@ pub async fn read_records(b: &Broker, stream: &Stream, topic: &Topic, p: i32, of
         };
         let failed = |e: KafkaError| (e, r.high_watermark, r.log_start);
         let cut;
-        (cut, out) = records::apart(packed, taking).await.map_err(|e| failed(KafkaError::internal(e)))?;
+        (cut, out) = records::apart(&stream.unpacking, packed, taking).await.map_err(|e| failed(KafkaError::storage(e)))?;
         let cut = cut.map_err(failed)?;
         if cut {
             break;
@@ -789,7 +789,7 @@ async fn read_one(State(api): S, Path((s, t, p)): Path<(String, String, i32)>, Q
                 records: Records(r.records),
                 topic: topic.name.clone(),
             };
-            return answer(a, size).await;
+            return answer(&stream, a, size).await;
         }
         wait_any(std::slice::from_mut(&mut rx), deadline).await;
     }
@@ -886,7 +886,7 @@ async fn read_topic(State(api): S, Path((s, t)): Path<(String, String)>, Query(q
     let mut pos = initial_positions(&api.b, &stream, &topic, &q, q.committed()?).await?;
     let records = read_many(&api, &stream, &topic, &mut pos, q.opts()?, q.wait()).await?;
     let size = records.iter().map(|r| r.size).sum();
-    answer(ReadTopic { cursor: format_cursor(&pos), records: Records(records), topic: topic.name.clone() }, size).await
+    answer(&stream, ReadTopic { cursor: format_cursor(&pos), records: Records(records), topic: topic.name.clone() }, size).await
 }
 
 /// Positions from `cursor`, else `timestamp`/`from` for every selected partition. Partitions a

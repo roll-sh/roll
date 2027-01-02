@@ -1,7 +1,7 @@
 //! Consumer group APIs: coordinator lookup, membership, committed offsets and group admin.
 
 use super::metadata::{GROUP_OPS, OPS_OMITTED};
-use super::{Ctx, Handled, later, s};
+use super::{Ctx, Handled, later, once, s};
 use crate::groups::{JoinRequest, SyncRequest};
 use crate::ids::now;
 use crate::store::OffsetRow;
@@ -354,9 +354,7 @@ pub fn offset_delete(ctx: &Ctx, req: OffsetDeleteRequest) -> OffsetDeleteRespons
 
 pub fn describe(ctx: &Ctx, req: DescribeGroupsRequest) -> DescribeGroupsResponse {
     let ops = if req.include_authorized_operations { GROUP_OPS } else { OPS_OMITTED };
-    let groups = req
-        .groups
-        .into_iter()
+    let groups = once(req.groups)
         .map(|g| match ctx.b.groups.describe(&ctx.b, &ctx.stream.id, &g) {
             Some(info) => DescribedGroup::default()
                 .with_group_id(g)

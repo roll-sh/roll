@@ -466,17 +466,23 @@ fn parse_segment_name(name: &str) -> Option<i64> {
 /// Reads `max_bytes + slack` at a time (the sparse index puts the start up to an index interval
 /// before the target).
 pub fn read_local(r: &LocalRead, offset: i64, upper: i64, max_bytes: usize, slack: u64) -> io::Result<Bytes> {
+    read_local_within(r, offset, upper, max_bytes, slack, usize::MAX).map(|r| r.expect("any size may be read"))
+}
+
+/// [`read_local`], unless that's a single batch of more than `whole` bytes (and than it reads at a time): then
+/// how large that is, and it isn't read.
+pub fn read_local_within(r: &LocalRead, offset: i64, upper: i64, max_bytes: usize, slack: u64, whole: usize) -> io::Result<Result<Bytes, usize>> {
     let mut pos = r.pos;
     loop {
         if pos >= r.end {
-            return Ok(Bytes::new());
+            return Ok(Ok(Bytes::new()));
         }
         let want = (max_bytes as u64).saturating_add(slack).min(r.end - pos);
         let buf = read_at(&r.file, pos, want)?;
         let mut at = 0;
         let found = loop {
             match batch::parse_header(&buf[at..]) {
-                Ok(h) if h.base_offset >= upper => return Ok(Bytes::new()),
+                Ok(h) if h.base_offset >= upper => return Ok(Ok(Bytes::new())),
                 Ok(h) if h.last_offset() >= offset => break Some(at),
                 Ok(h) => at += h.size,
                 Err(BatchError::Truncated) => break None,
@@ -484,7 +490,7 @@ pub fn read_local(r: &LocalRead, offset: i64, upper: i64, max_bytes: usize, slac
             }
         };
         if let Some(at) = found {
-            return Ok(batch::slice_for_fetch(&buf.slice(at..), offset, upper, max_bytes));
+            return Ok(Ok(batch::slice_for_fetch(&buf.slice(at..), offset, upper, max_bytes)));
         }
         if at > 0 {
             pos += at as u64;
@@ -493,13 +499,16 @@ pub fn read_local(r: &LocalRead, offset: i64, upper: i64, max_bytes: usize, slac
         // A single batch larger than the read: fetch it whole.
         let prefix = read_at(&r.file, pos, batch::LOG_OVERHEAD as u64)?;
         let size = batch::batch_size(&prefix).ok_or_else(|| io::Error::other(BatchError::Truncated))?;
-        let whole = read_at(&r.file, pos, size as u64)?;
-        let h = batch::parse_header(&whole).map_err(io::Error::other)?;
+        if size > whole {
+            return Ok(Err(size));
+        }
+        let all = read_at(&r.file, pos, size as u64)?;
+        let h = batch::parse_header(&all).map_err(io::Error::other)?;
         if h.base_offset >= upper {
-            return Ok(Bytes::new());
+            return Ok(Ok(Bytes::new()));
         }
         if h.last_offset() >= offset {
-            return Ok(whole);
+            return Ok(Ok(all));
         }
         pos += size as u64;
     }

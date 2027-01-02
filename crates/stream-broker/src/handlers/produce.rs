@@ -64,7 +64,7 @@ impl Durable {
 /// Whether `topic` takes these batches, as far as their records say. To ask before [`append`]. It may
 /// wait, and nothing overtakes it: a connection's next request is read once [`produce`] is through, and
 /// that takes one partition after the other. So a producer's sequence numbers arrive in order.
-pub async fn check(topic: &Topic, batches: &[Bytes]) -> Result<(), KafkaError> {
+pub async fn check(stream: &Stream, topic: &Topic, batches: &[Bytes]) -> Result<(), KafkaError> {
     let e = topic.effective();
     if !e.compact {
         return Ok(());
@@ -85,7 +85,7 @@ pub async fn check(topic: &Topic, batches: &[Bytes]) -> Result<(), KafkaError> {
             read.map(|()| keyed)
         };
         let packed = batch::parse_header(bt).is_ok_and(|h| h.compression() != 0);
-        match records::apart(packed, keyed).await.map_err(KafkaError::internal)? {
+        match records::apart(&stream.unpacking, packed, keyed).await.map_err(KafkaError::storage)? {
             Ok(true) => {}
             Ok(false) => return Err(KafkaError::new(ResponseError::InvalidRecord, "Compacted topic cannot accept message without key".to_string())),
             Err(e) => {
@@ -175,7 +175,7 @@ pub async fn produce(ctx: Ctx, req: ProduceRequest) -> Handled {
                         }
                     }
                     if verified.is_ok() {
-                        verified = check(&topic, &batches).await;
+                        verified = check(&ctx.stream, &topic, &batches).await;
                     }
                     verified.and_then(|()| append(&ctx.b, &ctx.stream, &topic, &p, &batches))
                 }
