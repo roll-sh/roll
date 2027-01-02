@@ -1545,3 +1545,19 @@ async fn a_search_drains_keys_end_when_no_drain_has_them() {
     assert!(call(&n.api, "DELETE", &drain, None).await.0.is_success());
     assert!(alive().is_empty(), "{:?}", alive());
 }
+
+/// A node keeps what it made of a picture of another node's service, whose owner says that it's everyone's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_picture_is_kept_at_the_node_that_was_asked() {
+    let f = fleet(2).await;
+    let (id, h) = f.image_service(&f.nodes[0], "pics").await;
+    let (owner, other) = f.owner_and_other(&id);
+    let mut how = Vec::new();
+    for n in [other, other, owner, owner] {
+        let r = Request::builder().uri("/__roll/image?url=/portraits/a%3Fh%3Dcache-control:public&w=640&f=png").header("host", h.as_str()).body(Body::empty()).unwrap();
+        let r = n.public.clone().oneshot(r).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        how.push(r.headers()["x-roll-image"].to_str().unwrap().to_string());
+    }
+    assert_eq!(how, ["miss", "hit", "miss", "hit"]);
+}
