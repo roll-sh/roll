@@ -443,7 +443,7 @@ impl UserFunctions for Provider {
             return Vec::new();
         };
         let d = db.dialect();
-        let enabled = db.config().settings.user_defined_functions_enabled;
+        let enabled = db.config().functions_enabled();
         let mut out: Vec<Arc<dyn Function>> = Vec::new();
         for f in ks.functions.iter().filter(|f| f.name == name) {
             if let Some(u) = UserFn::from_meta(ks, f, d, enabled) {

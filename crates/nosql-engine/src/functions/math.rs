@@ -217,9 +217,18 @@ fn compute(op: Op, ty: &CqlType, b: &[u8]) -> Result<Bytes> {
 
 /// `DecimalType`'s `abs` / `exp` / `log` / `log10` / `round`.
 fn decimal_op(op: Op, x: &Dec) -> Result<Dec> {
+    if op != Op::Abs && nosql_types::num::is_long(&x.unscaled) {
+        return Err(arith(ArithError("Overflow")));
+    }
     let p = bigdec::precision_for(x);
     match op {
         Op::Abs => Ok(x.abs()),
+        Op::Round if x.signum() == 0 => Ok(Dec::zero()),
+        Op::Exp if x.signum() == 0 => Ok(Dec::one()),
+        Op::Exp | Op::Log | Op::Log10 if x.precision() > bigdec::MOST_PRECISE => Err(arith(ArithError("Overflow"))),
+        // (So small that it's nothing, however small.)
+        Op::Round if x.scale > x.precision() as i64 + 1 => Ok(Dec::zero()),
+        _ if x.scale.unsigned_abs() > nosql_types::num::MOST_ZEROS => Err(arith(ArithError("Overflow"))),
         Op::Round => Ok(x.set_scale(0, bigdec::Mode::HalfUp)),
         Op::Exp => bigdec::exp(x, p).map_err(arith),
         Op::Log => {

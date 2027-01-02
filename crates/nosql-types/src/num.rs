@@ -18,6 +18,27 @@ use num_traits::{Signed, ToPrimitive, Zero};
 /// notation; a peer-supplied scale of ±2^31 must not allocate gigabytes.
 const MAX_PLAIN_ZEROS: u64 = 1 << 20;
 
+/// The zeros that bringing two decimals to one scale may add.
+pub const MOST_ZEROS: u64 = 10_000;
+
+/// The digits a number may have to be read from text, written as text, multiplied or divided.
+pub const MOST_DIGITS: u64 = 100_000;
+
+/// Whether `v` has more than [`MOST_DIGITS`], give or take a few hundred (by its bits: ten of them are three digits).
+pub fn is_long(v: &BigInt) -> bool {
+    v.bits() > MOST_DIGITS * 10 / 3
+}
+
+/// What a number with more is answered with.
+fn too_long() -> crate::MarshalError {
+    crate::MarshalError::new(format!("a number of more than {MOST_DIGITS} digits can't be converted to text"))
+}
+
+/// A varint as text.
+pub fn varint_text(v: &BigInt) -> Result<String, crate::MarshalError> {
+    if is_long(v) { Err(too_long()) } else { Ok(v.to_string()) }
+}
+
 /// A decoded `decimal`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Decimal {
@@ -38,7 +59,7 @@ pub fn varint_to_bytes(v: &BigInt) -> Vec<u8> {
 /// Parses a base-10 integer as `new BigInteger(String)` does: optional sign, digits only.
 pub fn parse_varint(s: &str) -> Option<BigInt> {
     let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.is_empty() || digits.len() as u64 > MOST_DIGITS || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     s.parse::<BigInt>().ok()
@@ -87,7 +108,7 @@ impl Decimal {
             Some(i) => (&mant[..i], &mant[i + 1..]),
             None => (mant, ""),
         };
-        if int.is_empty() && frac.is_empty() {
+        if int.is_empty() && frac.is_empty() || (int.len() + frac.len()) as u64 > MOST_DIGITS {
             return None;
         }
         if !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
@@ -122,6 +143,14 @@ impl Decimal {
 
     pub fn is_zero(&self) -> bool {
         self.unscaled.is_zero()
+    }
+
+    /// The text a dialect has for it, if it isn't too long for one ([`MOST_DIGITS`]).
+    pub fn text(&self, scylla: bool) -> Result<String, crate::MarshalError> {
+        if is_long(&self.unscaled) {
+            return Err(too_long());
+        }
+        Ok(if scylla { self.to_scylla_string() } else { self.to_java_string() })
     }
 
     /// `BigDecimal.toString()`: plain when the scale is non-negative and the adjusted exponent is
@@ -218,15 +247,32 @@ impl Decimal {
 
     /// Correctly rounded conversion (`BigDecimal.doubleValue`).
     pub fn to_f64(&self) -> f64 {
-        format!("{}e{}", self.unscaled, -(self.scale as i64))
-            .parse()
-            .unwrap_or(f64::NAN)
+        self.float_text().parse().unwrap_or(f64::NAN)
     }
 
     pub fn to_f32(&self) -> f32 {
-        format!("{}e{}", self.unscaled, -(self.scale as i64))
-            .parse()
-            .unwrap_or(f32::NAN)
+        self.float_text().parse().unwrap_or(f32::NAN)
+    }
+
+    /// What a float is read from: of a long number (see [`is_long`]) only the first digits, which decide.
+    fn float_text(&self) -> String {
+        if !is_long(&self.unscaled) {
+            return format!("{}e{}", self.unscaled, -(self.scale as i64));
+        }
+        let digits = (self.unscaled.bits() as f64 * std::f64::consts::LOG10_2) as i64;
+        let sign = if self.unscaled.is_negative() { "-" } else { "" };
+        match digits - self.scale as i64 {
+            400.. => format!("{sign}1e400"),
+            ..-400 => format!("{sign}0"),
+            _ => {
+                let rest = digits - 2_000;
+                let p = pow10(rest as u32);
+                let first = &self.unscaled / &p;
+                // (If there are more, a digit that isn't 0 says so.)
+                let more = u8::from(&first * &p != self.unscaled);
+                format!("{first}{more}e{}", rest - 1 - self.scale as i64)
+            }
+        }
     }
 
     /// The integer part, truncated toward zero (`BigDecimal.toBigInteger`). `None` when a
@@ -234,7 +280,7 @@ impl Decimal {
     pub fn to_bigint_trunc(&self) -> Option<BigInt> {
         if self.scale <= 0 {
             let k = self.scale.unsigned_abs() as u64;
-            if k > MAX_PLAIN_ZEROS && !self.unscaled.is_zero() {
+            if k > MOST_DIGITS && !self.unscaled.is_zero() {
                 return None;
             }
             Some(&self.unscaled * pow10(k as u32))
@@ -396,16 +442,20 @@ fn cmp_decimal_parts(a: &BigInt, sa: i32, b: &BigInt, sb: i32) -> Ordering {
     if sa == sb {
         return a.cmp(b);
     }
-    // Compare orders of magnitude first so we never scale by a huge power of ten.
-    let da = a.magnitude().to_string().len() as i64;
-    let db = b.magnitude().to_string().len() as i64;
-    let adj_a = da - 1 - sa as i64;
-    let adj_b = db - 1 - sb as i64;
-    if adj_a != adj_b {
-        let o = adj_a.cmp(&adj_b);
+    // Compare orders of magnitude first so we never scale by a huge power of ten: the fewest and the most digits that so many bits
+    // can be, before the point.
+    let order = |v: &BigInt, scale: i32| {
+        let bits = v.bits() as f64;
+        let least = ((bits - 1.0) * std::f64::consts::LOG10_2).floor() as i64;
+        let most = (bits * std::f64::consts::LOG10_2).ceil() as i64;
+        (least - scale as i64, most - scale as i64)
+    };
+    let ((least_a, most_a), (least_b, most_b)) = (order(a, sa), order(b, sb));
+    if most_a < least_b || most_b < least_a {
+        let o = most_a.cmp(&least_b);
         return if siga.is_negative() { o.reverse() } else { o };
     }
-    // Same magnitude: the scale difference equals the digit-count difference, so it is bounded
+    // About the same magnitude: the scale difference is about the digit-count difference, so it is bounded
     // by the bytes present.
     let diff = sa as i64 - sb as i64;
     if diff > 0 {

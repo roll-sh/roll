@@ -78,6 +78,8 @@ pub struct NosqlConfig {
     pub alternator_https_port: Option<u16>,
     /// DNS suffix of Alternator host names (`alternator.example.com` → `<id>.alternator.example.com`).
     pub alternator_domain: Option<String>,
+    /// Whether databases that enable user-defined functions can make and call them here.
+    pub functions: bool,
     /// ScyllaDB's REST API (`nodetool`).
     pub rest_port: Option<u16>,
     /// The CQL listeners use TLS.
@@ -139,6 +141,7 @@ impl NosqlConfig {
             alternator_port: Some(58000),
             alternator_https_port: None,
             alternator_domain: None,
+            functions: true,
             rest_port: Some(59100),
             tls: false,
             domain: None,
@@ -320,6 +323,7 @@ pub fn spec_for(cfg: &NosqlConfig, d: &NosqlDb) -> Result<DbSpec> {
     c.datacenter = d.datacenter.clone();
     c.rack = d.rack.clone();
     c.native_port = cfg.cql_port;
+    c.functions = cfg.functions;
     if let Ok(ip) = cfg.public_host.parse() {
         c.address = ip;
     }

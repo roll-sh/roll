@@ -29,6 +29,7 @@ typedef struct {
     int expired;
     long long deadline_ns;
     void *host;
+    unsigned steps;     /* of loops in C, since the time was looked at */
 } nl_bounds;
 
 /* A Rust callback's out-parameter: an error message (NL_RAISE) or a decimal's bytes
@@ -75,9 +76,20 @@ static int nl_panic(lua_State *L) {
     return 0;
 }
 
+/* The message of a call that's stopped. Made with the state: nothing can be allocated by then, and trying to collects it all. */
+static const char TIMEOUT = 0;
+
+static void push_timeout(lua_State *L) {
+    lua_rawgetp(L, LUA_REGISTRYINDEX, &TIMEOUT);
+}
+
 lua_State *nl_newstate(nl_bounds *b) {
     lua_State *L = lua_newstate(bounded_alloc, b);
-    if (L != NULL) lua_atpanic(L, nl_panic);
+    if (L != NULL) {
+        lua_atpanic(L, nl_panic);
+        lua_pushliteral(L, "timeout");
+        lua_rawsetp(L, LUA_REGISTRYINDEX, &TIMEOUT);
+    }
     return L;
 }
 
@@ -98,7 +110,18 @@ nl_bounds *nl_bounds_of(lua_State *L) {
     return bounds_of(L);
 }
 
-/* Every 1000 instructions (every instruction once stopped). */
+/* The same a little less exactly (it may be some ms behind), and for next to nothing. */
+static long long coarse_ns(void) {
+#ifdef CLOCK_MONOTONIC_COARSE
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#else
+    return nl_monotonic_ns();
+#endif
+}
+
+/* Every 100 instructions (every instruction once stopped). */
 static void deadline_hook(lua_State *L, lua_Debug *ar) {
     (void)ar;
     nl_bounds *b = bounds_of(L);
@@ -112,13 +135,49 @@ static void deadline_hook(lua_State *L, lua_Debug *ar) {
         lua_yield(L, 0);
         return;
     }
-    lua_pushliteral(L, "timeout");
+    push_timeout(L);
     lua_error(L);
 }
 
 /* Installs the deadline hook on L (threads created from L inherit it). */
 void nl_sethook(lua_State *L) {
-    lua_sethook(L, deadline_hook, LUA_MASKCOUNT, 1000);
+    lua_sethook(L, deadline_hook, LUA_MASKCOUNT, 100);
+}
+
+/* What the hook does, for C functions: no instruction is counted in them. They ask as they're called (ldo.c) and in each loop
+ * that isn't over by itself soon (lstrlib.c, ltablib.c). Returns only while there's time. */
+void nl_worked(lua_State *L) {
+    nl_bounds *b = bounds_of(L);
+    if (!b->armed) return;
+    if (!b->expired) {
+        if (b->deadline_ns == 0 || coarse_ns() < b->deadline_ns) return;
+        b->expired = 1;
+    }
+    lua_sethook(L, deadline_hook, LUA_MASKCOUNT, 1);
+    if (lua_isyieldable(L)) lua_yield(L, 0);
+    push_timeout(L);
+    lua_error(L);
+}
+
+/* A C function is called: the time is looked at every 4. (What takes long in one call looks at it itself, or is bounded by
+ * the memory a call may have.) */
+void nl_called(lua_State *L) {
+    nl_bounds *b = bounds_of(L);
+    if (b->expired || (++b->steps & 3) == 0) nl_worked(L);
+}
+
+/* One step of a loop that's as long as a number says: the time is looked at every 32. */
+void nl_step(lua_State *L) {
+    nl_bounds *b = bounds_of(L);
+    if (b->expired || (++b->steps & 31) == 0) nl_worked(L);
+}
+
+/* Closes the state. What the function left to be closed or finalized is stopped at its first instruction. */
+void nl_close(lua_State *L) {
+    nl_bounds *b = bounds_of(L);
+    b->armed = b->expired = 1;
+    lua_sethook(L, deadline_hook, LUA_MASKCOUNT, 1);
+    lua_close(L);
 }
 
 /* ---- the libraries ------------------------------------------------------------------------ */
@@ -157,6 +216,7 @@ static int fake_loadfile(lua_State *L) {
 
 /* `load` restricted to text chunks: binary chunks aren't verified by Lua. */
 static int text_load(lua_State *L) {
+    nl_worked(L); /* a long chunk takes ms */
     int n = lua_gettop(L);
     if (n < 2) {
         lua_settop(L, 2);

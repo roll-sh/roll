@@ -19,7 +19,7 @@
 
 #![allow(non_camel_case_types, clippy::missing_safety_doc)]
 
-use std::ffi::{c_char, c_double, c_int, c_void};
+use std::ffi::{c_char, c_double, c_int, c_uint, c_void};
 
 #[repr(C)]
 pub struct lua_State {
@@ -73,6 +73,8 @@ pub struct nl_bounds {
     pub expired: c_int,
     pub deadline_ns: i64,
     pub host: *mut c_void,
+    /// Steps of loops in C since the time was looked at.
+    pub steps: c_uint,
 }
 
 impl Default for nl_bounds {
@@ -84,6 +86,7 @@ impl Default for nl_bounds {
             expired: 0,
             deadline_ns: 0,
             host: std::ptr::null_mut(),
+            steps: 0,
         }
     }
 }
@@ -172,6 +175,8 @@ unsafe extern "C" {
     pub fn nl_monotonic_ns() -> i64;
     /// Installs the deadline hook (threads created from `l` inherit it).
     pub fn nl_sethook(l: *mut lua_State);
+    /// Closes `l`: what it left to be closed or finalized is stopped at its first instruction.
+    pub fn nl_close(l: *mut lua_State);
     /// Opens ScyllaDB's UDF libraries: base, coroutine, string, table; dofile/loadfile see no
     /// files, print/warn print nothing, load takes text chunks only.
     pub fn nl_openlibs(l: *mut lua_State);

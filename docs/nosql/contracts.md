@@ -23,6 +23,9 @@ Other environment variables:
 - `ROLL_NOSQL_ALTERNATOR_DOMAIN` is the Alternator host suffix (default `alternator.<base>` for a
   `nosql.<base>` domain); `ROLL_NOSQL_ALTERNATOR_TTL_PERIOD` is the TTL scan period in seconds
   (default 86400, as ScyllaDB's `alternator_ttl_period_in_seconds`).
+- `ROLL_NOSQL_FUNCTIONS=false` turns user-defined functions off on a node (default `true`): a database
+  that has `user_defined_functions_enabled` answers as if it hadn't, both for making functions and for
+  calling them. Its tables and the functions it has stored stay as they are.
 - Alternator requests name their database by the SigV4 access key `role@<id>` or the host
   `<id>.alternator.<domain>`; the secret access key is the role's salted hash
   (`GET /v1/nosql/databases/{id}/alternator`).

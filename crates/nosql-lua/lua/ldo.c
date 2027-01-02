@@ -513,6 +513,9 @@ l_sinline CallInfo *prepCallInfo (lua_State *L, StkId func, int nret,
 /*
 ** precall for C functions
 */
+extern int nl_boxgc (lua_State *L);  /* (lauxlib.c) */
+extern void nl_called (lua_State *L);  /* roll: whether there is time (glue.c) */
+
 l_sinline int precallC (lua_State *L, StkId func, int nresults,
                                             lua_CFunction f) {
   int n;  /* number of returns */
@@ -526,6 +529,7 @@ l_sinline int precallC (lua_State *L, StkId func, int nresults,
     luaD_hook(L, LUA_HOOKCALL, -1, 1, narg);
   }
   lua_unlock(L);
+  if (f != nl_boxgc) nl_called(L);  /* roll */
   n = (*f)(L);  /* do the actual call */
   lua_lock(L);
   api_checknelems(L, n);

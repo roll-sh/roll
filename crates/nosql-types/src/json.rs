@@ -361,7 +361,7 @@ impl Parser<'_> {
             match self.dialect {
                 Dialect::Cassandra => {
                     return Ok(Json::BigInt(
-                        text.parse().map_err(|_| self.fail("Invalid number"))?,
+                        crate::num::parse_varint(text).ok_or_else(|| self.fail("Invalid number"))?,
                     ));
                 }
                 Dialect::Scylla => {

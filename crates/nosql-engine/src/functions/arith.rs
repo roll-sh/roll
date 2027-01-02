@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use nosql_types::num::{MOST_ZEROS, is_long};
 use nosql_types::{CqlType, Decimal};
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
@@ -302,6 +303,9 @@ fn numeric(ret: &CqlType, op: char, l: Num, r: Num) -> std::result::Result<Bytes
         }
         CqlType::Varint => {
             let (a, b) = (to_big(&l), to_big(&r));
+            if matches!(op, '*' | '/' | '%') && (is_long(&a) || is_long(&b)) {
+                return Err(OUT_OF_RANGE.into());
+            }
             if (op == '/' || op == '%') && b.is_zero() {
                 return Err("BigInteger divide by zero".into());
             }
@@ -316,11 +320,20 @@ fn numeric(ret: &CqlType, op: char, l: Num, r: Num) -> std::result::Result<Bytes
         }
         _ => {
             let (a, b) = (to_dec(&l), to_dec(&r));
+            if is_long(&a.unscaled) || is_long(&b.unscaled) {
+                return Err(OUT_OF_RANGE.into());
+            }
             let v = match op {
-                '+' => dec_add(&a, &b),
-                '-' => dec_sub(&a, &b),
-                '*' => Decimal::new(&a.unscaled * &b.unscaled, a.scale.saturating_add(b.scale)),
+                '+' => rounded(dec_add(&a, &b)?)?,
+                '-' => rounded(dec_sub(&a, &b)?)?,
+                '*' => rounded(dec_mul(&a, &b)?)?,
                 '/' => {
+                    if b.unscaled.is_zero() {
+                        return Err("BigInteger divide by zero".into());
+                    }
+                    dec_div_cassandra(&a, &b)?
+                }
+                _ => {
                     if b.unscaled.is_zero() {
                         return Err(if a.unscaled.is_zero() {
                             "Division undefined".into()
@@ -328,13 +341,7 @@ fn numeric(ret: &CqlType, op: char, l: Num, r: Num) -> std::result::Result<Bytes
                             "Division by zero".into()
                         });
                     }
-                    dec_div_cassandra(&a, &b)
-                }
-                _ => {
-                    if b.unscaled.is_zero() {
-                        return Err("Division by zero".into());
-                    }
-                    dec_rem(&a, &b)
+                    dec_rem(&a, &b)?
                 }
             };
             Ok(Bytes::from(v.to_bytes()))
@@ -396,52 +403,100 @@ fn add_duration_ms(ms: i64, d: &nosql_types::Duration, sign: i64) -> Option<i64>
         .checked_add(sign * d.nanos / 1_000_000)
 }
 
-fn align(a: &Decimal, b: &Decimal) -> (BigInt, BigInt, i32) {
+/// What Java says to numbers that are too large to be calculated with.
+pub const OUT_OF_RANGE: &str = "BigInteger would overflow supported range";
+
+/// The most digits that `+`, `-` and `*` answer with (`DecimalType.MAX_PRECISION`).
+const MAX_PRECISION: i64 = 10_000;
+
+/// Rounded HALF_UP to [`MAX_PRECISION`] digits.
+fn rounded(d: Decimal) -> std::result::Result<Decimal, &'static str> {
+    // (A bit is 0.30102… digits.)
+    if (d.unscaled.bits() as i64 + 1) * 30_103 / 100_000 < MAX_PRECISION {
+        return Ok(d);
+    }
+    let over = precision(&d) - MAX_PRECISION;
+    if over <= 0 {
+        return Ok(d);
+    }
+    let scale = i32::try_from(d.scale as i64 - over).map_err(|_| "Overflow")?;
+    let r = div_round(&Decimal::new(d.unscaled, scale), &Decimal::new(BigInt::from(10).pow(over as u32), 0), scale, false)?;
+    // (99…9 became 100…0.)
+    if precision(&r) > MAX_PRECISION { rounded(r) } else { Ok(r) }
+}
+
+/// The exact product, unless there's no scale for it (`BigDecimal.multiply`).
+fn dec_mul(a: &Decimal, b: &Decimal) -> std::result::Result<Decimal, &'static str> {
+    let unscaled = &a.unscaled * &b.unscaled;
+    match i32::try_from(a.scale as i64 + b.scale as i64) {
+        Ok(scale) => Ok(Decimal::new(unscaled, scale)),
+        // (If the first is nothing, the product has the nearest one that there is.)
+        Err(_) if a.unscaled.is_zero() => Ok(Decimal::new(unscaled, if a.scale > 0 { i32::MAX } else { i32::MIN })),
+        Err(_) => Err(if a.scale > 0 { "Underflow" } else { "Overflow" }),
+    }
+}
+
+/// Both at the larger scale, if they aren't too far apart ([`MOST_ZEROS`]).
+fn align(a: &Decimal, b: &Decimal) -> std::result::Result<(BigInt, BigInt, i32), &'static str> {
     let scale = a.scale.max(b.scale);
-    let up = |d: &Decimal| -> BigInt {
-        let diff = (scale - d.scale) as u32;
-        &d.unscaled * BigInt::from(10).pow(diff)
+    let up = |d: &Decimal| {
+        let diff = scale.abs_diff(d.scale);
+        // (Nothing is nothing at any scale.)
+        if diff == 0 || d.unscaled.is_zero() {
+            return Ok(d.unscaled.clone());
+        }
+        if diff as u64 > MOST_ZEROS {
+            return Err(OUT_OF_RANGE);
+        }
+        Ok(&d.unscaled * BigInt::from(10).pow(diff))
     };
-    (up(a), up(b), scale)
+    Ok((up(a)?, up(b)?, scale))
 }
 
-pub fn dec_add(a: &Decimal, b: &Decimal) -> Decimal {
-    let (x, y, s) = align(a, b);
-    Decimal::new(x + y, s)
+pub fn dec_add(a: &Decimal, b: &Decimal) -> std::result::Result<Decimal, &'static str> {
+    let (x, y, s) = align(a, b)?;
+    Ok(Decimal::new(x + y, s))
 }
 
-pub fn dec_sub(a: &Decimal, b: &Decimal) -> Decimal {
-    let (x, y, s) = align(a, b);
-    Decimal::new(x - y, s)
+pub fn dec_sub(a: &Decimal, b: &Decimal) -> std::result::Result<Decimal, &'static str> {
+    let (x, y, s) = align(a, b)?;
+    Ok(Decimal::new(x - y, s))
 }
 
-fn dec_rem(a: &Decimal, b: &Decimal) -> Decimal {
-    let (x, y, s) = align(a, b);
-    Decimal::new(x % y, s)
+/// `a - q * b`, where `q` is the whole part of the quotient at a scale as near to `a.scale - b.scale` as it has without a rest
+/// (`BigDecimal.remainder`, whose scale follows from that).
+fn dec_rem(a: &Decimal, b: &Decimal) -> std::result::Result<Decimal, &'static str> {
+    let (x, y, s) = align(a, b)?;
+    let (q, r) = (&x / &y, &x % &y);
+    if q.is_zero() {
+        return Ok(a.clone());
+    }
+    let zeros = (b.scale as i64 - a.scale as i64).clamp(0, -(strip_trailing_zeros(Decimal::new(q, 0)).scale as i64));
+    Ok(Decimal::new(r / BigInt::from(10).pow(zeros as u32), s - zeros as i32))
 }
 
 /// `a / b` at `a`'s scale, rounding HALF_EVEN (`BigDecimal.divide(divisor, RoundingMode)`).
-pub fn dec_div_scale(a: &Decimal, b: &Decimal) -> Decimal {
+pub fn dec_div_scale(a: &Decimal, b: &Decimal) -> std::result::Result<Decimal, &'static str> {
     div_round(a, b, a.scale, true)
 }
 
 /// `a / b` at `scale`, rounding HALF_EVEN or HALF_UP.
-fn div_round(a: &Decimal, b: &Decimal, scale: i32, half_even: bool) -> Decimal {
-    if b.unscaled.is_zero() {
-        return Decimal::new(BigInt::from(0), scale);
+fn div_round(a: &Decimal, b: &Decimal, scale: i32, half_even: bool) -> std::result::Result<Decimal, &'static str> {
+    if a.unscaled.is_zero() || b.unscaled.is_zero() {
+        return Ok(Decimal::new(BigInt::from(0), scale));
     }
     // a.unscaled * 10^(scale - a.scale + b.scale) / b.unscaled
     let shift = scale as i64 - a.scale as i64 + b.scale as i64;
-    let (num, den) = if shift >= 0 {
-        (
-            &a.unscaled * BigInt::from(10).pow(shift.min(2000) as u32),
-            b.unscaled.clone(),
-        )
+    // (A quotient has up to 1,000 decimals of its own.)
+    let (num, den) = if shift > MOST_ZEROS as i64 + 1_000 {
+        return Err(OUT_OF_RANGE);
+    } else if shift >= 0 {
+        (&a.unscaled * BigInt::from(10).pow(shift as u32), b.unscaled.clone())
+    } else if -shift > a.unscaled.bits() as i64 {
+        // (Less than half of the last digit: it has fewer digits than bits.)
+        return Ok(Decimal::new(BigInt::from(0), scale));
     } else {
-        (
-            a.unscaled.clone(),
-            &b.unscaled * BigInt::from(10).pow((-shift).min(2000) as u32),
-        )
+        (a.unscaled.clone(), &b.unscaled * BigInt::from(10).pow(-shift as u32))
     };
     let q = &num / &den;
     let r = &num % &den;
@@ -457,7 +512,7 @@ fn div_round(a: &Decimal, b: &Decimal, scale: i32, half_even: bool) -> Decimal {
     } else {
         q
     };
-    Decimal::new(q, scale)
+    Ok(Decimal::new(q, scale))
 }
 
 fn precision(d: &Decimal) -> i64 {
@@ -469,25 +524,33 @@ fn precision(d: &Decimal) -> i64 {
 }
 
 /// `DecimalType.divide`.
-fn dec_div_cassandra(a: &Decimal, b: &Decimal) -> Decimal {
+fn dec_div_cassandra(a: &Decimal, b: &Decimal) -> std::result::Result<Decimal, &'static str> {
     let first = (precision(a) - a.scale as i64) - (precision(b) - b.scale as i64);
     let mut scale = 32 - first;
     scale = scale
         .max(a.scale as i64)
         .max(b.scale as i64)
         .clamp(32, 1000);
-    let q = div_round(a, b, scale as i32, false);
-    strip_trailing_zeros(q)
+    Ok(strip_trailing_zeros(div_round(a, b, scale as i32, false)?))
 }
 
 fn strip_trailing_zeros(mut d: Decimal) -> Decimal {
     if d.unscaled.is_zero() {
         return Decimal::new(BigInt::from(0), 0);
     }
-    let ten = BigInt::from(10);
-    while (&d.unscaled % &ten).is_zero() {
-        d.unscaled /= &ten;
-        d.scale -= 1;
+    // By 10^(2^k), from the largest that may divide it down.
+    let mut powers = vec![BigInt::from(10)];
+    while let Some(next) = powers.last().filter(|p| p.bits() * 2 <= d.unscaled.bits()).map(|p| p * p) {
+        powers.push(next);
+    }
+    for (k, p) in powers.iter().enumerate().rev() {
+        loop {
+            let q = &d.unscaled / p;
+            if &q * p != d.unscaled {
+                break;
+            }
+            d = Decimal::new(q, d.scale - (1 << k));
+        }
     }
     d
 }
@@ -582,14 +645,14 @@ mod tests {
         let a = Decimal::parse("1").unwrap();
         let b = Decimal::parse("3").unwrap();
         assert_eq!(
-            dec_div_cassandra(&a, &b).to_java_string(),
+            dec_div_cassandra(&a, &b).unwrap().to_java_string(),
             "0.33333333333333333333333333333333"
         );
         let a = Decimal::parse("10").unwrap();
         let b = Decimal::parse("4").unwrap();
-        assert_eq!(dec_div_cassandra(&a, &b).to_java_string(), "2.5");
+        assert_eq!(dec_div_cassandra(&a, &b).unwrap().to_java_string(), "2.5");
         assert_eq!(
-            dec_div_scale(&Decimal::parse("1.0").unwrap(), &Decimal::from_i64(2)).to_java_string(),
+            dec_div_scale(&Decimal::parse("1.0").unwrap(), &Decimal::from_i64(2)).unwrap().to_java_string(),
             "0.5"
         );
     }
@@ -620,5 +683,23 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(s, "ab");
+    }
+
+    /// As Cassandra 5.0.9 answers.
+    #[test]
+    fn the_scale_of_a_remainder_and_long_results() {
+        let d = |s: &str| Decimal::parse(s).unwrap();
+        for (a, b, want) in [("7.50", "2", "1.50"), ("7", "2.00", "1.00"), ("1000", "0.3", "0.1"), ("100", "3.0", "1.0"), ("3", "10.000", "3"), ("600", "2.000", "0.0"), ("650", "1.00", "0.0"), ("0", "1.00", "0")] {
+            let r = dec_rem(&d(a), &d(b)).unwrap();
+            assert_eq!(r.to_java_string(), want, "{a} % {b}");
+        }
+        let nines = Decimal::new(BigInt::from(10).pow(10_005) - 1, 3);
+        let r = rounded(nines).unwrap();
+        assert_eq!((precision(&r), r.scale), (10_000, 3 - 6));
+        let r = rounded(Decimal::new(BigInt::from(10).pow(10_001) + 15, 0)).unwrap();
+        assert_eq!((&r.unscaled % BigInt::from(10), r.scale), (BigInt::from(0), -2));
+        for (a, b, scale) in [(i32::MAX, 5, i32::MAX), (i32::MIN, -1, i32::MIN)] {
+            assert_eq!(dec_mul(&Decimal::new(BigInt::from(0), a), &Decimal::new(BigInt::from(3), b)).unwrap().scale, scale);
+        }
     }
 }

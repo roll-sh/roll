@@ -488,15 +488,16 @@ static void *resizebox (lua_State *L, int idx, size_t newsize) {
 }
 
 
-static int boxgc (lua_State *L) {
+/* roll: frees what isn't the collector's, so it runs when there is no time left too (ldo.c) */
+int nl_boxgc (lua_State *L) {
   resizebox(L, 1, 0);
   return 0;
 }
 
 
 static const luaL_Reg boxmt[] = {  /* box metamethods */
-  {"__gc", boxgc},
-  {"__close", boxgc},
+  {"__gc", nl_boxgc},
+  {"__close", nl_boxgc},
   {NULL, NULL}
 };
 

@@ -325,7 +325,10 @@ pub fn precision_for(x: &Dec) -> u64 {
 
 /// Largest exponent a computed `exp` may have (`e^x` with `x` near `Integer.MAX_VALUE` has about
 /// 9.3e8 decimal digits; materialising that as a varint would need gigabytes).
-pub const MAX_VARINT_EXP_DIGITS: i64 = 1_000_000;
+pub const MAX_VARINT_EXP_DIGITS: i64 = nosql_types::num::MOST_DIGITS as i64;
+
+/// The digits a number may have for `exp`, `log` and `log10`, which calculate with as many.
+pub const MOST_PRECISE: u64 = 200;
 
 // ---- BigDecimalMath ---------------------------------------------------------------------------
 
@@ -434,6 +437,8 @@ pub fn log(x: &Dec, prec: u64) -> R<Dec> {
     let r = match x.compare(&ten) {
         Ordering::Equal => log_ten(prec)?,
         Ordering::Greater => log_using_exponent(x, prec)?,
+        // (Too small for a float, which the other way starts from.)
+        Ordering::Less if exponent(x) < -300 => log_using_exponent(x, prec)?,
         Ordering::Less => log_using_two_three(x, prec)?,
     };
     Ok(r.round(prec, Mode::HalfEven))

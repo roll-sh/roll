@@ -64,13 +64,9 @@ pub(crate) fn scalar_text(
         T::Decimal => {
             let d = Decimal::from_bytes(b)
                 .ok_or_else(|| MarshalError::new("Not enough bytes to read a decimal"))?;
-            if scylla {
-                d.to_scylla_string()
-            } else {
-                d.to_java_string()
-            }
+            d.text(scylla)?
         }
-        T::Varint => crate::num::varint_from_bytes(b).to_string(),
+        T::Varint => crate::num::varint_text(&crate::num::varint_from_bytes(b))?,
         T::Timestamp => format_timestamp(i64::from_be_bytes(exact(b, "timestamp")?), 'T', dialect),
         T::Date => format_date(u32::from_be_bytes(exact(b, "date")?), dialect),
         T::Time => format_time(i64::from_be_bytes(exact(b, "time")?)),
@@ -294,7 +290,7 @@ fn cqlsh(ty: &CqlType, b: &[u8], nested: bool) -> String {
         },
         T::Inet => format_inet(b, Dialect::Scylla).unwrap_or_else(fallback),
         T::Decimal => Decimal::from_bytes(b)
-            .map(|d| d.to_java_string())
+            .and_then(|d| d.text(false).ok())
             .unwrap_or_else(fallback),
         T::List { elem, .. } | T::Set { elem, .. } => {
             let (open, close) = if matches!(ty, T::List { .. }) {

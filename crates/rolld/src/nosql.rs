@@ -48,6 +48,10 @@ pub struct NosqlArgs {
     /// How often Alternator deletes expired items (`alternator_ttl_period_in_seconds`).
     #[arg(long = "nosql-alternator-ttl-period", env = "ROLL_NOSQL_ALTERNATOR_TTL_PERIOD", default_value_t = 86_400.0)]
     pub nosql_alternator_ttl_period: f64,
+    /// Whether databases that enable user-defined functions can make and call them. With `false`
+    /// they answer as if they hadn't enabled them; what's stored stays.
+    #[arg(long = "nosql-functions", env = "ROLL_NOSQL_FUNCTIONS", value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, default_value = "true")]
+    pub nosql_functions: bool,
     /// ScyllaDB's REST API (`nodetool`).
     #[arg(long = "nosql-rest", env = "ROLL_NOSQL_REST", default_value = "127.0.0.1:59100")]
     pub nosql_rest: SocketAddr,
@@ -260,6 +264,7 @@ impl Nosql {
         cfg.alternator_port = Some(args.nosql_alternator.port());
         cfg.alternator_https_port = args.nosql_alternator_https.map(|a| a.port());
         cfg.alternator_domain = alternator_domain(&args);
+        cfg.functions = args.nosql_functions;
         cfg.rest_port = Some(args.nosql_rest.port());
         // With dedicated TLS ports, the main ones (and the endpoints the API shows) are plain.
         cfg.tls = tls.is_some() && !dedicated;

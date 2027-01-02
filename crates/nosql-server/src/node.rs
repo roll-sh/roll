@@ -503,6 +503,10 @@ impl Node {
         let metrics = self.metrics_of(&spec.id);
         Metrics::add(&metrics.loads, 1);
         tracing::info!(db = spec.id, ms = started.elapsed().as_millis() as u64, "nosql database ready");
+        if spec.config.settings.user_defined_functions_enabled {
+            let functions: usize = db.schema().keyspaces.values().map(|k| k.functions.len()).sum();
+            tracing::info!(db = spec.id, functions, allowed = spec.config.functions, "nosql database has user-defined functions enabled");
+        }
         let loaded = Loaded::new(spec.clone(), db, metrics);
         if let Some(r) = residence {
             self.watch_residence(&loaded, r.ending());
