@@ -1059,6 +1059,8 @@ whole. The environment's log
     deploys in flight and doesn't switch an environment it no longer owns; on a shared cluster
     backend the switch is fenced too (`fences`: the service's lease epoch, checked in the
     switch's own transaction), so an older owner finishing late can't move the pointer.
+    The next owner begins them again, but after three runs that ended with their node
+    (`deployments.runs`; a node that stops in good order says that its run ended) a deploy fails.
 - **Idle states**, cheapest last:
   1. **running**: serving, billed per second of CPU and memory it actually uses.
   2. **suspended**: after `suspend_after` (default 30 s) without a request, the instance is
