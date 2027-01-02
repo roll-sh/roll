@@ -460,6 +460,13 @@ async fn calls_wait_while_their_database_moves() {
         .flat_map(|n| [http.get(format!("{}/v1/redis/databases/{id}", n.url)), http.post(format!("http://{}/", n.rest)).bearer_auth(&token).body(r#"["INCR","n"]"#)])
         .map(|r| tokio::spawn(async move { r.send().await.unwrap().status().as_u16() }))
         .collect();
+    // One that's too large to be kept is told so, as clients read it.
+    for n in &nodes {
+        let r = http.post(format!("http://{}/set/large", n.rest)).bearer_auth(&token).body(vec![b'x'; 5 << 20]).send().await.unwrap();
+        assert!(r.status() == 503 && r.headers().contains_key("retry-after"), "{r:?}");
+        let said = r.json::<serde_json::Value>().await.expect("JSON");
+        assert!(said["error"].as_str().is_some_and(|e| e.starts_with("LOADING")), "{said}");
+    }
     // Longer than a node asks again for by itself.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let early = calls.iter().filter(|c| c.is_finished()).count();

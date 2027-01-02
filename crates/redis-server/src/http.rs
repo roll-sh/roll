@@ -170,7 +170,7 @@ async fn handle(State(st): State<HttpState>, ConnectInfo(peer): ConnectInfo<Sock
     let body = match taken {
         Some(Ok(b)) => b,
         Some(Err(r)) => return cors(*r),
-        None => return cors(error(StatusCode::SERVICE_UNAVAILABLE, "LOADING the database is moving, retry")),
+        None => return moving(),
     };
     session.db.net_in.fetch_add(body.len() as u64, Ordering::Relaxed);
     let opts = Opts {
@@ -419,6 +419,13 @@ fn resp2_response(session: &Session, replies: &[Reply]) -> Response {
     }
     session.db.net_out.fetch_add(out.len() as u64, Ordering::Relaxed);
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream")], out.freeze()).into_response()
+}
+
+/// The answer where a database is on its way to another node: nothing ran.
+pub fn moving() -> Response {
+    let mut r = error(StatusCode::SERVICE_UNAVAILABLE, "LOADING the database is moving, retry");
+    r.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    cors(r)
 }
 
 /// The answer where nobody knows whether what was asked for is stored. (Not one that clients send again by themselves.)

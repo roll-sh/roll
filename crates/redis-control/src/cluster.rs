@@ -368,6 +368,7 @@ async fn rest_routes(State(control): State<Arc<Control>>, mut req: Request, next
     if !redis_server::http::only_reads(&original) {
         req.extensions_mut().insert(roll_cluster::Once);
     }
+    let asked_by_a_client = roll_cluster::hops(&req) == 0;
     let r = cluster
         .dispatch_waiting_with(&key, req, |mut req, guard| async move {
             *req.uri_mut() = original.clone();
@@ -375,7 +376,9 @@ async fn rest_routes(State(control): State<Arc<Control>>, mut req: Request, next
             uses(guard, next.run(req)).await
         })
         .await;
-    answered(r, redis_server::http::unknown)
+    let r = answered(r, redis_server::http::unknown);
+    // (Between nodes it's their own sign that nothing ran; clients read JSON.)
+    if asked_by_a_client && r.headers().contains_key("x-roll-code-unavailable") { redis_server::http::moving() } else { r }
 }
 
 /// The answer from a database's node, or `unknown` if that ended before it gave one: what was asked for may have been done or not.
