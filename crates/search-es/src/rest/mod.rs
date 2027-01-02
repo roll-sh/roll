@@ -872,7 +872,8 @@ fn stays_on_reactor(api: Api) -> bool {
     static STAYS: std::sync::LazyLock<Vec<bool>> = std::sync::LazyLock::new(|| {
         // These wait for somebody else, for minutes perhaps, and would hold a thread meanwhile:
         // for a model's answer, or the end of a search that runs by itself. What is computed for
-        // a single document (which a model may embed first) goes aside by itself (`computing`).
+        // a single document (which a model may embed first) leaves the reactor by itself when it
+        // takes long (`computing`); going aside for every one cost half of their rate.
         let waits = |n: &str| n.starts_with("inference.") || matches!(n, "index" | "create" | "update" | "ml.predict" | "roll.chat.answer" | "roll.chat.completions" | "async_search.get" | "eql.get" | "esql.async_query_get" | "sql.get_async");
         routes::ALL_APIS.iter().map(|a| describes(a.name()) || waits(a.name())).collect()
     });

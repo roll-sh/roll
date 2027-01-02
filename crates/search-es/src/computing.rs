@@ -81,13 +81,16 @@ pub(crate) fn timed<T>(cluster: &Cluster, f: impl FnOnce() -> T) -> (T, Option<L
         let r = f();
         return (r, thread_time::over().map(|_| Late::Itself(crate::search::max_time(cluster).unwrap_or_default())));
     }
-    // (A `_bulk` runs aside already; a single document, or a watch, is on the reactor's threads here.)
-    let Some(share) = share().or_else(|| crate::search::max_time(cluster).map(|most| Share::new(most, false))) else { return (steps::aside(f), None) };
+    let share = share().or_else(|| crate::search::max_time(cluster).map(|most| Share::new(most, false)));
     let began = Instant::now();
-    let left = Duration::from_nanos(share.left.load(Relaxed));
-    ctl.limit = began.checked_add(left);
+    let left = share.as_ref().map(|s| Duration::from_nanos(s.left.load(Relaxed)));
+    ctl.limit = left.and_then(|left| began.checked_add(left));
     let _said = search_index::search::set_ambient_control(Some(ctl));
-    let r = steps::aside(f);
+    // A `_bulk` runs aside already. A single document, or a watch, is on the reactor's threads here: most take microseconds, so that
+    // only who turns out to take longer leaves them.
+    thread_time::when_long(steps::leave);
+    let r = f();
+    let (Some(share), Some(left)) = (share, left) else { return (r, None) };
     if thread_time::looked() {
         let took = began.elapsed().as_nanos() as u64;
         let _ = share.left.try_update(Relaxed, Relaxed, |left| Some(left.saturating_sub(took)));

@@ -39,13 +39,21 @@ thread_local! {
     static EVERY: Cell<u32> = const { Cell::new(1) };
     static LOOKED: Cell<Option<Instant>> = const { Cell::new(None) };
     static OVER: Cell<Option<Over>> = const { Cell::new(None) };
+    /// What to do when the work goes on for long, and when that is.
+    static LONG: Cell<Option<fn()>> = const { Cell::new(None) };
+    static THEN: Cell<Option<Instant>> = const { Cell::new(None) };
 }
+
+/// Work that goes on for so long is long, and it's said again every [`AGAIN`].
+const SOME_TIME: Duration = Duration::from_millis(3);
+const AGAIN: Duration = Duration::from_millis(50);
 
 /// Puts back what was said before (on the same thread: none is held across an `.await` of a task that may move).
 #[must_use]
 pub struct Said {
     before: Until,
     over: Option<Over>,
+    long: Option<fn()>,
     #[cfg(debug_assertions)]
     thread: std::thread::ThreadId,
 }
@@ -57,6 +65,7 @@ pub fn until(until: Until) -> Said {
     Said {
         before,
         over: OVER.take(),
+        long: LONG.take(),
         #[cfg(debug_assertions)]
         thread: std::thread::current().id(),
     }
@@ -68,6 +77,7 @@ impl Drop for Said {
         assert!(std::thread::panicking() || self.thread == std::thread::current().id(), "said on one thread, taken back on another");
         UNTIL.replace(std::mem::take(&mut self.before));
         OVER.set(self.over);
+        LONG.set(self.long);
         look_soon();
     }
 }
@@ -76,6 +86,13 @@ fn look_soon() {
     EVERY.set(1);
     LEFT.set(0);
     LOOKED.set(None);
+    THEN.set(None);
+}
+
+/// Until the last [`until`] is taken back: `f` is called when the work turns out to take some milliseconds, and now and then after that.
+/// For who does it on a thread that others need, and leaves it then.
+pub fn when_long(f: fn()) {
+    LONG.set(Some(f));
 }
 
 /// Whether the work since the last [`until`] had anything to [`spend`].
@@ -111,12 +128,20 @@ fn look() -> Result<(), Over> {
         return Err(o);
     }
     let (at, gone) = UNTIL.with_borrow(|u| (u.at, u.gone.as_ref().map(|g| g.load(Relaxed))));
-    if at.is_none() && gone.is_none() {
+    if at.is_none() && gone.is_none() && LONG.get().is_none() {
         LEFT.set(u32::MAX);
         return Ok(());
     }
     let now = Instant::now();
     let last = LOOKED.replace(Some(now));
+    if let Some(f) = LONG.get() {
+        let then = THEN.get().unwrap_or(now + SOME_TIME);
+        let long = now >= then;
+        THEN.set(Some(if long { now + AGAIN } else { then }));
+        if long {
+            f();
+        }
+    }
     let over = if gone == Some(true) { Some(Over::Gone) } else { at.filter(|at| now >= *at).map(|_| Over::Late) };
     if let Some(o) = over {
         LEFT.set(0);
@@ -163,6 +188,22 @@ mod tests {
             drop(said);
             assert_eq!((spend(1), over()), (Ok(()), None));
         }
+    }
+
+    #[test]
+    fn long_work_is_told_so() {
+        thread_local!(static TOLD: Cell<u32> = const { Cell::new(0) });
+        let work = |units: u32| {
+            let _said = until(in_ms(10_000));
+            when_long(|| TOLD.set(TOLD.get() + 1));
+            for _ in 0..units {
+                spend(1).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            TOLD.take()
+        };
+        assert_eq!(work(2), 0);
+        assert!((1..20).contains(&work(60)));
     }
 
     #[test]

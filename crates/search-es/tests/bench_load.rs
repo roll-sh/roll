@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-const AT_ONCE: usize = 32;
+const AT_ONCE: usize = 16;
 const FOR: Duration = Duration::from_millis(1500);
 
 fn of_process(key: &str) -> usize {
@@ -72,7 +72,7 @@ async fn ordinary_requests_at_once() {
                             let t = Instant::now();
                             let status = ask(&c, method, &uri, body).await;
                             took.push(t.elapsed());
-                            assert!(status < 300, "{method} {uri}: {status}");
+                            assert!(status < 300, "{name}: {method} {uri}: {status}");
                         }
                         if took.len() % 64 < 2 {
                             most = most.max(of_process("Threads:"));
@@ -92,5 +92,55 @@ async fn ordinary_requests_at_once() {
         took.sort_unstable();
         let at = |p: f64| took[((took.len() - 1) as f64 * p) as usize].as_secs_f64() * 1e3;
         println!("{name:<22} {:>8.0} /s  p50 {:>7.3} ms  p99 {:>7.3} ms  threads {threads:>3}  memory {:>4} MB", took.len() as f64 / all.as_secs_f64(), at(0.5), at(0.99), of_process("VmRSS:") / 1024);
+    }
+}
+
+/// How long a small search waits while documents that take some milliseconds each come without a pause, twice as many as threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn ordinary_search_beside_documents() {
+    let c = Arc::new(Cluster::in_memory("bench").await);
+    for i in 0..1000 {
+        ask(&c, "PUT", &format!("/read/_doc/{i}"), r#"{"n":1}"#.into()).await;
+    }
+    ask(&c, "POST", "/read/_refresh", String::new()).await;
+    for (name, turns) in [("none", 0), ("short", 20_000), ("long", 400_000)] {
+        let p = format!(r#"{{"processors":[{{"script":{{"source":"long n = 0; for (int i = 0; i < {turns}; i++) {{ n += i % 7; }} ctx.n = n"}}}}]}}"#);
+        assert_eq!(ask(&c, "PUT", &format!("/_ingest/pipeline/{name}"), p).await, 200);
+        let began = Instant::now();
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let (c, uri) = (c.clone(), format!("/one/_doc?pipeline={name}"));
+                tokio::spawn(async move {
+                    let mut n = 0u32;
+                    while began.elapsed() < FOR * 2 {
+                        assert_eq!(ask(&c, "POST", &uri, r#"{"k":"a"}"#.into()).await, 201);
+                        n += 1;
+                    }
+                    n
+                })
+            })
+            .collect();
+        let searcher = {
+            let c = c.clone();
+            tokio::spawn(async move {
+                let mut took = Vec::new();
+                while began.elapsed() < FOR * 2 {
+                    let t = Instant::now();
+                    assert_eq!(ask(&c, "POST", "/read/_search", r#"{"query":{"term":{"n":1}},"size":1}"#.into()).await, 200);
+                    took.push(t.elapsed());
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                took.sort_unstable();
+                took
+            })
+        };
+        let mut n = 0;
+        for w in writers {
+            n += w.await.unwrap();
+        }
+        let took = searcher.await.unwrap();
+        let at = |p: f64| took[((took.len() - 1) as f64 * p) as usize].as_secs_f64() * 1e3;
+        println!("beside {name:<6} documents {:>7.0} /s, one {:>6.2} ms; a search p50 {:>7.3} ms  p99 {:>7.3} ms  at most {:>7.3} ms", n as f64 / (FOR * 2).as_secs_f64(), (FOR * 2).as_secs_f64() * 2e3 / n as f64, at(0.5), at(0.99), at(1.0));
     }
 }

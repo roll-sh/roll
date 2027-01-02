@@ -39,6 +39,22 @@ pub fn aside<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// For who finds out in the middle of a step that it takes long: from now until the task next waits, whatever else this thread has to
+/// do goes on on another one. It takes until another thread has come for the queue: some hundred microseconds, more on a busy machine.
+/// If none came in 10 ms, nothing has changed. Where there is only this thread, or no runtime, it does nothing.
+pub fn leave() {
+    let Ok(h) = tokio::runtime::Handle::try_current() else { return };
+    if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+        aside(|| {
+            // The runtime's threads for blocking work take turns: whoever does this comes after the one that came for the queue.
+            let (here, came) = std::sync::mpsc::channel();
+            h.spawn_blocking(move || here.send(()));
+            let _ = came.recv_timeout(Duration::from_millis(10));
+            std::thread::sleep(SHORT);
+        });
+    }
+}
+
 /// How many compute aside ([`computes_aside`]).
 static COMPUTING: AtomicUsize = AtomicUsize::new(0);
 
@@ -127,6 +143,13 @@ mod tests {
         let (went_on, held) = work(|| sleep(MS * 200)).await;
         assert!(!went_on && held >= MS * 200, "{held:?}");
         let (went_on, held) = work(|| aside(|| sleep(MS * 200))).await;
+        assert!(went_on && held < MS * 200, "{held:?}");
+        let found_out = || {
+            sleep(MS * 5);
+            leave();
+            sleep(MS * 200);
+        };
+        let (went_on, held) = work(found_out).await;
         assert!(went_on && held < MS * 200, "{held:?}");
         // The next step counts again.
         let (_, held) = tokio::spawn(longest(async {
