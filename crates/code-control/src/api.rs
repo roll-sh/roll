@@ -2,7 +2,7 @@
 
 use crate::git::GitAdapter;
 use crate::model::*;
-use crate::places::Asker;
+use crate::places::{Asker, WAITS};
 use crate::render;
 use crate::service::{WriteFiles, short_ref};
 use crate::{Caller, Code, Error, Result, cs_id};
@@ -1059,7 +1059,7 @@ async fn notebook(
 
 async fn paths(State(code): S, caller: Caller, parts: Parts, Path((owner, repo, rev)): Path<(String, String, String)>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    Ok(Json(code.paths(&Asker::of(&caller, &parts), &r, &rev).await?))
+    Ok(Json(code.paths(&Asker::of(&caller, &parts), WAITS, &r, &rev).await?))
 }
 
 #[derive(Deserialize)]
@@ -1717,11 +1717,11 @@ async fn queue(State(code): S, caller: Caller, Path((owner, repo)): Path<(String
 }
 
 /// roll CI's decisions in a repo: what they saved, each check's history, the rules in force.
-async fn ci(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
+async fn ci(State(code): S, caller: Caller, parts: Parts, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     let settings = code.settings(&r).await;
     let mut view = code.ci_view(&r, &settings)?;
-    let unmatched = code.ci_unmatched(&r, &settings).await?;
+    let unmatched = code.ci_unmatched(&Asker::of(&caller, &parts), &r, &settings).await?;
     if let Some(p) = view["problems"].as_array_mut() {
         p.extend(unmatched.into_iter().map(Value::String));
     }

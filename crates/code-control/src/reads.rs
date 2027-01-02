@@ -751,10 +751,10 @@ impl Code {
         Ok(json!({ "path": path, "cells": cells }))
     }
 
-    pub async fn paths(&self, asker: &Asker, r: &RepoRow, rev: &str) -> Result<Value> {
+    pub(crate) async fn paths(&self, asker: &Asker, waits: std::time::Duration, r: &RepoRow, rev: &str) -> Result<Value> {
         let cs = self.resolve_rev(r, rev)?;
         let (store, repo, max) = (self.store.clone(), r.id.clone(), self.config.max_paths);
-        let place = self.looks.take(asker, WAITS).await?;
+        let place = self.looks.take(asker, waits).await?;
         let (paths, truncated) = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<String>, bool)> {
             let _place = place;
             let mut paths = Vec::new();
