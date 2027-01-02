@@ -285,10 +285,13 @@ pub fn getex(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 }
 
 pub fn mget(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
-    let mut out = Vec::with_capacity(args.len() - 1);
+    let (mut out, mut sum) = (Vec::with_capacity(args.len() - 1), cx.sum());
     for k in &args[1..] {
         out.push(match cx.get(k) {
-            Some(ValueRef::Str(s)) => Reply::bulk(s),
+            Some(ValueRef::Str(s)) => {
+                sum.add(1, s.len())?;
+                Reply::bulk(s)
+            }
             _ => Reply::Nil,
         });
     }

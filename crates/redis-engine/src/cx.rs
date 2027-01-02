@@ -21,6 +21,27 @@ use bytes::Bytes;
 use redis_proto::Reply;
 use std::time::{Duration, Instant};
 
+/// The size of a reply as it's made, for commands that can answer with one value many times.
+pub struct Sum {
+    most: usize,
+    all: usize,
+    longest: usize,
+}
+
+impl Sum {
+    /// Another value of so many elements, before it's copied. A single one is as long as it is: the longest doesn't count.
+    pub fn add(&mut self, elements: usize, bytes: usize) -> Result<(), Error> {
+        let n = Cx::takes(elements, bytes);
+        self.all = self.all.saturating_add(n);
+        self.longest = self.longest.max(n);
+        if self.is_over() { Err(crate::commands::TOO_LARGE) } else { Ok(()) }
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.all - self.longest > self.most
+    }
+}
+
 pub struct Cx<'a> {
     pub eng: &'a mut Engine,
     pub client: &'a mut Client,
@@ -545,9 +566,18 @@ impl<'a> Cx<'a> {
     /// an error ([`crate::commands::TOO_LARGE`]), and no end to the connection: a script gets it too, and a part would look like the
     /// whole.
     pub fn fits(most: usize, elements: usize, bytes: usize) -> bool {
+        Self::takes(elements, bytes) <= most
+    }
+
+    /// (What a primary or the log says was done is done again, however much it answers.)
+    pub fn sum(&self) -> Sum {
+        Sum { most: if self.mode == Mode::Replay { usize::MAX } else { Self::PICKS }, all: 0, longest: 0 }
+    }
+
+    fn takes(elements: usize, bytes: usize) -> usize {
         // What one takes beside its bytes: as a reply, and in the allocator.
         const EACH: usize = size_of::<Reply>() + 32;
-        elements.saturating_mul(EACH).saturating_add(bytes) <= most
+        elements.saturating_mul(EACH).saturating_add(bytes)
     }
 
     /// What a reply that's as long as a number in its command says may take. (A single value is as long as it is.)

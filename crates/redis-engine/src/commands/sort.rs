@@ -66,24 +66,28 @@ fn sort_score(s: &[u8]) -> Option<f64> {
 }
 
 /// `lookupKeyByPattern`: `#` is the element itself; otherwise the first `*` is replaced by the
-/// element, and `key->field` reads a hash field. Only strings (or hash fields) are found.
-fn lookup_by_pattern(cx: &mut Cx, pattern: &[u8], elem: &[u8]) -> Option<Vec<u8>> {
+/// element, and `key->field` reads a hash field. Only strings (or hash fields) are found. Counted in `sum`: many elements can lead
+/// to one value.
+fn lookup_by_pattern(cx: &mut Cx, pattern: &[u8], elem: &[u8], sum: &mut Sum) -> Result<Option<Vec<u8>>, Error> {
     let pattern = cstr(pattern);
     if pattern == b"#" {
-        return Some(elem.to_vec());
+        return sum.add(1, elem.len()).map(|()| Some(elem.to_vec()));
     }
-    let star = pattern.iter().position(|&c| c == b'*')?;
+    let Some(star) = pattern.iter().position(|&c| c == b'*') else { return sum.add(1, 0).map(|()| None) };
     let field = pattern[star + 1..].windows(2).position(|w| w == b"->").map(|i| star + 1 + i).filter(|&f| f + 2 < pattern.len());
     let key_end = field.unwrap_or(pattern.len());
     let mut key = Vec::with_capacity(key_end + elem.len());
     key.extend_from_slice(&pattern[..star]);
     key.extend_from_slice(elem);
     key.extend_from_slice(&pattern[star + 1..key_end]);
-    match (cx.get(&key)?, field) {
-        (ValueRef::Str(s), None) => Some(s.to_vec()),
+    match (cx.get(&key), field) {
+        (Some(ValueRef::Str(s)), None) => sum.add(1, s.len()).map(|()| Some(s.to_vec())),
         // `hashTypeGetValueObject(HFE_LAZY_EXPIRE)`: an expired field is deleted.
-        (ValueRef::Hash(_), Some(f)) => super::hashes::field_value(cx, &key, &pattern[f + 2..]),
-        _ => None,
+        (Some(ValueRef::Hash(_)), Some(f)) => {
+            let v = super::hashes::field_value(cx, &key, &pattern[f + 2..]);
+            sum.add(1, v.as_ref().map_or(0, Vec::len)).map(|()| v)
+        }
+        _ => sum.add(1, 0).map(|()| None),
     }
 }
 
@@ -171,11 +175,12 @@ fn sort_generic(cx: &mut Cx, args: &[Bytes], readonly: bool) -> CmdResult {
     }
 
     let mut items: Vec<Item> = elems.into_iter().map(|obj| Item { obj, score: 0.0, by: None }).collect();
-    let mut conversion_error = false;
+    let (mut conversion_error, mut by, mut sum) = (false, cx.sum(), cx.sum());
     if !dontsort {
         for it in &mut items {
             let byval = match sortby {
-                Some(p) => match lookup_by_pattern(cx, p, &it.obj) {
+                // (A number's text isn't kept.)
+                Some(p) => match lookup_by_pattern(cx, p, &it.obj, if alpha { &mut by } else { by = cx.sum(); &mut by })? {
                     Some(v) => v,
                     None => continue,
                 },
@@ -233,7 +238,7 @@ fn sort_generic(cx: &mut Cx, args: &[Bytes], readonly: bool) -> CmdResult {
                 out.push(Reply::Bulk(it.obj.clone()));
             }
             for g in &gets {
-                out.push(lookup_by_pattern(cx, g, &it.obj).map_or(Reply::Nil, |v| Reply::Bulk(v.into())));
+                out.push(lookup_by_pattern(cx, g, &it.obj, &mut sum)?.map_or(Reply::Nil, |v| Reply::Bulk(v.into())));
             }
         }
         return Ok(Reply::Array(out));
@@ -245,16 +250,21 @@ fn sort_generic(cx: &mut Cx, args: &[Bytes], readonly: bool) -> CmdResult {
             values.push(it.obj.clone());
         }
         for g in &gets {
-            values.push(lookup_by_pattern(cx, g, &it.obj).map(Bytes::from).unwrap_or_default());
+            values.push(lookup_by_pattern(cx, g, &it.obj, &mut sum)?.map(Bytes::from).unwrap_or_default());
         }
     }
     if crate::written::loose(&values) > cx.effects_room() {
         return Err(crate::written::TOO_LONG);
     }
+    let db = cx.db_index();
+    // (What's at the destination goes.)
+    cx.room_for(|cx| {
+        let goes = cx.eng.dbs[db].keys.get(dst).map_or(0, |e| e.value_mem());
+        values.iter().map(|v| v.len() + 2).sum::<usize>().saturating_sub(goes)
+    })?;
     // The stored list is replicated as its contents: the order of ties (and of a set read as
     // is) depends on the source's encoding, which a replica or a restore needn't share.
     cx.no_propagate();
-    let db = cx.db_index();
     if !values.is_empty() {
         cx.changes(values.len());
         let list = List::from_items(&values, crate::types::list::Fill {

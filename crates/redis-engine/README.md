@@ -144,6 +144,10 @@ it does). `mem()` must be O(1).
   a transaction and in a script, where Valkey lets them through.
 - `SRANDMEMBER`, `HRANDFIELD` and `ZRANDMEMBER` with a negative count, `SORT` with many `GET`s and `KEYS` answer with an error
   if the reply would take some hundred MB.
+- `MGET`, `HMGET`, `HGETEX`, `XREAD`, `XREADGROUP`, `XCLAIM` and `SORT` answer with an error if all their values together take more
+  than 256 MB (`OOM the reply takes …`), and `SORT … STORE` if its list doesn't fit under `maxmemory`. A single value may be as long as
+  it is. Past 256 MB of replies in one transaction, commands that answer with what's stored, and scripts, aren't run: each has an error at its
+  place (`OOM the command wasn't run …`). All other writes are still done.
 - What scripts and functions hold in Lua is part of `used_memory`, which it isn't in Valkey. With `noeviction` it counts towards
   `maxmemory` before a command, without what the last scripts left behind. With the other policies only what functions keep beyond
   128 MB does, so a key goes for nothing else than keys.

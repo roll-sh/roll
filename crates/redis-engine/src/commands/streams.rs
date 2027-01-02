@@ -12,7 +12,8 @@ use crate::engine::{Effect, Mode};
 use crate::notify;
 use crate::types::stream::{Entries, EntryRef, Group, Stream, StreamId, Trim, TrimBy};
 use crate::util::{cstr, fmt_i64, parse_i64, string2ull};
-use crate::value::{Kind, Str};
+use crate::value::{Kind, Str, ValueRef};
+use std::collections::HashSet;
 use crate::{cmd, container};
 
 pub static COMMANDS: &[Command] = &[
@@ -175,6 +176,10 @@ fn fields_reply(e: &EntryRef) -> Reply {
 /// `[id, [field, value, …]]`.
 fn entry_reply(e: &EntryRef) -> Reply {
     Reply::Array(vec![id_reply(e.id), fields_reply(e)])
+}
+
+fn counts(sum: &mut Sum, e: &EntryRef) -> Result<(), Error> {
+    sum.add(3 + 2 * e.len(), e.fields().map(|(f, v)| f.len() + v.len()).sum())
 }
 
 /// Propagate an effect now (skipped when replaying, where effects aren't recorded).
@@ -718,6 +723,19 @@ fn xread_generic(cx: &mut Cx, args: &[Bytes], xreadgroup: bool) -> CmdResult {
     let limit = if count == 0 { usize::MAX } else { count as usize };
     // (Each entry that's given to a consumer is a command of its own for whoever follows.)
     let mut claims = if noack { usize::MAX } else { cx.effects_room() / CLAIM };
+    // One stream can be named many times. (New entries are delivered once.)
+    let (mut sum, named) = (cx.sum(), (0..nstreams).map(key_at).collect::<HashSet<_>>().len());
+    for (j, &gt) in ids.iter().enumerate().filter(|_| named < nstreams) {
+        let Some(ValueRef::Stream(s)) = cx.peek(key_at(j)).map(|e| e.value()) else { continue };
+        match group {
+            None => s.entries.range(incr_wrap(gt), StreamId::MAX).take(limit).try_for_each(|e| counts(&mut sum, &e))?,
+            Some(_) if gt == StreamId::MAX => {}
+            Some((g, c)) => {
+                let pending = s.groups.get(g).and_then(|g| g.consumer(c)).into_iter().flat_map(|c| c.pel_from(incr_wrap(gt)).take(limit));
+                pending.filter_map(|id| s.entries.get(id)).try_for_each(|e| counts(&mut sum, &e))?
+            }
+        }
+    }
     let mut out: Vec<(Bytes, Reply)> = Vec::new();
     for (j, gt) in ids.iter_mut().enumerate() {
         let key = key_at(j);
@@ -1369,8 +1387,14 @@ fn xclaim_inner(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let mut props: Vec<Vec<Bytes>> = Vec::new();
     let mut items = Vec::new();
     let replay = cx.mode == Mode::Replay;
+    let mut sum = cx.sum();
     let mut km = cx.get_mut(key).expect("checked");
     let (entries, groups) = km.stream().split_mut();
+    // (One entry can be named many times.)
+    if let Err(e) = ids.iter().filter(|_| !justid).filter_map(|(id, _)| entries.get(*id)).try_for_each(|e| counts(&mut sum, &e)) {
+        km.unchanged();
+        return Err(e);
+    }
     let mut g = groups.get_mut(gname).expect("checked");
     let mut propagate_last = false;
     if last_id > g.last_id {
