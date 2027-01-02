@@ -489,6 +489,31 @@ async fn the_policy_simulator_decides_as_requests_are_decided() {
     assert_eq!(list(&result(&body, "GetContextKeysForPrincipalPolicy")["ContextKeyNames"]), vec![json!("aws:SourceIp")]);
     // Errors.
     assert_eq!(root.fail(&e, &[("Action", "SimulatePrincipalPolicy"), ("PolicySourceArn", &format!("arn:aws:iam::{acct}:user/nobody")), ("ActionNames.member.1", "s3:GetObject")]).await.1, "NoSuchEntity");
+    // Page by page it says what it says at once, in the same order.
+    let some = json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": "s3:Get*", "Resource": "*" }, { "Effect": "Deny", "Action": "*", "Resource": "arn:aws:s3:::b/k1" }] }).to_string();
+    let mut asked = owned(&[("Action", "SimulateCustomPolicy"), ("PolicyInputList.member.1", &some)]);
+    for n in 1..=4 {
+        asked.push((format!("ActionNames.member.{n}"), ["s3:GetObject", "s3:PutObject", "s3:GetObjectAcl", "s3:DeleteObject"][n - 1].into()));
+        asked.push((format!("ResourceArns.member.{n}"), format!("arn:aws:s3:::b/k{n}")));
+    }
+    let all = results(&run(&e, &root, &asked).await.1, "SimulateCustomPolicy");
+    assert_eq!(all.len(), 16);
+    assert_eq!(all.iter().map(|r| r["EvalDecision"].as_str().unwrap()).collect::<Vec<_>>()[..5], ["explicitDeny", "allowed", "allowed", "allowed", "explicitDeny"]);
+    let (mut pages, mut marker) = (Vec::new(), None::<String>);
+    loop {
+        let mut p = asked.clone();
+        p.push(("MaxItems".into(), "5".into()));
+        p.extend(marker.take().map(|m| ("Marker".to_string(), m)));
+        let body = run(&e, &root, &p).await.1;
+        let got = results(&body, "SimulateCustomPolicy");
+        assert!(got.len() == 5 || got.len() == 1);
+        pages.extend(got);
+        if tag(&body, "IsTruncated") == "false" {
+            break;
+        }
+        marker = Some(tag(&body, "Marker"));
+    }
+    assert_eq!(pages, all);
     assert_eq!(root.fail(&e, &[("Action", "SimulateCustomPolicy"), ("PolicyInputList.member.1", "{"), ("ActionNames.member.1", "s3:GetObject")]).await.1, "MalformedPolicyDocument");
     assert_eq!(alice.fail(&e, &[("Action", "SimulateCustomPolicy"), ("PolicyInputList.member.1", &nothing), ("ActionNames.member.1", "s3:GetObject")]).await.1, "AccessDenied", "AmazonS3FullAccess has no iam:*");
 }
