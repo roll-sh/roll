@@ -442,10 +442,11 @@ FileDiff = {path, old_path: string | null /* a renamed file's old name */, chang
 ### Places
 
 Work that may take long and that anybody may ask for has places on the node: 4 for looking through a repo (`/log` past its first 1,000
-changesets, `/blame`, `/paths`, a `/compare` whose common base is further than 1,000 changesets away, and the last changes in `/tree` past the newest 1,000) and 4 for code searches (`/search`, and each repo's part of
-`/v1/code/search` with files). Whoever asks has 2 of each at most: an account (a token counts for its owner; the operator by address), or without one an address (an IPv6 /48),
+changesets, `/paths`, a `/compare` whose common base is further than 1,000 changesets away, a comment on the old side of a change that's as far from it, and the last changes in `/tree` past the newest 1,000) and 4 for code searches (`/search`, and each repo's part of
+`/v1/code/search` with files), and 3 for what takes seconds for one answer: a `/blame`, and a `/ci/estimate` that isn't kept. Whoever asks has 2 of each at most, of the last kind 1: an account (a token counts for its owner; the operator by address), or without one an address (an IPv6 /48),
 and the last free one goes to somebody who has none. All without an account leave one free. Others wait in order, 32 of one caller's at most. After 5 seconds without a place, or where that many wait
-already, the answer is a 429 with `code: "busy"` and `Retry-After`: ask again then. (`/tree` waits a second, and answers without what's missing;
+already, the answer is a 429 with `code: "busy"` and `Retry-After`: ask again then. Within the first 1,000 a `/log` with a path or a filter takes turns
+with others, as many at once as the node has processors: only who has 32 waiting already, or finds 1,000 of everybody's, hears a 429. (`/tree` waits a second, and answers without what's missing;
 `/v1/code/search` names the repo in `skipped` as `unavailable`.)
 
 ## Saved replies

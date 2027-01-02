@@ -24,8 +24,11 @@ pub mod preview_note;
 pub mod rules;
 pub mod store;
 
+use crate::apart::off;
 use crate::change_reads::Reads;
 use crate::model::{Blocker, Change, ChangeState, RepoRow};
+use crate::places::{Asker, WAITS};
+use crate::reads::LOOK_FREE;
 use crate::service::{FileWrite, WriteFiles};
 use crate::{Caller, Code, Error, Result, cs_id, new_id};
 use axum::http::HeaderMap;
@@ -393,6 +396,11 @@ pub struct Origin<'a> {
     pub validate: bool,
 }
 
+/// Whether a comment's side is the version the change began from.
+fn is_old(side: &str) -> bool {
+    matches!(side, "old" | "left" | "LEFT")
+}
+
 impl Origin<'_> {
     pub const ROLL: Origin<'static> = Origin { source: "roll", external_id: None, outside: false, validate: true };
 }
@@ -617,6 +625,32 @@ impl Code {
     /// common history or past the walk.
     pub fn merge_base(&self, r: &RepoRow, head: &ChangesetId) -> Result<Option<ChangesetId>> {
         Ok(self.merge_base_of(r, head)?.id())
+    }
+
+    /// Before somebody asks for a change's older version: where it left the default branch, found here with a place if that's a long way
+    /// ([`Error::Busy`] without one), so that [`Self::merge_base`] has it.
+    pub(crate) async fn ready_to_compare(&self, asker: &Asker, r: &RepoRow, c: &Change) -> Result<()> {
+        let (Some(main), Some(head)) = (self.head(r)?, self.store.resolve(&r.id, &c.head)?) else { return Ok(()) };
+        let key = (r.id.clone(), main, head);
+        if self.merge_bases.get(&key).is_some() || self.store.is_fp_ancestor(&r.id, &head, &main)? {
+            return Ok(());
+        }
+        let me = self.me.upgrade().ok_or_else(|| Error::Internal(anyhow::anyhow!("the server is stopping")))?;
+        let code = me.clone();
+        let near = off(move || {
+            let found = code.store.meet(&key.0, &main, &head, code.config.merge_base_walk.min(LOOK_FREE), LOOK_FREE)?;
+            if !found.too_far {
+                code.merge_bases.put(key, MergeBase::from(&found));
+            }
+            Ok(!found.too_far)
+        })
+        .await?;
+        if !near {
+            let place = self.looks.take(asker, WAITS).await?;
+            let repo = r.clone();
+            off(move || me.merge_base_with(&repo, &main, &head).map(|_| drop(place))).await?;
+        }
+        Ok(())
     }
 
     /// The paths `head` changes relative to its merge base: on a branch with no common history,
@@ -1091,7 +1125,7 @@ impl Code {
         let path = RepoPath::new(t.path.trim()).map_err(|e| Error::Invalid(format!("path: {e}")))?;
         let side = match t.side.as_deref().unwrap_or("new") {
             "new" | "right" | "RIGHT" => "new",
-            "old" | "left" | "LEFT" => "old",
+            s if is_old(s) => "old",
             s => return Err(Error::Invalid(format!("side is new or old, not {s}"))),
         };
         let file = t.on_file()?;
@@ -1148,7 +1182,7 @@ impl Code {
     ) -> Result<Thread> {
         let (path, start, end, revision, at) = placed;
         let side = match t.side.as_deref().unwrap_or("new") {
-            "old" | "left" | "LEFT" => "old",
+            s if is_old(s) => "old",
             _ => "new",
         };
         let id = new_id("th");

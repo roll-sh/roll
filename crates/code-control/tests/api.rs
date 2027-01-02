@@ -2049,6 +2049,56 @@ async fn the_feed_is_a_persons_own_and_trending_is_everyones() {
     assert!(!v.to_string().contains("cy/new"), "{v}");
 }
 
+/// A page of history, a folder and a search while somebody has all the places they may: whatever everybody asks for is answered, what reads on
+/// waits for a place and hears to come again, and somebody else goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_takes_long_has_places() {
+    let a = app(Some("admin-secret"));
+    let admin = async |method: &str, path: &str, body: Option<serde_json::Value>| {
+        let (s, v) = a.req(method, path, body, Some("admin-secret")).await;
+        assert!(s.is_success(), "{method} {path}: {s} {v}");
+        v
+    };
+    let anybody = async |path: &str| a.req("GET", path, None, None).await;
+    admin("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    admin("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "web", "visibility": "public" }))).await;
+    let p = "/v1/code/repos/acme/web";
+    admin("POST", &format!("{p}/land"), Some(json!({ "message": "the oldest", "files": { "old/a.txt": { "content": "a" }, "roll.toml": { "content": "[checks.unit]\nimage = \"busybox\"\nrun = \"true\"\npaths = [\"old/*/x.rs\"]\n" } } }))).await;
+    // 2,300 more, landed as one line.
+    let r = a.code.find_repo("acme", "web").unwrap();
+    let mut base = a.code.head(&r).unwrap();
+    for i in 0..2_300 {
+        let edit = (code_store::RepoPath::new("n.txt").unwrap(), code_store::Edit::Write { content: format!("{i}\n").into(), mode: code_store::Mode::Regular });
+        let new = code_store::NewChangeset { base, other_parents: vec![], author: code_store::Signature::now("octo", "octo@example.com"), committer: None, message: format!("step {i}"), edits: vec![edit] };
+        base = Some(a.code.store.create_changeset(&r.id, new).await.unwrap());
+    }
+    a.code.land(&r, None, base.unwrap(), None).await.unwrap();
+    let deep = format!("{p}/log?path=old&limit=10");
+    let messages = |v: &serde_json::Value| v["items"].as_array().unwrap().iter().map(|i| i["message"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(messages(&admin("GET", &deep, None).await), ["the oldest"], "in steps, to the end");
+
+    // Somebody at no address (this harness has none) has both of theirs.
+    let held = (a.code.look_place(&code_control::Caller::Anonymous, None).await.unwrap(), a.code.look_place(&code_control::Caller::Anonymous, None).await.unwrap());
+    let began = std::time::Instant::now();
+    for path in [format!("{p}/log"), format!("{p}/log?q=step%202299&limit=1"), format!("{p}/log?limit=500"), p.to_string()] {
+        let (s, v) = anybody(&path).await;
+        assert!(s.is_success(), "{path}: {s} {v}");
+    }
+    assert!(began.elapsed() < std::time::Duration::from_secs(3), "none of them waits: {:?}", began.elapsed());
+    let (s, tree) = anybody(&format!("{p}/tree/main/")).await;
+    assert_eq!((s.as_u16(), &tree["last_change_limit"]), (200, &json!("busy")));
+    let (s, ci) = anybody(&format!("{p}/ci")).await;
+    assert!(s.is_success() && !ci["problems"].to_string().contains("matches no file"), "{s} {ci}");
+    let (s, said) = anybody(&deep).await;
+    assert_eq!((s.as_u16(), &said["code"]), (429, &json!("busy")), "{said}");
+    // The operator goes on, and so do they once a place is free.
+    assert_eq!(messages(&admin("GET", &deep, None).await), ["the oldest"]);
+    drop(held);
+    assert_eq!(messages(&anybody(&deep).await.1), ["the oldest"]);
+    assert_eq!(anybody(&format!("{p}/tree/main/")).await.1["last_change_limit"], serde_json::Value::Null);
+    assert!(anybody(&format!("{p}/ci")).await.1["problems"].to_string().contains("matches no file"));
+}
+
 /// The pages of a fork far behind: all its changesets are marked, those that landed aren't, and that takes one walk, however many they
 /// show and whoever asks. Where nobody can know, they count as the fork's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1,9 +1,10 @@
 //! Review routes (docs/code/http-api.md, "Reviews"), merged into [`crate::api::router`].
 
 use super::{Origin, Reviewer, ThreadInput};
+use crate::places::Asker;
 use crate::{Caller, Code, Error, Result};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::Value;
@@ -83,7 +84,7 @@ async fn list_reviews(State(code): S, caller: Caller, Path(id): Path<String>) ->
     Ok(Json(code.reviews_view(&c)?))
 }
 
-async fn submit(State(code): S, caller: Caller, headers: HeaderMap, Path(id): Path<String>, B(b): B) -> Result<(StatusCode, Json<Value>)> {
+async fn submit(State(code): S, caller: Caller, headers: HeaderMap, ext: Extensions, Path(id): Path<String>, B(b): B) -> Result<(StatusCode, Json<Value>)> {
     let (r, c) = code.readable_change(&caller, &id)?;
     code.check_comment(&caller, &r)?;
     let reviewer = code.reviewer(&caller, &headers)?;
@@ -93,6 +94,10 @@ async fn submit(State(code): S, caller: Caller, headers: HeaderMap, Path(id): Pa
     }
     if decides && !Code::may_decide(&caller, &r) {
         return Err(Error::Forbidden(format!("approving or requesting changes on {} needs write access", r.full_name())));
+    }
+    let old = |t: &Value| t.get("side").and_then(Value::as_str).is_some_and(super::is_old);
+    if b.get("comments").and_then(Value::as_array).is_some_and(|all| all.iter().any(old)) {
+        code.ready_to_compare(&Asker::by(&caller, &ext, &headers), &r, &c).await?;
     }
     code.prepare_review(&r, &c).await;
     let mut review = code.submit_review(&r, &c, &reviewer, &b, &by(&caller, &r)).await?;
@@ -162,11 +167,14 @@ async fn list_threads(State(code): S, caller: Caller, Path(id): Path<String>) ->
     Ok(Json(code.threads_view(&c)?))
 }
 
-async fn create_thread(State(code): S, caller: Caller, headers: HeaderMap, Path(id): Path<String>, B(b): B) -> Result<(StatusCode, Json<super::Thread>)> {
+async fn create_thread(State(code): S, caller: Caller, headers: HeaderMap, ext: Extensions, Path(id): Path<String>, B(b): B) -> Result<(StatusCode, Json<super::Thread>)> {
     let (r, c) = code.readable_change(&caller, &id)?;
     code.check_comment(&caller, &r)?;
     let reviewer = code.reviewer(&caller, &headers)?;
     let t: ThreadInput = serde_json::from_value(b).map_err(|e| Error::Invalid(e.to_string()))?;
+    if t.side.as_deref().is_some_and(super::is_old) {
+        code.ready_to_compare(&Asker::by(&caller, &ext, &headers), &r, &c).await?;
+    }
     let th = code.create_thread(&r, &c, &reviewer, &t, &by(&caller, &r)).await?;
     if let Some(cm) = th.comments.first() {
         code.ai_on_comment(&caller, &r, &c, &th, &cm.id);
