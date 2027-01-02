@@ -19,7 +19,7 @@
 //! `Retry-After`; what a database's requests take at a time has the same bound.
 
 use crate::database::Database;
-use crate::directory::{AuthError, AuthRequest, Directory, Session};
+use crate::directory::{AuthError, AuthRequest, Directory, NotOpened, Session};
 use crate::exec::{Detached, Unsure};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
@@ -238,7 +238,12 @@ async fn authenticate(dir: &dyn Directory, token: Option<&str>) -> Result<Sessio
     match token {
         Some(t) => dir.authenticate(AuthRequest { user: None, password: t.as_bytes(), sni: None, client: None, command: b"auth", place: None }).await.map_err(|e| match e {
             // (Not the token's fault.)
-            AuthError::Unavailable(_) | AuthError::Moved => Box::new(error(StatusCode::SERVICE_UNAVAILABLE, e.to_string())),
+            AuthError::Unavailable(_) => Box::new(error(StatusCode::SERVICE_UNAVAILABLE, e.to_string())),
+            AuthError::Moved => {
+                let mut r = error(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
+                r.extensions_mut().insert(NotOpened);
+                Box::new(r)
+            }
             AuthError::WrongPass | AuthError::Other(_) => unauthorized(),
         }),
         None => dir.anonymous().await.ok_or_else(unauthorized),

@@ -474,6 +474,52 @@ async fn calls_wait_while_their_database_moves() {
     assert_eq!(c.cmd(["GET", "n"]).await.unwrap(), bulk("3"));
 }
 
+/// A REST request that hasn't opened its database yet when that is to go elsewhere doesn't keep it: its next owner has it at once, and does
+/// what was asked, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_has_yet_to_open_a_database_doesnt_keep_it() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use tokio::sync::Notify;
+    let mut env = Env::new(Kind::Memory, "yet_to_open").unwrap();
+    env.handoff = Some(Duration::from_secs(20));
+    let nodes = [env.node("a").await, env.node("b").await];
+    assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 2)).await);
+    let (id, token) = create(&nodes[0], "moves", "sync");
+    let mut c = client(nodes[0].resp, &token).await;
+    assert_eq!(c.cmd(["SET", "n", "1"]).await.unwrap(), Reply::Ok);
+    let owner = nodes.iter().find(|n| n.loaded(&id)).unwrap();
+    // The first request stands still on its way from the lease to the database.
+    let (came, goes_on, first) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(AtomicBool::new(true)));
+    let (tells, waits) = (came.clone(), goes_on.clone());
+    let stands = move |req: axum::extract::Request, next: axum::middleware::Next| {
+        let (tells, waits, first) = (tells.clone(), waits.clone(), first.clone());
+        async move {
+            if first.swap(false, SeqCst) {
+                tells.notify_one();
+                waits.notified().await;
+            }
+            next.run(req).await
+        }
+    };
+    let app = redis_server::http::router(owner.control.node.clone()).layer(axum::middleware::from_fn(stands));
+    let app = redis_control::cluster::on_the_owner(owner.control.clone(), app);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await });
+    let asks = tokio::spawn(reqwest::Client::new().post(at).bearer_auth(&token).body(r#"["INCR","n"]"#).send());
+    tokio::time::timeout(Duration::from_secs(5), came.notified()).await.expect("it has come");
+    let key = redis_control::cluster::db_key(&id, None);
+    let had = owner.cluster.tenure(&key).expect("it runs on the owner");
+    assert!(owner.cluster.handoff(&key));
+    // (A lease waits twenty seconds here for whoever holds it.)
+    assert!(wait_for(Duration::from_secs(10), || owner.cluster.tenure(&key) != Some(had)).await, "the request keeps it");
+    goes_on.notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(20), asks).await.expect("an answer").unwrap().unwrap();
+    assert_eq!((r.status().as_u16(), r.text().await.unwrap()), (200, r#"{"result":2}"#.to_string()));
+    let mut c = reconnect(nodes.iter().find(|n| n.id != owner.id).unwrap().resp, &token).await;
+    assert_eq!(c.cmd(["GET", "n"]).await.unwrap(), bulk("2"));
+}
+
 /// A restore is done when its database has its earlier state. It says so also while one of the
 /// database's replicas is on its way to another node, and the replica has that state then too.
 async fn a_restore_says_that_its_done_while_a_replica_moves(kind: Kind) {

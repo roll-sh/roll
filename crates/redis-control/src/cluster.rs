@@ -37,6 +37,7 @@ use redis_server::preauth::{self, FirstAuth};
 use roll_cluster::{Cluster, Guard, Node, Route, while_client_is_there};
 use roll_edge::splice::{Hop, Signer};
 use roll_sign_in::{Place, SignIns};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -319,7 +320,26 @@ pub const REST_FORWARDED: &str = "/internal/redis/rest";
 /// The REST data plane (`redis_server::http`, Upstash's protocol): a request runs on the owner
 /// of the database its token (`<db>_<secret>`) names.
 pub fn rest_router(control: Arc<Control>) -> axum::Router {
-    redis_server::http::router(control.node.clone()).layer(axum::middleware::from_fn_with_state(control, rest_routes))
+    on_the_owner(control.clone(), redis_server::http::router(control.node.clone()))
+}
+
+/// REST requests to `app`, each on its database's owner.
+pub fn on_the_owner(control: Arc<Control>, app: axum::Router) -> axum::Router {
+    app.layer(axum::middleware::from_fn_with_state(control, rest_routes))
+}
+
+/// A request that only uses its database lets go of the lease before it opens that. What is loaded keeps the lease ([`ClusterOwner`]), and
+/// waits for who uses it. But whoever had yet to open it when it was to move would keep the lease from its next owner, and wait for that.
+///
+/// One that finds it gone did nothing, and is asked of the next owner. The node stays in the cluster until the answer is sent: another may
+/// be passing it on.
+async fn uses(guard: Guard, answer: impl Future<Output = Response>) -> Response {
+    let stay = guard.let_go();
+    let r = roll_cluster::ran(answer.await);
+    if r.extensions().get::<redis_server::NotOpened>().is_some() {
+        return roll_cluster::unavailable(Duration::from_millis(50));
+    }
+    stay.until_sent(r)
 }
 
 /// The internal API's part: REST requests other nodes forwarded here ([`REST_FORWARDED`]),
@@ -352,9 +372,7 @@ async fn rest_routes(State(control): State<Arc<Control>>, mut req: Request, next
         .dispatch_waiting_with(&key, req, |mut req, guard| async move {
             *req.uri_mut() = original.clone();
             req.extensions_mut().insert(axum::extract::OriginalUri(original));
-            let r = roll_cluster::ran(next.run(req).await);
-            drop(guard);
-            r
+            uses(guard, next.run(req)).await
         })
         .await;
     answered(r, redis_server::http::unknown)
@@ -386,7 +404,12 @@ pub async fn owner_routes(State(control): State<Arc<Control>>, req: Request, nex
 async fn dispatch(control: &Control, key: Option<String>, req: Request, next: Next) -> Response {
     match (control.cluster(), key) {
         (Some(c), Some(key)) => {
+            // (The console's. What else is asked of a database here changes more than what is loaded.)
+            let only_uses_it = req.method() == axum::http::Method::POST && req.uri().path().ends_with("/command");
             let r = c.dispatch_waiting_with(&key, req, |req, guard| async move {
+                if only_uses_it {
+                    return uses(guard, next.run(req)).await;
+                }
                 let r = roll_cluster::ran(next.run(req).await);
                 drop(guard);
                 r

@@ -24,12 +24,16 @@ impl IntoResponse for ControlError {
         let status = match &self {
             ControlError::NotFound(_) => StatusCode::NOT_FOUND,
             ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
-            ControlError::Conflict(_) => StatusCode::CONFLICT,
+            ControlError::Conflict(_) | ControlError::Moved => StatusCode::CONFLICT,
             ControlError::Forbidden(_) => StatusCode::FORBIDDEN,
             ControlError::Internal(e) if code_sql::unavailable(e) => StatusCode::SERVICE_UNAVAILABLE,
             ControlError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+        let mut r = (status, Json(json!({ "error": self.to_string() }))).into_response();
+        if matches!(self, ControlError::Moved) {
+            r.extensions_mut().insert(redis_server::NotOpened);
+        }
+        r
     }
 }
 
