@@ -553,10 +553,13 @@ impl Databases {
             all.beside.push(of(s, "sqlite_workers", |s| s.holds().workers));
         }
         // (Asked anew: what is known is from when somebody last wanted memory, which at rest may be long ago.)
-        all.more = Some(of(&self.free, "databases", |f| {
-            f.look();
-            f.more()
-        }));
+        let free = Arc::downgrade(&self.free);
+        all.more = Some(("databases", Box::new(move || {
+            let free = free.upgrade()?;
+            free.look();
+            // (As much as there can be is what it says where the system doesn't tell.)
+            Some(free.more()).filter(|n| *n < usize::MAX).map(|n| n as u64)
+        })));
         all
     }
 
