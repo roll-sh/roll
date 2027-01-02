@@ -14,7 +14,7 @@
 use crate::auth;
 use crate::broker::{Broker, Stream};
 use crate::fleet::{Hop, Io, Lease, Reached, Routed};
-use crate::handlers::{self, Handled, Reply};
+use crate::handlers::{self, Handled, Reply, fetch::Room};
 use crate::open::{Cut, Opened};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::future::BoxFuture;
@@ -72,7 +72,7 @@ enum Out {
 }
 
 /// A fetch's answer to come. Nothing is read or waited for once nobody wants it any more.
-struct Fetching(JoinHandle<(ResponseKind, Option<budget::Hold>)>);
+struct Fetching(JoinHandle<(ResponseKind, Option<Room>)>);
 
 impl Drop for Fetching {
     fn drop(&mut self) {
@@ -213,7 +213,9 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
     let (tx, rx) = mpsc::channel::<Out>(b.config.max_in_flight.max(1));
     let taken = Arc::new(Taken::default());
     let ends = Arc::new(Notify::new());
-    let mut writer = tokio::spawn(write_out(BufWriter::with_capacity(64 * 1024, Counted(w, taken.clone())), rx, ends.clone()));
+    // Its key was deleted, or it takes none of its answers: nothing more is read or written, whatever is on its way.
+    let cut = Cut::default();
+    let mut writer = tokio::spawn(write_out(BufWriter::with_capacity(64 * 1024, Counted(w, taken.clone())), rx, ends.clone(), b.config.takes_nothing_timeout, cut.clone()));
     let was_spliced = matches!(entry, Entry::Spliced(..));
     let (stream, principal, mut signing_in) = match entry {
         Entry::Open(s) => (Some(s), None, None),
@@ -235,8 +237,6 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
         pinned: was_spliced,
         opened: None,
     };
-    // Its key was deleted: nothing more is read or written, whatever is on its way.
-    let cut = Cut::default();
     // Resolves when the stream moves off this node: the connection then closes.
     let mut leaving: BoxFuture<'static, ()> = Box::pin(std::future::pending());
     // Resolves once this node no longer serves the stream: what's still unanswered then won't be.
@@ -440,6 +440,8 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                 Out::Response { correlation_id, api, version, body: Body::Later(answer), _until: produce.then(|| unwritten.clone()) }
             }
             // One after the other, in the order they came. Else a client that takes no answers has many of them made.
+            // (What comes after them on the connection is answered after them: a produce behind three fetches that
+            // wait is stored at once, and its answer waits for all three. Kafka's clients fetch on their own one.)
             Reply::Fetch(f) => {
                 let (written, next) = oneshot::channel();
                 let before = std::mem::replace(&mut fetched, next);
@@ -631,11 +633,11 @@ fn leave_when_moving(b: &Arc<Broker>, lease: &Lease) -> BoxFuture<'static, ()> {
 }
 
 /// Writes what comes, until there is no more or it `ends`, and then the connection's own end. The writer comes back after [`Out::Detach`].
-async fn write_out<W: AsyncWrite + Unpin>(mut w: BufWriter<W>, rx: mpsc::Receiver<Out>, ends: Arc<Notify>) -> Option<BufWriter<W>> {
+async fn write_out<W: AsyncWrite + Unpin>(mut w: BufWriter<W>, rx: mpsc::Receiver<Out>, ends: Arc<Notify>, stalled: Duration, cut: Cut) -> Option<BufWriter<W>> {
     let detached = tokio::select! {
         biased;
         () = ends.notified() => false,
-        detached = write_loop(&mut w, rx) => detached,
+        detached = write_loop(&mut w, rx, stalled, &cut) => detached,
     };
     if detached {
         return Some(w);
@@ -644,11 +646,30 @@ async fn write_out<W: AsyncWrite + Unpin>(mut w: BufWriter<W>, rx: mpsc::Receive
     None
 }
 
+/// Write it all. If the client takes nothing for so long as `stalled`, the connection is cut.
+async fn takes<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, buf: &[u8], stalled: Duration, cut: &Cut) -> bool {
+    for part in buf.chunks(64 * 1024) {
+        match tokio::time::timeout(stalled, w.write_all(part)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return false,
+            Err(_) => {
+                cut.now();
+                return false;
+            }
+        }
+    }
+    let flushed = tokio::time::timeout(stalled, w.flush()).await;
+    if flushed.is_err() {
+        cut.now();
+    }
+    matches!(flushed, Ok(Ok(())))
+}
+
 /// Whether the connection goes on elsewhere.
-async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::Receiver<Out>) -> bool {
+async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::Receiver<Out>, stalled: Duration, cut: &Cut) -> bool {
     // Of a produce, and of a fetch, whose answer is encoded and not written yet.
     let mut has = None;
-    let mut fetched: Option<(Option<budget::Hold>, oneshot::Sender<()>)> = None;
+    let mut fetched: Option<(Option<Room>, oneshot::Sender<()>)> = None;
     let mut buf = BytesMut::with_capacity(64 * 1024);
     let mut detach = false;
     while let Some(out) = rx.recv().await {
@@ -665,24 +686,34 @@ async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::R
             Out::Fetched { correlation_id, version, mut answer, written } => {
                 // What's ready doesn't wait for what isn't.
                 if !answer.0.is_finished() && !buf.is_empty() {
-                    if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
+                    if !takes(w, &buf, stalled, cut).await {
                         return false;
                     }
                     buf.clear();
                     has = None;
                 }
-                let (resp, hold) = match (&mut answer.0).await {
+                let (resp, mut room) = match (&mut answer.0).await {
                     Ok(r) => r,
                     Err(e) => {
                         warn!(error = %e, "a fetch failed");
                         break;
                     }
                 };
-                fetched = Some((hold, written));
+                // (There twice until it's encoded.)
+                let size = room.as_ref().map_or(0, |r| r.size());
+                if let Some(r) = &mut room {
+                    r.holds(2 * size);
+                }
+                buf.reserve(size + 4096);
                 if let Err(e) = encode_response(&mut buf, correlation_id, ApiKey::Fetch, version, &resp) {
                     warn!(error = %e, version, "encoding a fetch's answer");
                     break;
                 }
+                drop(resp);
+                if let Some(r) = &mut room {
+                    r.holds(size);
+                }
+                fetched = Some((room, written));
             }
             Out::Response { correlation_id, api, version, body, _until } => {
                 let resp = match body {
@@ -690,7 +721,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::R
                     Body::Later(h) => {
                         // What's ready doesn't wait for what isn't.
                         if !h.is_finished() && !buf.is_empty() {
-                            if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
+                            if !takes(w, &buf, stalled, cut).await {
                                 return false;
                             }
                             buf.clear();
@@ -714,7 +745,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::R
         }
         // Coalesce pipelined responses into one write.
         if rx.is_empty() || buf.len() > 1 << 20 || fetched.is_some() {
-            if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
+            if !takes(w, &buf, stalled, cut).await {
                 return false;
             }
             buf.clear();
@@ -729,10 +760,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(w: &mut BufWriter<W>, mut rx: mpsc::R
             }
         }
     }
-    if !buf.is_empty() && w.write_all(&buf).await.is_err() {
-        return false;
-    }
-    if w.flush().await.is_err() {
+    if !takes(w, &buf, stalled, cut).await {
         return false;
     }
     detach

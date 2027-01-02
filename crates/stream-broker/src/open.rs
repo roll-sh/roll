@@ -12,6 +12,10 @@ use tokio::sync::Notify;
 pub struct Cut(Arc<Notify>);
 
 impl Cut {
+    pub fn now(&self) {
+        self.0.notify_one();
+    }
+
     /// `f`, or `None` once this is cut. `f` is dropped then: only for what may stop halfway.
     pub async fn or<T>(&self, f: impl Future<Output = T>) -> Option<T> {
         tokio::select! {
@@ -77,7 +81,7 @@ impl Open {
     pub fn key_deleted(&self, stream: &str, key: &str) {
         for e in self.0.lock().unwrap().by_id.values() {
             if e.stream == stream && e.key.as_deref().is_none_or(|k| k == key) {
-                e.cut.0.notify_one();
+                e.cut.now();
             }
         }
     }

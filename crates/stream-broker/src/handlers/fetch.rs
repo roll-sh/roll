@@ -4,7 +4,8 @@
 //!
 //! An answer is [`MAX_ANSWER`] at most, whatever the request says, and counts against what the node and
 //! the stream may have in answers that aren't written yet ([`budget`]). Where little of that is left
-//! answers get smaller, but never less than a batch. The client asks for the rest with its next fetch.
+//! answers get smaller, and the client asks for the rest with its next fetch. A batch is always whole: one for
+//! which there's no room is waited for, and one answer of a stream at a time has it all the same ([`Room`]).
 
 use super::{Ctx, Handled, Reply};
 use crate::broker::{Broker, Partition, Stream, Topic};
@@ -17,8 +18,9 @@ use kafka_protocol::messages::{FetchRequest, ProducerId, ResponseKind, TopicName
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use stream_log::{AbortedTxn, ReadError, ReadPlan, batch, read_local};
-use tokio::sync::watch;
+use stream_log::{AbortedTxn, ReadError, ReadPlan, batch, read_local_within};
+use tokio::sync::{OwnedSemaphorePermit, watch};
+use tracing::debug;
 use uuid::Uuid;
 
 /// The outcome of reading one partition.
@@ -28,6 +30,8 @@ pub struct PartitionRead {
     pub last_stable: i64,
     pub log_start: i64,
     pub aborted: Vec<AbortedTxn>,
+    /// The first batch is larger than what may be read, by [`read_raw`]'s `whole`: so large. There are no `records`.
+    pub needs: Option<usize>,
 }
 
 /// Read from `offset`, up to `max_bytes` (the first batch is always whole).
@@ -40,12 +44,13 @@ pub async fn read_partition(
     max_bytes: usize,
     committed: bool,
 ) -> Result<PartitionRead, (KafkaError, i64, i64)> {
-    let r = read_raw(b, stream, topic, p, offset, max_bytes, committed).await?;
+    let r = read_raw(b, stream, topic, p, offset, max_bytes, usize::MAX, committed).await?;
     stream.usage.record_out(r.records.len() as u64);
     Ok(r)
 }
 
-/// [`read_partition`] without metering (internal lookups).
+/// [`read_partition`] without metering (internal lookups), and with a first batch of `whole` bytes at most.
+#[allow(clippy::too_many_arguments)]
 pub async fn read_raw(
     b: &Broker,
     stream: &Stream,
@@ -53,6 +58,7 @@ pub async fn read_raw(
     p: &Partition,
     offset: i64,
     max_bytes: usize,
+    whole: usize,
     committed: bool,
 ) -> Result<PartitionRead, (KafkaError, i64, i64)> {
     let log = b.log(topic, p).map_err(|e| (e, -1, -1))?;
@@ -65,12 +71,12 @@ pub async fn read_raw(
             }
         };
         let (offset, upper, max) = (r.offset, r.upper, r.max_bytes);
-        let records = match &r.plan {
-            ReadPlan::Ready(bytes) => bytes.clone(),
+        let found = match &r.plan {
+            ReadPlan::Ready(bytes) => Ok(bytes.clone()),
             ReadPlan::Local(local) => {
                 let slack = topic.effective().index_interval_bytes + 64 * 1024;
                 let local = local.clone();
-                tokio::task::spawn_blocking(move || read_local(&local, offset, upper, max, slack))
+                tokio::task::spawn_blocking(move || read_local_within(&local, offset, upper, max, slack, whole))
                     .await
                     .map_err(|e| (KafkaError::storage(e), r.high_watermark, r.log_start))?
                     .map_err(|e| (KafkaError::storage(e), r.high_watermark, r.log_start))?
@@ -79,7 +85,7 @@ pub async fn read_raw(
                 Ok(data) => {
                     let part = batch::slice_for_fetch(&data, offset, upper, max);
                     // (A small part doesn't keep the whole chunk.)
-                    if part.len() < data.len() / 2 { Bytes::copy_from_slice(&part) } else { part }
+                    Ok(if part.len() <= whole && part.len() < data.len() / 2 { Bytes::copy_from_slice(&part) } else { part })
                 }
                 // Compaction (or retention) replaced the chunk after the read was planned.
                 Err(e) if attempt < 3 && b.chunk_replaced(topic, p, &log, chunk, &e).await => {
@@ -89,18 +95,20 @@ pub async fn read_raw(
                 Err(e) => return Err((KafkaError::storage(e), r.high_watermark, r.log_start)),
             },
         };
-        break (r, records);
+        break (r, found.and_then(|records| if records.len() > whole { Err(records.len()) } else { Ok(records) }));
     };
+    let needs = records.as_ref().err().copied();
+    let records = records.unwrap_or_default();
     let (offset, upper) = (r.offset, r.upper);
     let aborted = if committed && !records.is_empty() { log.aborted_between(offset, upper) } else { vec![] };
-    Ok(PartitionRead { records, high_watermark: r.high_watermark, last_stable: r.last_stable, log_start: r.log_start, aborted })
+    Ok(PartitionRead { records, high_watermark: r.high_watermark, last_stable: r.last_stable, log_start: r.log_start, aborted, needs })
 }
 
 /// The most bytes of records in one answer, as Kafka's `fetch.max.bytes` has it. (A batch is always whole.)
 const MAX_ANSWER: usize = 55 << 20;
 
 /// However little room there is, an answer may have so much.
-const ALWAYS: usize = 1 << 20;
+const ALWAYS: usize = 64 << 10;
 
 /// The longest that a fetch waits, whatever the request says.
 const MAX_WAIT: Duration = Duration::from_secs(300);
@@ -110,19 +118,57 @@ pub fn budget() -> Arc<Budget> {
     Budget::new(Share { node: 256 << 20, owner: 128 << 20, database: 128 << 20 })
 }
 
-/// Room for an answer of `want` bytes, or for less if there isn't so much.
-fn room(ctx: &Ctx, want: usize) -> Hold {
-    let who = Who::new(&ctx.stream.id, &ctx.stream.id);
-    let mut n = want;
-    while n > ALWAYS {
-        if let Ok(hold) = ctx.b.answers.take(&who, n) {
-            return hold;
+/// What an answer takes until it's written.
+pub struct Room {
+    hold: Hold,
+    /// It's the stream's one that may go beyond the bounds ([`Stream::beyond`]).
+    beyond: Option<OwnedSemaphorePermit>,
+}
+
+impl Room {
+    /// For `want` bytes, or for less if there isn't so much.
+    fn new(ctx: &Ctx, want: usize) -> Self {
+        // (Whose the stream is isn't known here.)
+        let who = Who::new(&ctx.stream.id, &ctx.stream.id);
+        let mut n = want;
+        while n > ALWAYS {
+            if let Ok(hold) = ctx.b.answers.take(&who, n) {
+                return Self { hold, beyond: None };
+            }
+            n /= 2;
         }
-        n /= 2;
+        let mut hold = ctx.b.answers.nothing(&who);
+        hold.must_grow(n);
+        Self { hold, beyond: None }
     }
-    let mut hold = ctx.b.answers.nothing(&who);
-    hold.must_grow(n);
-    hold
+
+    pub fn size(&self) -> usize {
+        self.hold.size()
+    }
+
+    /// It's `n` bytes that are there.
+    pub fn holds(&mut self, n: usize) {
+        match n.checked_sub(self.size()) {
+            Some(more) => self.hold.must_grow(more),
+            None => self.hold.shrink_to(n),
+        }
+    }
+
+    /// Whether the answer may come to `n` bytes, for a batch of which nothing is read yet. The first
+    /// one in it may go beyond the bounds, if no other answer of the stream does.
+    fn has(&mut self, n: usize, first: bool, stream: &Stream) -> bool {
+        if n <= self.size().max(ALWAYS) || self.hold.grow(n - self.size()).is_ok() {
+            return true;
+        }
+        if first && self.beyond.is_none() {
+            self.beyond = stream.beyond.clone().try_acquire_owned().ok();
+        }
+        if first && self.beyond.is_some() {
+            self.holds(n);
+            return true;
+        }
+        false
+    }
 }
 
 struct Slot {
@@ -136,18 +182,29 @@ struct Slot {
     again: bool,
 }
 
+/// A request may name so many more partitions than the stream has. (Each is in the answer.)
+const UNKNOWN_PARTITIONS: usize = 10_000;
+
+/// So often a fetch looks whether there's room for a batch.
+const LOOK: Duration = Duration::from_millis(250);
+
 pub fn fetch(ctx: Ctx, req: FetchRequest) -> Handled {
+    let named: usize = req.topics.iter().map(|t| t.partitions.len()).sum();
+    if named > UNKNOWN_PARTITIONS + ctx.stream.partition_total().max(0) as usize {
+        debug!(stream = ctx.stream.id, named, "a fetch names too many partitions");
+        return Handled { reply: Reply::Close, throttle_ms: 0 };
+    }
     let rate = ctx.stream.settings().egress_bytes_per_s;
     let throttle = ctx.stream.egress.charge(0, rate);
     let answer = async move {
-        let (r, hold) = run(ctx, req).await;
-        (ResponseKind::Fetch(r), hold)
+        let (r, room) = run(ctx, req).await;
+        (ResponseKind::Fetch(r), room)
     };
     Handled { reply: Reply::Fetch(Box::pin(answer)), throttle_ms: throttle }
 }
 
 /// The answer, and the room it takes until it's written.
-async fn run(ctx: Ctx, req: FetchRequest) -> (FetchResponse, Option<Hold>) {
+async fn run(ctx: Ctx, req: FetchRequest) -> (FetchResponse, Option<Room>) {
     let v = ctx.version;
     if req.session_id != 0 {
         // We never hand out fetch sessions, so an incremental fetch can't refer to one.
@@ -196,11 +253,12 @@ async fn run(ctx: Ctx, req: FetchRequest) -> (FetchResponse, Option<Hold>) {
                 }
             }
         }
-        let mut hold = (want > 0).then(|| room(&ctx, want.min(max_answer)));
-        let max_total = hold.as_ref().map_or(1, |h| h.size());
-        // (It needn't wait for more than it has room for. Whole batches may leave some of that empty.)
-        let enough = min_bytes.min((max_total / 2).max(1));
+        let mut room = Room::new(&ctx, want.min(max_answer));
         let mut total = 0usize;
+        // There's more, and no room for it: nothing to wait for.
+        let mut more = false;
+        // There's a batch, and no room for it, not even in an answer of its own.
+        let mut crowded = false;
         let mut errors = false;
         let mut responses = Vec::with_capacity(topics.len());
         for (name, id, slots) in &topics {
@@ -220,14 +278,28 @@ async fn run(ctx: Ctx, req: FetchRequest) -> (FetchResponse, Option<Hold>) {
                     (Some(_), Some(_)) if slot.again => pd.error_code = ResponseError::InvalidRequest.code(),
                     (Some(_), Some(_)) if slot.leader_epoch > 0 => pd.error_code = ResponseError::UnknownLeaderEpoch.code(),
                     (Some(topic), Some(p)) => {
-                        let budget = (slot.max_bytes.max(0) as usize).min(max_total.saturating_sub(total));
+                        let budget = (slot.max_bytes.max(0) as usize).min(room.size().max(1).saturating_sub(total));
                         if budget == 0 && total > 0 {
+                            more = true;
                             tr.partitions.push(pd);
                             continue;
                         }
-                        match read_raw(&ctx.b, &ctx.stream, topic, p, slot.offset, budget.max(1), committed).await {
+                        let mut whole = room.size().max(ALWAYS).saturating_sub(total);
+                        let read = loop {
+                            let r = read_raw(&ctx.b, &ctx.stream, topic, p, slot.offset, budget.max(1), whole, committed).await;
+                            match r.as_ref().ok().and_then(|r| r.needs) {
+                                Some(n) if room.has(total + n, total == 0, &ctx.stream) => whole = n,
+                                _ => break r,
+                            }
+                        };
+                        match read {
                             Ok(r) => {
+                                crowded |= r.needs.is_some();
                                 total += r.records.len();
+                                if budget < slot.max_bytes.max(0) as usize {
+                                    let upper = if committed { r.last_stable } else { r.high_watermark };
+                                    more |= batch::headers(&r.records).last().is_some_and(|(_, h)| h.next_offset() < upper);
+                                }
                                 pd.high_watermark = r.high_watermark;
                                 pd.last_stable_offset = r.last_stable;
                                 pd.log_start_offset = r.log_start;
@@ -258,20 +330,20 @@ async fn run(ctx: Ctx, req: FetchRequest) -> (FetchResponse, Option<Hold>) {
             responses.push(tr);
         }
         let now = Instant::now();
-        if total >= enough || errors || now >= deadline || watches.is_empty() {
+        more |= crowded && total > 0;
+        if total >= min_bytes || more || errors || now >= deadline || watches.is_empty() {
             // (Counted once, as it goes. What was only looked at while waiting isn't.)
             ctx.stream.usage.record_out(total as u64);
             // (The next fetch is held back for it, if there's a limit.)
             ctx.stream.egress.charge(total as u64, ctx.stream.settings().egress_bytes_per_s);
-            if let Some(h) = &mut hold {
-                match total.checked_sub(h.size()) {
-                    Some(more) => h.must_grow(more),
-                    None => h.shrink_to(total),
-                }
-            }
-            return (FetchResponse::default().with_responses(responses), hold);
+            room.holds(total);
+            return (FetchResponse::default().with_responses(responses), Some(room));
         }
-        drop((responses, hold));
+        drop((responses, room));
+        if crowded {
+            tokio::time::sleep(LOOK.min(deadline - now)).await;
+            continue;
+        }
         // Park until any partition's high watermark moves, or the deadline.
         let changed = futures::future::select_all(watches.iter_mut().map(|w| Box::pin(w.changed())));
         let _ = tokio::time::timeout(deadline - now, changed).await;

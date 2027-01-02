@@ -66,6 +66,8 @@ pub struct Stream {
     pub egress: Bucket,
     /// Where its requests wait to unpack batches, one at a time ([`crate::records::apart`]).
     pub unpacking: crate::records::Place,
+    /// Of an answer with a batch for which there's no room: one at a time has it all the same.
+    pub beyond: Arc<Semaphore>,
     /// This node's tenure of the stream (the fleet).
     pub tenure: Tenure,
 }
@@ -266,7 +268,7 @@ impl Stream {
     pub fn name(&self) -> String {
         self.row.read().unwrap().name.clone()
     }
-    fn partition_total(&self) -> i32 {
+    pub fn partition_total(&self) -> i32 {
         self.topics.read().unwrap().by_name.values().map(|t| t.partition_count()).sum()
     }
 }
@@ -445,6 +447,7 @@ impl Broker {
             ingress: Bucket::default(),
             egress: Bucket::default(),
             unpacking: Default::default(),
+            beyond: Arc::new(Semaphore::new(1)),
             tenure: Tenure::default(),
         }
     }
