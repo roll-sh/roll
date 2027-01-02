@@ -2,6 +2,7 @@
 //! handoff, rebalancing, draining and the background threads that drive them.
 
 use crate::backend::{Backend, Holder, LeaseState, Registration, Timing};
+use crate::whose::Entry;
 use crate::{Error, Result, clock, placement, sign};
 use axum::extract::MatchedPath;
 use axum::http::Method;
@@ -226,6 +227,13 @@ pub struct Stats {
     /// Leases this node stopped using because it couldn't renew them in time (self-fencing),
     /// or because a renewal found them gone.
     pub fenced: u64,
+    /// Requests under `/internal` from other nodes that didn't say whose they are ([`crate::Whose::Unsaid`]). They get in for now: once
+    /// this stays 0 they needn't any more.
+    pub unsaid: u64,
+    /// Requests from nodes of a release that doesn't say it yet ([`crate::Whose::Before`]), as while a fleet changes its release.
+    pub from_before: u64,
+    /// Requests under `/internal` that were turned away, as they're a client's.
+    pub turned_away: u64,
 }
 
 #[derive(Default)]
@@ -234,6 +242,9 @@ struct Counters {
     handoff_failures: AtomicU64,
     takeovers: AtomicU64,
     fenced: AtomicU64,
+    unsaid: AtomicU64,
+    from_before: AtomicU64,
+    turned_away: AtomicU64,
 }
 
 fn bump(c: &AtomicU64, n: usize) {
@@ -277,6 +288,8 @@ pub(crate) struct Inner {
     pub(crate) waits: crate::forward::Waits,
     /// Answers still being sent, whose keys may move, and clients' connections ([`Stay`]).
     staying: AtomicUsize,
+    /// Routes for which the log has it that a request didn't say whose it is, and (`true`) that one was turned away.
+    told: Mutex<HashSet<(String, bool)>>,
 }
 
 /// A request (or unit of work) in flight on a key this node owns. While any guard of a key is
@@ -1161,6 +1174,7 @@ impl Cluster {
             room,
             waits: Default::default(),
             staying: AtomicUsize::new(0),
+            told: Mutex::default(),
         });
         let cluster = Cluster { inner: inner.clone(), threads: Mutex::new(Vec::new()) };
         // From here on, dropping `cluster` on an error leaves cleanly.
@@ -1550,7 +1564,7 @@ impl Cluster {
     pub fn stats(&self) -> Stats {
         let c = &self.inner.counters;
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        Stats { handoffs: get(&c.handoffs), handoff_failures: get(&c.handoff_failures), takeovers: get(&c.takeovers), fenced: get(&c.fenced) }
+        Stats { handoffs: get(&c.handoffs), handoff_failures: get(&c.handoff_failures), takeovers: get(&c.takeovers), fenced: get(&c.fenced), unsaid: get(&c.unsaid), from_before: get(&c.from_before), turned_away: get(&c.turned_away) }
     }
 
     /// For the load balancer's health check: this node is a member, its heartbeat is recent,
@@ -1681,12 +1695,44 @@ impl Cluster {
     }
 
     pub fn sign(&self, method: &axum::http::Method, path_and_query: &str) -> axum::http::HeaderMap {
-        sign::sign(&self.inner.cfg.secret, self.node_id(), method, path_and_query, None, sign::Carried::default())
+        sign::sign(&self.inner.cfg.secret, self.node_id(), method, path_and_query, None, &crate::Whose::Own, sign::Carried::default())
+    }
+
+    /// Whether the request `f`, from another node, gets in at `path`, which the route `matched` answers ([`crate::Whose::enters`]).
+    pub(crate) fn lets_in(&self, f: &crate::Forwarded, path: &str, matched: Option<&str>) -> bool {
+        let c = &self.inner.counters;
+        if f.whose == crate::Whose::Before {
+            bump(&c.from_before, 1);
+        }
+        // (The log has each route once: whoever asks may do so often.)
+        let route = matched.unwrap_or("/internal");
+        let first = |away| self.inner.told.lock().insert((route.to_string(), away));
+        match f.whose.enters(path, matched) {
+            Entry::Open => true,
+            Entry::Unsaid => {
+                if f.whose == crate::Whose::Unsaid {
+                    bump(&c.unsaid, 1);
+                    let refused = self.inner.cfg.refuse_unsaid;
+                    if first(false) {
+                        tracing::warn!(from = %f.node, route, refused, "another node's request doesn't say whose it is");
+                    }
+                    return !refused;
+                }
+                true
+            }
+            Entry::Refused => {
+                bump(&c.turned_away, 1);
+                if first(true) {
+                    tracing::warn!(from = %f.node, route, whose = %f.whose.said(), "a request that was passed on doesn't get in at an address of ours");
+                }
+                false
+            }
+        }
     }
 
     /// Check an internal request's signature (see [`crate::sign`]); the sender's node id.
     pub fn verify(&self, headers: &axum::http::HeaderMap, method: &axum::http::Method, path_and_query: &str) -> Result<String, sign::VerifyError> {
-        sign::verify(&self.inner.cfg.secret, headers, method, path_and_query)
+        sign::verify(&self.inner.cfg.secret, headers, method, path_and_query).map(|(node, _)| node)
     }
 
     // ---- fault injection, for tests ----

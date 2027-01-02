@@ -873,6 +873,9 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `HandoffFailures` | Count | `service` | handoffs that timed out with requests in flight, whose release didn't reach the backend, or that a drain left behind. For the first, the line `handoff timed out waiting for requests in flight` has `requests`: the five that had been there longest, each with its method and route, or for roll's own work the place in the code that began it, and for how long |
 | `LeaseTakeovers` | Count | `service` | leases taken from a holder that never released them (it died or was cut off) |
 | `LeasesFenced` | Count | `service` | leases this node stopped using because it couldn't renew them in time |
+| `NodeRequestsUnsaid` | Count | `service` | requests between nodes, to an address nodes answer each other at, that don't say whose they are (docs/code/cluster.md). The log names each route once. They get in for now |
+| `NodeRequestsFromBefore` | Count | `service` | requests from nodes of a release that can't say it yet: only while the fleet changes its release |
+| `NodeRequestsTurnedAway` | Count | `service` | clients' requests that were passed on to such an address and turned away |
 | `RuntimeLate` | Milliseconds | `service` | the most that rolld's runtime was late while a process stopped, for every product on it: one line at the end of a stop, which also says how often it was more than 50 ms (`late_over_50_ms`) and how long the stop took (`stop_ms`). Hundreds of milliseconds mean that something held all of its workers, or that the machine had too much to do. A low number doesn't rule out that one worker was held |
 | `SystemDatabaseAway` | Milliseconds | `service` | of the last minute, how long the system database answered nobody on this node ("Shared state"), once a minute |
 | `SystemDatabaseRefused` | Count | `service` | calls of the last minute that were refused or let go for it, or because too many waited |

@@ -106,7 +106,7 @@ impl Redis {
 
     /// rolld's own REST listener (Upstash's protocol).
     pub async fn serve_rest(&self, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
-        axum::serve(listener, self.rest_router().into_make_service_with_connect_info::<SocketAddr>()).await?;
+        axum::serve(listener, roll_auth::from_outside(self.rest_router()).into_make_service_with_connect_info::<SocketAddr>()).await?;
         Ok(())
     }
 

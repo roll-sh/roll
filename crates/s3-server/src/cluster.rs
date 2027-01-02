@@ -60,6 +60,11 @@ const LENGTH_HEADER: &str = "x-roll-storage-content-length";
 /// (`?bucket=`; roll's flow guard).
 const PUBLIC_PATH: &str = "/internal/storage/public";
 
+/// Said, signed, of a control-plane request without credentials of its own that came in by [`StorageNode::front`]: behind the gate of the
+/// node it came to (an admin's session, a sign-in, anybody's where nothing needs credentials), or roll's own in process. It says no more
+/// than that. The metadata's owner asks for it ([`roll_cluster::Mark`]).
+const LET_IN: &str = "storage: let in";
+
 /// A commit that the metadata's last owner hands to this one (`?sha256=` of the body: a hop's signature covers the address, not
 /// the body).
 const COMMIT_PATH: &str = "/internal/storage/commit";
@@ -749,6 +754,10 @@ impl StorageNode {
             Ok(r) => r,
             Err(r) => return *r,
         };
+        let mut req = req;
+        if surface == Surface::Control && !req.headers().contains_key(header::AUTHORIZATION) {
+            req.extensions_mut().insert(roll_cluster::Mark(LET_IN.into()));
+        }
         let resp = self.ride(surface, req).await;
         if unavailable_for(&resp).is_some() {
             return retry_later(surface, &resp);
@@ -864,6 +873,7 @@ impl StorageNode {
             let mut ask = Request::from_parts(parts.clone(), Body::empty());
             *ask.uri_mut() = Uri::from_static(surface.asked_path());
             ask.extensions_mut().insert(Asked);
+            ask.extensions_mut().insert(roll_cluster::Door(surface.asked_path()));
             let mut resp = self.dispatch(surface, ask).await;
             // A question can be asked again however it got lost.
             if resp.headers().contains_key(roll_cluster::FORWARD_FAILED) {
@@ -916,6 +926,7 @@ impl StorageNode {
     async fn owner_is_ready(self: &Arc<Self>) -> bool {
         let mut ask = Request::new(Body::empty());
         *ask.uri_mut() = Uri::from_static(PUBLIC_PATH);
+        ask.extensions_mut().insert(roll_cluster::Own);
         matches!(self.ask_public(ask).await.status(), StatusCode::OK | StatusCode::NOT_FOUND)
     }
 
@@ -927,6 +938,9 @@ impl StorageNode {
     /// A request another node forwarded: run it here, or pass it on if the metadata moved. That
     /// node may still be sending the body when the answer is there, so what's left of it is read.
     async fn forwarded(self: Arc<Self>, surface: Surface, req: Request) -> Response {
+        if surface == Surface::Control && !is_let_in(&req) {
+            return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "storage's API needs credentials" }))).into_response();
+        }
         let from = from(&req);
         let _held = small(req.body()).map(|_| self.count_in());
         let (parts, body) = req.into_parts();
@@ -996,8 +1010,8 @@ impl StorageNode {
     async fn ask_owner(self: &Arc<Self>, name: &str, policy: Option<&str>) -> Result<serde_json::Value, String> {
         let q: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("bucket", name).finish();
         let req = match policy {
-            None => Request::get(format!("{PUBLIC_PATH}?{q}")).body(Body::empty()),
-            Some(doc) => Request::post(format!("{PUBLIC_PATH}?{q}")).body(Body::from(doc.to_string())),
+            None => Request::get(format!("{PUBLIC_PATH}?{q}")).extension(roll_cluster::Own).body(Body::empty()),
+            Some(doc) => Request::post(format!("{PUBLIC_PATH}?{q}")).extension(roll_cluster::Own).body(Body::from(doc.to_string())),
         };
         let resp = self.ask_public(req.map_err(|e| e.to_string())?).await;
         // A 404 is a node without this route (a rolling deploy): it couldn't check.
@@ -1087,7 +1101,7 @@ impl StorageNode {
         // Whether an owner may have taken it already.
         let mut asked = false;
         loop {
-            let mut req = Request::post(uri.clone()).header(header::CONTENT_TYPE, "application/json").body(Body::from(body.clone())).expect("a request");
+            let mut req = Request::post(uri.clone()).extension(roll_cluster::Own).header(header::CONTENT_TYPE, "application/json").body(Body::from(body.clone())).expect("a request");
             req.extensions_mut().insert(roll_cluster::Counted);
             let resp = self.pass_commit(req).await;
             let wait = match resp.status() {
@@ -1160,6 +1174,13 @@ impl StorageNode {
     }
 }
 
+/// Whether a control-plane request from another node has credentials, which are looked at here, or was let in there ([`LET_IN`]). (A node
+/// of the release before doesn't say it.)
+fn is_let_in(req: &Request) -> bool {
+    let said = |f: &Forwarded| f.mark.as_deref() == Some(LET_IN) || f.whose == roll_cluster::Whose::Before;
+    req.headers().contains_key(header::AUTHORIZATION) || req.extensions().get::<Forwarded>().is_some_and(said)
+}
+
 /// The node that forwarded `req`, if one did.
 fn from(req: &Request) -> Option<String> {
     req.extensions().get::<Forwarded>().map(|f| f.node.clone())
@@ -1188,6 +1209,7 @@ fn internal(surface: Surface, mut req: Request) -> Result<Request, Box<Response>
     };
     req.extensions_mut().remove::<OriginalUri>();
     *req.uri_mut() = Uri::from_static(surface.internal_path());
+    req.extensions_mut().insert(roll_cluster::Door(surface.internal_path()));
     Ok(req)
 }
 

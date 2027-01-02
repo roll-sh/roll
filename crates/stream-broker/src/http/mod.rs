@@ -49,7 +49,7 @@ pub async fn produce_one(b: &Arc<Broker>, stream: &Arc<Stream>, topic: &Arc<Topi
     let Some(fleet) = &b.fleet else { return produce_here(b, stream, topic, one).await };
     let uri = format!("/internal/streams/{}/topics/{}/record", stream.id, topic.name);
     let body = serde_json::to_vec(&one).map_err(|e| e.to_string())?;
-    let req = axum::http::Request::post(uri).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(body)).map_err(|e| e.to_string())?;
+    let req = axum::http::Request::post(uri).extension(roll_cluster::Own).header(header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(body)).map_err(|e| e.to_string())?;
     let (b2, s2, t2) = (b.clone(), stream.clone(), topic.clone());
     let resp = fleet
         .cluster

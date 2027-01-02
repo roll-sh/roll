@@ -1732,7 +1732,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     let sqlite_listener = databases.as_mut().and_then(|d| d.sqlite_listener.take());
     if let (Some(l), Some(data)) = (sqlite_listener, databases.as_ref().and_then(|d| d.sqlite_data())) {
-        serving.push(Box::pin(databases::serve_data(l, data)));
+        serving.push(Box::pin(databases::serve_data(l, roll_auth::from_outside(data))));
     }
     let mysql_listener = databases.as_mut().and_then(|d| d.mysql_listener.take());
     if let (Some(l), Some(front)) = (mysql_listener, databases.as_ref().and_then(|d| d.mysql_front.clone())) {

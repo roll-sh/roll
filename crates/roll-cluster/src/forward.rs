@@ -4,7 +4,7 @@ use crate::cluster::{Ask, Cluster, Guard, Node, Route, Said};
 use crate::hop::answer;
 use crate::keep::{Counted, Filled, Keep, Once, Passed, Place, Visitor, fill, read_off};
 use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, INDEXING_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER, UNAVAILABLE_HEADER, VerifyError};
-use crate::{Error, Result};
+use crate::{Door, Error, FromOutside, Own, Result, Whose};
 use axum::body::{Body, HttpBody};
 use axum::extract::{ConnectInfo, OriginalUri, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header, request::Parts};
@@ -41,6 +41,8 @@ pub struct Forwarded {
     pub mcp: Option<String>,
     /// What the first node's gate checked of a service's own deploy ([`Pin`]).
     pub pin: Option<String>,
+    /// Whose it is, as that node says.
+    pub whose: Whose,
 }
 
 /// Set by the node that decided a request's access (roll-access's evaluator, for a grant): a
@@ -127,9 +129,17 @@ impl Carry {
 /// and put on `to` (a request built afresh to forward in its place, as a product does that
 /// forwards from its handler): the client's address, the access decision, the grant roll acts for,
 /// roll's own caller's mark and whether it came through roll's MCP server. Without it the owner
-/// decides the request again as a plain one, and an MCP-only grant is refused there.
+/// decides the request again as a plain one, and an MCP-only grant is refused there. Whose it is stays too ([`Whose`]).
 pub fn carry(from: &axum::http::Extensions, to: &mut axum::http::Extensions) {
     Carry::of(from).onto(to);
+    match Whose::of(from, "") {
+        Whose::Passed | Whose::Door(_) => _ = to.insert(FromOutside),
+        Whose::Own => _ = to.insert(Own),
+        Whose::Unsaid | Whose::Before => {}
+    }
+    if let Some(door) = from.get::<Door>() {
+        to.insert(*door);
+    }
 }
 
 /// The client address to pass on when forwarding, if the application knows better than the TCP
@@ -678,7 +688,7 @@ impl Cluster {
             headers.insert(header::HOST, a);
         }
         let me = &self.inner.cfg;
-        headers.extend(sign::sign(&me.secret, &me.node_id, &parts.method, &sent_pq, Some(hops + 1), carry.signed()));
+        headers.extend(sign::sign(&me.secret, &me.node_id, &parts.method, &sent_pq, Some(hops + 1), &whose(parts, pq), carry.signed()));
         let req = self.inner.http.request(parts.method.clone(), url).headers(headers).body(body);
         // (A node that dies without a word would never answer.)
         let answered = tokio::select! {
@@ -762,7 +772,7 @@ impl Cluster {
             headers.insert(header::HOST, a);
         }
         let me = &self.inner.cfg;
-        headers.extend(sign::sign(&me.secret, &me.node_id, &parts.method, &sent_pq, Some(hops + 1), carry.signed()));
+        headers.extend(sign::sign(&me.secret, &me.node_id, &parts.method, &sent_pq, Some(hops + 1), &whose(parts, pq), carry.signed()));
         let mut req = axum::http::Request::builder().method(parts.method.clone()).uri(sent_pq.as_str());
         if let Some(h) = req.headers_mut() {
             *h = headers;
@@ -925,13 +935,18 @@ fn node_unreachable(to: &Node, e: &str) -> Response {
     unavailable(Duration::from_secs(1))
 }
 
+/// Whose the request is that goes on with this path and query.
+fn whose(parts: &Parts, pq: &str) -> Whose {
+    Whose::of(&parts.extensions, pq.split('?').next().unwrap_or_default())
+}
+
 fn unauthorized(e: VerifyError) -> Response {
     plain(StatusCode::UNAUTHORIZED, format!("bad internal request signature: {e}\n"))
 }
 
 fn verify_request(cluster: &Cluster, req: &Request) -> std::result::Result<Forwarded, VerifyError> {
     let pq = path_and_query(req.uri(), req.extensions());
-    let node = cluster.verify(req.headers(), req.method(), &pq)?;
+    let (node, whose) = sign::verify(&cluster.inner.cfg.secret, req.headers(), req.method(), &pq)?;
     let get = |h: &str| req.headers().get(h).and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty());
     let hops = get(HOP_HEADER).map_or(Ok(0), |h| h.parse::<u8>()).map_err(|_| VerifyError::Malformed(HOP_HEADER))?;
     Ok(Forwarded {
@@ -943,24 +958,40 @@ fn verify_request(cluster: &Cluster, req: &Request) -> std::result::Result<Forwa
         mark: get(MARK_HEADER).map(str::to_string),
         mcp: get(MCP_HEADER).map(str::to_string),
         pin: get(PIN_HEADER).map(str::to_string),
+        whose,
     })
+}
+
+/// Whether the verified request gets in where it's to go. What doesn't is answered as if nothing was there.
+fn lets_in(cluster: &Cluster, req: &Request, f: &Forwarded) -> bool {
+    let pq = path_and_query(req.uri(), req.extensions());
+    let matched = req.extensions().get::<axum::extract::MatchedPath>();
+    cluster.lets_in(f, pq.split('?').next().unwrap_or_default(), matched.map(|m| m.as_str()))
 }
 
 /// Middleware for the API router (`axum::middleware::from_fn_with_state(cluster,
 /// accept_forwarded)`): a request carrying any `x-roll-code-*` header must be signed by a node
 /// of this cluster, else 401; a verified one gets a [`Forwarded`] extension (node, hop count,
 /// client address) and loses those headers (read the extension, never the headers). Requests
-/// without them pass through untouched.
+/// without them came from outside ([`FromOutside`]) and pass through. One that is a client's gets a 404 under `/internal`, but for
+/// its door ([`Whose`]).
 ///
 /// A hop that came through roll's MCP server on the node that sent it ([`Forwarded::mcp`]) is
 /// marked so here before anything below decides (`roll_auth::mcp::from_hop`), a person's session
 /// included. A client can't send the mark: an unsigned `x-roll-code-mcp` is a 401 here, and a
 /// forward never copies a client's.
+///
+/// A product may have this layer of its own inside rolld's: what the outer one has verified passes here as it is.
 pub async fn accept_forwarded(State(cluster): State<Arc<Cluster>>, mut req: Request, next: Next) -> Response {
+    if req.extensions().get::<Forwarded>().is_some() {
+        return next.run(req).await;
+    }
     if !HEADERS.iter().any(|h| req.headers().contains_key(*h)) {
+        req.extensions_mut().insert(FromOutside);
         return next.run(req).await;
     }
     match verify_request(&cluster, &req) {
+        Ok(f) if !lets_in(&cluster, &req, &f) => StatusCode::NOT_FOUND.into_response(),
         Ok(f) => {
             accept(&mut req, f);
             let mut resp = next.run(req).await;
@@ -978,6 +1009,7 @@ pub async fn accept_forwarded(State(cluster): State<Arc<Cluster>>, mut req: Requ
 pub async fn require_signed(State(cluster): State<Arc<Cluster>>, mut req: Request, next: Next) -> Response {
     if req.extensions().get::<Forwarded>().is_none() {
         match verify_request(&cluster, &req) {
+            Ok(f) if !lets_in(&cluster, &req, &f) => return StatusCode::NOT_FOUND.into_response(),
             Ok(f) => accept(&mut req, f),
             Err(e) => return unauthorized(e),
         }

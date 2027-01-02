@@ -386,6 +386,7 @@ async fn route_alternator(State(control): State<Arc<Control>>, req: Request, nex
     let (mut parts, body) = req.into_parts();
     parts.uri = forwarded;
     parts.extensions.remove::<axum::extract::OriginalUri>();
+    parts.extensions.insert(roll_cluster::Door(ALTERNATOR_INTERNAL));
     let req = Request::from_parts(parts, body);
     cluster
         .dispatch_waiting_with(&key(&spec.id), req, move |mut req: Request, guard| {

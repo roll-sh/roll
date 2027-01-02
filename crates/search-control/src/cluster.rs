@@ -470,6 +470,7 @@ pub async fn serve_front(listener: tokio::net::TcpListener, control: Arc<crate::
                     req.extensions_mut().remove::<ConnectInfo<SocketAddr>>();
                 }
             }
+            req.extensions_mut().insert(roll_cluster::FromOutside);
             next.run(req).await
         }
     }));
@@ -670,7 +671,7 @@ pub(crate) async fn notify_owner(c: &crate::Control, name: &str, index_uuid: &st
     let Ok(mut uri) = url::Url::parse(&format!("http://notify{FOLLOW_NOTIFY}")) else { return };
     uri.query_pairs_mut().append_pair("cluster", name).append_pair("leader_index", index_uuid);
     let uri = format!("{}?{}", uri.path(), uri.query().unwrap_or_default());
-    let Ok(mut r) = axum::http::Request::builder().method("POST").uri(uri).body(axum::body::Body::empty()) else { return };
+    let Ok(mut r) = axum::http::Request::builder().method("POST").uri(uri).extension(roll_cluster::Own).body(axum::body::Body::empty()) else { return };
     r.extensions_mut().insert(roll_cluster::ClientAddr(INTERNAL_CLIENT.into()));
     let _ = cluster.forward(&owner, r, 0).await;
 }
@@ -681,7 +682,7 @@ pub(crate) async fn notify_owner(c: &crate::Control, name: &str, index_uuid: &st
 pub(crate) async fn to_owner(c: &crate::Control, name: &str, req: &search_es::EsRequest) -> Option<search_es::EsResponse> {
     let cluster = c.cluster_leases()?.cluster().clone();
     let Ok(Route::Forward(owner)) = cluster.route_async(&key(name)).await else { return None };
-    let mut r = axum::http::Request::builder().method(req.method.as_str()).uri(format!("{REST_FORWARDED}{}", req.uri));
+    let mut r = axum::http::Request::builder().method(req.method.as_str()).uri(format!("{REST_FORWARDED}{}", req.uri)).extension(roll_cluster::Door(REST_FORWARDED));
     for (k, v) in &req.headers {
         r = r.header(k, v);
     }
@@ -716,6 +717,7 @@ pub(crate) async fn to_owner(c: &crate::Control, name: &str, req: &search_es::Es
 
 async fn send(cluster: &Cluster, key: &str, mut req: axum::extract::Request, forwarded: axum::http::Uri, original: axum::http::Uri, node: Arc<search_server::Node>) -> axum::response::Response {
     req.extensions_mut().insert(axum::extract::OriginalUri(forwarded.clone()));
+    req.extensions_mut().insert(roll_cluster::Door(REST_FORWARDED));
     *req.uri_mut() = forwarded;
     cluster
         .dispatch(key, req, |mut req, guard| async move {

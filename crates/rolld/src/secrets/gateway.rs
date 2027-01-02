@@ -321,7 +321,7 @@ impl Gateways {
         let body = serde_json::to_vec(&call).map_err(|e| e.to_string())?;
         let sealed = secrets.seal_hop(id, &body).map_err(|e| e.to_string())?;
         drop(body);
-        let req = axum::http::Request::post(format!("/internal/secrets/gateways/{id}/call")).header("content-type", "application/octet-stream").body(Body::from(sealed)).map_err(|e| e.to_string())?;
+        let req = axum::http::Request::post(format!("/internal/secrets/gateways/{id}/call")).extension(roll_cluster::Own).header("content-type", "application/octet-stream").body(Body::from(sealed)).map_err(|e| e.to_string())?;
         let me = self.clone();
         let resp = tokio::runtime::Handle::current().block_on(async move {
             let id2 = id.to_string();

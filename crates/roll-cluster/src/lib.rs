@@ -48,7 +48,8 @@
 //!   [`Cluster::idle`] lists the keys with no guard granted or dropped for a given time.
 //! - **Ownership events** ([`Cluster::subscribe`]) start and stop a repo's background work.
 //! - **Signed internal requests** ([`sign`]) and **forwarding** ([`Cluster::dispatch`],
-//!   [`Cluster::forward`], [`accept_forwarded`]).
+//!   [`Cluster::forward`], [`accept_forwarded`]). Each says whose request it is ([`Whose`]): under `/internal`, where nodes answer each
+//!   other, a client's gets in only by a door made for it. A node's own call is marked [`Own`], a client's that goes by a door [`Door`].
 //!
 //! # Timing invariants (why a node stops before anyone else starts)
 //!
@@ -154,6 +155,7 @@ mod hop;
 mod keep;
 pub mod placement;
 pub mod sign;
+mod whose;
 
 pub use backend::{Backend, DynamoDb, DynamoDbConfig, LeaseState, Memory, MemoryStore, Postgres};
 pub use cluster::{Cluster, Guard, Node, Ownership, Route, Stats, Stay};
@@ -162,6 +164,7 @@ pub use forward::{Acting, ClientAddr, Decided, FORWARD_FAILED, Forwarded, Indexi
 pub use hop::{Attached, while_client_is_there};
 pub use keep::{Counted, Filled, Keep, Kept, Once, Visitor, fill, read_off};
 pub use sign::VerifyError;
+pub use whose::{Door, FromOutside, Own, Whose};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 

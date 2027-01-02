@@ -66,7 +66,7 @@ pub(crate) const END_USER: &str = "/internal/mysql/end-user";
 
 pub(crate) fn end_user(login: &Login) -> axum::extract::Request {
     let body = serde_json::to_vec(login).expect("a login is JSON");
-    axum::http::Request::post(END_USER).header("content-type", "application/json").body(body.into()).expect("a path of ours")
+    axum::http::Request::post(END_USER).extension(roll_cluster::Own).header("content-type", "application/json").body(body.into()).expect("a path of ours")
 }
 
 /// The internal API's part, for requests signed by a node of the cluster.

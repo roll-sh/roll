@@ -131,6 +131,19 @@ pub fn grant_credential(headers: &HeaderMap) -> Option<String> {
     (is_grant_token(&password) || password.starts_with("rlf_")).then_some(password)
 }
 
+/// On a request that came in from outside roll, by whichever listener: a client's, whatever it goes on to, and never one of roll's own
+/// calls. Every listener sets it. (A request off the network never has extensions; one that roll makes in process hasn't this one.)
+#[derive(Clone, Copy, Debug)]
+pub struct FromOutside;
+
+/// `router` as a listener serves it: what comes in is [`FromOutside`].
+pub fn from_outside(router: axum::Router) -> axum::Router {
+    router.layer(axum::middleware::map_request(|mut req: Request| async move {
+        req.extensions_mut().insert(FromOutside);
+        req
+    }))
+}
+
 /// In a request's extensions when it carried the operator's token.
 #[derive(Clone, Copy, Debug)]
 pub struct Operator;

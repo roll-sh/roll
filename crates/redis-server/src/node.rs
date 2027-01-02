@@ -358,6 +358,12 @@ impl Node {
         self.dbs.lock().values().cloned().collect()
     }
 
+    /// The read replicas of database `id` that are loaded here.
+    pub fn replicas_of(&self, id: &str) -> Vec<String> {
+        let of = |d: &&Arc<Database>| d.upstream.lock().as_ref().is_some_and(|u| !u.user && u.host == id);
+        self.loaded().iter().filter(of).map(|d| d.id.clone()).collect()
+    }
+
     pub fn get_loaded(&self, id: &str) -> Option<Arc<Database>> {
         self.dbs.lock().get(id).cloned()
     }

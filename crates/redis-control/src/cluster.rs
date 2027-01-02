@@ -342,14 +342,43 @@ async fn uses(guard: Guard, answer: impl Future<Output = Response>) -> Response 
     stay.until_sent(r)
 }
 
-/// The internal API's part: REST requests other nodes forwarded here ([`REST_FORWARDED`]),
+/// Where a node has another one unload a replica (`?of=` its database) that is served there: that was restored, or is being deleted.
+pub(crate) const UNLOAD_REPLICA: &str = "/internal/redis/replicas/{id}/unload";
+
+/// The replica isn't loaded here any more.
+pub(crate) async fn unloaded(control: &Control, id: &str) -> Response {
+    match control.node.evict(id).await {
+        Ok(_) => axum::http::StatusCode::NO_CONTENT.into_response(),
+        Err(e) => ControlError::Internal(e).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Of {
+    of: String,
+}
+
+/// [`UNLOAD_REPLICA`]: here, or where the replica has gone meanwhile.
+async fn unload_replica(State(control): State<Arc<Control>>, axum::extract::Path(id): axum::extract::Path<String>, axum::extract::Query(Of { of }): axum::extract::Query<Of>, req: Request) -> Response {
+    let Some(cluster) = control.cluster().cloned() else { return unloaded(&control, &id).await };
+    let here = |_: Request, guard: Guard| async {
+        let r = unloaded(&control, &id).await;
+        drop(guard);
+        r
+    };
+    cluster.dispatch(&db_key(&id, Some(&of)), req, here).await
+}
+
+/// The internal API's part: REST requests other nodes forwarded here ([`REST_FORWARDED`]) and the nodes' own calls ([`UNLOAD_REPLICA`]),
 /// checked as signed by a node of the cluster. rolld adds it after the API's gate, on purpose: what it nests has no route names, and those are the operator's alone at the gate.
 pub fn internal_router(control: Arc<Control>) -> axum::Router {
-    let r = axum::Router::new().nest_service(REST_FORWARDED, rest_router(control.clone()));
-    match control.cluster() {
-        Some(c) => r.layer(axum::middleware::from_fn_with_state(c.clone(), roll_cluster::accept_forwarded)),
-        None => r,
-    }
+    // (A node by itself has nobody who could sign.)
+    let Some(cluster) = control.cluster().cloned() else { return axum::Router::new() };
+    axum::Router::new()
+        .route(UNLOAD_REPLICA, axum::routing::post(unload_replica))
+        .with_state(control.clone())
+        .nest_service(REST_FORWARDED, rest_router(control))
+        .layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::require_signed))
 }
 
 async fn rest_routes(State(control): State<Arc<Control>>, mut req: Request, next: Next) -> Response {
@@ -365,6 +394,7 @@ async fn rest_routes(State(control): State<Arc<Control>>, mut req: Request, next
     req.extensions_mut().insert(axum::extract::OriginalUri(forwarded));
     // (Whose token it is only the owner checks: until then anybody can have sent it.)
     req.extensions_mut().insert(roll_cluster::Visitor);
+    req.extensions_mut().insert(roll_cluster::Door(REST_FORWARDED));
     if !redis_server::http::only_reads(&original) {
         req.extensions_mut().insert(roll_cluster::Once);
     }

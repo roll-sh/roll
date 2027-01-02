@@ -557,7 +557,7 @@ impl Code {
         let (Some(cluster), Some(me)) = (self.cluster().cloned(), self.me.upgrade()) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let b = Request::builder().method(Method::POST).uri(format!("/internal/code/repos/{repo_id}/{what}")).header(header::CONTENT_TYPE, "application/json");
+        let b = Request::builder().method(Method::POST).uri(format!("/internal/code/repos/{repo_id}/{what}")).extension(roll_cluster::Own).header(header::CONTENT_TYPE, "application/json");
         let Ok(req) = b.body(Body::from(body)) else { return StatusCode::BAD_REQUEST.into_response() };
         let id = repo_id.to_string();
         cluster.dispatch(repo_id, req, move |req, guard| internal_local(me, id, what, req, guard)).await

@@ -9399,6 +9399,7 @@ dependencies = [
  "pg-storage",
  "rcgen",
  "reqwest",
+ "roll-auth",
  "roll-crypto",
  "roll-dns-update",
  "roll-keyring",
