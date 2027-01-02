@@ -469,7 +469,7 @@ async fn ws_publisher(api: Arc<HttpApi>, auth: Auth, vh: Arc<VHost>, queue: Stri
         }
         let msg: Result<InMessage, _> = serde_json::from_value(Value::Object(fields));
         let sent = match msg {
-            Ok(m) => publish::send_messages(&api, &auth, &vh, &exchange, None, vec![m]).await,
+            Ok(m) => publish::send_messages(&api, &auth, &vh, &exchange, None, vec![(None, m)]).await,
             Err(e) => Err(ApiError::bad_request(format!("invalid publish frame: {e}"))),
         };
         match sent {
