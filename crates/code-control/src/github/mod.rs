@@ -383,6 +383,7 @@ pub(crate) fn resume(code: &Arc<Code>, r: &RepoRow) {
     code.kick_deliveries();
     match r.import.as_ref().and_then(|i| i.get("state")).and_then(Value::as_str) {
         Some("done") => {
+            crate::hosts::missed::start(code, &r.id);
             mirror::start(code, &r.id);
             // Whatever happened on GitHub while nobody here was listening.
             reconcile::start(code, &r.id, true);

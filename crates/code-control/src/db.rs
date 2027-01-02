@@ -2670,15 +2670,13 @@ impl Db {
 
     /// Records `changesets` (`cs_…`) as written by someone who can't push (MCP's lockdown).
     pub fn mark_outside(&self, repo_id: &str, changesets: &[String]) -> Result<()> {
-        if changesets.is_empty() {
-            return Ok(());
+        // A few hundred in a write of one statement: none holds its connection for long.
+        for some in changesets.chunks(200) {
+            let rows = vec!["(?, ?)"; some.len()].join(", ");
+            let args: Vec<&str> = some.iter().flat_map(|cs| [repo_id, cs.as_str()]).collect();
+            self.sql.execute(&format!("INSERT INTO outside_changesets (repo_id, changeset) VALUES {rows} ON CONFLICT (repo_id, changeset) DO NOTHING"), args)?;
         }
-        self.write(|c| {
-            for cs in changesets {
-                c.execute("INSERT INTO outside_changesets (repo_id, changeset) VALUES (?, ?) ON CONFLICT (repo_id, changeset) DO NOTHING", params![repo_id, cs])?;
-            }
-            Ok(())
-        })
+        Ok(())
     }
 
     /// Which of `changesets` (`cs_…`) someone who can't push wrote.

@@ -137,7 +137,7 @@ pub(crate) async fn import_history(code: &Code, side: &dyn Side, r: &RepoRow, pr
         // Credentials can expire during a long import (GitHub's installation tokens: an hour).
         history.set_auth(side.endpoint().await?.creds);
         let Some(batch) = history.next(has).await? else { break };
-        store_objects(code, r, batch.objects).await?;
+        store_objects(code, r, batch.objects, false).await?;
         progress(history.done(), history.total());
     }
     let total = history.total().unwrap_or(history.done());
@@ -159,8 +159,9 @@ pub(crate) async fn import_history(code: &Code, side: &dyn Side, r: &RepoRow, pr
 }
 
 /// Fetched objects into the store: trees and blobs first, then commits parents first, a chunk at a
-/// time, and tags last: one that's there isn't fetched again, nor what it names. The changesets the commits made.
-async fn store_objects(code: &Code, r: &RepoRow, objects: Vec<code_git::Object>) -> Result<Vec<String>> {
+/// time, and tags last: one that's there isn't fetched again, nor what it names. Commits from `outside` are known as such before
+/// they're stored.
+async fn store_objects(code: &Code, r: &RepoRow, objects: Vec<code_git::Object>, outside: bool) -> Result<()> {
     let mut commits: Vec<(ObjectId, Bytes)> = Vec::new();
     let (mut rest, mut tags) = (Vec::new(), Vec::new());
     for o in objects {
@@ -171,13 +172,19 @@ async fn store_objects(code: &Code, r: &RepoRow, objects: Vec<code_git::Object>)
         }
     }
     crate::git::import(&code.store, &r.id, rest, Default::default(), None).await?;
-    let mut made = Vec::new();
     for chunk in topo_order(commits).chunks(IMPORT_CHUNK) {
-        let report = crate::git::import(&code.store, &r.id, chunk.iter().map(|d| (Kind::Commit, d.clone())).collect(), Default::default(), None).await?;
-        made.extend(report.commits.iter().map(|(_, cs)| cs_id(cs)));
+        let marked = match (outside, code.me.upgrade()) {
+            (false, _) => None,
+            (true, None) => return Err(Error::Unavailable("roll is stopping".into())),
+            (true, Some(code)) => {
+                let repo = r.id.clone();
+                Some(Box::new(move |new: &[ChangesetId]| code.db.mark_outside(&repo, &new.iter().map(cs_id).collect::<Vec<_>>())) as crate::git::Before)
+            }
+        };
+        crate::git::import(&code.store, &r.id, chunk.iter().map(|d| (Kind::Commit, d.clone())).collect(), Default::default(), marked).await?;
     }
     crate::git::import(&code.store, &r.id, tags, Default::default(), None).await?;
-    Ok(made)
+    Ok(())
 }
 
 /// Commits ordered parents first (parents outside the set don't count).
@@ -234,11 +241,7 @@ async fn ensure_commits_from(code: &Code, side: &dyn Side, r: &RepoRow, ep: &End
     let has = |o: &ObjectId| code.store.has_git_object(&r.id, &Oid(o.0)).unwrap_or(false);
     let mut history = in_time(side, side.git().history(&ep.url, ep.creds.as_ref(), &wants, &haves, IMPORT_BATCH_BYTES, has)).await??;
     while let Some(batch) = in_time(side, history.next(has)).await?? {
-        let made = store_objects(code, r, batch.objects).await?;
-        // With each batch: the next may never come, and what's stored isn't fetched again.
-        if outside {
-            code.db.mark_outside(&r.id, &made)?;
-        }
+        store_objects(code, r, batch.objects, outside).await?;
     }
     Ok(())
 }
@@ -253,18 +256,28 @@ async fn in_time<T>(side: &dyn Side, asked: impl Future<Output = T>) -> Result<T
 
 /// Fetch commits roll doesn't have yet (anything the host can reach) from the repository.
 pub(crate) async fn ensure_commits(code: &Code, side: &dyn Side, r: &RepoRow, shas: &[String]) -> Result<()> {
+    ensure_commits_of(code, side, r, shas, false).await
+}
+
+/// [`ensure_commits`], as code from `outside` or not ([`change_changeset`]).
+pub(crate) async fn ensure_commits_of(code: &Code, side: &dyn Side, r: &RepoRow, shas: &[String], outside: bool) -> Result<()> {
     let have = |o: &Oid| code.store.changeset_of_git(&r.id, o).ok().flatten().is_some() || code.store.has_git_object(&r.id, o).unwrap_or(false);
     if shas.iter().filter_map(|s| oid_hex(s)).all(|o| have(&o)) {
         return Ok(());
     }
     let ep = in_time(side, side.endpoint()).await??;
-    ensure_commits_from(code, side, r, &ep, shas, false).await
+    ensure_commits_from(code, side, r, &ep, shas, outside).await
 }
 
 async fn changeset_for(code: &Code, side: &dyn Side, r: &RepoRow, sha: &str) -> Result<ChangesetId> {
     ensure_commits(code, side, r, &[sha.to_string()]).await?;
     let oid = oid_hex(sha).ok_or_else(|| Error::Invalid(format!("bad commit id {sha}")))?;
     code.store.changeset_of_git(&r.id, &oid)?.ok_or_else(|| Error::NotFound(format!("commit {sha}")))
+}
+
+/// Whether what merge request `d` brings is code from outside.
+pub(crate) fn is_outside(d: &ChangeDraft) -> bool {
+    d.fork.is_some() || d.outside
 }
 
 /// A merge request's head: what fetching it brought in is outside code when it's a fork's (or
@@ -274,7 +287,7 @@ pub(crate) async fn change_changeset(code: &Code, side: &dyn Side, r: &RepoRow, 
     let oid = oid_hex(&d.head_sha).ok_or_else(|| Error::Invalid(format!("bad commit id {}", d.head_sha)))?;
     if code.store.changeset_of_git(&r.id, &oid)?.is_none() {
         let ep = in_time(side, side.change_endpoint(code, d)).await??;
-        ensure_commits_from(code, side, r, &ep, std::slice::from_ref(&d.head_sha), d.fork.is_some() || d.outside).await?;
+        ensure_commits_from(code, side, r, &ep, std::slice::from_ref(&d.head_sha), is_outside(d)).await?;
     }
     code.store.changeset_of_git(&r.id, &oid)?.ok_or_else(|| Error::NotFound(format!("commit {}", d.head_sha)))
 }
