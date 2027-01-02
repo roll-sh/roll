@@ -157,6 +157,11 @@ impl Exchange {
         self.name.is_empty()
     }
 
+    /// Whether each name in a message's `CC` and `BCC` is looked up here, besides its routing key.
+    pub fn goes_by_names(&self) -> bool {
+        self.is_default() || matches!(self.kind.routing(), ExchangeKind::Direct | ExchangeKind::Topic)
+    }
+
     pub fn bindings(&self) -> Vec<Binding> {
         self.index.read().all.clone()
     }
@@ -375,31 +380,58 @@ impl TopicTrie {
         go(&mut self.root, &words, dest);
     }
 
+    /// The destinations `key` reaches, each once. It goes through the words once, with every node that's reached
+    /// by then, so it's at most words times nodes, however many `#` a pattern has.
     pub fn matches(&self, key: &str, out: &mut Vec<Dest>) {
-        let words: Vec<&str> = if key.is_empty() { vec![""] } else { key.split('.').collect() };
-        let mut found: Vec<&Dest> = Vec::new();
-        Self::walk(&self.root, &words, &mut found);
-        let mut seen = HashSet::new();
-        out.extend(found.into_iter().filter(|d| seen.insert(*d)).cloned());
-    }
-
-    fn walk<'a>(node: &'a TrieNode, words: &[&str], out: &mut Vec<&'a Dest>) {
-        if let Some(hash) = node.children.get("#") {
-            // `#` swallows zero or more words.
-            for i in 0..=words.len() {
-                Self::walk(hash, &words[i..], out);
+        // The nodes reached by exactly the words so far, and the `#` nodes reached by any number of them: such a
+        // node takes the next word too, and stays.
+        let (mut here, mut next) = (vec![&self.root], Vec::new());
+        let mut hashes = Hashes::default();
+        hashes.behind(&self.root);
+        // (An empty key is one empty word.)
+        for word in key.split('.') {
+            for node in here.drain(..).chain(hashes.nodes.iter().copied()) {
+                // (A `#` in the key is a word like any other, and the node behind a pattern's `#` is here already.)
+                if word != "#" {
+                    next.extend(node.children.get(word));
+                }
+                if word != "*" {
+                    next.extend(node.children.get("*"));
+                }
+            }
+            for node in &next {
+                hashes.behind(node);
+            }
+            std::mem::swap(&mut here, &mut next);
+            if here.is_empty() && hashes.nodes.is_empty() {
+                return;
             }
         }
-        match words.split_first() {
-            None => out.extend(node.dests.iter()),
-            Some((w, rest)) => {
-                if let Some(c) = node.children.get(*w) {
-                    Self::walk(c, rest, out);
-                }
-                if let Some(c) = node.children.get("*") {
-                    Self::walk(c, rest, out);
-                }
+        // (One node has each of its destinations once.)
+        if let ([node], []) | ([], [node]) = (&here[..], &hashes.nodes[..]) {
+            return out.extend(node.dests.iter().cloned());
+        }
+        let mut seen = HashSet::new();
+        out.extend(here.into_iter().chain(hashes.nodes).flat_map(|n| &n.dests).filter(|d| seen.insert(*d)).cloned());
+    }
+}
+
+/// The `#` nodes a key has reached, each once.
+#[derive(Default)]
+struct Hashes<'a> {
+    nodes: Vec<&'a TrieNode>,
+    seen: HashSet<*const TrieNode>,
+}
+
+impl<'a> Hashes<'a> {
+    /// `node` is reached, and so is the `#` behind it, which takes no words as well, and the one behind that.
+    fn behind(&mut self, mut node: &'a TrieNode) {
+        while let Some(hash) = node.children.get("#") {
+            if !self.seen.insert(hash) {
+                return;
             }
+            self.nodes.push(hash);
+            node = hash;
         }
     }
 }
@@ -450,6 +482,48 @@ mod tests {
         assert_eq!(route(&ex, ""), ["q3"]);
         ex.unbind(&Dest::queue("q3"), "#", &FieldTable::new());
         assert_eq!(route(&ex, "x.y"), Vec::<String>::new());
+    }
+
+    /// Random patterns and keys reach what the plain definition says, each destination once.
+    #[test]
+    fn topics_match_as_defined() {
+        fn matches(pattern: &[&str], key: &[&str]) -> bool {
+            match pattern.split_first() {
+                None => key.is_empty(),
+                Some((&"#", rest)) => (0..=key.len()).any(|i| matches(rest, &key[i..])),
+                Some((w, rest)) => key.split_first().is_some_and(|(k, more)| (*w == "*" || w == k) && matches(rest, more)),
+            }
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut upto = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut words = |of: &[&str], most: usize| (0..1 + upto(most)).map(|_| of[upto(of.len())]).collect::<Vec<_>>().join(".");
+        let mut reached = 0;
+        for _ in 0..3000 {
+            let patterns: Vec<String> = (0..6).map(|_| words(&["a", "b", "", "*", "#", "#"], 6)).collect();
+            let mut trie = TopicTrie::default();
+            for (i, p) in patterns.iter().enumerate() {
+                trie.insert(p, Dest::queue((i / 2).to_string()));
+            }
+            for _ in 0..5 {
+                let key = words(&["a", "b", "c", "", "*", "#"], 7);
+                let split: Vec<&str> = key.split('.').collect();
+                let mut found = vec![];
+                trie.matches(&key, &mut found);
+                let mut found: Vec<String> = found.into_iter().map(|d| d.name).collect();
+                found.sort();
+                let mut due: Vec<String> =
+                    patterns.iter().enumerate().filter(|(_, p)| matches(&p.split('.').collect::<Vec<_>>(), &split)).map(|(i, _)| (i / 2).to_string()).collect();
+                due.dedup();
+                reached += due.len();
+                assert_eq!(found, due, "{patterns:?} {key:?}");
+            }
+        }
+        assert!(reached > 1000, "{reached}");
     }
 
     #[test]

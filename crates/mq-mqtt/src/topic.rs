@@ -81,19 +81,27 @@ pub fn matches(filter: &str, topic: &str) -> bool {
 /// AMQP topic-exchange matching (`*` one word, `#` zero or more), the semantics the broker
 /// routed with. Used to find which of a session's subscriptions a delivery matched.
 pub fn amqp_matches(binding: &str, key: &str) -> bool {
-    fn go(b: &[&str], k: &[&str]) -> bool {
-        match b.split_first() {
-            None => k.is_empty(),
-            Some((&"#", rest)) => (0..=k.len()).any(|i| go(rest, &k[i..])),
-            Some((w, rest)) => match k.split_first() {
-                Some((kw, krest)) => (*w == "*" || w == kw) && go(rest, krest),
-                None => false,
-            },
+    let b: Vec<&str> = binding.split('.').collect();
+    let k: Vec<&str> = key.split('.').collect();
+    let (mut i, mut j) = (0, 0);
+    // Behind the last `#`, and how many words of the key were taken until then. Where it doesn't go on, that `#`
+    // takes one word more; those before it never have to.
+    let mut last: Option<(usize, usize)> = None;
+    while j < k.len() {
+        match b.get(i) {
+            Some(&"#") => {
+                i += 1;
+                last = Some((i, j));
+            }
+            Some(w) if *w == "*" || *w == k[j] => (i, j) = (i + 1, j + 1),
+            _ => {
+                let Some((behind, taken)) = &mut last else { return false };
+                *taken += 1;
+                (i, j) = (*behind, *taken);
+            }
         }
     }
-    let b: Vec<&str> = binding.split('.').collect();
-    let k: Vec<&str> = if key.is_empty() { vec![""] } else { key.split('.').collect() };
-    go(&b, &k)
+    b[i..].iter().all(|w| *w == "#")
 }
 
 #[cfg(test)]

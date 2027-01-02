@@ -1334,11 +1334,15 @@ impl VHost {
     /// Queues a message published to `ex` reaches (exchange-to-exchange bindings, CC/BCC and
     /// alternate exchanges included).
     pub fn route(&self, ex: &ExchangeRef, msg: &Message) -> Vec<String> {
-        let mut keys: Vec<String> = vec![msg.routing_key.clone()];
+        let mut keys: Vec<&str> = vec![&msg.routing_key];
         for h in ["CC", "BCC"] {
             if let Some(a) = msg.props.header(h).and_then(|v| v.as_array()) {
-                keys.extend(a.iter().filter_map(|v| v.as_str().map(String::from)));
+                keys.extend(a.iter().filter_map(|v| v.as_str()));
             }
+        }
+        if keys.len() > 1 {
+            let mut seen = HashSet::new();
+            keys.retain(|k| seen.insert(*k));
         }
         let mut queues: Vec<String> = Vec::new();
         let mut seen_q: HashSet<String> = HashSet::new();
@@ -1349,11 +1353,12 @@ impl VHost {
             visited.insert(start.name.clone());
             let mut dests = Vec::new();
             while let Some(x) = stack.pop() {
-                for k in &keys {
+                // (As in RabbitMQ, an exchange that doesn't go by names is asked once for the message.)
+                for &k in if x.goes_by_names() { &keys[..] } else { &keys[..1] } {
                     dests.clear();
                     if x.is_default() {
                         if self.queues.read().contains_key(k) {
-                            dests.push(Dest::queue(k.clone()));
+                            dests.push(Dest::queue(k));
                         }
                     } else {
                         x.route(msg, k, &mut dests);
