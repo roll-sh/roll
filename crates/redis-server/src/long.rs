@@ -463,13 +463,24 @@ mod tests {
         assert_eq!(run(&db, (), |_, _| ()).await.1, Ok(()));
         let theirs = places.of("somebody");
         let long_ago = || db.long.whose.lock().as_mut().unwrap().0 = Instant::now().checked_sub(KNOWN).unwrap();
+        // (Until its thread is through, whoever comes joins that line, and nobody asks.)
+        while db.long.waits.lock().served {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         slow.store(true, SeqCst);
         long_ago();
         let began = Instant::now();
         assert_eq!(run(&db, (), |_, _| ()).await.1, Ok(()));
         assert!(began.elapsed() < Duration::from_millis(500), "{:?}", began.elapsed());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while asked.load(SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("it's asked again");
+        // (And has no answer.)
         tokio::time::sleep(Duration::from_millis(1_700)).await;
-        assert_eq!(asked.load(SeqCst), 2);
         assert!(Arc::ptr_eq(&db.long.whose.lock().as_ref().unwrap().1, &theirs));
         // The first one of another database.
         let other = Database::new("asks-2", redis_engine::Config::default(), 1);

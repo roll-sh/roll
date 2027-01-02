@@ -50,7 +50,7 @@ start_dynamodb() {
   port=$(docker port "$ddb" 8000/tcp | head -1 | sed 's/.*://')
   # Docker accepts connections before DynamoDB Local listens: wait for an HTTP answer.
   for _ in $(seq 120); do curl -s -o /dev/null "http://127.0.0.1:$port" && break; sleep 0.5; done
-  export ROLL_CLUSTER_TEST_DYNAMODB="http://127.0.0.1:$port" ROLL_CLUSTER_DYNAMODB_REQUIRED=1
+  export ROLL_CLUSTER_TEST_DYNAMODB="http://127.0.0.1:$port"
 }
 start_dynamodb || echo "redis: no Docker; the cluster tests' DynamoDB runs skip themselves"
 
@@ -59,7 +59,7 @@ cargo test "${CRATES[@]}" --lib --bins
 cargo test -p redis-server --test http --test persist --test node --test repl --test migrate --test client_limits
 cargo test -p redis-engine --test rdb_fixture
 # The control plane, and three nodes in one process (redis_control::cluster).
-cargo test -p redis-control --tests
+cargo test -p redis-control --tests -- ${ROLL_CLUSTER_TEST_DYNAMODB:+--include-ignored}
 
 if [[ $unit_only == 0 ]]; then
   if ! docker info >/dev/null 2>&1; then
@@ -67,9 +67,9 @@ if [[ $unit_only == 0 ]]; then
     exit 1
   fi
   docker image inspect "$COMPAT_IMAGE" >/dev/null 2>&1 || docker pull -q "$COMPAT_IMAGE"
-  ROLL_COMPAT_REQUIRED=1 cargo test -p redis-server --test compat
+  cargo test -p redis-server --test compat _with_valkey -- --ignored
   # Redis' replication protocol against real Valkey (its own container).
-  ROLL_COMPAT_REQUIRED=1 cargo test -p redis-server --test redis_repl
+  cargo test -p redis-server --test redis_repl -- --ignored
 fi
 
 # Only a full run counts as green.

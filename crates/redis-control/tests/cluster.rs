@@ -1,8 +1,8 @@
 //! Redis on a cluster (redis_control::cluster): three nodes in one process, each with the RESP
 //! front door, the REST data plane and an internal API on ports of their own, sharing one catalog
 //! (SQLite, or Postgres with `ROLL_CODE_TEST_DATABASE`) and one object store. Leases are in
-//! memory, or on DynamoDB Local (`ROLL_CLUSTER_TEST_DYNAMODB`; skipped without it unless
-//! `ROLL_CLUSTER_DYNAMODB_REQUIRED=1`). Cluster timings are `ClusterConfig::for_tests`.
+//! memory, or on DynamoDB Local (`ROLL_CLUSTER_TEST_DYNAMODB`; those are ignored unless they're
+//! asked for: `-- --include-ignored`). Cluster timings are `ClusterConfig::for_tests`.
 //!
 //! Each node's RESP front door is served as the edge serves its listeners (`roll_edge::listener`,
 //! following the node's `roll_edge::Drain`).
@@ -39,7 +39,7 @@ enum Kind {
 macro_rules! on_every_backend {
     ($($name:ident),* $(,)?) => {
         mod memory { $(#[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn $name() { super::$name(super::Kind::Memory).await })* }
-        mod dynamodb { $(#[tokio::test(flavor = "multi_thread", worker_threads = 4)] async fn $name() { super::$name(super::Kind::DynamoDb).await })* }
+        mod dynamodb { $(#[tokio::test(flavor = "multi_thread", worker_threads = 4)] #[ignore = "needs DynamoDB Local: ROLL_CLUSTER_TEST_DYNAMODB"] async fn $name() { super::$name(super::Kind::DynamoDb).await })* }
     };
 }
 
@@ -61,27 +61,21 @@ struct Env {
 }
 
 impl Env {
-    fn new(kind: Kind, name: &str) -> Option<Env> {
+    fn new(kind: Kind, name: &str) -> Env {
         let _ = tracing_subscriber_init();
         let dynamodb = match kind {
             Kind::Memory => None,
-            Kind::DynamoDb => match std::env::var("ROLL_CLUSTER_TEST_DYNAMODB") {
-                Ok(endpoint) if !endpoint.is_empty() => {
-                    let mut c = DynamoDbConfig::new(format!("t-redis-{name}-{:x}", redis_engine::util::Rng::new().next_u64()));
-                    c.endpoint = Some(endpoint);
-                    c.create_table = true;
-                    Some(c)
-                }
-                _ => {
-                    assert!(std::env::var("ROLL_CLUSTER_DYNAMODB_REQUIRED").as_deref() != Ok("1"), "DynamoDB Local is required (ROLL_CLUSTER_TEST_DYNAMODB)");
-                    eprintln!("skipping: no DynamoDB Local (ROLL_CLUSTER_TEST_DYNAMODB)");
-                    return None;
-                }
-            },
+            Kind::DynamoDb => {
+                let endpoint = std::env::var("ROLL_CLUSTER_TEST_DYNAMODB").ok().filter(|e| !e.is_empty()).expect("ROLL_CLUSTER_TEST_DYNAMODB=<DynamoDB Local's address>");
+                let mut c = DynamoDbConfig::new(format!("t-redis-{name}-{:x}", redis_engine::util::Rng::new().next_u64()));
+                c.endpoint = Some(endpoint);
+                c.create_table = true;
+                Some(c)
+            }
         };
         let dir = tempfile::tempdir().unwrap();
         let catalog = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("redis.db")), &format!("redis_{name}")).unwrap();
-        Some(Env { _dir: dir, catalog, objects: redis_server::persist::test_objects(name), memory: MemoryStore::new(), dynamodb, handoff: None })
+        Env { _dir: dir, catalog, objects: redis_server::persist::test_objects(name), memory: MemoryStore::new(), dynamodb, handoff: None }
     }
 
     fn backend(&self) -> Box<dyn Backend> {
@@ -231,7 +225,7 @@ fn bulk(s: &str) -> Reply {
 }
 
 async fn requests_through_any_node_reach_the_owner(kind: Kind) {
-    let Some(env) = Env::new(kind, "route") else { return };
+    let env = Env::new(kind, "route");
     let nodes = [env.node("a").await, env.node("b").await, env.node("c").await];
     assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 3)).await);
     let (id, token) = create(&nodes[0], "app", "async");
@@ -272,7 +266,7 @@ async fn requests_through_any_node_reach_the_owner(kind: Kind) {
 }
 
 async fn a_killed_owners_databases_move_with_every_acknowledged_write(kind: Kind) {
-    let Some(env) = Env::new(kind, "kill") else { return };
+    let env = Env::new(kind, "kill");
     let nodes = [env.node("a").await, env.node("b").await, env.node("c").await];
     assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 3)).await);
     let (id, token) = create(&nodes[0], "orders", "sync");
@@ -302,7 +296,7 @@ async fn a_killed_owners_databases_move_with_every_acknowledged_write(kind: Kind
 }
 
 async fn a_drain_hands_a_busy_database_over_losing_nothing(kind: Kind) {
-    let Some(env) = Env::new(kind, "drain") else { return };
+    let env = Env::new(kind, "drain");
     let nodes = [env.node("a").await, env.node("b").await, env.node("c").await];
     assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 3)).await);
     let (id, token) = create(&nodes[0], "busy", "async");
@@ -394,7 +388,7 @@ async fn a_drain_hands_a_busy_database_over_losing_nothing(kind: Kind) {
 /// last fenced the other, whose `sync` client never sees a write acknowledged again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn of_two_nodes_serving_a_database_only_the_last_to_load_it_can_write() {
-    let env = Env::new(Kind::Memory, "race").unwrap();
+    let env = Env::new(Kind::Memory, "race");
     let start = |name: &str| {
         let mut rcfg = RedisConfig::local(env._dir.path().join(name));
         rcfg.node_name = name.into();
@@ -435,7 +429,7 @@ async fn of_two_nodes_serving_a_database_only_the_last_to_load_it_can_write() {
 /// through whichever node: the control API and the REST data plane, as connections do. It's done once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_wait_while_their_database_moves() {
-    let mut env = Env::new(Kind::Memory, "waits").unwrap();
+    let mut env = Env::new(Kind::Memory, "waits");
     env.handoff = Some(Duration::from_secs(20));
     let nodes = [env.node("a").await, env.node("b").await];
     assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 2)).await);
@@ -487,7 +481,7 @@ async fn calls_wait_while_their_database_moves() {
 async fn who_has_yet_to_open_a_database_doesnt_keep_it() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use tokio::sync::Notify;
-    let mut env = Env::new(Kind::Memory, "yet_to_open").unwrap();
+    let mut env = Env::new(Kind::Memory, "yet_to_open");
     env.handoff = Some(Duration::from_secs(20));
     let nodes = [env.node("a").await, env.node("b").await];
     assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 2)).await);
@@ -530,7 +524,7 @@ async fn who_has_yet_to_open_a_database_doesnt_keep_it() {
 /// A restore is done when its database has its earlier state. It says so also while one of the
 /// database's replicas is on its way to another node, and the replica has that state then too.
 async fn a_restore_says_that_its_done_while_a_replica_moves(kind: Kind) {
-    let Some(mut env) = Env::new(kind, "restore") else { return };
+    let mut env = Env::new(kind, "restore");
     env.handoff = Some(Duration::from_secs(20));
     let nodes = [env.node("a").await, env.node("b").await, env.node("c").await];
     assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 3)).await);
@@ -579,7 +573,7 @@ async fn a_restore_says_that_its_done_while_a_replica_moves(kind: Kind) {
 async fn a_copy_of_an_outside_primary_moves_with_its_database() {
     for (dies, own) in [(false, false), (true, false), (false, true), (true, true)] {
         let case = format!("dies: {dies}, a primary of its own: {own}");
-        let env = Env::new(Kind::Memory, "copy").unwrap();
+        let env = Env::new(Kind::Memory, "copy");
         let nodes = [env.node("a").await, env.node("b").await];
         assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 2)).await);
         let outside = redis_server::Database::new("outside", Default::default(), 1);
@@ -617,7 +611,7 @@ async fn a_copy_of_an_outside_primary_moves_with_its_database() {
 /// how it ended, isn't any more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_database_goes_on_following_with_nobody_connected() {
-    let env = Env::new(Kind::Memory, "following").unwrap();
+    let env = Env::new(Kind::Memory, "following");
     let nodes = [env.node("a").await, env.node("b").await, env.node("c").await];
     assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 3)).await);
     let out = redis_server::Database::new("outside", Default::default(), 1);

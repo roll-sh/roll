@@ -285,12 +285,16 @@ async fn what_a_blocked_channel_has_waiting_is_bounded() {
     let mut c = Client::open(addr, "guest", "/", 0, 1).await;
     c.declare("q").await;
     let whole = [head(1, "q", MIB, 0), body(1, MIB)].concat();
-    let mut sent = 0;
-    while sent < 100 && c.write(&whole, 2).await {
+    // However long it goes on sending: what it's ahead of the queue by is what may wait, and what the sockets hold.
+    let passed_on = || broker.vhost("/").unwrap().queue("q").unwrap().shared.ready.load(std::sync::atomic::Ordering::Relaxed) as usize;
+    let (began, mut sent, mut ahead, mut held) = (std::time::Instant::now(), 0, 0, 0);
+    while began.elapsed() < Duration::from_secs(5) && c.write(&whole, 5).await {
         sent += 1;
+        ahead = ahead.max(sent - passed_on().min(sent));
+        held = held.max(broker.inflow.held() / MIB);
     }
-    println!("{sent} MiB read, {} held", broker.inflow.held() / MIB);
-    assert!(sent < 40, "{sent} MiB were read");
+    println!("{sent} MiB sent, up to {ahead} ahead and {held} held");
+    assert!((5..30).contains(&ahead) && held <= 12, "{sent} MiB sent, up to {ahead} ahead and {held} held");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
