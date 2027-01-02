@@ -2,7 +2,7 @@
 
 use crate::cluster::{Ask, Cluster, Guard, Node, Route, Said};
 use crate::hop::answer;
-use crate::keep::{Counted, Filled, Keep, Passed, Place, Visitor, fill, read_off};
+use crate::keep::{Counted, Filled, Keep, Once, Passed, Place, Visitor, fill, read_off};
 use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, INDEXING_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER, UNAVAILABLE_HEADER, VerifyError};
 use crate::{Error, Result};
 use axum::body::{Body, HttpBody};
@@ -628,7 +628,7 @@ impl Cluster {
             r = req.send() => r,
             () = self.inner.gone(&to.url) => {
                 let why = "it is gone, and hadn't answered";
-                return if buffered && idempotent(&parts.method) { Err(Failed::Connect(why.into())) } else { Ok(forward_failed(to, why)) };
+                return if buffered && idempotent(parts) { Err(Failed::Connect(why.into())) } else { Ok(forward_failed(to, why)) };
             }
         };
         match answered {
@@ -652,7 +652,7 @@ impl Cluster {
             }
             // A pooled connection the other side closed as we reused it (or one that broke
             // before an answer came): an idempotent request whose body we kept can go again.
-            Err(e) if buffered && idempotent(&parts.method) => {
+            Err(e) if buffered && idempotent(parts) => {
                 tracing::info!(to = %to.id, error = %chain(&e), "forwarded request failed before an answer; it will be sent again");
                 Err(Failed::Connect(chain(&e)))
             }
@@ -725,7 +725,7 @@ impl Cluster {
         };
         let mut resp = match answered {
             Ok(r) => r,
-            Err(e) if idempotent(&parts.method) => return Err(Failed::Connect(e)),
+            Err(e) if idempotent(parts) => return Err(Failed::Connect(e)),
             // It may have run: also what asks for an upgrade isn't sent again then.
             Err(e) => return Ok(forward_failed(to, &e)),
         };
@@ -831,10 +831,10 @@ fn never_sent(e: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-/// Methods that may be sent twice: they don't change anything (RFC 9110 safe methods; PUT and
-/// DELETE are idempotent in principle but answer differently the second time).
-fn idempotent(m: &Method) -> bool {
-    matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS)
+/// Requests that may be sent twice: their methods don't change anything (RFC 9110 safe methods; PUT and
+/// DELETE are idempotent in principle but answer differently the second time), and nobody said that this one may ([`Once`]).
+fn idempotent(p: &Parts) -> bool {
+    matches!(p.method, Method::GET | Method::HEAD | Method::OPTIONS) && p.extensions.get::<Once>().is_none()
 }
 
 /// An HTTP/1.1 upgrade request: `Connection: upgrade` and an `Upgrade` protocol.

@@ -11,7 +11,8 @@
 //! - `Upstash-Encoding: base64` base64-encodes strings in the response (binary data).
 //! - `Upstash-Response-Format: resp2` returns raw RESP2 instead of JSON.
 //!
-//! Errors are `{"error": "ERR …"}` with status 400 (401 for bad tokens).
+//! Errors are `{"error": "ERR …"}` with status 400 (401 for bad tokens). A 500 says that what was written may be stored or not: the
+//! database left its node before that was known.
 //!
 //! A request has at most 64 MB, and takes at most 256 MB of the node with the commands it becomes: about 235,000 small
 //! ones like `["SET","a","1"]` at a time. A larger one is a 413, and one that finds no room in five seconds a 503 with
@@ -179,16 +180,25 @@ async fn handle(State(st): State<HttpState>, ConnectInfo(peer): ConnectInfo<Sock
     let addr = peer.to_string();
     let resp = match first.as_deref() {
         None if method == Method::POST => match parse_command(&body) {
-            Ok(cmd) => single(&session, &addr, cmd, &opts).await,
+            Ok(cmd) => {
+                drop(body);
+                single(&session, &addr, cmd, &opts, place).await
+            }
             Err(e) => error(StatusCode::BAD_REQUEST, e),
         },
         None => error(StatusCode::BAD_REQUEST, "ERR send a command as a JSON array in the body, e.g. [\"PING\"]"),
         Some(b"pipeline") if segments.len() == 1 => match parse_commands(&body) {
-            Ok(cmds) => pipeline(&session, &addr, cmds, &opts).await,
+            Ok(cmds) => {
+                drop(body);
+                pipeline(&session, &addr, cmds, &opts, place).await
+            }
             Err(e) => error(StatusCode::BAD_REQUEST, e),
         },
         Some(b"multi-exec") if segments.len() == 1 => match parse_commands(&body) {
-            Ok(cmds) => multi_exec(&session, &addr, cmds, &opts).await,
+            Ok(cmds) => {
+                drop(body);
+                multi_exec(&session, &addr, cmds, &opts, place).await
+            }
             Err(e) => error(StatusCode::BAD_REQUEST, e),
         },
         Some(b"subscribe" | b"psubscribe" | b"ssubscribe") if segments.len() >= 2 => {
@@ -208,7 +218,8 @@ async fn handle(State(st): State<HttpState>, ConnectInfo(peer): ConnectInfo<Sock
             if method == Method::POST && !body.is_empty() {
                 cmd.push(Bytes::copy_from_slice(&body));
             }
-            single(&session, &addr, cmd, &opts).await
+            drop(body);
+            single(&session, &addr, cmd, &opts, place).await
         }
     };
     cors(resp)
@@ -232,6 +243,14 @@ async fn authenticate(dir: &dyn Directory, token: Option<&str>) -> Result<Sessio
         }),
         None => dir.anonymous().await.ok_or_else(unauthorized),
     }
+}
+
+/// Whether all that a request asks for by its path is to read: it may be sent again. By its method alone one can't say, as any command can
+/// come as a GET.
+pub fn only_reads(uri: &Uri) -> bool {
+    let Some(name) = uri.path().split('/').find(|s| !s.is_empty()).map(|s| percent_decode(s).to_ascii_lowercase()) else { return false };
+    matches!(&name[..], b"subscribe" | b"psubscribe" | b"ssubscribe" | b"monitor")
+        || redis_engine::commands::lookup(&name).is_some_and(|c| c.flags & redis_engine::commands::READONLY != 0)
 }
 
 /// A request's token: `Authorization` (Bearer, or Basic's password) or `?_token=`.
@@ -397,13 +416,18 @@ fn resp2_response(session: &Session, replies: &[Reply]) -> Response {
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream")], out.freeze()).into_response()
 }
 
-/// (Not one that clients send again by themselves.)
+/// The answer where nobody knows whether what was asked for is stored. (Not one that clients send again by themselves.)
+pub fn unknown() -> Response {
+    cors(unsure(Unsure))
+}
+
 fn unsure(e: Unsure) -> Response {
     error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
 
-async fn single(session: &Session, addr: &str, cmd: Vec<Bytes>, opts: &Opts) -> Response {
+async fn single(session: &Session, addr: &str, cmd: Vec<Bytes>, opts: &Opts, place: Hold) -> Response {
     let mut d = Detached::new(session, addr);
+    d.place = Some(place);
     let replies = match d.run(vec![cmd]).await {
         Ok(r) => r,
         Err(e) => return unsure(e),
@@ -418,8 +442,9 @@ async fn single(session: &Session, addr: &str, cmd: Vec<Bytes>, opts: &Opts) -> 
     }
 }
 
-async fn pipeline(session: &Session, addr: &str, cmds: Vec<Vec<Bytes>>, opts: &Opts) -> Response {
+async fn pipeline(session: &Session, addr: &str, cmds: Vec<Vec<Bytes>>, opts: &Opts, place: Hold) -> Response {
     let mut d = Detached::new(session, addr);
+    d.place = Some(place);
     let replies = match d.run(cmds).await {
         Ok(r) => r,
         Err(e) => return unsure(e),
@@ -430,8 +455,9 @@ async fn pipeline(session: &Session, addr: &str, cmds: Vec<Vec<Bytes>>, opts: &O
     reply_response(session, StatusCode::OK, Json::Array(replies.iter().map(|r| result_obj(r, opts.base64)).collect()))
 }
 
-async fn multi_exec(session: &Session, addr: &str, cmds: Vec<Vec<Bytes>>, opts: &Opts) -> Response {
+async fn multi_exec(session: &Session, addr: &str, cmds: Vec<Vec<Bytes>>, opts: &Opts, place: Hold) -> Response {
     let mut d = Detached::new(session, addr);
+    d.place = Some(place);
     let n = cmds.len();
     let mut all = Vec::with_capacity(n + 2);
     all.push(vec![Bytes::from_static(b"MULTI")]);
@@ -505,5 +531,25 @@ fn sse_line(r: &Reply) -> String {
             Json::String(s) => s,
             j => j.to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_path_only_reads_if_its_command_does() {
+        for (path, reads) in [
+            ("/get/k", true),
+            ("/%47eT/k?_token=x", true),
+            ("/subscribe/news", true),
+            ("/incr/n", false),
+            ("/getdel/k", false),
+            ("/eval/return%201/0", false),
+            ("/pipeline", false),
+            ("/nothing", false),
+            ("/", false),
+        ] {
+            assert_eq!(super::only_reads(&path.parse().unwrap()), reads, "{path}");
+        }
     }
 }

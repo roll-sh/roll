@@ -24,10 +24,10 @@
 //!
 //! Without a cluster none of this runs: a node serves every database it's asked for.
 
-use crate::control::{Control, spec_for};
+use crate::control::{Control, ControlError, spec_for};
 use axum::extract::{Request, State};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use bytes::BytesMut;
 use futures::future::BoxFuture;
 use redis_server::conn::{Fixed, Portable};
@@ -345,7 +345,10 @@ async fn rest_routes(State(control): State<Arc<Control>>, mut req: Request, next
     req.extensions_mut().insert(axum::extract::OriginalUri(forwarded));
     // (Whose token it is only the owner checks: until then anybody can have sent it.)
     req.extensions_mut().insert(roll_cluster::Visitor);
-    cluster
+    if !redis_server::http::only_reads(&original) {
+        req.extensions_mut().insert(roll_cluster::Once);
+    }
+    let r = cluster
         .dispatch_waiting_with(&key, req, |mut req, guard| async move {
             *req.uri_mut() = original.clone();
             req.extensions_mut().insert(axum::extract::OriginalUri(original));
@@ -353,7 +356,13 @@ async fn rest_routes(State(control): State<Arc<Control>>, mut req: Request, next
             drop(guard);
             r
         })
-        .await
+        .await;
+    answered(r, redis_server::http::unknown)
+}
+
+/// The answer from a database's node, or `unknown` if that ended before it gave one: what was asked for may have been done or not.
+fn answered(r: Response, unknown: impl FnOnce() -> Response) -> Response {
+    if r.headers().contains_key(roll_cluster::FORWARD_FAILED) { unknown() } else { r }
 }
 
 /// Middleware for the control API: `/v1/redis/databases/{id or name}/…` and
@@ -377,12 +386,12 @@ pub async fn owner_routes(State(control): State<Arc<Control>>, req: Request, nex
 async fn dispatch(control: &Control, key: Option<String>, req: Request, next: Next) -> Response {
     match (control.cluster(), key) {
         (Some(c), Some(key)) => {
-            c.dispatch_waiting_with(&key, req, |req, guard| async move {
+            let r = c.dispatch_waiting_with(&key, req, |req, guard| async move {
                 let r = roll_cluster::ran(next.run(req).await);
                 drop(guard);
                 r
-            })
-            .await
+            });
+            answered(r.await, || ControlError::Internal(redis_server::exec::Unsure.into()).into_response())
         }
         _ => next.run(req).await,
     }

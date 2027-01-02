@@ -19,15 +19,17 @@ pub struct Detached {
     id: u64,
     pub db: Arc<Database>,
     rx: mpsc::UnboundedReceiver<Msg>,
+    /// The place its commands take on the node, until they have run ([`Self::run`]).
+    pub place: Option<budget::Hold>,
 }
 
-/// What was written may be stored or not: its database left this node before that was known.
+/// What was written may be stored or not: its database left its node before that was known.
 #[derive(Clone, Copy, Debug)]
 pub struct Unsure;
 
 impl std::fmt::Display for Unsure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ERR the database went to another node before this was known to be stored, so it may be stored or not: look before you send it again")
+        f.write_str("ERR the database left its node before this was known to be stored, so it may be stored or not: look before you send it again")
     }
 }
 
@@ -41,7 +43,7 @@ impl Detached {
         client.user = session.user.clone();
         client.authenticated = true;
         client.addr = addr.to_string();
-        Self { id: client.id, client, db: session.db.clone(), rx }
+        Self { id: client.id, client, db: session.db.clone(), rx, place: None }
     }
 
     /// Run `cmds` in order, waiting out any that block. Replies of blocked commands come back
@@ -51,6 +53,7 @@ impl Detached {
     /// a connection. If it never is, nothing of them may be told.
     pub async fn run(&mut self, cmds: Vec<Vec<Bytes>>) -> Result<Vec<Reply>, Unsure> {
         let (out, wrote) = self.run_all(cmds).await;
+        drop(self.place.take());
         match wrote {
             Some(until) if !self.db.kept(until).await => Err(Unsure),
             _ => Ok(out),
