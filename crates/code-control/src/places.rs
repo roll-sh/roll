@@ -1,5 +1,5 @@
 //! Places for work that may take long and that anybody may ask for: looking through a repo's history or its files. A node has a few,
-//! whoever asks has [`EACH`] of them at most (a person or an org by their account, and who comes without one by their address), and
+//! whoever asks has one or two of them at most ([`PLACES`], [`SLOW`]; a person or an org by their account, and who comes without one by their address), and
 //! those without an account leave one to the others. Whoever finds none waits, in order, for [`WAITS`], and hears then to try again.
 //!
 //! A place is free again when its [`Place`] is dropped. Work on a thread of its own keeps it to its end, so it looks now and then
@@ -14,9 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// So many a node has of each kind.
-const PLACES: usize = 4;
-const EACH: usize = 2;
+/// So many a node has of a kind, so many of them those without an account, and so many whoever asks.
+pub(crate) const PLACES: (usize, usize, usize) = (4, 3, 2);
+/// For what takes seconds for one answer (a blame, an estimate of checks): what looks through a repo for some milliseconds doesn't stand
+/// behind it.
+pub(crate) const SLOW: (usize, usize, usize) = (3, 2, 1);
 pub(crate) const WAITS: Duration = Duration::from_secs(5);
 /// For what a page can do without.
 pub(crate) const SHORTLY: Duration = Duration::from_secs(1);
@@ -86,9 +88,9 @@ impl Asker {
 
 impl Places {
     /// `busy`: what they hear who found none.
-    pub(crate) fn new(busy: &'static str) -> Places {
-        let of = |node: usize| Budget::of_parts(Share { node, owner: EACH, database: EACH }, 1).with_waiting(WAITING, WAITING_EACH);
-        Places { all: of(PLACES), strangers: of(PLACES - 1), busy, told: AtomicU64::new(0) }
+    pub(crate) fn new((places, strangers, each): (usize, usize, usize), busy: &'static str) -> Places {
+        let of = |node: usize| Budget::of_parts(Share { node, owner: each, database: each }, 1).with_waiting(WAITING, WAITING_EACH);
+        Places { all: of(places), strangers: of(strangers), busy, told: AtomicU64::new(0) }
     }
 
     pub(crate) async fn take(&self, asker: &Asker, waits: Duration) -> Result<Place> {
@@ -102,6 +104,41 @@ impl Places {
     }
 }
 
+/// What looks through a little of a repo takes turns, as many at once as there are processors: it's over in some milliseconds, but many at
+/// once would take them from everything else. Who has waited for [`TURN`] goes on without one, and who has [`WAITING_EACH`] in the line
+/// already hears that it's busy.
+pub(crate) struct Turns {
+    all: Arc<Budget>,
+    told: AtomicU64,
+}
+
+/// So long somebody waits for theirs at most.
+const TURN: Duration = Duration::from_secs(10);
+
+impl Turns {
+    pub(crate) fn new() -> Turns {
+        Turns::of(std::thread::available_parallelism().map_or(2, |n| n.get()))
+    }
+
+    fn of(node: usize) -> Turns {
+        let each = node.div_ceil(2);
+        Turns { all: Budget::of_parts(Share { node, owner: each, database: each }, 1).with_waiting(WAITING, WAITING_EACH), told: AtomicU64::new(0) }
+    }
+
+    /// Until it's dropped. (`None`: it took too long.)
+    pub(crate) async fn take(&self, asker: &Asker) -> Result<Option<Hold>> {
+        let until = Instant::now() + TURN;
+        match self.all.wait(&asker.who, 1, until).await {
+            Ok(turn) => Ok(Some(turn)),
+            Err(_) if Instant::now() >= until => Ok(None),
+            Err(_) => {
+                self.told.fetch_add(1, Relaxed);
+                Err(Error::Busy("The server is busy with other requests just now: try again in a moment"))
+            }
+        }
+    }
+}
+
 /// How often nobody had a place in time, since the process began.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Busy {
@@ -111,17 +148,17 @@ pub struct Busy {
 
 impl Code {
     pub fn busy_so_far(&self) -> Busy {
-        Busy { looks: self.looks.told.load(Relaxed), searches: self.ai.searches.told.load(Relaxed) }
+        Busy { looks: self.looks.told.load(Relaxed) + self.slow.told.load(Relaxed) + self.turns.told.load(Relaxed), searches: self.ai.searches.told.load(Relaxed) }
     }
 
-    /// Tests: a stranger's place to look through a repo.
+    /// Tests: `caller`'s place to look through a repo.
     #[doc(hidden)]
-    pub async fn look_place(&self, address: Option<IpAddr>) -> Result<impl Drop + use<>> {
+    pub async fn look_place(&self, caller: &Caller, address: Option<IpAddr>) -> Result<impl Drop + use<>> {
         struct Held(#[allow(dead_code)] Place);
         impl Drop for Held {
             fn drop(&mut self) {}
         }
-        self.looks.take(&Asker::at(&Caller::Anonymous, address), WAITS).await.map(Held)
+        self.looks.take(&Asker::at(caller, address), WAITS).await.map(Held)
     }
 }
 
@@ -137,10 +174,22 @@ mod tests {
         Asker { who: Who::new(&format!("owner:{n}"), &format!("owner:{n}")), known: true }
     }
 
+    /// Of the slow kind nobody has two, and strangers leave one to who is signed in.
+    #[tokio::test(start_paused = true)]
+    async fn slow_ones_are_one_at_a_time() {
+        let (places, now) = (Arc::new(Places::new(SLOW, "busy")), Duration::ZERO);
+        let _one = places.take(&at(1), now).await.unwrap();
+        assert!(places.take(&at(1), now).await.is_err());
+        let _two = places.take(&at(2), now).await.unwrap();
+        assert!(places.take(&at(3), now).await.is_err(), "the last one isn't for strangers");
+        let _mine = places.take(&person(1), now).await.unwrap();
+        assert!(places.take(&person(1), now).await.is_err() && places.take(&person(2), now).await.is_err());
+    }
+
     /// Whoever asks for much has two places, in order; others don't stand behind them, and strangers leave one to who is signed in.
     #[tokio::test(start_paused = true)]
     async fn nobody_has_all_places() {
-        let places = Arc::new(Places::new("busy"));
+        let places = Arc::new(Places::new(PLACES, "busy"));
         let now = Duration::ZERO;
         let first = places.take(&at(1), now).await.unwrap();
         let _second = places.take(&at(1), now).await.unwrap();
@@ -165,7 +214,7 @@ mod tests {
     /// An office behind one address: all of them get their turn, one after the other. Who gives up leaves the line.
     #[tokio::test(start_paused = true)]
     async fn many_at_one_address_take_turns() {
-        let places = Arc::new(Places::new("busy"));
+        let places = Arc::new(Places::new(PLACES, "busy"));
         let mut all = Vec::new();
         for _ in 0..12 {
             let p = places.clone();
@@ -210,5 +259,33 @@ mod tests {
         assert_eq!(asks("::1", Some("2001:db8:1:2::7")), "2001:db8:1::");
         assert_eq!(asks("127.0.0.1", Some("nonsense")), "127.0.0.1");
         assert_eq!(asks("198.51.100.3", Some("192.0.2.7")), "198.51.100.3");
+    }
+
+    /// Turns go round: who asks for many doesn't keep others from theirs, and is sent away only with a long line of their own.
+    #[tokio::test(start_paused = true)]
+    async fn turns_go_round() {
+        let turns = Arc::new(Turns::of(2));
+        let mine = turns.take(&at(1)).await.unwrap();
+        let (t, done) = (turns.clone(), Arc::new(AtomicU64::new(0)));
+        let all: Vec<_> = (0..WAITING_EACH)
+            .map(|_| {
+                let (t, done) = (t.clone(), done.clone());
+                tokio::spawn(async move {
+                    let _turn = t.take(&at(1)).await.unwrap();
+                    done.fetch_add(1, Relaxed);
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(done.load(Relaxed), 0, "one at a time of one who asks");
+        assert!(turns.take(&at(1)).await.is_err(), "there's an end to one's line");
+        assert!(tokio::time::timeout(Duration::from_millis(10), turns.take(&at(2))).await.is_ok_and(|t| t.is_ok_and(|t| t.is_some())), "somebody else has theirs at once");
+        drop(mine);
+        for a in all {
+            a.await.unwrap();
+        }
+        // Where none comes free they go on all the same.
+        let _held = (turns.take(&at(1)).await.unwrap(), turns.take(&at(2)).await.unwrap());
+        assert!(turns.take(&at(3)).await.unwrap().is_none());
     }
 }

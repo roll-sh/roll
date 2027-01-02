@@ -13,6 +13,7 @@ use super::runs::{RunFilter, RunRow, UsageRow, money};
 use super::look::What;
 use super::{Job, Rerun, Stage};
 use crate::api::{Body, Q};
+use crate::places::Asker;
 use crate::model::{Change, ChangeState, Check, CheckStatus, DecisionKind, RepoRow};
 use crate::{Caller, Code, Error, Result, cs_id};
 use axum::extract::{Path, State};
@@ -368,9 +369,9 @@ async fn starter(State(code): S, caller: Caller, Path((owner, repo)): Path<(Stri
 }
 
 /// `GET …/ci/estimate`: how many of its last landings needed each check.
-async fn estimate(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
+async fn estimate(State(code): S, caller: Caller, parts: Parts, Path((owner, repo)): Path<(String, String)>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
-    Ok(Json(code.ci_estimate(&r).await?))
+    Ok(Json(code.ci_estimate(&Asker::of(&caller, &parts), &r).await?))
 }
 
 /// `GET /v1/code/changes/{id}/receipt`: what was checked on the change's head, and what wasn't.

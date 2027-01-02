@@ -423,7 +423,7 @@ impl Code {
             v["rev"] = json!(rev);
             return Ok(v);
         }
-        let _place = self.looks.take(asker, WAITS).await?;
+        let _place = self.slow.take(asker, WAITS).await?;
         let until = std::time::Instant::now() + BLAME_TIME;
         let b = self.store.blame(&r.id, &cs, &path, BLAME_MAX_CHANGESETS, until).await?.ok_or_else(|| Error::NotFound(format!("file {path}")))?;
         let mut infos: HashMap<ChangesetId, Value> = HashMap::new();
@@ -844,8 +844,11 @@ impl Code {
         // 20,000 changesets in all, a step at a time.
         let (mut scan, mut round) = (code_store::LOG_SCAN, 0);
         let mut place: Option<Place> = None;
+        // (The newest of a history as it is are read at once.)
+        let looks = path.is_some() || filter.author.is_some() || filter.text.is_some() || filter.since.is_some() || filter.until.is_some();
         loop {
             let free = LOOK_FREE.saturating_sub(code_store::LOG_SCAN - scan);
+            let turn = if free > 0 && looks { self.turns.take(asker).await? } else { None };
             if free == 0 && place.is_none() {
                 place = Some(self.looks.take(asker, WAITS).await?);
             }
@@ -853,7 +856,11 @@ impl Code {
             let q = LogQuery { path: at.clone(), limit: limit - items.len(), cursor, scan: step, ..filter.clone() };
             let (store, repo, held) = (self.store.clone(), r.id.clone(), place.take());
             // The store's reads are synchronous: off the async threads, which keep the place to the step's end.
-            let page = tokio::task::spawn_blocking(move || (store.log_page(&repo, &from, &q), held)).await.map_err(|e| Error::Internal(e.into()))?;
+            let page = tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                (store.log_page(&repo, &from, &q), held)
+            })
+            .await.map_err(|e| Error::Internal(e.into()))?;
             let page = { place = page.1; page.0? };
             let mut paths = page.paths.into_iter();
             items.extend(page.items.into_iter().map(|info| (info, paths.next())));

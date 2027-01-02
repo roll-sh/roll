@@ -2381,3 +2381,40 @@ async fn with_full_access_off_a_turn_that_may_run_in_it_is_lowered_at_boot() {
     // Nothing more reaches its daemon.
     assert!(tokio::time::timeout(Duration::from_millis(500), agent_recv(&mut ws)).await.is_err(), "a third bot.lower");
 }
+
+/// What the dashboard's server asks for somebody takes that visitor's place on the owner too, when another node passes it on. Whoever
+/// asks from elsewhere takes their own, whatever they say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_look_takes_its_visitors_place() {
+    let net = net_with("visitors", 2, Arc::new(|c: &mut Config| c.admin_token = Some("admin-secret".into()))).await;
+    let admin = async |path: &str, body: Value| {
+        let r = net.http.post(format!("{}{path}", net.nodes[0].url)).bearer_auth("admin-secret").json(&body).send().await.unwrap();
+        assert!(r.status().is_success(), "{path}: {}", r.status());
+        r.json::<Value>().await.unwrap()
+    };
+    admin("/v1/code/owners", json!({ "name": "acme", "kind": "org" })).await;
+    let repo = admin("/v1/code/repos", json!({ "owner": "acme", "name": "web", "visibility": "public" })).await;
+    admin("/v1/code/repos/acme/web/land", json!({ "message": "init", "files": { "a.txt": { "content": "a" } } })).await;
+    let owner = net.owner(repo["id"].as_str().unwrap()).unwrap();
+    let code = &net.nodes[owner].code;
+    // One visitor has both of theirs.
+    let seven = Some("203.0.113.7".parse().unwrap());
+    let _has = (code.look_place(&code_control::Caller::Anonymous, seven).await.unwrap(), code.look_place(&code_control::Caller::Anonymous, seven).await.unwrap());
+    // (`from`: the address a client comes from, else this machine's, as the dashboard's server does.)
+    let look = |node: usize, from: Option<&str>, visitor: &str| {
+        let mut b = net.http.get(format!("{}/v1/code/repos/acme/web/paths/main", net.nodes[node].url)).header("x-roll-visitor", visitor);
+        if let Some(from) = from {
+            b = b.header("x-test-client", from);
+        }
+        let sent = b.send();
+        tokio::spawn(async move { sent.await.unwrap().status().as_u16() })
+    };
+    for node in [1 - owner, owner] {
+        let waits = [look(node, None, "203.0.113.7"), look(node, Some("203.0.113.7"), "203.0.113.8")];
+        assert_eq!(look(node, None, "203.0.113.8").await.unwrap(), 200, "another visitor has places of their own");
+        assert_eq!(look(node, Some("203.0.113.9"), "203.0.113.7").await.unwrap(), 200, "and who comes from elsewhere is nobody's visitor");
+        for w in waits {
+            assert_eq!(w.await.unwrap(), 429);
+        }
+    }
+}

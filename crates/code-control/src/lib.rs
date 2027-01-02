@@ -702,6 +702,10 @@ pub struct Code {
     pub(crate) aparts: apart::Aparts,
     /// Places to look through a repo's history and folders.
     pub(crate) looks: places::Places,
+    /// And for a blame or an estimate of checks, which take seconds.
+    pub(crate) slow: places::Places,
+    /// Whose turn it is to look through the newest of a repo's history.
+    pub(crate) turns: places::Turns,
     /// What `/v1/code/mcp`'s requests take.
     pub(crate) messages: mcp_room::Messages,
     /// Pushes with too much for a delivery to read by itself.
@@ -942,7 +946,9 @@ impl Code {
             release_previous: Cache::new(4096),
             trending: Default::default(),
             aparts: apart::Aparts::new(),
-            looks: places::Places::new("The server is busy looking through repositories just now: try again in a moment"),
+            looks: places::Places::new(places::PLACES, "The server is busy looking through repositories just now: try again in a moment"),
+            slow: places::Places::new(places::SLOW, "The server is busy with other long requests just now: try again in a moment"),
+            turns: places::Turns::new(),
             previews: RwLock::new(None),
             runner: RwLock::new(None),
             github: std::sync::OnceLock::new(),

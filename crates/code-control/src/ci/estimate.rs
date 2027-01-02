@@ -4,7 +4,9 @@
 
 use super::proof::Kept;
 use super::{Differs, RollTomlAt, canonical, on_preview, spec_id};
+use crate::apart::off;
 use crate::model::RepoRow;
+use crate::places::{Asker, WAITS};
 use crate::review::pattern::{Pattern, any_match};
 use crate::settings::{CheckRule, FILE, MAX_CHECKS};
 use crate::{Code, Error, Result, cs_id};
@@ -43,17 +45,21 @@ struct Landing {
 impl Code {
     /// `GET …/ci/estimate`: of the default branch's last landings, how many each check was needed
     /// for, against running every check on every one.
-    pub async fn ci_estimate(self: &Arc<Self>, r: &RepoRow) -> Result<Value> {
+    pub(crate) async fn ci_estimate(self: &Arc<Self>, asker: &Asker, r: &RepoRow) -> Result<Value> {
         let Some(head) = self.head(r)? else { 
             let none = json!({ "runs": 0, "ms": 0 });
             return Ok(json!({ "repo": r.full_name(), "head": null, "landings": 0, "cut_short": false, "since": null, "declares": false, "checks": [], "every": none, "needed": none, "saved_nanos": null }));
         };
         let (newest, standing) = self.db.ci_proofs_at(&r.id)?;
         let key = (head, newest, standing);
-        if let Some((k, v)) = ANSWERS.lock().get(&r.id)
-            && *k == key
-        {
-            return Ok((**v).clone());
+        let kept = || ANSWERS.lock().get(&r.id).filter(|(k, _)| *k == key).map(|(_, v)| (**v).clone());
+        if let Some(v) = kept() {
+            return Ok(v);
+        }
+        let place = self.slow.take(asker, WAITS).await?;
+        // (Somebody before us in the line may have asked the same.)
+        if let Some(v) = kept() {
+            return Ok(v);
         }
         let text = match self.roll_toml_at(&r.id, &head).await.map_err(Error::Internal)? {
             RollTomlAt::Text(t) => t,
@@ -70,13 +76,17 @@ impl Code {
         let rules = self.settings(r).await.ci.checks.clone();
         let (code, repo) = (self.clone(), r.clone());
         // Reads trees: off the async threads.
-        let v = tokio::task::spawn_blocking(move || code.estimate(&repo, &head, &declared, &rules)).await.map_err(|e| Error::Internal(e.into()))??;
-        let mut cache = ANSWERS.lock();
-        if cache.len() > 1000 {
-            cache.clear();
-        }
-        cache.insert(r.id.clone(), (key, Arc::new(v.clone())));
-        Ok(v)
+        off(move || {
+            let _place = place;
+            let v = code.estimate(&repo, &head, &declared, &rules)?;
+            let mut cache = ANSWERS.lock();
+            if cache.len() > 1000 {
+                cache.clear();
+            }
+            cache.insert(repo.id, (key, Arc::new(v.clone())));
+            Ok(v)
+        })
+        .await
     }
 
     fn estimate(&self, r: &RepoRow, head: &ChangesetId, declared: &BTreeMap<String, String>, rules: &BTreeMap<String, CheckRule>) -> Result<Value> {
