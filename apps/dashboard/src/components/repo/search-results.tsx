@@ -32,7 +32,12 @@ export function SearchResults({
 }) {
   const files = groupMatches(result.matches);
   const rev = searchLinkRev(result);
-  const note = overlayNote(result, defaultBranch, what);
+  const long = result.long_lines ?? 0;
+  const notes = [
+    overlayNote(result, defaultBranch, what) ?? "",
+    long > 0 ? `${long.toLocaleString()} line${long === 1 ? " is" : "s are"} too long for this expression. A plain text search looks at them too.` : "",
+  ].filter(Boolean);
+  const note = notes.map((n) => <p key={n} className="text-[11px] text-subtle">{n}</p>);
   const go = "text-accent hover:underline";
   const further =
     typeof rest === "string" ? (
@@ -52,7 +57,7 @@ export function SearchResults({
           {result.files_scanned === 1 ? "" : "s"}
           {result.truncated ? <>, and there are more to look through{further && <> · {further}</>}</> : "."}
         </p>
-        {note && <p className="text-[11px] text-subtle">{note}</p>}
+        {note}
       </div>
     );
   }
@@ -76,7 +81,7 @@ export function SearchResults({
             " (showing the first ones; narrow the path to see more)"
           ))}
       </p>
-      {note && <p className="text-[11px] text-subtle">{note}</p>}
+      {note}
       {files.map((f) => (
         <section key={f.path}>
           <h3 className={`${listHead} font-mono text-[12.5px]`}>

@@ -256,6 +256,9 @@ pub async fn search(c: &Client<'_>, json_out: bool, repo: &str, query: &str, reg
     for m in v["matches"].as_array().into_iter().flatten() {
         println!("{}:{}: {}", s(&m["path"]), s(&m["line"]), clip(s(&m["text"]).trim(), 160));
     }
+    if let Some(n) = v["long_lines"].as_u64().filter(|n| *n > 0) {
+        eprintln!("({n} line{} too long for this expression: a plain search looks at them too)", if n == 1 { " is" } else { "s are" });
+    }
     if let Some(next) = v["next"].as_str() {
         if copyable(next) {
             eprintln!("(not every file was looked at: go on with --after '{next}', or narrow with --path)");

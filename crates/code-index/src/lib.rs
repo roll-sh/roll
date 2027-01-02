@@ -29,7 +29,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Files bigger than this aren't indexed (they're usually generated or data).
 pub const MAX_FILE_BYTES: usize = 1 << 20;
@@ -41,6 +41,11 @@ pub const MAX_SCAN: usize = 20_000;
 pub const TEXT_ROOM: u64 = 256 << 20;
 /// How hard they're packed: zstd's own default.
 const PACK: i32 = 3;
+/// What an expression may take compiled, and the longest line it's matched with then, in bytes ([`SearchResult::long_lines`]). How
+/// long it takes on a line grows with both, so a large one gets shorter lines.
+const REGEX: [(usize, usize); 2] = [(256 << 10, 4 << 10), (1 << 20, 1 << 10)];
+/// What a search takes for its first file at least, however little time there is: going on gets further.
+const FIRST: Duration = Duration::from_millis(500);
 /// Files a search reads through a [`Source`] at once.
 const AHEAD: usize = 16;
 /// Connections kept for the next searches.
@@ -142,6 +147,8 @@ pub struct Match {
 pub struct SearchResult {
     pub matches: Vec<Match>,
     pub files_scanned: u64,
+    /// Lines in them that are too long for the expression ([`REGEX`]), and weren't matched with it.
+    pub long_lines: u64,
     /// It stopped before it had looked at everything (at its limit, or its time): there may be more.
     pub truncated: bool,
     /// Then: where the same search goes on ([`Look::after`]).
@@ -635,11 +642,8 @@ pub async fn search(index: Option<Snapshot>, q: &Query, look: Look<'_>) -> Resul
     let mut out = SearchResult { head: index.as_ref().and_then(|i| i.head.clone()), ..Default::default() };
     let mut unpack = zstd::bulk::Decompressor::new()?;
     let limit = q.limit.clamp(1, 1000);
-    // However little time there is, the first files are looked at: going on gets further.
     let over = |looked: u64| looked > 0 && look.until.is_some_and(|t| Instant::now() >= t);
     'files: for some in files.chunks(AHEAD) {
-        // A search nobody waits for any more ends here.
-        tokio::task::yield_now().await;
         let kept = match &index {
             Some(i) => i.packed(some)?,
             None => some.iter().map(|_| None).collect(),
@@ -661,6 +665,8 @@ pub async fn search(index: Option<Snapshot>, q: &Query, look: Look<'_>) -> Resul
         }
         let mut read = read.into_iter();
         for ((path, _), kept) in some.iter().zip(kept) {
+            // A search nobody waits for any more ends here.
+            tokio::task::yield_now().await;
             if over(out.files_scanned) {
                 out.next = place(path, 0);
                 break 'files;
@@ -671,7 +677,8 @@ pub async fn search(index: Option<Snapshot>, q: &Query, look: Look<'_>) -> Resul
             };
             out.files_scanned += 1;
             let skip = if path == from { std::mem::take(&mut past) } else { 0 };
-            if let Some(line) = matcher.lines(path, &String::from_utf8_lossy(&data), skip, limit, &mut out.matches) {
+            let until = look.until.map(|t| if out.files_scanned == 1 { t.max(Instant::now() + FIRST) } else { t });
+            if let Some(line) = matcher.lines(path, &String::from_utf8_lossy(&data), skip, limit, until, &mut out) {
                 out.next = place(path, line);
                 break 'files;
             }
@@ -685,6 +692,8 @@ pub async fn search(index: Option<Snapshot>, q: &Query, look: Look<'_>) -> Resul
 /// Matches lines for a [`Query`].
 pub struct Matcher {
     re: Option<regex::Regex>,
+    /// The longest line that's matched with `re`.
+    longest: usize,
     /// Finds a literal anywhere in a text: most texts don't have it, and their lines needn't be read.
     anywhere: Option<regex::Regex>,
     needle: String,
@@ -694,14 +703,23 @@ pub struct Matcher {
 
 impl Matcher {
     pub fn new(q: &Query) -> Result<Matcher> {
-        let re = if q.regex {
-            Some(regex::RegexBuilder::new(&q.text).case_insensitive(!q.case_sensitive).size_limit(1 << 20).build().map_err(|e| anyhow::anyhow!("bad regex: {e}"))?)
-        } else {
-            None
-        };
+        let (mut re, mut longest) = (None, 0);
+        for (size, line) in REGEX.into_iter().filter(|_| q.regex) {
+            match regex::RegexBuilder::new(&q.text).case_insensitive(!q.case_sensitive).size_limit(size).build() {
+                Ok(r) => {
+                    (re, longest) = (Some(r), line);
+                    break;
+                }
+                Err(regex::Error::CompiledTooBig(_)) => {}
+                Err(e) => anyhow::bail!("bad regex: {e}"),
+            }
+        }
+        if q.regex && re.is_none() {
+            anyhow::bail!("bad regex: it's too large to search with. Repeat less, or a smaller class: [A-Za-z0-9_] for \\w, [0-9] for \\d");
+        }
         let needle = if q.case_sensitive { q.text.clone() } else { q.text.to_lowercase() };
         let anywhere = if !q.regex && q.text.is_ascii() { Some(regex::RegexBuilder::new(&regex::escape(&q.text)).case_insensitive(!q.case_sensitive).build()?) } else { None };
-        Ok(Matcher { re, anywhere, needle, case_sensitive: q.case_sensitive, context: q.context.min(3) })
+        Ok(Matcher { re, longest, anywhere, needle, case_sensitive: q.case_sensitive, context: q.context.min(3) })
     }
 
     pub fn is_match(&self, line: &str) -> bool {
@@ -712,21 +730,30 @@ impl Matcher {
         }
     }
 
-    /// A text's matching lines after its first `skip`, into `out`, up to `limit` there in all.
-    /// Answers the lines before the first one there was no more room for, if there is one.
-    fn lines(&self, path: &str, text: &str, skip: usize, limit: usize, out: &mut Vec<Match>) -> Option<usize> {
+    /// A text's matching lines after its first `skip`, into `out`, up to `limit` there in all, as far as it gets `until` then.
+    /// Answers the lines before the first one there was no more room or time for, if there is one.
+    fn lines(&self, path: &str, text: &str, skip: usize, limit: usize, until: Option<Instant>, out: &mut SearchResult) -> Option<usize> {
         if self.anywhere.as_ref().is_some_and(|re| !re.is_match(text)) {
             return None;
         }
         let lines: Vec<&str> = text.lines().collect();
         let around = |from: usize, to: usize| lines[from..to].iter().map(|l| clip(l, 300)).collect::<Vec<_>>();
         for (i, line) in lines.iter().enumerate().skip(skip) {
+            if self.re.is_some() {
+                if i > skip && until.is_some_and(|t| Instant::now() >= t) {
+                    return Some(i);
+                }
+                if line.len() > self.longest {
+                    out.long_lines += 1;
+                    continue;
+                }
+            }
             if self.is_match(line) {
-                if out.len() >= limit {
+                if out.matches.len() >= limit {
                     return Some(i);
                 }
                 let (before, after) = if self.context == 0 { (Vec::new(), Vec::new()) } else { (around(i.saturating_sub(self.context), i), around(i + 1, (i + 1 + self.context).min(lines.len()))) };
-                out.push(Match { path: path.to_string(), line: i as u64 + 1, text: clip(line, 300), before, after });
+                out.matches.push(Match { path: path.to_string(), line: i as u64 + 1, text: clip(line, 300), before, after });
             }
         }
         None
@@ -959,6 +986,29 @@ pub fn regex_literals(pattern: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However little time there is, an expression gets a line further each time, and finds the same. It isn't matched with long lines,
+    /// which are counted; a plain text is found there too.
+    #[test]
+    fn an_expression_goes_on_within_a_file_and_leaves_long_lines_out() {
+        let text = format!("fn one()\nlet x = 1;\n{}fn long()\nfn two()\n", "x".repeat(REGEX[0].1));
+        let query = |text: &str, regex| Query { text: text.into(), regex, case_sensitive: false, limit: 10, context: 0 };
+        let found = |q: Query, until: Option<Instant>| {
+            let (m, mut out, mut at, mut turns) = (Matcher::new(&q).unwrap(), SearchResult::default(), 0, 1);
+            while let Some(line) = m.lines("a.rs", &text, at, q.limit, until, &mut out) {
+                assert!(line > at);
+                (at, turns) = (line, turns + 1);
+            }
+            (out.matches.iter().map(|m| m.line).collect::<Vec<_>>(), out.long_lines, turns)
+        };
+        assert_eq!(found(query(r"fn \w+", true), None), (vec![1, 4], 1, 1));
+        assert_eq!(found(query(r"fn \w+", true), Some(Instant::now())), (vec![1, 4], 1, 4));
+        assert_eq!(found(query("fn ", false), None), (vec![1, 3, 4], 0, 1));
+        let longest = |re: &str| Matcher::new(&query(re, true)).unwrap().longest;
+        assert_eq!((longest(r"\w+\s*=\s*\w+"), longest(r"\w{1,20}")), (4 << 10, 1 << 10));
+        let e = Matcher::new(&query(r"\w{100}", true)).err().unwrap().to_string();
+        assert!(e.starts_with("bad regex: it's too large"), "{e}");
+    }
 
     #[test]
     fn literals_of_regexes() {
