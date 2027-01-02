@@ -40,7 +40,7 @@ pub struct Broker {
     pub open: crate::open::Open,
     pub(crate) remote: RemoteCache,
     /// The chunks that are being loaded, each once however many want it.
-    loading: Mutex<HashMap<String, Arc<OnceCell<Bytes>>>>,
+    loading: Mutex<HashMap<String, Arc<OnceCell<LoadedChunk>>>>,
     /// MiB of chunks that may be loaded at a time.
     loads: Semaphore,
     /// Memory for the tail caches of every open partition.
@@ -76,7 +76,7 @@ pub struct Stream {
     /// node has a place for it too ([`Broker::beyond`]).
     pub beyond: Arc<Semaphore>,
     /// The same as [`Broker`]'s `loads`, for it alone.
-    loads: Semaphore,
+    pub loads: Semaphore,
     /// This node's tenure of the stream (the fleet).
     pub tenure: Tenure,
 }
@@ -314,37 +314,43 @@ fn cluster_id_for(stream_id: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&h[..16])
 }
 
-/// Chunks recently read from object storage.
 /// MiB of chunks that are loaded from object storage at a time, for a node and for one stream. (A larger one is
 /// loaded alone.)
 const LOADS: usize = 256;
 const OWN_LOADS: usize = 128;
 
+/// A chunk, or why it couldn't be loaded: `None` if it isn't there.
+type LoadedChunk = std::result::Result<Bytes, Option<String>>;
+
 /// A chunk that's being loaded, until nobody waits for it any more or it's there.
 struct Loading<'a> {
     b: &'a Broker,
     key: &'a str,
-    cell: Arc<OnceCell<Bytes>>,
+    /// (There until it's dropped.)
+    cell: Option<Arc<OnceCell<LoadedChunk>>>,
 }
 
 impl<'a> Loading<'a> {
     fn of(b: &'a Broker, key: &'a str) -> Self {
         let cell = code_sql::lock(&b.loading).entry(key.to_string()).or_default().clone();
-        Self { b, key, cell }
+        Self { b, key, cell: Some(cell) }
     }
 }
 
 impl Drop for Loading<'_> {
     fn drop(&mut self) {
+        let Some(cell) = self.cell.take() else { return };
+        // (It goes before the lock does: of two that give up at once the second is the last.)
         let mut all = code_sql::lock(&self.b.loading);
-        // (The map's, and this one.)
-        let last = self.cell.initialized() || Arc::strong_count(&self.cell) <= 2;
-        if last && all.get(self.key).is_some_and(|c| Arc::ptr_eq(c, &self.cell)) {
+        let last = cell.initialized() || Arc::strong_count(&cell) <= 2;
+        if last && all.get(self.key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
             all.remove(self.key);
         }
+        drop(cell);
     }
 }
 
+/// Chunks recently read from object storage.
 pub(crate) struct RemoteCache {
     max: usize,
     inner: Mutex<RemoteInner>,
@@ -1000,18 +1006,25 @@ impl Broker {
             return Ok(b);
         }
         let load = Loading::of(self, &chunk.key);
-        let data = load.cell.get_or_try_init(|| async {
+        let cell = load.cell.as_ref().expect("it's there until it's dropped");
+        // (Whoever waits hears of an error too, and doesn't try once more behind the others.)
+        let loaded = cell.get_or_init(|| async {
             if let Some(b) = self.remote.get(&chunk.key) {
                 return Ok(b);
             }
             let size = (chunk.bytes >> 20) as usize + 1;
-            let _places = (stream.loads.acquire_many(size.min(OWN_LOADS) as u32).await?, self.loads.acquire_many(size.min(LOADS) as u32).await?);
+            let places = async { anyhow::Ok((stream.loads.acquire_many(size.min(OWN_LOADS) as u32).await?, self.loads.acquire_many(size.min(LOADS) as u32).await?)) };
+            let _places = places.await.map_err(|e| Some(format!("{e:#}")))?;
             stream.usage.gets.fetch_add(1, Ordering::Relaxed);
-            let data = self.objects.get(&chunk.key).await?.ok_or_else(|| MissingChunk(chunk.key.clone()))?;
+            let data = self.objects.get(&chunk.key).await.map_err(|e| Some(format!("{e:#}")))?.ok_or(None)?;
             self.remote.put(&chunk.key, data.clone());
-            anyhow::Ok(data)
+            Ok(data)
         });
-        data.await.cloned()
+        match loaded.await {
+            Ok(data) => Ok(data.clone()),
+            Err(Some(e)) => Err(anyhow::anyhow!("{e}")),
+            Err(None) => Err(MissingChunk(chunk.key.clone()).into()),
+        }
     }
 
     /// Bytes of a chunk for a background scan: from the cache if present, without filling it.

@@ -514,6 +514,7 @@ impl Groups {
                     let _ = w.send(SyncResult::error(ResponseError::RebalanceInProgress));
                 }
             }
+            g.assigned = None;
         }
         let now = Instant::now();
         let timeout = g.members.values().map(|m| m.rebalance_timeout).max().unwrap_or(Duration::from_secs(1));
@@ -550,6 +551,7 @@ impl Groups {
         g.delay_until = None;
         if g.members.is_empty() {
             g.state = State::Empty;
+            g.assigned = None;
             g.protocol = None;
             g.leader = None;
             let _ = b.store.save_group(stream, g.tenure, group_id, g.protocol_type.as_deref().unwrap_or(""), g.generation, now_secs());
