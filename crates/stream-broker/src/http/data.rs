@@ -27,9 +27,11 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+use stream_log::AbortedTxn;
 use stream_log::batch::{self, NewRecord};
 use tokio::sync::{mpsc, watch};
 
@@ -110,7 +112,7 @@ pub async fn produce_records(api: &Api, stream: &Arc<Stream>, topic: &Arc<Topic>
     let mut waits = vec![];
     for (p, items) in by_partition {
         let partition = topic.partition(p).expect("checked");
-        let result = (|| {
+        let batches = (|| {
             let mut batches = vec![];
             let mut start = 0;
             while start < items.len() {
@@ -129,8 +131,12 @@ pub async fn produce_records(api: &Api, stream: &Arc<Stream>, topic: &Arc<Topic>
                 batches.push(records::encode(&chunk, codec, now).map_err(KafkaError::internal)?);
                 start = end;
             }
-            produce::append(b, stream, topic, &partition, &batches)
+            Ok(batches)
         })();
+        let result = match batches {
+            Ok(batches) => produce::check(topic, &batches).await.and_then(|()| produce::append(b, stream, topic, &partition, &batches)),
+            Err(e) => Err(e),
+        };
         match result {
             Ok((appended, durable)) => {
                 for (j, (i, r)) in items.iter().enumerate() {
@@ -458,10 +464,44 @@ pub struct PartRead {
     pub last_stable: i64,
 }
 
+/// Put the records of `data` from `out.next` on into `out`, one batch after the other, up to what `o`
+/// says. Whether that was reached.
+fn take(out: &mut PartRead, bytes: &mut usize, data: &Bytes, aborted: Option<&[AbortedTxn]>, p: i32, o: ReadOpts) -> Result<bool, KafkaError> {
+    for (h, one) in records::data_batches(data, aborted) {
+        let mut cut = false;
+        let read = records::each(&one, |r| {
+            if r.offset < out.next {
+                return ControlFlow::Continue(());
+            }
+            if out.records.len() >= o.limit || (*bytes >= o.max_bytes && !out.records.is_empty()) {
+                cut = true;
+                return ControlFlow::Break(());
+            }
+            out.next = r.offset + 1;
+            let rec = out_record(p, records::decoded(&h, r), o.enc);
+            *bytes += rec.size;
+            out.records.push(rec);
+            ControlFlow::Continue(())
+        });
+        match read {
+            Ok(()) if !cut => {}
+            Ok(()) => return Ok(true),
+            // What's before it is an answer. The next read begins with this batch.
+            Err(_) if !out.records.is_empty() => return Ok(true),
+            Err(e) if records::is_too_large(&e) => {
+                let why = format!("partition {p}, offsets {} to {}: {e}. Reading goes on from offset {}", h.base_offset, h.last_offset(), h.next_offset());
+                return Err(KafkaError::new(kafka_protocol::ResponseError::MessageTooLarge, why));
+            }
+            Err(e) => return Err(KafkaError::storage(format!("partition {p}, offset {}: {e:#}", h.base_offset))),
+        }
+    }
+    Ok(false)
+}
+
 /// Read up to `limit` records / `max_bytes` from one partition starting at `offset`. Control
 /// batches and aborted transactions (for `committed`) are skipped but still advance `next`.
 pub async fn read_records(b: &Broker, stream: &Stream, topic: &Topic, p: i32, offset: i64, o: ReadOpts) -> Result<PartRead, (KafkaError, i64, i64)> {
-    let ReadOpts { limit, max_bytes, committed, enc } = o;
+    let ReadOpts { limit, max_bytes, committed, .. } = o;
     let partition = topic.partition(p).ok_or((KafkaError::code(kafka_protocol::ResponseError::UnknownTopicOrPartition), -1, -1))?;
     let mut out = PartRead { records: vec![], next: offset, high_watermark: -1, log_start: -1, last_stable: -1 };
     let mut bytes = 0;
@@ -474,21 +514,16 @@ pub async fn read_records(b: &Broker, stream: &Stream, topic: &Topic, p: i32, of
             break;
         }
         let batch_end = batch::headers(&r.records).last().map(|(_, h)| h.next_offset()).unwrap_or(out.next);
-        let decoded = records::decode(&r.records, committed.then_some(&r.aborted[..])).map_err(|e| (KafkaError::storage(e), r.high_watermark, r.log_start))?;
-        let mut cut = false;
-        for d in decoded {
-            if d.offset < out.next {
-                continue;
-            }
-            if out.records.len() >= limit || (bytes >= max_bytes && !out.records.is_empty()) {
-                cut = true;
-                break;
-            }
-            out.next = d.offset + 1;
-            let rec = out_record(p, d, enc);
-            bytes += rec.size;
-            out.records.push(rec);
-        }
+        let packed = batch::headers(&r.records).any(|(_, h)| h.compression() != 0);
+        let (data, aborted) = (r.records.clone(), committed.then_some(r.aborted));
+        let taking = move || {
+            let cut = take(&mut out, &mut bytes, &data, aborted.as_deref(), p, o);
+            (cut, out, bytes)
+        };
+        let failed = |e: KafkaError| (e, r.high_watermark, r.log_start);
+        let cut;
+        (cut, out, bytes) = records::apart(packed, taking).await.map_err(|e| failed(KafkaError::internal(e)))?;
+        let cut = cut.map_err(failed)?;
         if cut {
             break;
         }
@@ -680,6 +715,7 @@ pub async fn read_many(
     loop {
         let mut out = vec![];
         let mut bytes = 0;
+        let mut too_large = None;
         let start = api.rr.fetch_add(1, Ordering::Relaxed);
         for i in 0..parts.len() {
             if out.len() >= o.limit || bytes >= o.max_bytes {
@@ -693,11 +729,19 @@ pub async fn read_many(
                     pos.insert(p, if offset < start { start } else { hw });
                     continue;
                 }
+                // The others go on. Nothing but this is left to say in the end.
+                Err((e, _, _)) if e.code == kafka_protocol::ResponseError::MessageTooLarge => {
+                    too_large = Some(e);
+                    continue;
+                }
                 Err((e, _, _)) => return Err(e.into()),
             };
             pos.insert(p, r.next);
             bytes += r.records.iter().map(|r| r.size).sum::<usize>();
             out.extend(r.records);
+        }
+        if let Some(e) = too_large.filter(|_| out.is_empty()) {
+            return Err(e.into());
         }
         if !out.is_empty() || Instant::now() >= deadline {
             throttle_out(stream, &out).await;

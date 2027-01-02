@@ -6,10 +6,12 @@ use crate::broker::{Broker, Partition, Stream, Topic};
 use crate::error::KafkaError;
 use crate::fleet::Serving;
 use crate::ids::now_ms;
+use crate::records;
 use bytes::Bytes;
 use kafka_protocol::ResponseError;
 use kafka_protocol::messages::produce_response::{PartitionProduceResponse, ProduceResponse, TopicProduceResponse};
 use kafka_protocol::messages::{ProduceRequest, ResponseKind};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 use stream_log::{AppendError, AppendOptions, Appended, batch};
@@ -59,6 +61,42 @@ impl Durable {
     }
 }
 
+/// Whether `topic` takes these batches, as far as their records say. To ask before [`append`]. It may
+/// wait, and nothing overtakes it: a connection's next request is read once [`produce`] is through, and
+/// that takes one partition after the other. So a producer's sequence numbers arrive in order.
+pub async fn check(topic: &Topic, batches: &[Bytes]) -> Result<(), KafkaError> {
+    let e = topic.effective();
+    if !e.compact {
+        return Ok(());
+    }
+    // Compaction keeps the latest record per key, so every record needs one.
+    for bt in batches {
+        // (Its size first: what's too large anyway isn't unpacked.)
+        if bt.len() > e.max_message_bytes {
+            return Err(append_error(&AppendError::TooLarge(bt.len())));
+        }
+        let one = bt.clone();
+        let keyed = move || {
+            let mut keyed = true;
+            let read = records::each(&one, |r| {
+                keyed = r.control || r.key.is_some();
+                if keyed { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+            });
+            read.map(|()| keyed)
+        };
+        let packed = batch::parse_header(bt).is_ok_and(|h| h.compression() != 0);
+        match records::apart(packed, keyed).await.map_err(KafkaError::internal)? {
+            Ok(true) => {}
+            Ok(false) => return Err(KafkaError::new(ResponseError::InvalidRecord, "Compacted topic cannot accept message without key".to_string())),
+            Err(e) => {
+                let code = if records::is_too_large(&e) { ResponseError::MessageTooLarge } else { ResponseError::CorruptMessage };
+                return Err(KafkaError::new(code, e.to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Append batches to a partition. Returns the result and what to wait on for `acks=all`.
 pub fn append(b: &Broker, stream: &Stream, topic: &Topic, p: &Arc<Partition>, batches: &[Bytes]) -> Result<(Appended, Durable), KafkaError> {
     if b.fleet.is_some() && !stream.tenure.has_room() {
@@ -67,15 +105,6 @@ pub fn append(b: &Broker, stream: &Stream, topic: &Topic, p: &Arc<Partition>, ba
     }
     let log = b.log_to_write(stream, topic, p)?;
     let e = topic.effective();
-    if e.compact {
-        // Compaction keeps the latest record per key, so every record needs one.
-        for bt in batches {
-            let records = crate::records::decode(bt, None).map_err(|e| KafkaError::new(ResponseError::CorruptMessage, e.to_string()))?;
-            if records.iter().any(|r| r.key.is_none()) {
-                return Err(KafkaError::new(ResponseError::InvalidRecord, "Compacted topic cannot accept message without key".to_string()));
-            }
-        }
-    }
     let opts = AppendOptions {
         now_ms: now_ms(),
         log_append_time: e.log_append_time,
@@ -144,6 +173,9 @@ pub async fn produce(ctx: Ctx, req: ProduceRequest) -> Handled {
                             };
                             break;
                         }
+                    }
+                    if verified.is_ok() {
+                        verified = check(&topic, &batches).await;
                     }
                     verified.and_then(|()| append(&ctx.b, &ctx.stream, &topic, &p, &batches))
                 }

@@ -11,12 +11,16 @@
 //! `delete.retention.ms` (measured from the tombstone's timestamp), records of aborted
 //! transactions are dropped, and transaction markers are kept. If the last record of the prefix goes,
 //! an empty batch keeps the offsets: a log that's opened from its chunks ends where they do.
+//!
+//! A batch that can't be read stays as it is ([`Unread`]): the rest of the partition is compacted
+//! around it, and nothing of it is lost.
 
 use crate::broker::{Broker, Partition, Stream, Topic};
 use crate::config;
 use crate::ids::{now, now_ms};
+use crate::records::timestamp;
 use bytes::{Bytes, BytesMut};
-use kafka_protocol::records::{Compression, Record, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions, TimestampType};
+use kafka_protocol::records::{Compression, Record, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions};
 use roll_crypto::sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -50,7 +54,33 @@ fn is_aborted(h: &Header, aborted: &[AbortedTxn]) -> bool {
         && aborted.iter().any(|a| a.producer_id == h.producer_id && h.base_offset >= a.first_offset && h.base_offset <= a.last_offset)
 }
 
-fn decode(one: &Bytes) -> anyhow::Result<Vec<Record>> {
+/// The most records of one batch that are taken apart and put together again: all of them are in
+/// memory for that.
+const MAX_RECORDS: i32 = 250_000;
+
+/// The most keys that a pass remembers: 30 bytes each, and half as much again while the map grows. A
+/// partition with more isn't compacted, and is looked at again after [`TOO_MANY_KEYS_REST_MS`].
+const MAX_KEYS: usize = 7_000_000;
+const TOO_MANY_KEYS_REST_MS: i64 = 3_600_000;
+
+/// Batches that a pass can't read. They stay, whole, and their keys count for nothing: what's older
+/// than they are stays too.
+#[derive(Default)]
+struct Unread {
+    /// The first one's offset, and why.
+    first: Option<(i64, String)>,
+    batches: u64,
+}
+
+impl Unread {
+    fn add(&mut self, h: &Header, e: &anyhow::Error) {
+        self.first.get_or_insert_with(|| (h.base_offset, format!("{e:#}")));
+        self.batches += 1;
+    }
+}
+
+fn decode(h: &Header, one: &Bytes) -> anyhow::Result<Vec<Record>> {
+    anyhow::ensure!(h.records <= MAX_RECORDS, "it has {} records", h.records);
     Ok(RecordBatchDecoder::decode(&mut one.clone())?.records)
 }
 
@@ -64,25 +94,24 @@ fn codec(h: &Header) -> Compression {
     }
 }
 
-fn timestamp(h: &Header, r: &Record) -> i64 {
-    if r.timestamp_type == TimestampType::LogAppend { h.max_timestamp } else { r.timestamp }
-}
-
-/// The last offset of every key in `data` (concatenated batches) from `log_start` on.
-fn index(data: &Bytes, log_start: i64, aborted: &[AbortedTxn], map: &mut HashMap<KeyHash, i64>) -> anyhow::Result<()> {
+/// The last offset of every key in `data` (concatenated batches) from `log_start` on. It ends early once
+/// there are more than [`MAX_KEYS`].
+fn index(data: &Bytes, log_start: i64, aborted: &[AbortedTxn], map: &mut HashMap<KeyHash, i64>, unread: &mut Unread) {
     for (at, h) in batch::headers(data) {
         if h.is_control() || h.last_offset() < log_start || is_aborted(&h, aborted) {
             continue;
         }
-        for r in decode(&data.slice(at..at + h.size))? {
-            if r.offset >= log_start
-                && let Some(k) = &r.key
-            {
-                map.insert(key_hash(k), r.offset);
+        match decode(&h, &data.slice(at..at + h.size)) {
+            Ok(records) => {
+                let keyed = records.iter().filter(|r| r.offset >= log_start).filter_map(|r| Some((key_hash(r.key.as_ref()?), r.offset)));
+                map.extend(keyed);
             }
+            Err(e) => unread.add(&h, &e),
+        }
+        if map.len() > MAX_KEYS {
+            return;
         }
     }
-    Ok(())
 }
 
 /// The batches of `data` that survive compaction: whole batches as they are, partly compacted
@@ -106,11 +135,17 @@ fn rewrite(
             out.push((h, one));
             continue;
         }
-        let records = decode(&one)?;
-        stats.records_in += records.len() as u64;
+        stats.records_in += h.records.max(0) as u64;
         if is_aborted(&h, &plan.aborted) {
             continue;
         }
+        let Ok(records) = decode(&h, &one) else {
+            // As `index` found it.
+            stats.records_out += h.records.max(0) as u64;
+            stats.bytes_out += h.size as u64;
+            out.push((h, one));
+            continue;
+        };
         let total = records.len();
         let kept: Vec<Record> = records
             .into_iter()
@@ -180,7 +215,7 @@ impl Broker {
     /// nothing was due (or the log changed underneath it; the next pass retries).
     pub async fn compact_partition(&self, stream: &Stream, topic: &Topic, p: &Partition, log: &Arc<Log>) -> anyhow::Result<Option<Compacted>> {
         let e = topic.effective();
-        if !e.compact || p.compacting.swap(true, Ordering::AcqRel) {
+        if !e.compact || now_ms() < p.compact_from_ms.load(Ordering::Relaxed) || p.compacting.swap(true, Ordering::AcqRel) {
             return Ok(None);
         }
         let result = self.compact_inner(stream, topic, p, log, &e).await;
@@ -202,13 +237,13 @@ impl Broker {
             max_lag_ms: e.max_compaction_lag_ms,
             dirty_ratio: e.min_cleanable_dirty_ratio,
         };
-        let Some(plan) = log.compaction_plan(at, policy) else { return Ok(None) };
+        let Some(plan) = log.compaction_plan(at, policy).map(Arc::new) else { return Ok(None) };
         if let Some(w) = plan.chunks.windows(2).find(|w| w[1].first <= w[0].last) {
             warn!(topic = %topic.name, partition = p.index, one = %w[0].key, other = %w[1].key, "two chunks have the same offsets; the partition isn't compacted");
             return Ok(None);
         }
 
-        let mut map = HashMap::new();
+        let (mut map, mut unread) = (HashMap::new(), Unread::default());
         let mut held: Vec<Option<Bytes>> = Vec::with_capacity(plan.chunks.len());
         let mut held_bytes = 0;
         for c in &plan.chunks {
@@ -218,12 +253,30 @@ impl Broker {
                 Err(e) if self.chunk_replaced(topic, p, log, c, &e).await => return Ok(None),
                 Err(e) => return Err(e),
             };
-            index(&data, plan.log_start, &plan.aborted, &mut map)?;
+            // (Unpacking takes a while. It isn't done on a thread that others wait for.)
+            let (one, plan) = (data.clone(), plan.clone());
+            let reading = move || {
+                index(&one, plan.log_start, &plan.aborted, &mut map, &mut unread);
+                (map, unread)
+            };
+            (map, unread) = tokio::task::spawn_blocking(reading).await?;
+            if map.len() > MAX_KEYS {
+                p.compact_from_ms.store(now_ms() + TOO_MANY_KEYS_REST_MS, Ordering::Relaxed);
+                warn!(stream = %stream.id, topic = %topic.name, partition = p.index, "it has too many keys; the partition isn't compacted");
+                return Ok(None);
+            }
             held_bytes += data.len() as u64;
             held.push((held_bytes <= HOLD_BYTES).then_some(data));
         }
 
-        let tombstone_cutoff = at.saturating_sub(e.delete_retention_ms.max(0));
+        let mut tombstone_cutoff = at.saturating_sub(e.delete_retention_ms.max(0));
+        if let Some((offset, error)) = &unread.first {
+            let batches = unread.batches;
+            warn!(stream = %stream.id, topic = %topic.name, partition = p.index, offset, batches, error, "batches that can't be read stay as they are, and so do tombstones");
+            // A tombstone that went could bring back the key it's for, if that's in one of them.
+            tombstone_cutoff = i64::MIN;
+        }
+        let map = Arc::new(map);
         let max_chunk = self.config.upload.max_bytes as usize;
         let generation = at;
         let mut stats = Compacted::default();
@@ -235,7 +288,11 @@ impl Broker {
                 Some(d) => d,
                 None => self.chunk_uncached(stream, c).await?,
             };
-            for (h, b) in rewrite(&data, &plan, &map, tombstone_cutoff, &mut stats)? {
+            let (plan, map) = (plan.clone(), map.clone());
+            let writing = move || (rewrite(&data, &plan, &map, tombstone_cutoff, &mut stats), stats);
+            let (batches, so_far) = tokio::task::spawn_blocking(writing).await?;
+            stats = so_far;
+            for (h, b) in batches? {
                 if pending_bytes > 0 && pending_bytes + b.len() > max_chunk {
                     written.push(self.put_compacted(stream, topic, p, (generation, log.tenure()), std::mem::take(&mut pending)).await?);
                     pending_bytes = 0;
@@ -352,7 +409,7 @@ mod tests {
 
     fn compact(data: &Bytes, plan: &CompactionPlan, cutoff: i64) -> (Vec<(Header, Bytes)>, Compacted) {
         let mut map = HashMap::new();
-        index(data, plan.log_start, &plan.aborted, &mut map).unwrap();
+        index(data, plan.log_start, &plan.aborted, &mut map, &mut Unread::default());
         let mut stats = Compacted::default();
         (rewrite(data, plan, &map, cutoff, &mut stats).unwrap(), stats)
     }

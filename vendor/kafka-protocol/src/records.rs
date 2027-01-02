@@ -52,6 +52,14 @@ use crate::protocol::{
 use super::compression::{self as cmpr, Compressor, Decompressor};
 use std::cmp::Ordering;
 use std::convert::TryFrom;
+use std::ops::ControlFlow;
+
+/// roll: the most records and headers together that one batch may have.
+pub const MAX_ENTRIES: usize = 500_000;
+
+/// roll: the fewest bytes a record takes: its size, attributes, two deltas, two lengths and its headers' count.
+const MIN_RECORD: usize = 7;
+
 /// IEEE (checksum) cyclic redundancy check.
 pub const IEEE: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
 
@@ -446,8 +454,11 @@ impl RecordBatchDecoder {
         F: Fn(&mut bytes::Bytes, Compression) -> Result<B>,
     {
         let mut records = Vec::new();
-        let (version, compression) =
-            Self::decode_into_vec(buf, &mut records, decompressor.as_ref())?;
+        let mut keep = |r| {
+            records.push(r);
+            ControlFlow::Continue(())
+        };
+        let (version, compression) = Self::decode_into(buf, &mut keep, decompressor.as_ref())?;
         Ok(RecordSet {
             version,
             compression,
@@ -472,9 +483,18 @@ impl RecordBatchDecoder {
         )
     }
 
-    fn decode_into_vec<B: ByteBuf, F>(
+    /// roll: decode one batch and hand its records to `f` one after the other, until it breaks, without a list of them.
+    pub fn decode_each<B: ByteBuf>(
         buf: &mut B,
-        records: &mut Vec<Record>,
+        f: &mut dyn FnMut(Record) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let custom = None::<&fn(&mut bytes::Bytes, Compression) -> Result<B>>;
+        Self::decode_into(buf, f, custom).map(|_| ())
+    }
+
+    fn decode_into<B: ByteBuf, F>(
+        buf: &mut B,
+        records: &mut dyn FnMut(Record) -> ControlFlow<()>,
         decompress_func: Option<&F>,
     ) -> Result<(i8, Compression)>
     where
@@ -512,12 +532,21 @@ impl RecordBatchDecoder {
         buf: &mut B,
         batch_decode_info: &BatchDecodeInfo,
         version: i8,
-        records: &mut Vec<Record>,
+        records: &mut dyn FnMut(Record) -> ControlFlow<()>,
     ) -> Result<()> {
-        // roll: the count is the peer's; bound the reservation by the bytes present.
-        records.reserve((batch_decode_info.record_count.max(0) as usize).min(buf.remaining()).min(1024));
-        for _ in 0..batch_decode_info.record_count {
-            records.push(Record::decode_new(buf, batch_decode_info, version)?);
+        // roll: the count is the peer's.
+        let count = batch_decode_info.record_count.max(0) as usize;
+        if count > MAX_ENTRIES {
+            return Err(cmpr::TooLarge.into());
+        }
+        if count > buf.remaining() / MIN_RECORD {
+            bail!("a batch of {} bytes can't have {count} records", buf.remaining());
+        }
+        let mut headers_left = MAX_ENTRIES - count;
+        for _ in 0..count {
+            if records(Record::decode_new(buf, batch_decode_info, version, &mut headers_left)?).is_break() {
+                break;
+            }
         }
         Ok(())
     }
@@ -622,7 +651,7 @@ impl RecordBatchDecoder {
     fn decode_new_batch<B: ByteBuf, F>(
         buf: &mut B,
         version: i8,
-        records: &mut Vec<Record>,
+        records: &mut dyn FnMut(Record) -> ControlFlow<()>,
         decompress_func: Option<&F>,
     ) -> Result<Compression>
     where
@@ -845,6 +874,7 @@ impl Record {
         buf: &mut B,
         batch_decode_info: &BatchDecodeInfo,
         _version: i8,
+        headers_left: &mut usize,
     ) -> Result<Self> {
         // Size
         let size: i32 = types::VarInt.decode(buf)?;
@@ -893,6 +923,8 @@ impl Record {
             bail!("Unexpected negative record header count: {num_headers}");
         }
         let num_headers = num_headers as usize;
+        // roll: what all records of a batch may have together.
+        *headers_left = headers_left.checked_sub(num_headers).ok_or(cmpr::TooLarge)?;
 
         // roll: the count is the peer's; bound the reservation by the bytes present.
         let mut headers = IndexMap::with_capacity(num_headers.min(bytes::Buf::remaining(buf)).min(1024));
@@ -1087,6 +1119,7 @@ mod tests {
                 version: 2,
             },
             2,
+            &mut 1,
         )
         .expect("decode works");
     }

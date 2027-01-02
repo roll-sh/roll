@@ -1,12 +1,22 @@
 //! Record-level decoding (any compression) and encoding, for the paths that need individual
-//! records: timestamp lookups, the HTTP API and recompression. The Kafka produce/fetch path
-//! never decodes records.
+//! records: timestamp lookups, the HTTP API, producing to a compacted topic and compaction. The
+//! Kafka produce/fetch path never decodes records.
+//!
+//! A batch has limits ([`kafka_protocol::compression::MAX_UNPACKED`], [`kafka_protocol::records::MAX_ENTRIES`]).
+//! Batches are taken one after the other, and a batch's records too ([`each`]), never collected, and few
+//! are unpacked at a time ([`apart`]).
 
 use bytes::{Bytes, BytesMut};
+use kafka_protocol::compression::TooLarge;
 use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{Compression, Record, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions, TimestampType};
-use stream_log::batch::{self, BatchOptions, NewRecord};
+use std::ops::ControlFlow;
 use stream_log::AbortedTxn;
+use stream_log::batch::{self, BatchOptions, Header, NewRecord};
+use tokio::sync::Semaphore;
+
+/// How many requests unpack batches at once on a node.
+static UNPACKING: Semaphore = Semaphore::const_new(2);
 
 #[derive(Clone, Debug)]
 pub struct Decoded {
@@ -17,38 +27,65 @@ pub struct Decoded {
     pub headers: Vec<(String, Option<Bytes>)>,
 }
 
-/// Decode every data record in `buf` (concatenated batches), skipping control batches and,
-/// when `aborted` is given, records of aborted transactions.
-pub fn decode(buf: &Bytes, aborted: Option<&[AbortedTxn]>) -> anyhow::Result<Vec<Decoded>> {
-    let mut out = Vec::new();
-    for (at, h) in batch::headers(buf) {
-        if h.is_control() {
-            continue;
-        }
-        if let Some(ab) = aborted
-            && h.is_transactional()
-            && ab.iter().any(|a| a.producer_id == h.producer_id && h.base_offset >= a.first_offset && h.base_offset < a.last_offset)
-        {
-            continue;
-        }
-        let mut one = buf.slice(at..at + h.size);
-        let set = RecordBatchDecoder::decode(&mut one)?;
-        for r in set.records {
-            out.push(Decoded {
-                offset: r.offset,
-                timestamp: if r.timestamp_type == TimestampType::LogAppend { h.max_timestamp } else { r.timestamp },
-                key: r.key,
-                value: r.value,
-                headers: r.headers.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
-            });
-        }
-    }
-    Ok(out)
+/// The batches of `buf` that hold data: no control batches and, when `aborted` is given, none of
+/// aborted transactions.
+pub fn data_batches(buf: &Bytes, aborted: Option<&[AbortedTxn]>) -> impl Iterator<Item = (Header, Bytes)> {
+    batch::headers(buf).filter(move |(_, h)| {
+        let gone = |a: &AbortedTxn| a.producer_id == h.producer_id && h.base_offset >= a.first_offset && h.base_offset < a.last_offset;
+        !h.is_control() && !(h.is_transactional() && aborted.is_some_and(|ab| ab.iter().any(gone)))
+    })
+    .map(|(at, h)| (h, buf.slice(at..at + h.size)))
 }
 
-/// `(offset, timestamp)` of every record (cheaper than [`decode`] when values aren't needed).
-pub fn timestamps(buf: &Bytes) -> anyhow::Result<Vec<(i64, i64)>> {
-    Ok(decode(buf, None)?.into_iter().map(|r| (r.offset, r.timestamp)).collect())
+/// Show `f` the records of one batch, in order, until it breaks.
+pub fn each(one: &Bytes, mut f: impl FnMut(Record) -> ControlFlow<()>) -> anyhow::Result<()> {
+    RecordBatchDecoder::decode_each(&mut one.clone(), &mut f)
+}
+
+/// Whether a batch couldn't be decoded for its size alone.
+pub fn is_too_large(e: &anyhow::Error) -> bool {
+    e.is::<TooLarge>()
+}
+
+/// Run `f`, which decodes batches. If some are `packed` that takes a while: it's done on a thread of
+/// its own, and for few requests at a time. (One that's given up goes on, and keeps its place until then.)
+pub async fn apart<T: Send + 'static>(packed: bool, f: impl FnOnce() -> T + Send + 'static) -> anyhow::Result<T> {
+    if !packed {
+        return Ok(f());
+    }
+    let place = UNPACKING.acquire().await?;
+    let run = move || {
+        let _place = place;
+        f()
+    };
+    Ok(tokio::task::spawn_blocking(run).await?)
+}
+
+pub fn timestamp(h: &Header, r: &Record) -> i64 {
+    if r.timestamp_type == TimestampType::LogAppend { h.max_timestamp } else { r.timestamp }
+}
+
+pub fn decoded(h: &Header, r: Record) -> Decoded {
+    Decoded {
+        offset: r.offset,
+        timestamp: timestamp(h, &r),
+        key: r.key,
+        value: r.value,
+        headers: r.headers.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+    }
+}
+
+/// Every data record in `buf` ([`data_batches`]), all at once: for tests, whose batches are their own.
+#[doc(hidden)]
+pub fn decode(buf: &Bytes, aborted: Option<&[AbortedTxn]>) -> anyhow::Result<Vec<Decoded>> {
+    let mut out = Vec::new();
+    for (h, one) in data_batches(buf, aborted) {
+        each(&one, |r| {
+            out.push(decoded(&h, r));
+            ControlFlow::Continue(())
+        })?;
+    }
+    Ok(out)
 }
 
 pub fn compression(name: &str) -> Option<Compression> {

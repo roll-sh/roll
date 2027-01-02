@@ -92,6 +92,8 @@ pub struct Partition {
     flush_queued: AtomicBool,
     uploading: AtomicBool,
     pub(crate) compacting: AtomicBool,
+    /// No compaction before then.
+    pub(crate) compact_from_ms: AtomicI64,
     /// Compacted objects of which nobody knows whether they were recorded, until a later pass does.
     pub(crate) unrecorded: Mutex<Vec<String>>,
     /// While closed, the partition is left alone until this time (ms): nothing can expire or
@@ -206,6 +208,7 @@ impl Partition {
             flush_queued: AtomicBool::new(false),
             uploading: AtomicBool::new(false),
             compacting: AtomicBool::new(false),
+            compact_from_ms: AtomicI64::new(0),
             unrecorded: Mutex::default(),
             next_clean_ms: AtomicI64::new(0),
             wal_dirty: AtomicBool::new(false),
