@@ -175,3 +175,58 @@ fn functions() {
     assert_eq!(run(&mut e, &mut c, "FUNCTION DELETE mylib"), Reply::Ok);
     assert_eq!(err(&run(&mut e, &mut c, "FCALL myfunc 0")), "ERR Function not found");
 }
+
+/// Whatever a script makes of a value that is in itself, or in another many times, has an end.
+#[test]
+fn what_a_script_hands_over_has_an_end() {
+    let mut e = Engine::standalone();
+    let mut c = Client::new(1);
+    let mut eval = |script: &str| e.call(&mut c, &[Bytes::from_static(b"EVAL"), Bytes::from(script.to_string()), Bytes::from_static(b"0")]).unwrap_reply();
+    let twice = "local t={1} for i=1,60 do t={t,t} end";
+    for (script, text) in [
+        ("local t={} t[1]=t return t", "ERR reached lua stack limit"),
+        ("local t={} t[1]=t t[2]=t return t", "ERR reached lua stack limit"),
+        ("local t={} local u={1,{2,t}} t[1]=u t[2]=u return t", "ERR reached lua stack limit"),
+        ("local t={} t.map={a=t,b=t} return t", "ERR reached lua stack limit"),
+        ("redis.setresp(3) local t={} t.set={[t]=true,[{t}]=true} return t", "ERR reached lua stack limit"),
+        ("local t={1} for i=1,60 do t={map={a=t,b=t}} end return t", "ERR the script has run, but its answer takes"),
+        ("local s=string.rep('x',1048576) local t={} for i=1,2000 do t[i]=s end return t", "ERR the script has run, but its answer takes"),
+        ("local s=string.rep('x',1048576) local t={} for i=1,2000 do t[i]={err=s} end return t", "ERR the script has run, but its answer takes"),
+        ("local s=string.rep('x',1048576) local t={} for i=1,2000 do t[i]=s end return redis.call('EXISTS',unpack(t))", "OOM the command's arguments"),
+        ("local t={} t[1]=t t[2]=t return cjson.encode(t)", "ERR user_script:1: Cannot serialise, excessive nesting"),
+        (&format!("{twice} return cjson.encode(t)"), "ERR user_script:1: Cannot serialise number: the text is too long"),
+        ("local t={1,1,1,1,1,1,1,1} for i=1,14 do t={t,t,t,t,t,t,t,t} end return cmsgpack.pack(t)", "ERR user_script:1: MessagePack pack: the result is too long"),
+    ] {
+        let r = eval(script);
+        assert!(err(&r).starts_with(text), "{script}: {}", format!("{r:?}").chars().take(200).collect::<String>());
+        assert_eq!(eval("local t={1} return {t,t,{t}}"), Reply::Array(vec![Reply::Array(vec![Reply::Int(1)]), Reply::Array(vec![Reply::Int(1)]), Reply::Array(vec![Reply::Array(vec![Reply::Int(1)])])]));
+    }
+    // What an answer doesn't show isn't copied either, and a text in JSON is asked for as long as it gets.
+    let at = std::time::Instant::now();
+    for (script, n) in [
+        ("local s=string.rep('x',10000000) local e={err='x',source=s,line=s} local t={} for i=1,100000 do t[i]=e end return t", 100_000),
+        ("redis.setresp(3) local s=string.rep('x',10000000) local e={verbatim_string={format=s,string='x'}} local t={} for i=1,100000 do t[i]=e end return t", 100_000),
+    ] {
+        assert!(matches!(eval(script), Reply::Array(a) if a.len() == n), "{script}");
+    }
+    assert!(err(&eval("return cjson.encode({string.rep('\\1', 50*1048576)})")).contains("the text is too long"));
+    assert_eq!(eval("return #cjson.encode({string.rep('\\1', 40*1048576)})"), Reply::Int(4 + 6 * (40 << 20)));
+    assert!(at.elapsed().as_secs() < 60, "{:?}", at.elapsed());
+    assert!(matches!(eval("local t={} for i=1,100000 do t[i]=i end return {t,t,t}"), Reply::Array(a) if a.len() == 3));
+    assert!(matches!(eval("local t={} t[1]=t return #cmsgpack.pack(t)"), Reply::Int(_)), "as deep as MessagePack goes");
+}
+
+/// The debugger shows such a value too.
+#[test]
+fn the_debugger_shows_a_value_that_is_in_itself() {
+    use redis_lua::*;
+    unsafe {
+        let vm = super::vm::Vm::new(super::vm::Flavor::Eval);
+        let code = b"local t={} for i=1,8 do t[i]=t end local s=string.rep('x',100000) for i=9,1e5 do t[i]=s end return t";
+        assert_eq!(luaL_loadbuffer(vm.l, code.as_ptr().cast(), code.len(), c"t".as_ptr()), 0);
+        assert_eq!(lua_pcall(vm.l, 0, 1, 0), 0);
+        let (mut out, top) = (Vec::new(), lua_gettop(vm.l));
+        super::ldb::cat_value(&mut out, vm.l, -1);
+        assert!(out.starts_with(b"{") && out.len() < 64 << 20 && lua_gettop(vm.l) == top, "{}", out.len());
+    }
+}
