@@ -11902,7 +11902,18 @@ async fn cron_fires_on_its_schedule_and_skips_while_the_last_run_goes() {
         w.apps.cron_pass(t + m * 60_000).await;
     }
     assert_eq!(call(&w.api, "GET", &runs, None).await.1.as_array().unwrap().len(), 2, "nothing runs while paused");
-    call(&w.api, "PUT", &env, Some(json!({ "paused": false }))).await;
+    // (The service's own pass, every ten seconds, sets a paused schedule's clock to the real time,
+    // an hour before these: again until one of these was the last before it's resumed.)
+    let (clock, paused_until) = (format!("cron:{cid}/production"), t + 12 * 60_000);
+    for tries in 1.. {
+        call(&w.api, "PUT", &env, Some(json!({ "paused": false }))).await;
+        if w.apps.store.get_state(&clock).unwrap() == Some(paused_until.to_string()) {
+            break;
+        }
+        assert!(tries < 10, "{:?}", w.apps.store.get_state(&clock));
+        call(&w.api, "PUT", &env, Some(json!({ "paused": true }))).await;
+        w.apps.cron_pass(paused_until).await;
+    }
     w.apps.cron_pass(t + 12 * 60_000 + 1_000).await;
     w.apps.cron_pass(t + 13 * 60_000).await;
     let one = get_until(&w.api, &runs, |r| r[0]["status"] == "running").await;
