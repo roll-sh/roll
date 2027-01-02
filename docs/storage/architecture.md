@@ -745,7 +745,7 @@ asked: `not_allowed` is only in one bucket's view and in `GET /v1/storage/sends`
   writes
 - **class B:** GET, HEAD and the rest
 - **free:** DELETE and Abort, as on S3
-- bytes in and bytes out
+- bytes in and bytes out. An S3 Select answer that its client breaks off counts for what was sent of it until then
 
 Egress counts as **internal** when the peer address is inside `internal_cidrs` (loopback,
 private ranges and the docker bridge by default; set `ROLL_S3_INTERNAL_CIDRS` on AWS to the

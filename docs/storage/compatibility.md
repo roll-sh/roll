@@ -301,8 +301,14 @@ prelude and message CRCs. Errors after the stream started are error messages in 
 Records and results are at most 1 MiB each (`OverMaxRecordSize`), as on S3, and a request's
 memory is bounded whatever the object's size: what one expression keeps at a time, and the running `MIN`s
 and `MAX`es of a query, may take 4 MiB for CSV and 32 MiB for JSON (`OverMaxRecordSize`).
+A query whose expressions take far more work than what it reads ends with `MaxOperatorsExceeded`.
+A limited number of queries run at a time, and of those that one account asks: others wait a few seconds, then
+they get `SlowDown`. One that has computed for a second rests as long as it computes while others wait for the
+node's processors, so it may take twice as long there, and no longer than before on a node that has room. A client
+that reads nothing for two minutes loses its query, and so does one that reads less than 16 KB a second for long:
+the connection breaks off.
 Directory buckets don't have S3 Select, as on S3.
-Requests are metered as class B, and the results as egress.
+Requests are metered as class B, and the results as egress, as far as they were sent: also when the client breaks off.
 
 ## Torrents
 

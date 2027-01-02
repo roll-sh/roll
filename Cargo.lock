@@ -10522,6 +10522,7 @@ dependencies = [
  "roll-cluster",
  "roll-crypto",
  "rsa 0.9.10",
+ "rustix 1.1.5",
  "s3-image",
  "s3-proto",
  "s3-select",

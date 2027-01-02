@@ -232,6 +232,8 @@ pub struct Server {
     pub(crate) renames: rename::Tokens,
     /// Image transformation slots and the images being made.
     pub(crate) images: render::Images,
+    /// S3 Select queries that run.
+    pub(crate) selects: select::Selects,
     /// The hot-object cache (`None`: off).
     pub cache: Option<Arc<BlobCache>>,
     /// The CDN's origin checks, purges and counters.
@@ -263,7 +265,7 @@ impl Server {
         notifier.spawn();
         let oidc = sts::oidc::Oidc::new(Arc::new(HttpFetch::new(cfg.oidc_allow_http)));
         let images = render::Images::new(cfg.image_concurrency);
-        let server = Arc::new(Self { store, cfg, logs: Default::default(), notifier, oidc, calls: Default::default(), lambda: Default::default(), renames: Default::default(), images, cache, cdn });
+        let server = Arc::new(Self { store, cfg, logs: Default::default(), notifier, oidc, calls: Default::default(), lambda: Default::default(), renames: Default::default(), images, selects: Default::default(), cache, cdn });
         if let (Some(every), Ok(rt)) = (server.cfg.notify.inventory_interval, tokio::runtime::Handle::try_current()) {
             let weak = Arc::downgrade(&server);
             rt.spawn(async move {

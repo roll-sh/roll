@@ -60,6 +60,42 @@ pub(crate) struct Ctx<'a> {
     /// What is kept right now ([`Kept`]), and the most that may be.
     pub held: Cell<usize>,
     pub most: usize,
+    /// The steps the query has taken so far, and how many of them it may have taken once this row is done.
+    pub steps: &'a Cell<u64>,
+    pub until: u64,
+}
+
+/// A step is some 20 ns: a node of an expression, or so many bytes that are copied ...
+const COPIED: usize = 64;
+/// ... or looked at one by one ...
+const READ: usize = 16;
+/// ... or changed one by one.
+const CHANGED: usize = 4;
+/// Steps for one row, in which nobody else gets a turn: about half a second.
+pub const MAX_ROW_STEPS: u64 = if cfg!(test) { 2_000_000 } else { 25_000_000 };
+
+impl Ctx<'_> {
+    /// So much was done, or is about to be.
+    #[inline]
+    pub fn step(&self, n: usize) -> Result<()> {
+        let steps = self.steps.get() + n as u64;
+        self.steps.set(steps);
+        if steps > self.until { Err(too_much()) } else { Ok(()) }
+    }
+
+    /// Two values are compared: texts may be read as numbers for that, each time.
+    pub fn compares(&self, a: &Value, b: &Value) -> Result<()> {
+        self.step((text_len(a) + text_len(b)) / READ)
+    }
+}
+
+fn text_len(v: &Value) -> usize {
+    if let Value::Str(s) = v { s.len() } else { 0 }
+}
+
+#[cold]
+pub(crate) fn too_much() -> SelectError {
+    SelectError::new("MaxOperatorsExceeded", "The query takes too much work for what it reads, try reducing complexity.")
 }
 
 /// Values an expression keeps while it works out another. They count until this is dropped.
@@ -339,13 +375,14 @@ fn compile_like(p: &str, esc: Option<char>) -> Result<Vec<LikeTok>> {
     Ok(out)
 }
 
-/// Work limit for one LIKE with `_` wildcards (the general matcher is O(text × pattern) at worst).
+/// Places one LIKE with `_` wildcards may try (the general matcher is O(text × pattern) at worst). So many of them are a step.
 pub const MAX_LIKE_STEPS: u64 = 50_000_000;
+const TRIED: u64 = 16;
 
 /// LIKE matching. Patterns of literals and `%` only (the common case) match in linear time:
 /// each literal run is found leftmost in turn, the first anchored at the start and the last at
-/// the end. Others backtrack to the last `%`, within [`MAX_LIKE_STEPS`].
-fn like_match(toks: &[LikeTok], s: &str) -> Result<bool> {
+/// the end. Others backtrack to the last `%`, within [`MAX_LIKE_STEPS`], which are added to `tried`.
+fn like_match(toks: &[LikeTok], s: &str, tried: &mut u64) -> Result<bool> {
     if !toks.contains(&LikeTok::One) {
         let mut segs: Vec<String> = Vec::new();
         let mut cur = String::new();
@@ -376,10 +413,9 @@ fn like_match(toks: &[LikeTok], s: &str) -> Result<bool> {
     let s: Vec<char> = s.chars().collect();
     let (mut si, mut pi) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
-    let mut steps = 0u64;
     while si < s.len() {
-        steps += 1;
-        if steps > MAX_LIKE_STEPS {
+        *tried += 1;
+        if *tried > MAX_LIKE_STEPS {
             return Err(SelectError::new("LikeInvalidInputs", "The LIKE pattern is too complex for this value."));
         }
         match toks.get(pi) {
@@ -408,7 +444,12 @@ fn like_match(toks: &[LikeTok], s: &str) -> Result<bool> {
     Ok(toks[pi..].iter().all(|t| *t == LikeTok::Any))
 }
 
-pub(crate) fn like(s: &str, pattern: &str, escape: Option<&str>) -> Result<bool> {
+#[cfg(test)]
+fn like(s: &str, pattern: &str, escape: Option<&str>) -> Result<bool> {
+    like_counted(s, pattern, escape, &mut 0)
+}
+
+fn like_counted(s: &str, pattern: &str, escape: Option<&str>, tried: &mut u64) -> Result<bool> {
     let esc = match escape {
         None => None,
         Some(e) => {
@@ -424,7 +465,7 @@ pub(crate) fn like(s: &str, pattern: &str, escape: Option<&str>) -> Result<bool>
             }
         }
     };
-    like_match(&compile_like(pattern, esc)?, s)
+    like_match(&compile_like(pattern, esc)?, s, tried)
 }
 
 fn find_field<'v>(fields: &'v [(String, Value)], name: &Name) -> Result<Option<&'v Value>> {
@@ -447,9 +488,11 @@ fn find_field<'v>(fields: &'v [(String, Value)], name: &Name) -> Result<Option<&
 }
 
 /// Follow a path; `None` is MISSING.
-pub(crate) fn walk<'v>(v: &'v Value, steps: &[Step]) -> Result<Option<&'v Value>> {
+pub(crate) fn walk<'v>(v: &'v Value, steps: &[Step], cx: &Ctx<'_>) -> Result<Option<&'v Value>> {
     let mut cur = v;
     for s in steps {
+        // (A name is looked for among all.)
+        cx.step(1 + if let Value::Struct(fields) = cur { fields.len() / CHANGED } else { 0 })?;
         cur = match (s, cur) {
             (Step::Name(n), Value::Struct(fields)) => match find_field(fields, n)? {
                 Some(x) => x,
@@ -508,6 +551,18 @@ fn substring(s: &str, start: i64, len: Option<i64>) -> Result<String> {
 /// Evaluate an expression. The recursion goes through this small dispatcher and one small
 /// helper per node, so each level of the tree costs little stack (even in debug builds).
 pub(crate) fn eval(e: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
+    let v = eval_node(e, row, cx)?;
+    let bytes = match &v {
+        Value::Str(s) => s.len(),
+        Value::List(_) | Value::Struct(_) => v.memory(),
+        _ => 0,
+    };
+    cx.step(1 + bytes / COPIED)?;
+    Ok(v)
+}
+
+#[inline(always)]
+fn eval_node(e: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
     match e {
         Expr::Lit(v) => Ok(v.clone()),
         Expr::Col(i) => eval_col(*i, row),
@@ -557,11 +612,11 @@ fn eval_col(i: usize, row: Row<'_>) -> Result<Value> {
 #[inline(never)]
 fn eval_path(base: &Expr, steps: &[Step], row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
     Ok(match (base, row) {
-        (Expr::Row, Row::Json(v)) => walk(v, steps)?.cloned().unwrap_or(Value::Missing),
-        (Expr::RowOr1, Row::Json(v)) => walk(row_or_1(v), steps)?.cloned().unwrap_or(Value::Missing),
+        (Expr::Row, Row::Json(v)) => walk(v, steps, cx)?.cloned().unwrap_or(Value::Missing),
+        (Expr::RowOr1, Row::Json(v)) => walk(row_or_1(v), steps, cx)?.cloned().unwrap_or(Value::Missing),
         _ => {
             let b = eval(base, row, cx)?;
-            walk(&b, steps)?.cloned().unwrap_or(Value::Missing)
+            walk(&b, steps, cx)?.cloned().unwrap_or(Value::Missing)
         }
     })
 }
@@ -590,6 +645,7 @@ fn eval_arith(op: ArithOp, a: &Expr, b: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Re
     let mut kept = Kept::new(cx);
     let x = kept.eval(a, row, cx)?;
     let y = eval(b, row, cx)?;
+    cx.compares(&x, &y)?;
     arith(op, &x, &y)
 }
 
@@ -598,6 +654,7 @@ fn eval_cmp(op: CmpOp, a: &Expr, b: &Expr, row: Row<'_>, cx: &Ctx<'_>) -> Result
     let mut kept = Kept::new(cx);
     let x = kept.eval(a, row, cx)?;
     let y = eval(b, row, cx)?;
+    cx.compares(&x, &y)?;
     Ok(cmp(op, &x, &y))
 }
 
@@ -666,7 +723,11 @@ fn eval_like(expr: &Expr, pattern: &Expr, escape: Option<&Expr>, negated: bool, 
         Some(Value::Str(e)) => Some(e.as_str()),
         Some(_) => return Err(SelectError::new("LikeInvalidInputs", "The LIKE escape must be a string.")),
     };
-    Ok(Value::Bool(like(&s, p, esc)? != negated))
+    cx.step((s.len() + 2 * p.len()) / READ)?;
+    let mut tried = 0;
+    let hit = like_counted(&s, p, esc, &mut tried);
+    cx.step((tried / TRIED) as usize)?;
+    Ok(Value::Bool(hit? != negated))
 }
 
 #[inline(never)]
@@ -678,6 +739,8 @@ fn eval_between(expr: &Expr, low: &Expr, high: &Expr, negated: bool, row: Row<'_
     if let Some(a) = absent2(&v, &lo).or_else(|| absent2(&v, &hi)) {
         return Ok(a);
     }
+    cx.compares(&v, &lo)?;
+    cx.compares(&v, &hi)?;
     Ok(match (compare(&v, &lo), compare(&v, &hi)) {
         (Some(a), Some(b)) => Value::Bool((a.is_ge() && b.is_le()) != negated),
         _ => Value::Null,
@@ -694,6 +757,7 @@ fn eval_in(expr: &Expr, list: &[Expr], negated: bool, row: Row<'_>, cx: &Ctx<'_>
     let mut unknown = false;
     for item in list {
         let x = eval(item, row, cx)?;
+        cx.compares(&v, &x)?;
         if x.is_absent() {
             unknown = true;
         } else if equal(&v, &x) {
@@ -722,6 +786,9 @@ fn eval_case(operand: Option<&Expr>, whens: &[(Expr, Expr)], otherwise: Option<&
     let mut then = otherwise;
     for (w, t) in whens {
         let wv = eval(w, row, cx)?;
+        if let Some(o) = &op {
+            cx.compares(o, &wv)?;
+        }
         let hit = match &op {
             Some(o) => !o.is_absent() && !wv.is_absent() && equal(o, &wv),
             None => truth(&wv, "CASE WHEN")? == Some(true),
@@ -740,7 +807,9 @@ fn eval_case(operand: Option<&Expr>, whens: &[(Expr, Expr)], otherwise: Option<&
 
 #[inline(never)]
 fn eval_cast(a: &Expr, ty: CastType, row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
-    cast(eval(a, row, cx)?, ty)
+    let v = eval(a, row, cx)?;
+    cx.step(text_len(&v) / READ)?;
+    cast(v, ty)
 }
 
 #[inline(never)]
@@ -751,6 +820,7 @@ fn eval_trim(mode: TrimMode, chars: Option<&Expr>, expr: &Expr, row: Row<'_>, cx
     if s.is_absent() {
         return Ok(s);
     }
+    cx.step((text_len(&s) + c.as_ref().map_or(0, text_len)) / CHANGED)?;
     let set = match &c {
         None => " ",
         Some(v) if v.is_absent() => return Ok(Value::Null),
@@ -816,6 +886,7 @@ fn call(f: Func, args: &[Expr], row: Row<'_>, cx: &Ctx<'_>) -> Result<Value> {
     if vals.iter().any(Value::is_absent) {
         return Ok(Value::Null);
     }
+    cx.step(text_len(&vals[0]) / if matches!(f, Func::Lower | Func::Upper) { CHANGED } else { READ })?;
     Ok(match f {
         Func::Lower => Value::Str(want_str(&vals[0], "LOWER")?.to_lowercase()),
         Func::Upper => Value::Str(want_str(&vals[0], "UPPER")?.to_uppercase()),
@@ -852,7 +923,7 @@ mod tests {
             f.ends.push(f.data.len());
         }
         let now = Timestamp::parse("2020-01-02T03:04:05.678Z").unwrap();
-        eval(&b.columns[0].1, Row::Csv(&f), &Ctx { now: &now, aggs: &[], held: Cell::new(0), most: MAX_HELD_CSV })
+        eval(&b.columns[0].1, Row::Csv(&f), &Ctx { now: &now, aggs: &[], held: Cell::new(0), most: MAX_HELD_CSV, steps: &Cell::new(0), until: u64::MAX })
     }
 
     fn v(expr: &str) -> Value {
@@ -1060,8 +1131,8 @@ mod tests {
         let row = crate::value::parse_json(br#"{"a": {"B": [10, {"c": 3}]}, "x y": 1, "dup": 1, "DUP": 2, "_1": "one"}"#).unwrap();
         let q = parse("select s.a.b[1].c, s.\"x y\", s.a.b[5], s.dup, s.\"DUP\", _1, s.a.B[0] from s3object[*] s").unwrap();
         let b = bind(&q, &Schema::Json { aliases: vec![Name { text: "s".into(), quoted: false }] }).unwrap();
-        let now = Timestamp::now();
-        let cx = Ctx { now: &now, aggs: &[], held: Cell::new(0), most: MAX_HELD_JSON };
+        let (now, steps) = (Timestamp::now(), Cell::new(0));
+        let cx = Ctx { now: &now, aggs: &[], held: Cell::new(0), most: MAX_HELD_JSON, steps: &steps, until: u64::MAX };
         let r = |i: usize| eval(&b.columns[i].1, Row::Json(&row), &cx);
         assert_eq!(r(0).unwrap(), Value::Int(3));
         assert_eq!(r(1).unwrap(), Value::Int(1));

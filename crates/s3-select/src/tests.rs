@@ -47,7 +47,10 @@ fn run_chunked(r: &SelectRequest, data: &[u8], chunk: usize) -> Result<String, S
             }
         }
     }
-    q.finish()?;
+    while !q.finish()? {
+        assert!(q.pending_output() <= OUTPUT_HIGH_WATER + 2 * MAX_RECORD_BYTES);
+        out.extend(q.take_output());
+    }
     out.extend(q.take_output());
     let s = q.stats();
     assert_eq!(s.bytes_returned, out.len() as u64);
@@ -359,7 +362,7 @@ fn compressed_input() {
         }
         let mut q = Query::new(&plain).unwrap();
         q.feed(&bytes).unwrap();
-        q.finish().unwrap();
+        while !q.finish().unwrap() {}
         let s = q.stats();
         assert_eq!(s.bytes_scanned, bytes.len() as u64);
         assert_eq!(s.bytes_processed, data.len() as u64);
@@ -397,9 +400,11 @@ fn decompression_bomb_stays_bounded() {
     let r = SelectRequest { compression: Compression::Gzip, ..req("select count(*) from s3object", csv_in(), csv_out()) };
     let mut q = Query::new(&r).unwrap();
     q.feed(&bomb).unwrap();
-    assert_eq!(q.pending_output(), 0);
-    assert!(!q.backlogged());
-    q.finish().unwrap();
+    while q.backlogged() {
+        assert_eq!(q.pending_output(), 0);
+        q.feed(&[]).unwrap();
+    }
+    while !q.finish().unwrap() {}
     assert_eq!(String::from_utf8(q.take_output()).unwrap(), format!("{rows}\n"));
 
     // SELECT *: one feed produces at most the high-water mark; the rest waits.
@@ -416,7 +421,7 @@ fn decompression_bomb_stays_bounded() {
         assert!(q.pending_output() <= OUTPUT_HIGH_WATER + line.len());
         rounds += 1;
     }
-    q.finish().unwrap();
+    while !q.finish().unwrap() {}
     out += q.take_output().len();
     assert_eq!(out as u64, rows * line.len() as u64);
     assert!(rounds + 1 >= out / OUTPUT_HIGH_WATER);
@@ -432,7 +437,7 @@ fn decompression_bomb_stays_bounded() {
         out += q.take_output().len();
         q.feed(&[]).unwrap();
     }
-    q.finish().unwrap();
+    while !q.finish().unwrap() {}
     out += q.take_output().len();
     assert_eq!(out, small.len());
 }
@@ -450,7 +455,7 @@ fn output_amplification_pauses() {
     // Feeding more without draining still works (the input is held, not dropped).
     q.feed(b"y\n").unwrap();
     let mut out = q.take_output();
-    q.finish().unwrap();
+    while !q.finish().unwrap() {}
     out.extend(q.take_output());
     assert_eq!(out.len(), 20_001 * 201);
     assert!(out.ends_with(format!("{}\n", "y".repeat(200)).as_bytes()));
@@ -497,7 +502,7 @@ fn limit_marks_done() {
     q.feed(b"2\n3").unwrap();
     assert!(q.done());
     q.feed(b"\n4\n").unwrap();
-    q.finish().unwrap();
+    while !q.finish().unwrap() {}
     assert_eq!(q.take_output(), b"1\n2\n");
     assert!(Query::new(&req("select _1 from s3object limit 0", csv_in(), csv_out())).unwrap().done());
     assert_eq!(csv("select _1 from s3object limit 3", "1\n2\n3\n4\n"), "1\n2\n3\n");
@@ -796,4 +801,88 @@ fn s3_tests_datetime_queries() {
         "1969-07-20T20:18:00Z\n"
     );
     assert_eq!(csv("select to_timestamp(_1) from s3object", "2007-02-23T12:14:33.079-08:00\n"), "2007-02-23T12:14:33.079-08:00\n");
+}
+
+/// Work that takes long is done in slices: whoever feeds it can let others go on in between, and the answer is the same.
+#[test]
+fn much_work_comes_in_slices() {
+    let list = (0..2000).map(|n| format!("'b{n}'")).collect::<Vec<_>>().join(",");
+    let r = req(&format!("select count(*) from s3object where _1 in ({list}) or _1 = 'a'"), csv_in(), csv_out());
+    let mut q = Query::new(&r).unwrap();
+    let mut turns = 1;
+    q.feed("a\n".repeat(2000).as_bytes()).unwrap();
+    while q.backlogged() {
+        q.feed(&[]).unwrap();
+        turns += 1;
+    }
+    while !q.finish().unwrap() {}
+    assert_eq!(q.take_output(), b"2000\n");
+    assert!((10..200).contains(&turns), "{turns}");
+    // JSON, its rows from one line, and a gzipped object too.
+    let rows = format!("{{\"a\":[{}0]}}\n", "0,".repeat(1999));
+    let sql = format!("select count(*) from s3object[*].a[*] s where s in ({list}) or s = 0");
+    assert_eq!(json(&sql, lines(), &rows), "{\"_1\":2000}\n");
+    assert_eq!(json(&sql, doc(), &rows), "{\"_1\":2000}\n");
+}
+
+/// Neither one row nor a whole query may take any amount of work.
+#[test]
+fn work_has_an_end() {
+    let long = format!("{}\n", "a".repeat(1 << 20));
+    let likes = vec![format!("_1 like '%_{}b'", "a".repeat(40)); 40].join(" or ");
+    assert_eq!(csv_err(&format!("select _2 from s3object where {likes}"), &long), "MaxOperatorsExceeded");
+    let list = vec!["'b'"; 20_000].join(",");
+    assert_eq!(csv_err(&format!("select _1 from s3object where _1 in ({list})"), &"a\n".repeat(40_000)), "MaxOperatorsExceeded");
+}
+
+/// Names of a header and of the SELECT list, where many are alike.
+#[test]
+fn names_are_found_among_many() {
+    let many = (0..3000).map(|n| format!("c{n}")).collect::<Vec<_>>();
+    let input = || CsvInput { file_header_info: FileHeaderInfo::Use, ..CsvInput::default() };
+    let data = format!("{},Same,same,x,X\n{}", many.join(","), (0..3004).map(|n| n.to_string()).collect::<Vec<_>>().join(","));
+    assert_eq!(csv_with("select C2999, c0, \"Same\", \"same\", \"x\" from s3object", input(), &data), "2999,0,3000,3001,3002\n");
+    let err = |sql: &str| run(&req(sql, Input::Csv(input()), csv_out()), data.as_bytes()).unwrap_err().code;
+    assert_eq!(err("select same from s3object"), "AmbiguousFieldName");
+    assert_eq!(err("select \"C0\" from s3object"), "MissingHeaders");
+    // The first alias that reads so is meant.
+    assert_eq!(csv("select 1 as a, 2 as A, 3 as \"b\", 4 as b, a, A, b, \"b\" from s3object", "x\n"), "1,2,3,4,1,1,3,3\n");
+}
+
+/// The last line of an object needs no line break, and its rows may be many: they come as those of any other.
+#[test]
+fn the_last_line_comes_in_slices_too() {
+    let rows = format!("{{\"a\":[{}0]}}", "0,".repeat(50_000));
+    let text = "x".repeat(1000);
+    let r = req(&format!("select '{text}' from s3object[*].a[*] s"), lines(), csv_out());
+    let mut q = Query::new(&r).unwrap();
+    for piece in rows.as_bytes().chunks(1 << 16) {
+        q.feed(piece).unwrap();
+        assert_eq!(q.pending_output(), 0);
+    }
+    let mut out = 0;
+    while !q.finish().unwrap() {
+        assert!(q.pending_output() <= OUTPUT_HIGH_WATER + text.len() + 1);
+        out += q.take_output().len();
+    }
+    assert_eq!(out + q.take_output().len(), 50_001 * (text.len() + 1));
+    // And it has an end.
+    let list = vec!["'b'"; 1000].join(",");
+    assert_eq!(run(&req(&format!("select count(*) from s3object[*].a[*] s where s in ({list})"), lines(), csv_out()), rows.as_bytes()).unwrap_err().code, "MaxOperatorsExceeded");
+}
+
+/// Input that gives no rows is work as well.
+#[test]
+fn input_without_rows_comes_in_slices() {
+    for (input, of) in [(csv_in(), "\n"), (lines(), "  \n"), (doc(), " \n")] {
+        let r = SelectRequest { compression: Compression::Gzip, ..req("select count(*) from s3object", input, csv_out()) };
+        let mut q = Query::new(&r).unwrap();
+        q.feed(&gzip(of.repeat((32 << 20) / of.len()).as_bytes())).unwrap();
+        assert!(q.backlogged(), "{of:?}");
+        while q.backlogged() {
+            q.feed(&[]).unwrap();
+        }
+        while !q.finish().unwrap() {}
+        assert_eq!(q.take_output(), b"0\n", "{of:?}");
+    }
 }
