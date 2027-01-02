@@ -8,6 +8,7 @@ use apps_control::{Apps, AppsConfig, Deps};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse;
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -17503,5 +17504,71 @@ async fn a_resized_picture_isnt_kept_where_a_guard_comes_later() {
     for path in ["/assets/members.png", "/assets/app.js;x", "/assets/%2e%2e/assets/app.js"] {
         let (member, stranger) = (resized(&w, &h, path, &[("cookie", "member=1")]).await.0, resized(&w, &h, path, &[]).await.0);
         assert!(member == 200 && stranger != 200, "{path}: {member}, {stranger}");
+    }
+}
+
+/// A static site's rewrite to another site passes both bodies on as they come, within their limits: what
+/// says it's longer is refused, and what turns out to be breaks off, never as if it were whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_site_passes_on_keeps_its_length_or_breaks_off() {
+    let w = world().await;
+    let origin = axum::Router::new().fallback(|req: Request<Body>| async move {
+        let (path, method) = (req.uri().path().to_string(), req.method().clone());
+        let said = req.headers().get("content-length").map(|v| v.to_str().unwrap().to_string());
+        let mb = |n: usize| futures::stream::iter((0..n * 16).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![7u8; 64 << 10]))));
+        match path.strip_prefix("/v2/").unwrap() {
+            "echo" => {
+                let n = req.into_body().collect().await.map(|b| b.to_bytes().len());
+                format!("{method} {said:?} {n:?}").into_response()
+            }
+            "whole" => ([("content-length", (20 << 20).to_string())], Body::from_stream(mb(20))).into_response(),
+            "unsaid" => Body::from_stream(mb(20)).into_response(),
+            "more" => Body::from_stream(mb(21)).into_response(),
+            "says-more" => ([("content-length", (21 << 20).to_string())], Body::from_stream(mb(21))).into_response(),
+            "breaks" => Body::from_stream(futures::StreamExt::chain(mb(1), futures::stream::iter([Err(std::io::Error::other("gone"))]))).into_response(),
+            _ => StatusCode::NO_CONTENT.into_response(),
+        }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(axum::serve(l, origin).into_future());
+    *w.fake.site_redirects.lock() = format!("/ext/* http://{at}/v2/:splat 200\n");
+    w.code.push("e9e9e9e9e9e9", "site", &[("package.json", r#"{"name":"site","scripts":{"build":"vite build"},"devDependencies":{"vite":"5.0.0"}}"#)]);
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let h = host(&svc["environments"][0]["url"]);
+    let ask = |method: &'static str, path: &'static str, length: Option<usize>, body: Body| {
+        let mut r = Request::builder().method(method).uri(format!("/ext/{path}")).header("host", &h);
+        if let Some(n) = length {
+            r = r.header("content-length", n);
+        }
+        let answer = w.public.clone().oneshot(r.body(body).unwrap());
+        async move {
+            let r = answer.await.unwrap();
+            let (st, said) = (r.status().as_u16(), r.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse::<usize>().ok()));
+            (st, said, r.into_body().collect().await.ok().map(|b| b.to_bytes()))
+        }
+    };
+    let text = |b: Option<bytes::Bytes>| String::from_utf8(b.unwrap().to_vec()).unwrap();
+    let pieces = |mb: usize| Body::from_stream(futures::stream::iter((0..mb * 16).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![1u8; 64 << 10])))));
+    // Both ways whole, with the length when it's said.
+    assert_eq!(text(ask("GET", "echo", None, Body::empty()).await.2), "GET None Ok(0)");
+    assert_eq!(text(ask("POST", "echo", Some(5), Body::from("hello")).await.2), r#"POST Some("5") Ok(5)"#);
+    assert_eq!(text(ask("POST", "echo", None, pieces(10)).await.2), format!("POST None Ok({})", 10 << 20));
+    assert_eq!(text(ask("GET", "echo", None, pieces(1)).await.2), format!("GET None Ok({})", 1 << 20), "a GET's body too");
+    for (path, said) in [("whole", Some(20 << 20)), ("unsaid", None)] {
+        let (st, n, body) = ask("GET", path, None, Body::empty()).await;
+        assert_eq!((st, n, body.map(|b| b.len())), (200, said, Some(20 << 20)), "{path}");
+    }
+    assert_eq!((ask("HEAD", "whole", None, Body::empty()).await, ask("GET", "nothing", None, Body::empty()).await.0), ((200, Some(20 << 20), Some(bytes::Bytes::new())), 204));
+    assert_eq!(ask("HEAD", "unsaid", None, Body::empty()).await.1, None, "no length is made up");
+    // Past the limits.
+    assert_eq!(ask("GET", "says-more", None, Body::empty()).await.0, 502);
+    assert_eq!(ask("POST", "echo", Some(11 << 20), pieces(11)).await.0, 413);
+    assert_eq!(ask("POST", "echo", None, pieces(11)).await.0, 413);
+    for path in ["more", "breaks"] {
+        let (st, _, body) = ask("GET", path, None, Body::empty()).await;
+        assert!(st == 200 && body.is_none(), "{path} breaks off");
     }
 }

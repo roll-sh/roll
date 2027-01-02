@@ -5303,8 +5303,10 @@ A 200 to another site's URL proxies it (Netlify's 200 proxies, Vercel's external
 followed: a 3xx goes back to the visitor; HTTPS, plain HTTP only where private targets are
 allowed). The visitor's method, headers and body (at most 10 MiB) go on, without roll's own
 (`x-roll-*`, its `roll_…` cookies, hop-by-hop headers) and with `X-Forwarded-Host`/`-Proto`; the
-answer comes back as it came (at most 20 MiB, read whole: metered as egress, in the access log as
-`external`). The rule's host is its own: a placeholder in it (`https://:host/`) isn't taken, so a
+answer comes back as it came (at most 20 MiB: metered as egress, in the access log as `external`).
+Both go through piece by piece: the other site has 30 s to begin its answer once it has the request,
+and a pause of a minute, on either side, ends it. An answer that says it's longer than 20 MiB is a
+502; one that turns out to be breaks off. The rule's host is its own: a placeholder in it (`https://:host/`) isn't taken, so a
 visitor can't make the site a proxy to anywhere. `a_single_page_apps_deep_links_answer_its_index`,
 `site_rules::tests`.
 

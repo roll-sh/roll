@@ -1443,7 +1443,8 @@ impl Apps {
             transfer_locks: Mutex::new(HashMap::new()),
             services_moved: Default::default(),
             notify_client: net::client(cfg_allow, Duration::from_secs(10)),
-            site_proxy_client: net::client(cfg_allow, Duration::from_secs(30)),
+            // (What passes through has limits of its own, by its pauses: `public::proxy_external`.)
+            site_proxy_client: net::client(cfg_allow, Duration::from_secs(24 * 3600)),
             scrape_client: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().timeout(Duration::from_secs(10)).build().expect("a client"),
             scrape_errors: Mutex::new(Default::default()),
             edge_key: Mutex::new(None),
