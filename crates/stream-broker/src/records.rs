@@ -190,6 +190,41 @@ mod tests {
         }
     }
 
+    /// What a batch unpacks to has a limit, however it's packed, and so has the number of its records and headers.
+    #[test]
+    fn a_batch_unpacks_to_a_limit() {
+        let count = |b: &Bytes| {
+            let mut n = 0;
+            each(b, |_| {
+                n += 1;
+                ControlFlow::Continue(())
+            })
+            .map(|()| n)
+        };
+        let of = |bytes: usize| [NewRecord { key: Some(Bytes::from_static(b"k")), value: Some(Bytes::from(vec![0; bytes])), ..Default::default() }];
+        for codec in [Compression::Gzip, Compression::Snappy, Compression::Lz4, Compression::Zstd] {
+            assert_eq!(count(&encode(&of(63 << 20), codec, 0).unwrap()).unwrap(), 1, "{codec:?}");
+            let large = encode(&of(65 << 20), codec, 0).unwrap();
+            assert!(is_too_large(&count(&large).unwrap_err()), "{codec:?}");
+        }
+        let empty = |n: usize| vec![NewRecord::default(); n];
+        for codec in [Compression::None, Compression::Zstd] {
+            assert_eq!(count(&encode(&empty(500_000), codec, 0).unwrap()).unwrap(), 500_000);
+            assert!(is_too_large(&count(&encode(&empty(500_001), codec, 0).unwrap()).unwrap_err()));
+            let headers = |n: usize| [NewRecord { headers: (0..n).map(|i| (i.to_string(), None)).collect(), ..Default::default() }];
+            assert_eq!(count(&encode(&headers(499_999), codec, 0).unwrap()).unwrap(), 1);
+            assert!(is_too_large(&count(&encode(&headers(500_000), codec, 0).unwrap()).unwrap_err()));
+        }
+        // It ends where `f` does.
+        let (mut seen, many) = (0, encode(&empty(1000), Compression::Lz4, 0).unwrap());
+        each(&many, |r| {
+            seen = r.offset;
+            if r.offset == 3 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        })
+        .unwrap();
+        assert_eq!(seen, 3);
+    }
+
     #[test]
     fn skips_control_and_aborted() {
         let mut data = BytesMut::new();
