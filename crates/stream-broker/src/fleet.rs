@@ -314,7 +314,7 @@ impl Broker {
         let key = key(&stream.id);
         loop {
             let wait = match fleet.cluster.route_async(&key).await {
-                Ok(Route::Local(guard)) => match self.wait_serving(stream, guard.epoch(), deadline).await {
+                Ok(Route::Local(guard)) => match self.wait_serving(stream, &guard, deadline).await {
                     true => return Routed::Local(Lease::new(guard, stream.clone())),
                     false => Duration::from_millis(50),
                 },
@@ -333,15 +333,18 @@ impl Broker {
         }
     }
 
-    /// Wait until this node serves `stream` under the lease `epoch` (its takeover is done).
-    /// False if the tenure is another one, or `deadline` passes.
-    pub async fn wait_serving(&self, stream: &Stream, epoch: i64, deadline: Instant) -> bool {
+    /// Wait until this node serves `stream` under the lease of `guard` (its takeover is done).
+    /// False if the tenure is another one, `deadline` passes, or the lease is to go: whoever waits
+    /// here holds it, and its next owner waits for that.
+    pub async fn wait_serving(&self, stream: &Stream, guard: &Guard, deadline: Instant) -> bool {
+        let epoch = guard.epoch();
         let mut rx = stream.tenure.subscribe();
         let ok = |s: &Serving| matches!(s, Serving::Yes { lease, .. } if *lease == epoch);
         let done = |s: &Serving| ok(s) || matches!(s, Serving::Yes { lease, .. } | Serving::Recovering { lease } if *lease > epoch);
-        match tokio::time::timeout_at(deadline.into(), rx.wait_for(done)).await {
-            Ok(Ok(s)) => ok(&s),
-            _ => false,
+        tokio::select! {
+            biased;
+            s = tokio::time::timeout_at(deadline.into(), rx.wait_for(done)) => matches!(s, Ok(Ok(s)) if ok(&s)),
+            () = guard.ending() => false,
         }
     }
 
