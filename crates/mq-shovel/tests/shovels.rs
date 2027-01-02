@@ -352,7 +352,7 @@ async fn a_message_with_too_much_to_go_through_holds_up_no_shovel() {
         vh.publish_to_queue("src", Arc::new(msg), None).await.unwrap();
     }
     let def = json!({ "src-uri": "amqp://", "src-queue": "src", "dest-uri": "amqp://", "dest-exchange": "t", "dest-exchange-key": "a" });
-    a.broker.put_parameter("shovel", "/", "within", def).await.unwrap();
+    a.broker.put_parameter("shovel", &a.broker.of("/").unwrap(), "within", def).await.unwrap();
     until(15, "both others to arrive", async || a.queue_len("landing") == 2).await;
     until(5, "the source to be empty", async || a.queue_len("src") == 0).await;
     assert_eq!(status_of(&a, "within")["state"], "running");
