@@ -4323,9 +4323,14 @@ fetched in process as the visitor's own request for it would be (through the env
 proxy with their headers), so its access, allow list, firewall and rate limit hold, and a static
 site's files and an app's answers both work; only a path of its own, never a URL elsewhere, and
 only an answer that says it's an image. What's made is kept on the node (64 MiB, the newest
-kept; `x-roll-image: hit`), keyed by the environment, its live deployment, the path and the plan,
-so a deploy never answers an old file's image; it carries the source's own `Cache-Control`, or a
-minute. At most two transforms run at once on a node. `images.rs`'s tests.
+kept; `x-roll-image: hit`), keyed by the environment, its live deployment, the host, the path and
+the plan, so a deploy never answers an old file's image; it carries the source's own
+`Cache-Control`, or a minute. Kept is what's the same for every visitor: a site's files are, and an
+app's answer unless it says `private`, `no-store` or `no-cache`, sets a cookie or varies by anything
+but `Accept`, `Accept-Encoding` and `Origin`. For a visitor with a cookie or `Authorization` the app
+says so itself, with `public` or `s-maxage`; without, the image is made for each of their requests,
+so an app with many pictures does well to send `Cache-Control: public`. A kept image counts against
+the environment's rate limit as its source would. At most two transforms run at once on a node. `images.rs`'s tests.
 
 ## Views
 
@@ -6108,6 +6113,10 @@ affinity and rollout cookies go on after it's kept). A request with `Authorizati
 deployment's own URL, a gradual rollout's environment and a preview's feedback page never use it.
 It's bounded (32 MiB and 2,000 answers an environment, the least recently used going first),
 emptied whenever the live deployment changes, and lives on the owner (a takeover starts empty).
+What an environment with a password, a sign-in or an allow list answers is its visitor's own
+(`public::visitors_own`): `Cache-Control` says `private` instead of `public` and `s-maxage` (the
+age for the browser stays, and so does `no-store`), and `CDN-Cache-Control: no-store` tells a CDN
+in front of it, whatever the app, a file or a header rule says.
 Only the routed deployment's answer is kept (`EnvLive::cache_from`): not one that left the old
 deployment after a switch, none while a canary takes part of the requests, and a gradual
 rollout's last step keeps the canary's before its promotion (review 29, finding 5).
