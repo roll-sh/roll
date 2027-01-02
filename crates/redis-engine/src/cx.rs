@@ -601,6 +601,10 @@ impl<'a> Cx<'a> {
 
     /// What there is room for of effects that aren't the command as it came ([`crate::written`]).
     pub fn effects_room(&self) -> usize {
+        // (What a primary or the log says was done is done again, and nothing of it is kept.)
+        if self.mode == Mode::Replay || self.eng.replays_script() {
+            return usize::MAX;
+        }
         self.eng.written.room(matches!(self.mode, Mode::Top | Mode::Unblock), &self.eng.cfg)
     }
 

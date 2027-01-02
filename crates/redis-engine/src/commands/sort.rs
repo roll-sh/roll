@@ -277,13 +277,19 @@ fn sort_generic(cx: &mut Cx, args: &[Bytes], readonly: bool) -> CmdResult {
         propagate_list(cx, db, dst, values);
     } else if cx.delete(dst) {
         cx.notify(notify::GENERIC, "del", dst);
-        cx.also_propagate(db, vec![Bytes::from_static(b"DEL"), dst.clone()]);
+        propagate_list(cx, db, dst, values);
     }
     Ok(Reply::Int(outputlen as i64))
 }
 
-/// `DEL dst` + `RPUSH dst …`, in MULTI/EXEC at the top level.
+/// `DEL dst` + `RPUSH dst …`, in MULTI/EXEC at the top level, or only the `DEL`.
 fn propagate_list(cx: &mut Cx, db: usize, dst: &Bytes, values: Vec<Bytes>) {
+    if cx.mode == Mode::Replay {
+        return;
+    }
+    if values.is_empty() {
+        return cx.also_propagate(db, vec![Bytes::from_static(b"DEL"), dst.clone()]);
+    }
     let top = matches!(cx.mode, Mode::Top | Mode::Unblock);
     let wrap = |cx: &mut Cx, name: &'static [u8]| {
         if top {

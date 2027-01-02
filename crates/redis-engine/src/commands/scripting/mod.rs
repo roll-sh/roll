@@ -235,6 +235,8 @@ pub(crate) struct Running {
     pub write_dirty: bool,
     /// `redis.set_repl(redis.REPL_NONE)` turns this off.
     pub propagate: bool,
+    /// It comes from a primary: nobody is told here of what it writes.
+    pub replayed: bool,
 }
 
 impl Scripting {
@@ -862,7 +864,7 @@ unsafe fn invoke(cx: &mut Cx, l: *mut lua_State, cmd: &[Bytes], nkeys: usize, na
     ctl.eval.store(eval, Ordering::SeqCst);
     ctl.obey.store(cx.client.internal, Ordering::SeqCst);
     *ctl.info.lock() = Some((name.to_string(), cmd.to_vec(), Instant::now()));
-    cx.eng.scripting.running = Some(Running { allow_oom, write_dirty: false, propagate: true });
+    cx.eng.scripting.running = Some(Running { allow_oom, write_dirty: false, propagate: true, replayed: cx.mode == Mode::Replay });
     let threshold_ms = cx.eng.cfg.busy_reply_threshold;
     let caller_resp3 = cx.client.resp == 3;
     let mut run = Run {

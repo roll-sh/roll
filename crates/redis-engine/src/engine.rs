@@ -502,6 +502,11 @@ impl Engine {
         }
     }
 
+    /// Whether a script runs that comes from a primary.
+    pub(crate) fn replays_script(&self) -> bool {
+        self.scripting.running.as_ref().is_some_and(|r| r.replayed)
+    }
+
     /// Whether what was written takes so much that it should go out before the next command of a pipeline.
     pub fn keeps_much(&self) -> bool {
         self.written.much()
@@ -856,7 +861,7 @@ impl Engine {
 
         // What a script or a transaction writes is kept until it's over, so there's an end to it, also for one that began within
         // `maxmemory` and stays within it. What was written so far stays. (A transaction's own commands are there already.)
-        if matches!(mode, Mode::Script { .. } | Mode::Exec) && (cmd.is_write() || cmd.has(commands::MAY_REPLICATE) && !cmd.has(commands::SCRIPT_RUNNER)) {
+        if matches!(mode, Mode::Script { .. } | Mode::Exec) && !self.replays_script() && (cmd.is_write() || cmd.has(commands::MAY_REPLICATE) && !cmd.has(commands::SCRIPT_RUNNER)) {
             let more = if mode == Mode::Exec { 0 } else { crate::written::size(args) };
             let room = self.written.room(false, &self.cfg);
             if more > room || room == 0 {
@@ -911,6 +916,9 @@ impl Engine {
                 }
             };
             self.effects.push(Effect { db: db_at_start, args });
+        }
+        if matches!(mode, Mode::Script { .. }) && self.replays_script() {
+            self.effects.truncate(effects_before);
         }
         let sent = (!matches!(mode, Mode::Script { .. })).then_some(args);
         self.written.count(&mut self.effects, sent, as_sent, &self.cfg);
