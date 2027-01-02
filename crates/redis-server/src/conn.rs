@@ -932,7 +932,7 @@ impl Conn {
             }
             if self.client.multi.is_none() && is_kill(self.pending.front().unwrap()) && db.can_end(0).await {
                 let args = self.pop_pending();
-                let r = db.while_busy(&self.client, &args);
+                let r = db.kill(&self.client, &args).await;
                 self.emit(&args, r);
                 continue;
             }
@@ -952,7 +952,7 @@ impl Conn {
                         continue;
                     }
                     let args = self.pop_pending();
-                    let r = db.while_busy(&self.client, &args);
+                    let r = db.kill(&self.client, &args).await;
                     self.emit(&args, r);
                     continue;
                 };

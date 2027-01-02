@@ -52,6 +52,9 @@ impl Shard {
     }
 }
 
+/// So long SCRIPT KILL waits for the script's end at most.
+const ENDS: Duration = Duration::from_millis(500);
+
 type Later = Box<dyn FnOnce(&mut Engine) + Send>;
 
 /// Receives the database's write stream.
@@ -656,6 +659,29 @@ impl Database {
             () = self.told(i, |s| s.scripts.busy.load(Ordering::SeqCst) || s.scripts.long.load(Ordering::SeqCst)) => true,
             eng = self.engine_unless_busy_async(i) => eng.is_none(),
         }
+    }
+
+    /// [`Database::while_busy`] for a command that may be SCRIPT KILL or FUNCTION KILL. The script hears of it at its next look, so OK is
+    /// said once it has ended: whoever hears it sends their next command, and that one isn't to be told BUSY. (One that is in the middle of a
+    /// long command ends after that. Nobody waits for it beyond [`ENDS`].)
+    pub async fn kill(&self, client: &Client, args: &[Bytes]) -> Reply {
+        let r = self.while_busy(client, args);
+        if matches!(r, Reply::Ok) {
+            let shard = &self.shards[0];
+            let ended = async {
+                loop {
+                    let released = shard.released.notified();
+                    tokio::pin!(released);
+                    released.as_mut().enable();
+                    if !shard.scripts.busy.load(Ordering::SeqCst) && !shard.scripts.long.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let _ = tokio::time::timeout(Duration::from_millis(10), released).await;
+                }
+            };
+            let _ = tokio::time::timeout(ENDS, ended).await;
+        }
+        r
     }
 
     /// [`Database::engine_unless_busy_async`] that goes on waiting while a script runs.
