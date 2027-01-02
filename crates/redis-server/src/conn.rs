@@ -30,7 +30,8 @@ pub fn next_client_id() -> u64 {
 
 pub enum Msg {
     Push(Bytes),
-    Unblock(Bytes),
+    /// What a command answers that waited, and whether it wrote.
+    Unblock(Bytes, bool),
     /// The client's ACL user changed: disconnect if it was deleted or lost channel access.
     AclChanged,
     /// CLIENT KILL from another connection.
@@ -54,8 +55,8 @@ impl Sink for ConnSink {
     fn push(&self, msg: Bytes) {
         let _ = self.tx.send(Msg::Push(msg));
     }
-    fn unblock(&self, reply: Bytes) {
-        let _ = self.tx.send(Msg::Unblock(reply));
+    fn unblock(&self, reply: Bytes, wrote: bool) {
+        let _ = self.tx.send(Msg::Unblock(reply, wrote));
     }
     fn acl_changed(&self) {
         let _ = self.tx.send(Msg::AclChanged);
@@ -99,6 +100,8 @@ pub struct Conn {
     close_after: bool,
     /// Blocked until this Unix ms (0 = forever) or an unblock message.
     blocked: Option<i64>,
+    /// What a command answers that waited and then wrote, until that is stored ([`Self::answer_woken`]).
+    woken: Option<Bytes>,
     /// More input may be parseable without reading (batch limit reached).
     more: bool,
     stats: Arc<ConnStats>,
@@ -200,6 +203,7 @@ where
         unanswered: None,
         close_after: false,
         blocked: None,
+        woken: None,
         more: false,
         stats,
         repl_conf: Default::default(),
@@ -387,6 +391,10 @@ impl Conn {
             if !self.out.is_empty() && !self.flush(wr, rx).await {
                 break;
             }
+            if let Some(reply) = self.woken.take() {
+                self.answer_woken(reply).await;
+                continue;
+            }
             // SYNC/PSYNC turned the connection into a replica link.
             if let Some(start) = self.sync.take() {
                 self.stream_to_replica(rd, wr, inbuf, rx, start).await;
@@ -527,6 +535,7 @@ impl Conn {
             unanswered: None,
             close_after: false,
             blocked: None,
+            woken: None,
             more: false,
             stats: self.stats.clone(),
             repl_conf: Default::default(),
@@ -663,7 +672,8 @@ impl Conn {
     fn on_msg(&mut self, msg: Msg) -> bool {
         match msg {
             Msg::Push(b) => self.put(&b),
-            Msg::Unblock(b) => {
+            Msg::Unblock(b, true) if self.db().is_some_and(|db| db.sync_writes.load(Ordering::Relaxed)) => self.woken = Some(b),
+            Msg::Unblock(b, _) => {
                 self.write_reply_bytes(&b);
                 self.blocked = None;
             }
@@ -1141,6 +1151,19 @@ impl Conn {
             tokio::time::sleep(Duration::from_millis(left as u64)).await;
         }
         self.stats.postponed.store(false, Ordering::Relaxed);
+    }
+
+    /// A command that waited was served, and wrote: it's answered once that is stored, as everything else that writes is.
+    async fn answer_woken(&mut self, reply: Bytes) {
+        let Some(db) = self.db().cloned() else { return };
+        // (It's told before it's published: the engine is whoever's woke it until then.)
+        drop(db.engine_async(0).await);
+        if db.kept(db.stream_offset()).await {
+            self.write_reply_bytes(&reply);
+        } else {
+            self.drop_output();
+        }
+        self.blocked = None;
     }
 
     async fn on_block_timeout(&mut self) {
