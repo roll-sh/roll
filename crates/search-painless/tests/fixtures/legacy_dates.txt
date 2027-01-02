@@ -362,7 +362,7 @@ SimpleDateFormat f = new SimpleDateFormat('yyyy-MM-dd HH:mm'); f.setLenient(fals
 ----
 SimpleDateFormat f = new SimpleDateFormat('yyyy-MM-dd HH:mm'); f.setLenient(false); f.parse('2020-02-29 24:00')
 ----
-SimpleDateFormat f = new SimpleDateFormat('MM/dd/yy'); f.setTimeZone(TimeZone.getTimeZone('UTC')); return [f.parse('01/02/03').getTime(), f.parse('01/02/2003').getTime(), f.parse('01/02/003').getTime(), f.parse('01/02/-3').getTime(), f.parse('01/02/45').getTime(), f.parse('01/02/47').getTime(), f.parse('01/02/146').getTime()]
+SimpleDateFormat f = new SimpleDateFormat('MM/dd/yy'); f.setTimeZone(TimeZone.getTimeZone('UTC')); return [f.parse('01/02/03').getTime(), f.parse('01/02/2003').getTime(), f.parse('01/02/003').getTime(), f.parse('01/02/-3').getTime(), f.parse('01/02/45').getTime(), f.parse('01/02/99').getTime(), f.parse('01/02/146').getTime()]
 ----
 SimpleDateFormat f = new SimpleDateFormat('MMddyy'); f.setTimeZone(TimeZone.getTimeZone('UTC')); return [f.parse('010203').getTime(), f.parse('0102034').getTime()]
 ----
