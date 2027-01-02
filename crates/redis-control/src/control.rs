@@ -8,7 +8,6 @@ use redis_engine::Config as EngineConfig;
 use redis_engine::config::Policy;
 use redis_server::node::{Catalog, DbSpec, Node, NodeConfig, Secret};
 use redis_server::persist::{self, Objects, Shipper, ShipperConfig, Until};
-use axum::response::IntoResponse;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -377,10 +376,12 @@ impl Control {
     async fn clear(&self, ids: &[&str]) -> anyhow::Result<HashSet<String>> {
         let mut left = HashSet::new();
         for id in ids {
-            // A client that came back while it was being deleted.
-            if let Err(e) = self.node.evict(id).await {
-                tracing::warn!(db = id, error = %e, "unloading a deleted redis database failed");
-                left.insert(id.to_string());
+            // A client that came back while it was being deleted, to it or to a replica of it.
+            for loaded in self.node.replicas_of(id).iter().map(String::as_str).chain([*id]) {
+                if let Err(e) = self.node.evict(loaded).await {
+                    tracing::warn!(db = loaded, error = %e, "unloading a deleted redis database failed");
+                    left.insert(id.to_string());
+                }
             }
         }
         for (key, _) in self.objects().list("redis/db/").await? {
@@ -569,11 +570,18 @@ impl Control {
     /// storage fails or this node stops ([`Control::clear_gone`]).
     pub async fn delete(self: &Arc<Self>, id: &str) -> Result<()> {
         let d = self.get(id)?;
-        for r in self.store.replicas(&d.id)? {
-            self.evict_replica(&r.id).await?;
+        let replicas = self.store.replicas(&d.id)?;
+        for r in &replicas {
+            self.evict_replica(&r.id, &d.id, false).await?;
         }
         self.node.evict(&d.id).await?;
         self.store.delete_db(&d.id, now())?;
+        // (A client of theirs may have come back meanwhile. From now on none can.)
+        for r in &replicas {
+            if let Err(e) = self.evict_replica(&r.id, &d.id, true).await {
+                tracing::warn!(db = d.id, replica = r.id, error = %e, "unloading a deleted redis database's replica failed; its node does it within a minute");
+            }
+        }
         self.clear_now(&d.id).await;
         Ok(())
     }
@@ -667,7 +675,7 @@ impl Control {
         match self.store.replicas(&d.id) {
             Ok(replicas) => {
                 for r in replicas {
-                    if let Err(e) = self.evict_replica(&r.id).await {
+                    if let Err(e) = self.evict_replica(&r.id, &d.id, false).await {
                         tracing::info!(db = d.id, replica = r.id, error = %e, "a restored database's replica loads the restored history by itself");
                     }
                 }
@@ -677,23 +685,24 @@ impl Control {
         Ok(archive)
     }
 
-    /// Unload replica `id` on the node that serves it (here, or its owner in a cluster).
-    async fn evict_replica(&self, id: &str) -> Result<()> {
-        let (Some(cluster), Some(key)) = (self.cluster(), self.key_of(id)) else {
+    /// Unload replica `id` of database `of` on the node that serves it (here, or its owner in a cluster), whether they're on the list
+    /// still or not. `waits`: also if it's moving just now.
+    async fn evict_replica(&self, id: &str, of: &str, waits: bool) -> Result<()> {
+        let Some(cluster) = self.cluster() else {
             self.node.evict(id).await?;
             return Ok(());
         };
-        let req = axum::http::Request::post(format!("/v1/redis/replicas/{id}/unload")).body(axum::body::Body::empty()).map_err(anyhow::Error::from)?;
-        let resp = cluster
-            .dispatch(&key, req, |_, guard| async move {
-                let r = self.node.evict(id).await;
+        let uri = format!("{}?of={of}", crate::cluster::UNLOAD_REPLICA.replace("{id}", id));
+        let req = axum::http::Request::post(uri).extension(roll_cluster::Own).body(axum::body::Body::empty()).map_err(anyhow::Error::from)?;
+        let (key, here) = (crate::cluster::db_key(id, Some(of)), |_: axum::extract::Request| crate::cluster::unloaded(self, id));
+        let resp = match waits {
+            true => cluster.dispatch_waiting(&key, req, here).await,
+            false => cluster.dispatch(&key, req, |req, guard| async move {
+                let r = here(req).await;
                 drop(guard);
-                match r {
-                    Ok(_) => axum::http::StatusCode::OK.into_response(),
-                    Err(e) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-                }
-            })
-            .await;
+                r
+            }).await,
+        };
         if !resp.status().is_success() {
             return Err(ControlError::Internal(anyhow::anyhow!("unloading replica {id}: {}", resp.status())));
         }
@@ -715,6 +724,8 @@ impl Control {
         let r = self.store.replica(id)?.ok_or_else(|| ControlError::NotFound(format!("no replica {id}")))?;
         self.node.evict(&r.id).await?;
         self.store.delete_replica(&r.id)?;
+        // (As above.)
+        self.node.evict(&r.id).await?;
         Ok(())
     }
 

@@ -58,6 +58,8 @@ struct Env {
     dynamodb: Option<DynamoDbConfig>,
     /// How long a move may take, if not as long as in other tests.
     handoff: Option<Duration>,
+    /// The API is behind a gate that wants this token, as in rolld.
+    gate: Option<&'static str>,
 }
 
 impl Env {
@@ -75,7 +77,7 @@ impl Env {
         };
         let dir = tempfile::tempdir().unwrap();
         let catalog = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("redis.db")), &format!("redis_{name}")).unwrap();
-        Env { _dir: dir, catalog, objects: redis_server::persist::test_objects(name), memory: MemoryStore::new(), dynamodb, handoff: None }
+        Env { _dir: dir, catalog, objects: redis_server::persist::test_objects(name), memory: MemoryStore::new(), dynamodb, handoff: None, gate: None }
     }
 
     fn backend(&self) -> Box<dyn Backend> {
@@ -116,7 +118,12 @@ impl Env {
         let front = Front::new(control.clone(), SECRET, resp_addr).unwrap();
         let handlers = roll_edge::splice::Handlers::default();
         handlers.register(redis_control::cluster::PRODUCT, front.handler());
-        let api = redis_control::api::router(control.clone())
+        let mut api = redis_control::api::router(control.clone());
+        if let Some(token) = self.gate {
+            let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(token).unwrap()), vec![]);
+            api = api.layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
+        }
+        let api = api
             .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded))
             .merge(redis_control::cluster::internal_router(control.clone()))
             .merge(roll_edge::splice::router(roll_edge::splice::Signer::new(SECRET).unwrap(), handlers));
@@ -564,6 +571,73 @@ async fn a_restore_says_that_its_done_while_a_replica_moves(kind: Kind) {
     stops.await.unwrap();
     let mut c = reconnect(owner.resp, &of_replica).await;
     assert_eq!(c.cmd(["GET", "v"]).await.unwrap(), bulk("before"));
+}
+
+/// A database's replica on another node answers what the database was restored to as soon as the restore is done, however long it had been
+/// quiet before. And when the database is deleted it's gone there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_on_another_node_has_a_restored_state_at_once() {
+    const TOKEN: &str = "operator-token-0123456789abcdef-0123";
+    let mut env = Env::new(Kind::Memory, "restored_replica");
+    env.gate = Some(TOKEN);
+    let nodes = [env.node("a").await, env.node("b").await, env.node("c").await];
+    assert!(wait_for(Duration::from_secs(10), || nodes.iter().all(|n| n.cluster.nodes().len() == 3)).await);
+    let (id, token) = create(&nodes[0], "restored", "sync");
+    let mut c = client(nodes[0].resp, &token).await;
+    assert_eq!(c.cmd(["SET", "v", "before"]).await.unwrap(), Reply::Ok);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let at = redis_control::control::now();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(c.cmd(["SET", "v", "after"]).await.unwrap(), Reply::Ok);
+    // (Its name decides where it is.)
+    let (owner, other) = (nodes.iter().find(|n| n.loaded(&id)).unwrap(), nodes.iter().find(|n| !n.loaded(&id)).unwrap());
+    let mut replica = None;
+    for _ in 0..40 {
+        let r = owner.control.create_replica(&id).unwrap();
+        let of_replica = format!("{}_{}", r.id, r.password);
+        assert_eq!(client(owner.resp, &of_replica).await.cmd(["GET", "v"]).await.unwrap(), bulk("after"));
+        if other.loaded(&r.id) {
+            replica = Some((r.id, of_replica));
+            break;
+        }
+    }
+    let (replica, of_replica) = replica.expect("a replica on the other node");
+    // Quiet for so long that it looks for news only now and then.
+    let mut reads = client(other.resp, &of_replica).await;
+    let until = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < until {
+        assert_eq!(reads.cmd(["GET", "v"]).await.unwrap(), bulk("after"));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let http = reqwest::Client::new();
+    let r = http.post(format!("{}/v1/redis/databases/{id}/restore", owner.url)).bearer_auth(TOKEN).json(&serde_json::json!({ "at": at })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let done = Instant::now();
+    let mut old = 0;
+    loop {
+        let mut c = reconnect(other.resp, &of_replica).await;
+        if c.cmd(["GET", "v"]).await.unwrap() == bulk("before") {
+            break;
+        }
+        old += 1;
+        assert!(done.elapsed() < Duration::from_secs(60), "the replica never noticed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let noticed = done.elapsed();
+    // A node that is asked to unload it and hasn't got it any more passes that on. (Not to whoever asks.)
+    let third = nodes.iter().find(|n| n.id != owner.id && n.id != other.id).unwrap();
+    let mut ask = axum::extract::Request::post(format!("/internal/redis/replicas/{replica}/unload?of={id}")).body(axum::body::Body::empty()).unwrap();
+    ask.extensions_mut().insert(roll_cluster::Own);
+    assert!(other.loaded(&replica));
+    assert_eq!(third.cluster.forward(&owner.cluster.node(), ask, 0).await.status(), 204);
+    assert!(!other.loaded(&replica));
+    // And the database can be deleted, its replicas with it.
+    let mut reads = client(other.resp, &of_replica).await;
+    assert_eq!(reads.cmd(["GET", "v"]).await.unwrap(), bulk("before"));
+    let r = http.delete(format!("{}/v1/redis/databases/{id}", owner.url)).bearer_auth(TOKEN).send().await.unwrap();
+    let (status, said) = (r.status(), r.text().await.unwrap());
+    assert!(status.is_success() && old == 0, "{status} {said}; {old} answers of the old state, for {noticed:?}");
+    assert!(reads.cmd(["GET", "v"]).await.is_err() && !other.loaded(&replica));
 }
 
 /// A database that copied an outside primary's data has it on the next node, whether it's moved there
