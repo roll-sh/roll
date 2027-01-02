@@ -1408,4 +1408,134 @@ async fn a_name_is_answered_once() {
     let one = |t: &str, p: &[i32]| describe_producers_request::TopicRequest::default().with_name(tn(t)).with_partition_indexes(p.to_vec());
     let r = c.call(0, &DescribeProducersRequest::default().with_topics(vec![one("a", &[0, 1, 0]), one("b", &[0]), one("a", &[1, 2])])).await;
     assert_eq!(r.topics.iter().map(|t| t.partitions.iter().map(|p| p.partition_index).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec![0, 1], vec![0], vec![2]]);
+    let all = |g: &str| offset_fetch_request::OffsetFetchRequestGroup::default().with_group_id(GroupId(s(g))).with_topics(None);
+    let r = c.call(8, &OffsetFetchRequest::default().with_groups(vec![all("g"), all("h"), all("g")])).await;
+    assert_eq!(r.groups.iter().map(|g| g.group_id.to_string()).collect::<Vec<_>>(), ["g", "h"]);
+    let some = offset_fetch_request::OffsetFetchRequestTopics::default().with_name(tn("a")).with_partition_indexes(vec![0, 1, 0]);
+    let r = c.call(8, &OffsetFetchRequest::default().with_groups(vec![all("g").with_topics(Some(vec![some.clone(), some]))])).await;
+    assert_eq!(r.groups[0].topics.iter().map(|t| t.partitions.len()).sum::<usize>(), 2);
+    let of = |t: &str| describe_configs_request::DescribeConfigsResource::default().with_resource_type(2).with_resource_name(s(t));
+    let r = c.call(4, &DescribeConfigsRequest::default().with_resources(vec![of("a"), of("b"), of("a")])).await;
+    assert_eq!(r.results.len(), 2);
+    let one = |p: i32| list_offsets_request::ListOffsetsPartition::default().with_partition_index(p).with_timestamp(0).with_current_leader_epoch(-1);
+    let r = c.call(7, &ListOffsetsRequest::default().with_replica_id(BrokerId(-1)).with_topics(vec![list_offsets_request::ListOffsetsTopic::default().with_name(tn("a")).with_partitions(vec![one(0), one(1), one(0)])])).await;
+    assert_eq!(r.topics[0].partitions.iter().map(|p| p.error_code).collect::<Vec<_>>(), [0, 0, code(ResponseError::InvalidRequest)]);
+}
+
+/// What all members of a group bring has a limit, and so has what they're assigned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_has_so_much_room() {
+    let tb = TestBroker::start_with("proto-group-room", |c| c.groups.initial_rebalance_delay_ms = 3_000).await;
+    let join = |bytes: usize| {
+        let one = join_group_request::JoinGroupRequestProtocol::default().with_name(s("p")).with_metadata(Bytes::from(vec![0; bytes]));
+        join_req("grp", "", None).with_protocols(vec![one])
+    };
+    let joins = (0..40).map(|_| async {
+        let mut c = Conn::connect(&tb.addr).await;
+        (c.call(3, &join((1 << 20) - 1)).await, c)
+    });
+    let (joined, full): (Vec<_>, Vec<_>) = futures::future::join_all(joins).await.into_iter().partition(|(r, _)| r.error_code == 0);
+    assert_eq!((joined.len(), full.len()), (32, 8));
+    assert!(full.iter().all(|(r, _)| r.error_code == code(ResponseError::GroupMaxSizeReached)));
+    // The leader has all of it, and there's nothing left for what it assigns.
+    let (lead, mut c) = joined.into_iter().find(|(r, _)| r.leader == r.member_id).unwrap();
+    assert_eq!(lead.members.len(), 32);
+    let assign = |bytes: usize| {
+        let to = sync_group_request::SyncGroupRequestAssignment::default().with_member_id(lead.member_id.clone()).with_assignment(Bytes::from(vec![0; bytes]));
+        SyncGroupRequest::default().with_group_id(GroupId(s("grp"))).with_generation_id(lead.generation_id).with_member_id(lead.member_id.clone()).with_assignments(vec![to])
+    };
+    assert_eq!(c.call(3, &assign(1 << 20)).await.error_code, code(ResponseError::UnknownServerError));
+    // Who leaves gives their room back.
+    let left = lead.members.iter().find(|m| m.member_id != lead.member_id).unwrap();
+    let r = c.call(0, &LeaveGroupRequest::default().with_group_id(GroupId(s("grp"))).with_member_id(left.member_id.clone())).await;
+    assert_eq!(r.error_code, 0);
+    let mut other = Conn::connect(&tb.addr).await;
+    other.send(3, &join((1 << 20) - 1)).await;
+    assert!(tokio::time::timeout(Duration::from_secs(1), other.recv_frame()).await.is_err(), "it's refused");
+}
+
+/// A group that everybody left keeps nothing of what they were assigned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_that_empties_gives_its_room_back() {
+    let tb = TestBroker::start("proto-group-empties").await;
+    let mut c = Conn::connect(&tb.addr).await;
+    // (Four would have all that a stream's groups may.)
+    for n in 0..6 {
+        let group = GroupId(s(&format!("g{n}")));
+        let r = c.call(3, &join_req(&group, "", None)).await;
+        assert_eq!(r.error_code, 0, "group {n}");
+        let to = sync_group_request::SyncGroupRequestAssignment::default().with_member_id(r.member_id.clone()).with_assignment(Bytes::from(vec![0; 31 << 20]));
+        let sync = SyncGroupRequest::default().with_group_id(group.clone()).with_generation_id(r.generation_id).with_member_id(r.member_id.clone()).with_assignments(vec![to]);
+        let a = c.call(3, &sync).await;
+        assert_eq!((a.error_code, a.assignment.len()), (0, 31 << 20), "group {n}");
+        assert_eq!(c.call(0, &LeaveGroupRequest::default().with_group_id(group).with_member_id(r.member_id)).await.error_code, 0);
+    }
+}
+
+/// A group that nobody is in leaves the memory after a while. What's stored of it stays, and it goes on from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_group_leaves_the_memory() {
+    let tb = TestBroker::start_with("proto-group-leaves", |c| c.groups.empty_stays = Duration::from_secs(1)).await;
+    let mut c = Conn::connect(&tb.addr).await;
+    create(&mut c, "g", 1, &[]).await;
+    let mut generation = 0;
+    for round in 0..3 {
+        // One with a member who commits, and many that are only named.
+        let r = c.call(3, &join_req("grp", "", None)).await;
+        assert_eq!(r.error_code, 0);
+        assert!(r.generation_id > generation, "round {round}: {} after {generation}", r.generation_id);
+        generation = r.generation_id;
+        c.call(3, &SyncGroupRequest::default().with_group_id(GroupId(s("grp"))).with_generation_id(generation).with_member_id(r.member_id.clone())).await;
+        let one = offset_commit_request::OffsetCommitRequestPartition::default().with_partition_index(0).with_committed_offset(round);
+        let one = offset_commit_request::OffsetCommitRequestTopic::default().with_name(tn("g")).with_partitions(vec![one]);
+        let commit = OffsetCommitRequest::default().with_group_id(GroupId(s("grp"))).with_generation_id_or_member_epoch(generation).with_member_id(r.member_id.clone()).with_topics(vec![one]);
+        assert_eq!(c.call(7, &commit).await.topics[0].partitions[0].error_code, 0);
+        for n in 0..50 {
+            c.call(9, &join_req(&format!("only-named-{n}"), "", None).with_session_timeout_ms(1_000)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        // (Who is in one keeps it.)
+        assert_eq!(c.call(3, &HeartbeatRequest::default().with_group_id(GroupId(s("grp"))).with_generation_id(generation).with_member_id(r.member_id.clone())).await.error_code, 0);
+        assert_eq!(tb.broker.groups.in_memory(), 1);
+        assert_eq!(c.call(0, &LeaveGroupRequest::default().with_group_id(GroupId(s("grp"))).with_member_id(r.member_id)).await.error_code, 0);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(tb.broker.groups.in_memory(), 0);
+        let all = offset_fetch_request::OffsetFetchRequestGroup::default().with_group_id(GroupId(s("grp"))).with_topics(None);
+        let r = c.call(8, &OffsetFetchRequest::default().with_groups(vec![all])).await;
+        assert_eq!(r.groups[0].topics[0].partitions[0].committed_offset, round);
+        let r = c.call(5, &DescribeGroupsRequest::default().with_groups(vec![GroupId(s("grp"))])).await;
+        assert_eq!(r.groups[0].group_state.as_str(), "Empty");
+    }
+}
+
+/// A group without room hears why. Past its own part is final, for what members bring (`a_group_has_so_much_room`) and for what the
+/// leader assigns. Where the stream's other groups have it, it's an error that clients try again on, and then it goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_without_room_hears_whose_it_is() {
+    const GROUP: usize = 32 << 20;
+    let tb = TestBroker::start("proto-group-others").await;
+    let mut c = Conn::connect(&tb.addr).await;
+    let passes = code(ResponseError::CoordinatorNotAvailable);
+    let (_, sync, own) = c.group_of("own", GROUP).await;
+    assert_eq!(sync, code(ResponseError::UnknownServerError), "with its name it's a byte too much");
+    c.leave_group("own", own).await;
+    // (Each of them has a name of one byte.)
+    let mut members = vec![];
+    for n in 0..3 {
+        let (join, sync, member) = c.group_of(&format!("g{n}"), GROUP - 1).await;
+        assert_eq!((join, sync), (0, 0), "{n}");
+        members.push(member);
+    }
+    // There's less than a group's part left: what this one's leader assigns has no room.
+    let (_, _, little) = c.group_of("little", 1000).await;
+    let (_, sync, more) = c.group_of("more", GROUP - 1).await;
+    assert_eq!(sync, passes, "it's the others'");
+    c.leave_group("little", little).await;
+    c.leave_group("more", more).await;
+    // And now nothing at all, so nobody joins.
+    let (_, sync, _) = c.group_of("rest", GROUP - 1).await;
+    assert_eq!((sync, c.group_of("late", 0).await.0), (0, passes));
+    c.leave_group("g0", members.remove(0)).await;
+    let (join, sync, _) = c.group_of("late", 1000).await;
+    assert_eq!((join, sync), (0, 0));
 }
