@@ -67,9 +67,7 @@ pub fn build(m: InMessage, exchange: &str, routing_key: &str, user: &User, max_s
     let mut props = Properties::from_json(&props_json);
     if !m.headers.is_empty() {
         let h = props.headers.get_or_insert_with(FieldTable::new);
-        for (k, v) in &m.headers {
-            h.insert(k.clone(), FieldValue::from_json(v));
-        }
+        h.insert_all(m.headers.iter().map(|(k, v)| (k.as_str(), FieldValue::from_json(v))));
     }
     if props.delivery_mode.is_none() {
         props.delivery_mode = Some(2);

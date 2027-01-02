@@ -268,3 +268,5 @@ says otherwise.
 - **macOS fsync.** roll uses `F_FULLFSYNC`, so confirm latency on persistent messages on a Mac is
   far higher than on Linux or in a VM.
 - **MQTT QoS 2** is downgraded to QoS 1, as in RabbitMQ (`qos2_downgraded`).
+- **An MQTT 5 packet** may have 1,000 user properties, and a will as many. With more the connection
+  ends with reason code 0x97 (quota exceeded).

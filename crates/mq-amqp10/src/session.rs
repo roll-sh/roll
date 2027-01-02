@@ -1171,11 +1171,7 @@ impl Session {
         let modification = match &d.state {
             Some(DeliveryState::Modified { delivery_failed, undeliverable_here, message_annotations: Some(Value::Map(anns)) }) => {
                 let mut annotations = mq_core::FieldTable::new();
-                for (k, v) in anns {
-                    if let (Some(k), Some(v)) = (k.as_str().filter(|k| k.starts_with("x-opt-")), message::to_091(v)) {
-                        annotations.insert(k, v);
-                    }
-                }
+                annotations.insert_all(anns.iter().filter_map(|(k, v)| Some((k.as_str().filter(|k| k.starts_with("x-opt-"))?, message::to_091(v)?))));
                 (!annotations.is_empty()).then_some(Modification { annotations, delivery_failed: *delivery_failed, undeliverable_here: *undeliverable_here })
             }
             _ => None,

@@ -946,9 +946,7 @@ impl Conn {
                 Ok(queue) => {
                     let filters: Vec<Bytes> = props.iter().filter(|(k, _)| k.starts_with("filter.")).map(|(_, v)| Bytes::from(v.clone())).collect();
                     let mut properties = FieldTable::new();
-                    for (k, v) in &props {
-                        properties.insert(k.as_str(), v.as_str());
-                    }
+                    properties.insert_all(props.iter().map(|(k, v)| (k.as_str(), v.as_str().into())));
                     let max_bytes = match self.frame_max {
                         0 => 1 << 20,
                         f => (f as usize).saturating_sub(256).max(1024),

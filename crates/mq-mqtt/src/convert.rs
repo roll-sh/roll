@@ -30,8 +30,10 @@ pub fn to_message(exchange: &str, mqtt_topic: &str, qos: u8, retain: bool, props
         p.content_type = Some(ct.clone());
     }
     let mut headers: Vec<(String, FieldValue)> = Vec::new();
+    // (The first one of a name counts.)
+    let mut had = std::collections::HashSet::new();
     for (k, v) in &props.user {
-        if is_shortstr(k) && !headers.iter().any(|(x, _)| x == k) {
+        if is_shortstr(k) && had.insert(k) {
             headers.push((k.clone(), FieldValue::str(v.clone())));
         }
     }

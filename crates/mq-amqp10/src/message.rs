@@ -370,23 +370,23 @@ fn quote(s: &str) -> String {
 
 /// AMQP 1.0 → internal properties and payload (`mc_amqpl:convert_from(mc_amqp, …)`).
 pub fn to_core(m: &Amqp1Message) -> (Properties, Bytes) {
-    let mut headers = FieldTable::new();
+    let mut all = Vec::new();
     for (k, v) in &m.message_annotations {
         let Some(k) = k.as_str() else { continue };
         match k {
             "x-cc" => {
                 if let Some(fv) = to_091(v) {
-                    headers.insert("CC", fv);
+                    all.push(("CC".to_string(), fv));
                 }
             }
             "x-opt-rabbitmq-received-time" => {
                 if let Value::Timestamp(ts) = v {
-                    headers.insert("timestamp_in_ms", FieldValue::I64(*ts));
+                    all.push(("timestamp_in_ms".into(), FieldValue::I64(*ts)));
                 }
             }
             k if k.starts_with("x-") && shortstr(k) && !is_internal_header(k) => {
                 if let Some(fv) = to_091(v) {
-                    headers.insert(k, fv);
+                    all.push((k.into(), fv));
                 }
             }
             _ => {}
@@ -396,9 +396,11 @@ pub fn to_core(m: &Amqp1Message) -> (Properties, Bytes) {
         if let (Value::String(k), Some(fv)) = (k, to_091(v))
             && shortstr(k)
         {
-            headers.insert(k.clone(), fv);
+            all.push((k.clone(), fv));
         }
     }
+    let mut headers = FieldTable::new();
+    headers.insert_all(all);
     let message_id = id_to_091(m.prop(prop::MESSAGE_ID), "x-message-id", &mut headers);
     let correlation_id = id_to_091(m.prop(prop::CORRELATION_ID), "x-correlation-id", &mut headers);
     let short = |i: usize| m.prop_str(i).filter(|s| shortstr(s)).map(String::from);

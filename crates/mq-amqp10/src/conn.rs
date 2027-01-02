@@ -232,11 +232,7 @@ fn server_properties(broker: &Broker) -> Value {
 fn client_properties(p: &Option<Value>) -> mq_core::FieldTable {
     let mut t = mq_core::FieldTable::new();
     if let Some(Value::Map(m)) = p {
-        for (k, v) in m {
-            if let (Some(k), Some(fv)) = (k.as_str(), crate::message::to_091(v)) {
-                t.insert(k, fv);
-            }
-        }
+        t.insert_all(m.iter().filter_map(|(k, v)| Some((k.as_str()?, crate::message::to_091(v)?))));
     }
     t
 }

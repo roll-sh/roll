@@ -3,6 +3,7 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde_json::{Map, Number, Value};
+use std::collections::HashMap;
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +38,9 @@ pub struct FieldTable(pub Vec<(String, FieldValue)>);
 #[derive(Debug, thiserror::Error)]
 #[error("malformed frame: {0}")]
 pub struct DecodeError(pub &'static str);
+
+/// Up to so many entries are looked through one by one.
+const FEW: usize = 32;
 
 /// How deep tables and arrays may be nested in what a client sends (as with AMQP 1.0).
 const MAX_DEPTH: usize = 64;
@@ -295,6 +299,24 @@ impl FieldTable {
             None => self.0.push((key, value)),
         }
     }
+    /// The same for many, as a client may send them: what each costs doesn't depend on how many there are.
+    pub fn insert_all<K: Into<String>>(&mut self, entries: impl IntoIterator<Item = (K, FieldValue)>) {
+        let mut at = HashMap::new();
+        for (i, (k, _)) in self.0.iter().enumerate() {
+            at.entry(k.clone()).or_insert(i);
+        }
+        for (k, v) in entries {
+            let k = k.into();
+            match at.get(&k) {
+                Some(&i) => self.0[i].1 = v,
+                None => {
+                    at.insert(k.clone(), self.0.len());
+                    self.0.push((k, v));
+                }
+            }
+        }
+    }
+
     pub fn remove(&mut self, key: &str) -> Option<FieldValue> {
         let i = self.0.iter().position(|(k, _)| k == key)?;
         Some(self.0.remove(i).1)
@@ -311,7 +333,17 @@ impl FieldTable {
 
     /// Same keys with equivalent values, ignoring order.
     pub fn equivalent(&self, other: &FieldTable) -> bool {
-        self.len() == other.len() && self.iter().all(|(k, v)| other.get(k).is_some_and(|o| v.equivalent(o)))
+        if self.len() != other.len() {
+            return false;
+        }
+        if self.len() <= FEW {
+            return self.iter().all(|(k, v)| other.get(k).is_some_and(|o| v.equivalent(o)));
+        }
+        let mut of = HashMap::new();
+        for (k, v) in other.iter() {
+            of.entry(k).or_insert(v);
+        }
+        self.iter().all(|(k, v)| of.get(k).is_some_and(|o| v.equivalent(o)))
     }
 
     pub fn encode(&self, out: &mut BytesMut) {
@@ -448,6 +480,22 @@ mod tests {
         let mut bytes = b.freeze();
         assert_eq!(FieldTable::decode(&mut bytes).unwrap(), t);
         assert!(!bytes.has_remaining());
+    }
+
+    /// Many at once are as one after the other.
+    #[test]
+    fn many_are_taken_as_one_after_the_other() {
+        let all = [("a", 1i64), ("b", 2), ("a", 3), ("c", 4), ("b", 5), ("d", 6)];
+        let (mut one, mut many) = (FieldTable::new(), FieldTable::new());
+        for t in [&mut one, &mut many] {
+            t.insert("c", 0i64);
+        }
+        all.iter().for_each(|(k, v)| one.insert(*k, *v));
+        many.insert_all(all.map(|(k, v)| (k, v.into())));
+        assert_eq!(one, many);
+        let large = |from: i64| -> FieldTable { (0..100).map(|i| (i.to_string(), FieldValue::I64(i + from))).collect() };
+        let turned = FieldTable(large(0).0.into_iter().rev().collect());
+        assert!(large(0).equivalent(&turned) && !large(0).equivalent(&large(1)));
     }
 
     /// A table with `depth` more, or arrays, in each other, as bytes. (Built from the inside: nothing here goes that deep.)
