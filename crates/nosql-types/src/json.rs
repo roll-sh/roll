@@ -71,6 +71,9 @@ struct Parser<'a> {
     dialect: Dialect,
 }
 
+/// What Jackson says after a character that no value begins with.
+const NO_VALUE: &str = ": expected a valid value (JSON String, Number, Array, Object or token 'null', 'true' or 'false')";
+
 impl Parser<'_> {
     fn fail(&self, m: &str) -> String {
         match self.dialect {
@@ -89,6 +92,15 @@ impl Parser<'_> {
                     "{m}\n at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); line: {line}, column: {col}]"
                 )
             }
+        }
+    }
+
+    /// The character at `at`, which can't be there: ScyllaDB's words for it, and what Jackson says after the character.
+    fn unexpected(&self, at: usize, scylla: &str, jackson: &str) -> String {
+        let c = self.s.get(at..).and_then(|s| String::from_utf8_lossy(s).chars().next());
+        match (self.dialect, c) {
+            (Dialect::Cassandra, Some(c)) => self.fail(&format!("Unexpected character ('{c}' (code {})){jackson}", c as u32)),
+            _ => self.fail(scylla),
         }
     }
 
@@ -181,7 +193,7 @@ impl Parser<'_> {
                             return Ok(Json::Map(members));
                         }
                         _ => {
-                            return Err(self.fail("Missing a comma or '}' after an object member."));
+                            return Err(self.unexpected(self.i, "Missing a comma or '}' after an object member.", ": was expecting comma to separate Object entries"));
                         }
                     }
                 }
@@ -211,7 +223,7 @@ impl Parser<'_> {
                             return Ok(Json::List(items));
                         }
                         _ => {
-                            return Err(self.fail("Missing a comma or ']' after an array element."));
+                            return Err(self.unexpected(self.i, "Missing a comma or ']' after an array element.", ": was expecting comma to separate Array entries"));
                         }
                     }
                 }
@@ -221,6 +233,21 @@ impl Parser<'_> {
             Some(b'f') => self.word("false", Json::Bool(false)),
             Some(b'n') => self.word("null", Json::Null),
             Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(b'+') if self.dialect == Dialect::Cassandra => {
+                let at = self.i;
+                self.i += 1;
+                Err(self.unexpected(
+                    at,
+                    "",
+                    " in numeric value: JSON spec does not allow numbers to have plus signs: enable `JsonReadFeature.ALLOW_LEADING_PLUS_SIGN_FOR_NUMBERS` to allow",
+                ))
+            }
+            Some(b'/') => Err(self.unexpected(
+                self.i,
+                "Invalid value.",
+                ": maybe a (non-standard) comment? (not recognized as one since Feature 'ALLOW_COMMENTS' not enabled for parser)",
+            )),
+            Some(c) if c.is_ascii_punctuation() => Err(self.unexpected(self.i, "Invalid value.", NO_VALUE)),
             Some(_) => Err(self.fail("Invalid value.")),
         }
     }
@@ -315,6 +342,15 @@ impl Parser<'_> {
         v.ok_or_else(|| self.fail("Incorrect hex digit after \\u escape in string."))
     }
 
+    /// A number that ends where a digit has to come (Jackson names a column `back` before).
+    fn cut_short(&mut self, scylla: &str, after: &str, back: usize) -> String {
+        let at = self.i;
+        if self.dialect == Dialect::Cassandra && at < self.s.len() {
+            self.i -= back;
+        }
+        self.unexpected(at, scylla, &format!(" in numeric value: {after} not followed by a digit"))
+    }
+
     fn number(&mut self) -> Result<Json, String> {
         let start = self.i;
         if self.s[self.i] == b'-' {
@@ -325,7 +361,19 @@ impl Parser<'_> {
             self.i += 1;
         }
         if self.i == int_start {
-            return Err(self.fail("Miss fraction part in number."));
+            let jackson = match self.s.get(self.i) {
+                Some(b'.') => NO_VALUE,
+                _ => " in numeric value: expected digit (0-9) to follow minus sign, for valid numeric value",
+            };
+            return Err(self.unexpected(self.i, "Invalid value.", jackson));
+        }
+        if self.s[int_start] == b'0' && self.i > int_start + 1 {
+            self.i = int_start + 1;
+            if self.dialect == Dialect::Cassandra {
+                return Err(self.fail("Invalid numeric value: Leading zeroes not allowed"));
+            }
+            // (RapidJSON's number ends after the zero; what follows isn't expected there.)
+            return Ok(Json::Int(0));
         }
         let mut is_float = false;
         if self.s.get(self.i) == Some(&b'.') {
@@ -336,13 +384,14 @@ impl Parser<'_> {
                 self.i += 1;
             }
             if self.i == f {
-                return Err(self.fail("Miss fraction part in number."));
+                return Err(self.cut_short("Miss fraction part in number.", "Decimal point", usize::from(self.s[int_start] != b'0')));
             }
         }
         if matches!(self.s.get(self.i), Some(b'e' | b'E')) {
             is_float = true;
             self.i += 1;
-            if matches!(self.s.get(self.i), Some(b'+' | b'-')) {
+            let signed = matches!(self.s.get(self.i), Some(b'+' | b'-'));
+            if signed {
                 self.i += 1;
             }
             let e = self.i;
@@ -350,7 +399,7 @@ impl Parser<'_> {
                 self.i += 1;
             }
             if self.i == e {
-                return Err(self.fail("Miss exponent in number."));
+                return Err(self.cut_short("Miss exponent in number.", "Exponent indicator", 1 + usize::from(signed)));
             }
         }
         let text = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("0");
@@ -1080,13 +1129,13 @@ fn scylla_int(ty: &CqlType, j: &Json) -> Result<Bytes, MarshalError> {
                 return Err(scylla_err(format!(
                     "Incorrect JSON floating-point value for int64 type: {} (it should not contain fractional part {})",
                     rapidjson_double(*d).trim_end_matches(".0"),
-                    rapidjson_double(d.fract()).trim_end_matches(".0")
+                    crate::float::scylla_double(d.fract())
                 )));
             }
             if d.abs() >= 1.8446744073709552e19 {
                 return Err(scylla_err(format!(
                     "Value {} out of range",
-                    rapidjson_double(*d)
+                    crate::float::scylla_double(*d)
                 )));
             }
             *d as i128
@@ -1154,9 +1203,7 @@ fn scylla(ty: &CqlType, j: &Json) -> Result<Bytes, MarshalError> {
             }
             Json::Double(d) => {
                 let text = rapidjson_double(*d);
-                let t = text.strip_suffix(".0").unwrap_or(&text);
-                from_string(ty, t, s)
-                    .map_err(|_| scylla_err(format!("unable to make int from '{t}'")))
+                from_string(ty, &text, s).map_err(|_| scylla_err(format!("unable to make int from '{text}'")))
             }
             other => Err(scylla_err(format!(
                 "unable to make int from '{}'",
@@ -1915,6 +1962,31 @@ mod tests {
                 .unwrap_err()
                 .starts_with("Value '0xzz' is not a valid blob representation: cannot parse")
         );
+    }
+
+    /// Numbers that aren't any, as cassandra:5.0.9 and scylladb/scylla:2026.3.3 refuse them.
+    #[test]
+    fn broken_numbers() {
+        const AT: &str = "\n at [Source: REDACTED (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); line: 1, column: ";
+        for (number, cassandra, column, scylla) in [
+            ("00012", "Invalid numeric value: Leading zeroes not allowed", 21, "Missing a comma or '}' after an object member. at 20"),
+            (".5", &format!("Unexpected character ('.' (code 46)){NO_VALUE}")[..], 20, "Invalid value. at 19"),
+            ("5.", "Unexpected character ('}' (code 125)) in numeric value: Decimal point not followed by a digit", 21, "Miss fraction part in number. at 21"),
+            ("1e", "Unexpected character ('}' (code 125)) in numeric value: Exponent indicator not followed by a digit", 21, "Miss exponent in number. at 21"),
+            ("--1", "Unexpected character ('-' (code 45)) in numeric value: expected digit (0-9) to follow minus sign, for valid numeric value", 21, "Invalid value. at 20"),
+            ("1_0", "Unexpected character ('_' (code 95)): was expecting comma to separate Object entries", 21, "Missing a comma or '}' after an object member. at 20"),
+        ] {
+            let text = format!("{{\"pk\": 2003, \"de\": {number}}}");
+            for (d, want) in [(Dialect::Cassandra, format!("{cassandra}{AT}{column}]")), (Dialect::Scylla, scylla.to_string())] {
+                let e = parse_json(&text, d).unwrap_err().message;
+                assert!(e.ends_with(&want), "{number}: {e}");
+            }
+        }
+        let vi = |s: &str| from_json_text(&CqlType::Varint, s, Dialect::Scylla);
+        assert_eq!(vi("\"0x10\"").unwrap()[..], [16]);
+        for s in ["1.0", "1E5", "\"+5\""] {
+            assert!(vi(s).is_err(), "{s}");
+        }
     }
 
     #[test]
