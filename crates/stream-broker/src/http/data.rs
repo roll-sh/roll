@@ -445,6 +445,99 @@ pub fn out_record(partition: i32, d: records::Decoded, enc: Enc) -> OutRecord {
     OutRecord { partition, offset: d.offset, timestamp: d.timestamp, key, key_encoding, value, value_encoding, headers, size }
 }
 
+/// About how many bytes `b` is as JSON, quotes aside, before it's made. What looks like JSON itself counts
+/// as it is, and is twice as long at most if it's text after all. For text that isn't UTF-8 it may be
+/// less: what isn't becomes a character of three bytes.
+fn written(b: Option<&Bytes>, enc: Enc) -> usize {
+    let Some(b) = b else { return 0 };
+    let utf8 = std::str::from_utf8(b).is_ok();
+    if enc == Enc::Base64 || !utf8 && enc != Enc::Text {
+        return b.len().div_ceil(3) * 4;
+    }
+    let json = enc == Enc::Json || enc == Enc::Auto && matches!(b.trim_ascii_start().first(), Some(b'{' | b'['));
+    let one = |c: &u8| match c {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' => if json { 1 } else { 2 },
+        8 | 12 => 2,
+        0..32 => 6,
+        128.. if !utf8 => 3,
+        _ => 1,
+    };
+    b.iter().map(one).sum()
+}
+
+/// The longest record, as JSON, that's read over HTTP.
+const MAX_RECORD: usize = 32 << 20;
+
+/// Records up to this long are written as they always were: their keys by name, and no spaces. Longer
+/// ones, as they were produced.
+const TIDY: usize = 1 << 20;
+
+/// A key or a value in an answer. It's brought in order by itself, and written at once.
+struct Tidy<'a>(&'a Out);
+
+impl Serialize for Tidy<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Out::Raw(r) if r.get().len() <= TIDY => match serde_json::from_str::<Value>(r.get()) {
+                Ok(v) => v.serialize(s),
+                // It can't be: nested too deep, a number out of range, half a surrogate pair. As text.
+                Err(_) => s.serialize_str(r.get()),
+            },
+            out => out.serialize(s),
+        }
+    }
+}
+
+/// A record in an answer, its fields by name.
+#[derive(Serialize)]
+struct Answered<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    headers: Vec<AnsweredHeader<'a>>,
+    key: Tidy<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_encoding: Option<&'static str>,
+    offset: i64,
+    partition: i32,
+    timestamp: i64,
+    value: Tidy<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value_encoding: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct AnsweredHeader<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoding: Option<&'static str>,
+    key: &'a str,
+    value: Tidy<'a>,
+}
+
+/// The records of an answer, written one after the other: there's never a tree of them all.
+pub struct Records(pub Vec<OutRecord>);
+
+impl Serialize for Records {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.iter().map(|r| Answered {
+            headers: r.headers.iter().map(|h| AnsweredHeader { encoding: h.encoding, key: &h.key, value: Tidy(&h.value) }).collect(),
+            key: Tidy(&r.key),
+            key_encoding: r.key_encoding,
+            offset: r.offset,
+            partition: r.partition,
+            timestamp: r.timestamp,
+            value: Tidy(&r.value),
+            value_encoding: r.value_encoding,
+        }))
+    }
+}
+
+/// An answer with records, of `size` bytes or so. A large one takes a while to write, as unpacking does.
+pub async fn answer(a: impl Serialize + Send + 'static, size: usize) -> ApiResult<Response> {
+    let write = move || serde_json::to_vec(&a);
+    let body = records::apart(size > TIDY, write).await.map_err(KafkaError::internal)?;
+    let json = [(header::CONTENT_TYPE, "application/json")];
+    Ok((json, body.map_err(KafkaError::internal)?).into_response())
+}
+
 /// Limits and rendering for a read.
 #[derive(Clone, Copy)]
 pub struct ReadOpts {
@@ -457,6 +550,8 @@ pub struct ReadOpts {
 /// What one partition read produced.
 pub struct PartRead {
     pub records: Vec<OutRecord>,
+    /// What they count as towards a read's `max_bytes`: their size, or that as JSON if it's more.
+    pub bytes: usize,
     /// Where the next read should start.
     pub next: i64,
     pub high_watermark: i64,
@@ -466,25 +561,36 @@ pub struct PartRead {
 
 /// Put the records of `data` from `out.next` on into `out`, one batch after the other, up to what `o`
 /// says. Whether that was reached.
-fn take(out: &mut PartRead, bytes: &mut usize, data: &Bytes, aborted: Option<&[AbortedTxn]>, p: i32, o: ReadOpts) -> Result<bool, KafkaError> {
+fn take(out: &mut PartRead, data: &Bytes, aborted: Option<&[AbortedTxn]>, p: i32, o: ReadOpts) -> Result<bool, KafkaError> {
     for (h, one) in records::data_batches(data, aborted) {
-        let mut cut = false;
+        let (mut cut, mut too_long) = (false, None);
         let read = records::each(&one, |r| {
             if r.offset < out.next {
                 return ControlFlow::Continue(());
             }
-            if out.records.len() >= o.limit || (*bytes >= o.max_bytes && !out.records.is_empty()) {
+            if out.records.len() >= o.limit || (out.bytes >= o.max_bytes && !out.records.is_empty()) {
                 cut = true;
                 return ControlFlow::Break(());
             }
-            out.next = r.offset + 1;
-            let rec = out_record(p, records::decoded(&h, r), o.enc);
-            *bytes += rec.size;
+            let d = records::decoded(&h, r);
+            let headers: usize = d.headers.iter().map(|(k, v)| k.len() + written(v.as_ref(), if o.enc == Enc::Base64 { o.enc } else { Enc::Auto })).sum();
+            let json = written(d.key.as_ref(), o.enc) + written(d.value.as_ref(), o.enc) + headers;
+            if json > MAX_RECORD {
+                too_long = Some(d.offset);
+                return ControlFlow::Break(());
+            }
+            out.next = d.offset + 1;
+            let rec = out_record(p, d, o.enc);
+            out.bytes += rec.size.max(json);
             out.records.push(rec);
             ControlFlow::Continue(())
         });
         match read {
-            Ok(()) if !cut => {}
+            Ok(()) if !cut && too_long.is_none() => {}
+            Ok(()) if let Some(offset) = too_long.filter(|_| out.records.is_empty()) => {
+                let why = format!("partition {p}, offset {offset}: the record is over {} MiB as JSON. Reading goes on from offset {}", MAX_RECORD >> 20, offset + 1);
+                return Err(KafkaError::new(kafka_protocol::ResponseError::MessageTooLarge, why));
+            }
             Ok(()) => return Ok(true),
             // What's before it is an answer. The next read begins with this batch.
             Err(_) if !out.records.is_empty() => return Ok(true),
@@ -503,10 +609,9 @@ fn take(out: &mut PartRead, bytes: &mut usize, data: &Bytes, aborted: Option<&[A
 pub async fn read_records(b: &Broker, stream: &Stream, topic: &Topic, p: i32, offset: i64, o: ReadOpts) -> Result<PartRead, (KafkaError, i64, i64)> {
     let ReadOpts { limit, max_bytes, committed, .. } = o;
     let partition = topic.partition(p).ok_or((KafkaError::code(kafka_protocol::ResponseError::UnknownTopicOrPartition), -1, -1))?;
-    let mut out = PartRead { records: vec![], next: offset, high_watermark: -1, log_start: -1, last_stable: -1 };
-    let mut bytes = 0;
+    let mut out = PartRead { records: vec![], bytes: 0, next: offset, high_watermark: -1, log_start: -1, last_stable: -1 };
     loop {
-        let r = read_partition(b, stream, topic, &partition, out.next, (max_bytes - bytes).max(1), committed).await?;
+        let r = read_partition(b, stream, topic, &partition, out.next, max_bytes.saturating_sub(out.bytes).max(1), committed).await?;
         out.high_watermark = r.high_watermark;
         out.log_start = r.log_start;
         out.last_stable = r.last_stable;
@@ -517,19 +622,19 @@ pub async fn read_records(b: &Broker, stream: &Stream, topic: &Topic, p: i32, of
         let packed = batch::headers(&r.records).any(|(_, h)| h.compression() != 0);
         let (data, aborted) = (r.records.clone(), committed.then_some(r.aborted));
         let taking = move || {
-            let cut = take(&mut out, &mut bytes, &data, aborted.as_deref(), p, o);
-            (cut, out, bytes)
+            let cut = take(&mut out, &data, aborted.as_deref(), p, o);
+            (cut, out)
         };
         let failed = |e: KafkaError| (e, r.high_watermark, r.log_start);
         let cut;
-        (cut, out, bytes) = records::apart(packed, taking).await.map_err(|e| failed(KafkaError::internal(e)))?;
+        (cut, out) = records::apart(packed, taking).await.map_err(|e| failed(KafkaError::internal(e)))?;
         let cut = cut.map_err(failed)?;
         if cut {
             break;
         }
         out.next = out.next.max(batch_end);
         let upper = if committed { r.last_stable } else { r.high_watermark };
-        if out.records.len() >= limit || bytes >= max_bytes || out.next >= upper {
+        if out.records.len() >= limit || out.bytes >= max_bytes || out.next >= upper {
             break;
         }
     }
@@ -644,8 +749,26 @@ async fn start_offset(b: &Broker, stream: &Stream, topic: &Topic, p: i32, q: &Re
     })
 }
 
+#[derive(Serialize)]
+struct ReadOne {
+    high_watermark: i64,
+    last_stable_offset: i64,
+    log_start_offset: i64,
+    next_offset: i64,
+    partition: i32,
+    records: Records,
+    topic: String,
+}
+
+#[derive(Serialize)]
+struct ReadTopic {
+    cursor: String,
+    records: Records,
+    topic: String,
+}
+
 /// `GET .../partitions/{p}/records`: stateless reads by offset.
-async fn read_one(State(api): S, Path((s, t, p)): Path<(String, String, i32)>, Query(q): Query<ReadQuery>, headers: Caller) -> ApiResult<Json<Value>> {
+async fn read_one(State(api): S, Path((s, t, p)): Path<(String, String, i32)>, Query(q): Query<ReadQuery>, headers: Caller) -> ApiResult<Response> {
     let stream = data_stream(&api, &headers, &s)?;
     let topic = super::topic_of(&stream, &t)?;
     let offset = start_offset(&api.b, &stream, &topic, p, &q, q.committed()?).await?;
@@ -656,15 +779,17 @@ async fn read_one(State(api): S, Path((s, t, p)): Path<(String, String, i32)>, Q
         let r = read_records(&api.b, &stream, &topic, p, offset, q.opts()?).await.map_err(|(e, hw, start)| out_of_range(e, hw, start))?;
         if !r.records.is_empty() || r.next != offset || Instant::now() >= deadline {
             throttle_out(&stream, &r.records).await;
-            return Ok(Json(json!({
-                "topic": topic.name,
-                "partition": p,
-                "records": r.records,
-                "next_offset": r.next,
-                "high_watermark": r.high_watermark,
-                "last_stable_offset": r.last_stable,
-                "log_start_offset": r.log_start,
-            })));
+            let size = r.bytes;
+            let a = ReadOne {
+                high_watermark: r.high_watermark,
+                last_stable_offset: r.last_stable,
+                log_start_offset: r.log_start,
+                next_offset: r.next,
+                partition: p,
+                records: Records(r.records),
+                topic: topic.name.clone(),
+            };
+            return answer(a, size).await;
         }
         wait_any(std::slice::from_mut(&mut rx), deadline).await;
     }
@@ -737,7 +862,7 @@ pub async fn read_many(
                 Err((e, _, _)) => return Err(e.into()),
             };
             pos.insert(p, r.next);
-            bytes += r.records.iter().map(|r| r.size).sum::<usize>();
+            bytes += r.bytes;
             out.extend(r.records);
         }
         if let Some(e) = too_large.filter(|_| out.is_empty()) {
@@ -752,15 +877,16 @@ pub async fn read_many(
 }
 
 /// `GET .../topics/{t}/records`: all partitions, with a cursor (stateless) or a group.
-async fn read_topic(State(api): S, Path((s, t)): Path<(String, String)>, Query(q): Query<ReadQuery>, headers: Caller) -> ApiResult<Json<Value>> {
+async fn read_topic(State(api): S, Path((s, t)): Path<(String, String)>, Query(q): Query<ReadQuery>, headers: Caller) -> ApiResult<Response> {
     let stream = data_stream(&api, &headers, &s)?;
     let topic = super::topic_of(&stream, &t)?;
     if let Some(group) = q.group.clone() {
-        return leases::consume(&api, &stream, &topic, &group, &q).await.map(Json);
+        return leases::consume(&api, &stream, &topic, &group, &q).await;
     }
     let mut pos = initial_positions(&api.b, &stream, &topic, &q, q.committed()?).await?;
     let records = read_many(&api, &stream, &topic, &mut pos, q.opts()?, q.wait()).await?;
-    Ok(Json(json!({ "topic": topic.name, "records": records, "cursor": format_cursor(&pos) })))
+    let size = records.iter().map(|r| r.size).sum();
+    answer(ReadTopic { cursor: format_cursor(&pos), records: Records(records), topic: topic.name.clone() }, size).await
 }
 
 /// Positions from `cursor`, else `timestamp`/`from` for every selected partition. Partitions a
@@ -895,4 +1021,78 @@ async fn leave(State(api): S, Path((s, g, c)): Path<(String, String, String)>, h
         api.b.store.commit_offsets(&stream.id, tenure, &g, &rows).map_err(KafkaError::stored)?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The next of some numbers that look random, below `n`.
+    fn next(seed: &mut u64, n: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed % n as u64) as usize
+    }
+
+    /// Some JSON as people write it: with spaces or without, keys in any order and twice, numbers and strings in every spelling.
+    fn some_json(s: &mut u64, depth: usize) -> String {
+        const PLAIN: [&str; 22] = [
+            "null", "true", "false", "0", "-0", "7", "-12", "1.0", "1.50", "0.1", "1e5", "1E-7", "-3.25e+2", "9007199254740993", "18446744073709551615", "-9223372036854775808", "123456789012345678901234567890", r#""""#,
+            r#""caf\u00e9 \ud83d\ude00 \/ \" \\ \n\t\b\f\r \u0000\u001f""#, "\"caf\u{e9} \u{1f600} \u{2028}\"", r#""plain""#, r#""\u0041""#,
+        ];
+        let (space, n) = (["", " ", "\n  "][next(s, 3)], next(s, 5));
+        match next(s, if depth == 0 { 2 } else { 4 }) {
+            2 => format!("[{space}{}{space}]", (0..n).map(|_| some_json(s, depth - 1)).collect::<Vec<_>>().join(&format!("{space},{space}"))),
+            3 => {
+                let fields: Vec<_> = (0..n).map(|_| format!("{}{space}:{space}{}", ["\"b\"", "\"a\"", r#""\u0062""#, "\"\"", "\"z z\""][next(s, 5)], some_json(s, depth - 1))).collect();
+                format!("{{{space}{}{space}}}", fields.join(&format!("{space},{space}")))
+            }
+            _ => PLAIN[next(s, PLAIN.len())].to_string(),
+        }
+    }
+
+    /// What can't be brought in order comes as text.
+    #[test]
+    fn what_json_does_not_hold_is_text() {
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        for text in [r#"["\ud800"]"#, r#"{"a": 1e999}"#, &deep] {
+            let (out, _) = field(Some(&Bytes::from(text.to_string())), Enc::Auto);
+            assert!(matches!(out, Out::Raw(_)));
+            assert_eq!(serde_json::from_str::<String>(&serde_json::to_string(&Tidy(&out)).unwrap()).unwrap(), text);
+        }
+    }
+
+    /// Answers are written a record at a time, and are to the byte what they were when they were made of a tree of values.
+    #[test]
+    fn answers_are_what_they_were() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        for round in 0..3000 {
+            let s = &mut seed;
+            let bytes = |s: &mut u64| match next(s, 6) {
+                0 => None,
+                1 => Some(Bytes::from((0..next(s, 20)).map(|_| next(s, 256) as u8).collect::<Vec<_>>())),
+                2 => Some(Bytes::from((0..next(s, 40)).map(|_| next(s, 128) as u8).collect::<Vec<_>>())),
+                _ => Some(Bytes::from(format!("{}{}", [" ", ""][next(s, 2)], some_json(s, 3)))),
+            };
+            let enc = [Enc::Auto, Enc::Auto, Enc::Json, Enc::Text, Enc::Base64][next(s, 5)];
+            let some: Vec<records::Decoded> = (0..next(s, 4))
+                .map(|i| records::Decoded { offset: i as i64, timestamp: next(s, 1 << 40) as i64, key: bytes(s), value: bytes(s), headers: (0..next(s, 3)).map(|_| (["h", "\"q\"", "\u{1}"][next(s, 3)].to_string(), bytes(s))).collect() })
+                .collect();
+            for d in &some {
+                let (out, _) = field(d.value.as_ref(), enc);
+                if let Out::Str(text) = &out {
+                    let json = serde_json::to_string(text).unwrap().len() - 2;
+                    let (counted, like_json) = (written(d.value.as_ref(), enc), enc == Enc::Json || text.trim_ascii_start().starts_with(['{', '[']));
+                    assert!(if like_json { counted * 2 >= json } else { counted >= json } && (enc == Enc::Text || counted <= json), "{text:?}");
+                }
+            }
+            let out = || Records(some.iter().map(|d| out_record(3, d.clone(), enc)).collect());
+            let was = json!({ "topic": "t\u{1}", "partition": 3, "records": out().0, "next_offset": 1, "high_watermark": 2, "last_stable_offset": 3, "log_start_offset": 4 });
+            let is = ReadOne { high_watermark: 2, last_stable_offset: 3, log_start_offset: 4, next_offset: 1, partition: 3, records: out(), topic: "t\u{1}".into() };
+            assert_eq!(serde_json::to_string(&is).unwrap(), was.to_string(), "round {round}");
+            let was = json!({ "topic": "t", "records": out().0, "cursor": "0.1" });
+            assert_eq!(serde_json::to_string(&ReadTopic { cursor: "0.1".into(), records: out(), topic: "t".into() }).unwrap(), was.to_string());
+        }
+    }
 }
