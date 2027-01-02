@@ -583,8 +583,8 @@ async fn a_server_exists_while_its_data_does() {
     queue(&base, "jobs", "second").await;
     node.shutdown().await;
     // And a crash left one in the list that was never made.
-    let list_db = || rusqlite::Connection::open(&list_file).unwrap();
-    list_db().execute("INSERT INTO tasks_servers (id, name, protected) VALUES ('tsk_half', 'half', 0)", []).unwrap();
+    let list_db = || code_sql::Db::open_or_test(&code_sql::Target::Sqlite(list_file.clone()), "tasks").unwrap();
+    list_db().execute("INSERT INTO tasks_servers (id, name, protected) VALUES ('tsk_half', 'half', 0)", ()).unwrap();
     let (node, base) = open(2).await;
     listed(&base, &[("default", "default"), ("jobs", "jobs"), (&id, "jobs")]).await;
     holds(&base, "jobs", "second").await;
@@ -595,19 +595,19 @@ async fn a_server_exists_while_its_data_does() {
     node.shutdown().await;
 
     // The list lost: every server is still there, and written down again by its id.
-    list_db().execute("DELETE FROM tasks_servers", []).unwrap();
+    list_db().execute("DELETE FROM tasks_servers", ()).unwrap();
     let (node, base) = open(3).await;
     listed(&base, &[("default", "default"), ("jobs", "jobs"), (&id, &id)]).await;
     holds(&base, &id, "orders").await;
     // Nor does one look deleted while the list is behind.
-    list_db().execute("DELETE FROM tasks_servers", []).unwrap();
+    list_db().execute("DELETE FROM tasks_servers", ()).unwrap();
     assert_eq!(call(&base, Method::GET, "/v1/tasks/servers/jobs", None, None).await.0, StatusCode::OK);
-    list_db().execute("DELETE FROM tasks_servers", []).unwrap();
+    list_db().execute("DELETE FROM tasks_servers", ()).unwrap();
     assert_eq!(list(&base).await, [("default".into(), "default".into()), ("jobs".into(), "jobs".into()), (id.clone(), id.clone())]);
     node.shutdown().await;
 
     // The list can't be read at all: the servers run without it.
-    list_db().execute("DROP TABLE tasks_servers", []).unwrap();
+    list_db().execute("DROP TABLE tasks_servers", ()).unwrap();
     let (node, base) = open(4).await;
     assert_eq!(call(&base, Method::GET, "/v1/tasks/servers", None, None).await.0, StatusCode::INTERNAL_SERVER_ERROR);
     holds(&base, "jobs", "second").await;

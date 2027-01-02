@@ -638,6 +638,31 @@ mod tests {
         assert!(quoted(&"(".repeat(100_000)).len() < 300);
     }
 
+    /// What an expression makes and looks at has an end, and is refused before the work is done.
+    #[test]
+    fn what_it_makes_is_limited() {
+        let long = |n: usize| json!({ "event": { "s": "a".repeat(n), "t": "a".repeat(n) } });
+        let sum = |terms: usize| vec!["event.s"; terms].join(" + ");
+        // Up to the limit, one byte more, and far more.
+        assert_eq!(of(&sum(2), &long(MAX_TEXT / 2)).unwrap().as_str().unwrap().len(), MAX_TEXT);
+        for (src, n) in [(sum(2), MAX_TEXT / 2 + 1), (sum(250), 1_000_000), (format!("{} == 'x'", sum(250)), 1_000_000), (format!("'' + event + {}", sum(9)), 300_000)] {
+            assert!(of(&src, &long(n)).unwrap_err().contains("longer than"), "{}", quoted(&src));
+        }
+        // A field that's there already is compared, and is a key, however long it is.
+        assert_eq!(of("event.s == event.t && event.s >= event.t", &long(3 * MAX_TEXT)), Ok(json!(true)));
+        assert_eq!(parse("event").unwrap().key(&[("event", &json!("a".repeat(3 * MAX_TEXT)))]).unwrap().len(), 3 * MAX_TEXT);
+        // Short texts and long comparisons add up too.
+        let list = json!({ "event": { "s": vec![0; 400_000], "t": vec![0; 400_000] } });
+        assert_eq!(of("event.s == event.t", &list), Ok(json!(true)));
+        let every = |one: &str| vec![one; 80].join(" && ");
+        for (src, ctx) in [(every("event.s == event.t"), &list), (every("event.s + 'b' != event.t"), &long(MAX_TEXT - 1)), (every("event.s + ''"), &list)] {
+            let began = std::time::Instant::now();
+            assert!(of(&src, ctx).unwrap_err().contains("takes too long"), "{}", quoted(&src));
+            println!("{}: {:?}", &src[..24], began.elapsed());
+        }
+        assert!(parse(&format!("'{}'", "a".repeat(MAX_SOURCE))).unwrap_err().contains("too long"));
+    }
+
     #[test]
     fn keys_and_match_paths() {
         for (v, key) in [(json!("x"), "x"), (json!(5), "5"), (json!(null), ""), (json!({"a": 1}), "{\"a\":1}")] {

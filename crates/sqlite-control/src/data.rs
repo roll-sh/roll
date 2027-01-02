@@ -31,6 +31,7 @@ pub fn router(s: Arc<Sqlite>) -> Router {
 }
 
 /// The internal API's part, for requests signed by a node of the cluster.
+/// rolld adds it after the API's gate, on purpose: what it nests has no route names, and those are the operator's alone at the gate.
 pub fn internal_router(s: Arc<Sqlite>) -> Router {
     let r = Router::new().nest_service(FORWARDED, router(s.clone()));
     match s.control.cluster() {

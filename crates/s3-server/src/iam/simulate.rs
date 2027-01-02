@@ -18,13 +18,16 @@ use s3_store::iam::{Group, User, kind};
 use std::sync::Arc;
 
 pub(super) async fn run(c: &Call<'_>, action: &str) -> Result<Option<String>, StsError> {
-    Ok(Some(match action {
-        "SimulatePrincipalPolicy" => simulate(c, true)?,
-        "SimulateCustomPolicy" => simulate(c, false)?,
-        "GetContextKeysForPrincipalPolicy" => context_keys(c, true)?,
-        "GetContextKeysForCustomPolicy" => context_keys(c, false)?,
-        _ => unreachable!("routed here"),
-    }))
+    // (Up to a thousand verdicts on long policies.)
+    steps::aside(|| {
+        Ok(Some(match action {
+            "SimulatePrincipalPolicy" => simulate(c, true)?,
+            "SimulateCustomPolicy" => simulate(c, false)?,
+            "GetContextKeysForPrincipalPolicy" => context_keys(c, true)?,
+            "GetContextKeysForCustomPolicy" => context_keys(c, false)?,
+            _ => unreachable!("routed here"),
+        }))
+    })
 }
 
 /// Largest input policy.
@@ -161,10 +164,14 @@ fn account_of(arn: &str) -> Option<String> {
 /// statements, in document order.
 pub(crate) fn statement_spans(text: &str) -> Vec<((usize, usize), (usize, usize))> {
     let b = text.as_bytes();
-    let pos = |i: usize| {
-        let before = &text[..i];
-        let line = before.matches('\n').count() + 1;
-        let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    // (Asked for one place after the other, so that the text is read once.)
+    let mut last = (0, 1, 1);
+    let mut pos = |i: usize| {
+        let (from, mut line, mut col) = last;
+        for c in text[from..i].chars() {
+            (line, col) = if c == '\n' { (line + 1, 1) } else { (line, col + 1) };
+        }
+        last = (i, line, col);
         (line, col)
     };
     // Walk the JSON with a stack of open containers (bracket, where it opened): the value of
@@ -318,67 +325,78 @@ fn simulate(c: &Call, principal: bool) -> Result<String, StsError> {
     };
     sim.identity.policies = own.iter().filter_map(|i| i.policy.clone()).collect();
     sim.identity.boundaries = bounds.iter().map(|i| i.policy.clone().unwrap_or_else(|| bounding(&i.source))).collect();
+    // Where each policy's statements are, once for all results.
     let spans = |i: &Input| i.source.doc.as_deref().map(statement_spans).unwrap_or_default();
-    let mut results = Vec::new();
-    for action in &actions {
-        for resource in &resources {
-            // What is done to an access point is asked of it and of its bucket, as S3 Control asks it.
-            let bucket = crate::policy::is_point_action(action).then(|| bucket_of_point(c, resource));
-            let on = bucket.as_ref().map_or_else(|| resource.into(), |bucket| On::Point { point: resource, bucket });
-            // The real evaluator: the identity's verdict, the resource policy's, combined.
-            let v = sim.identity.verdict_on(action, on, &ctx, level_allows(&sim.level, action, bucket.as_ref().unwrap_or(resource)));
-            let rv = resource_policy.as_ref().and_then(|i| i.policy.as_ref()).map(|p| p.evaluate(&sim.identity.principal, action, resource, &ctx)).unwrap_or_default();
-            let deny = v.deny || rv.deny;
-            let allowed = !deny && crate::access::combine(Some(v), rv.allow, caller_account == owner);
-            let decision = if deny { "explicitDeny" } else if allowed { "allowed" } else { "implicitDeny" };
-            // The statements that decided, and the context they'd need.
-            let mut matched = Vec::new();
-            let mut missing: Vec<String> = Vec::new();
-            let who = &sim.identity.principal;
-            let anyone = Principal::Anonymous;
-            let mut look = |i: &Input, principals: bool, counts: bool| {
-                let Some(p) = &i.policy else { return };
-                let sp = spans(i);
-                if counts && decision != "implicitDeny" {
-                    for (n, is_deny) in p.matching(if principals { who } else { &anyone }, action, on, &ctx) {
-                        if is_deny == deny
-                            && let Some(span) = sp.get(n)
-                        {
-                            matched.push((i.source.id.clone(), i.source.kind, *span));
-                        }
-                    }
-                }
-                for k in p.condition_keys(Some(action), on, &ctx) {
-                    if ctx.values(&k.to_ascii_lowercase()).is_none() && !missing.iter().any(|m| m.eq_ignore_ascii_case(&k)) {
-                        missing.push(k);
-                    }
-                }
-            };
-            for i in &own {
-                look(i, false, true);
-            }
-            for i in &bounds {
-                look(i, false, deny);
-            }
-            if let Some(i) = &resource_policy {
-                look(i, true, deny || rv.allow.is_some());
-            }
-            let mut r = format!("{}{}{}", el("EvalActionName", action), el("EvalResourceName", resource), el("EvalDecision", decision));
-            r.push_str(&statements_xml(&matched));
-            r.push_str(&format!("<MissingContextValues>{}</MissingContextValues>", missing.iter().map(|m| format!("<member>{}</member>", escape(m))).collect::<String>()));
-            if !bounds.is_empty() {
-                r.push_str(&format!("<PermissionsBoundaryDecisionDetail><AllowedByPermissionsBoundary>{}</AllowedByPermissionsBoundary></PermissionsBoundaryDecisionDetail>", v.bounded && !v.deny));
-            }
-            if resource_policy.is_some() {
-                let identity_decision = if v.deny { "explicitDeny" } else if v.allowed() { "allowed" } else { "implicitDeny" };
-                let resource_decision = if rv.deny { "explicitDeny" } else if rv.allow.is_some() { "allowed" } else { "implicitDeny" };
-                r.push_str(&format!("<EvalDecisionDetails><entry><key>IAM Policy</key><value>{identity_decision}</value></entry><entry><key>Resource Policy</key><value>{resource_decision}</value></entry></EvalDecisionDetails>"));
-            }
-            results.push(r);
+    let with_spans = |all: Vec<Input>| all.into_iter().map(|i| (spans(&i), i)).collect::<Vec<_>>();
+    let (own, bounds) = (with_spans(own), with_spans(bounds));
+    let resource_policy = resource_policy.map(|i| (spans(&i), i));
+    // One result for each action and resource, by its number. Only those of the page that's asked for are worked out.
+    let (all, key) = (actions.len() * resources.len(), |i: &usize| format!("{i:08}"));
+    let from = c.p.get("Marker").map_or(0, |m| {
+        let (mut low, mut high) = (0, all);
+        while low < high {
+            let middle = (low + high) / 2;
+            if key(&middle).as_str() > m { high = middle } else { low = middle + 1 }
         }
-    }
-    let indexed: Vec<(usize, String)> = results.into_iter().enumerate().collect();
-    page(c.p, indexed, |(i, _)| format!("{i:08}"), |(_, r)| r.clone(), "EvaluationResults")
+        low
+    });
+    let evaluate = |n: &usize| {
+        let (action, resource) = (&actions[n / resources.len()], &resources[n % resources.len()]);
+        // What is done to an access point is asked of it and of its bucket, as S3 Control asks it.
+        let bucket = crate::policy::is_point_action(action).then(|| bucket_of_point(c, resource));
+        let on = bucket.as_ref().map_or_else(|| resource.into(), |bucket| On::Point { point: resource, bucket });
+        // The real evaluator: the identity's verdict, the resource policy's, combined.
+        let v = sim.identity.verdict_on(action, on, &ctx, level_allows(&sim.level, action, bucket.as_ref().unwrap_or(resource)));
+        let rv = resource_policy.as_ref().and_then(|(_, i)| i.policy.as_ref()).map(|p| p.evaluate(&sim.identity.principal, action, resource, &ctx)).unwrap_or_default();
+        let deny = v.deny || rv.deny;
+        let allowed = !deny && crate::access::combine(Some(v), rv.allow, caller_account == owner);
+        let decision = if deny { "explicitDeny" } else if allowed { "allowed" } else { "implicitDeny" };
+        // The statements that decided, and the context they'd need.
+        let mut matched = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        let who = &sim.identity.principal;
+        let anyone = Principal::Anonymous;
+        let mut look = |(sp, i): &(Vec<Span>, Input), principals: bool, counts: bool| {
+            let Some(p) = &i.policy else { return };
+            if counts && decision != "implicitDeny" {
+                for (n, is_deny) in p.matching(if principals { who } else { &anyone }, action, on, &ctx) {
+                    if is_deny == deny
+                        && let Some(span) = sp.get(n)
+                    {
+                        matched.push((i.source.id.clone(), i.source.kind, *span));
+                    }
+                }
+            }
+            for k in p.condition_keys(Some(action), on, &ctx) {
+                if ctx.values(&k.to_ascii_lowercase()).is_none() && !missing.iter().any(|m| m.eq_ignore_ascii_case(&k)) {
+                    missing.push(k);
+                }
+            }
+        };
+        for i in &own {
+            look(i, false, true);
+        }
+        for i in &bounds {
+            look(i, false, deny);
+        }
+        if let Some(i) = &resource_policy {
+            look(i, true, deny || rv.allow.is_some());
+        }
+        let mut r = format!("{}{}{}", el("EvalActionName", action), el("EvalResourceName", resource), el("EvalDecision", decision));
+        r.push_str(&statements_xml(&matched));
+        r.push_str(&format!("<MissingContextValues>{}</MissingContextValues>", missing.iter().map(|m| format!("<member>{}</member>", escape(m))).collect::<String>()));
+        if !bounds.is_empty() {
+            r.push_str(&format!("<PermissionsBoundaryDecisionDetail><AllowedByPermissionsBoundary>{}</AllowedByPermissionsBoundary></PermissionsBoundaryDecisionDetail>", v.bounded && !v.deny));
+        }
+        if resource_policy.is_some() {
+            let identity_decision = if v.deny { "explicitDeny" } else if v.allowed() { "allowed" } else { "implicitDeny" };
+            let resource_decision = if rv.deny { "explicitDeny" } else if rv.allow.is_some() { "allowed" } else { "implicitDeny" };
+            r.push_str(&format!("<EvalDecisionDetails><entry><key>IAM Policy</key><value>{identity_decision}</value></entry><entry><key>Resource Policy</key><value>{resource_decision}</value></entry></EvalDecisionDetails>"));
+        }
+        r
+    };
+    // (A page has at most 1,000, and one more says that there are others.)
+    page(c.p, (from..all.min(from + 1001)).collect(), key, evaluate, "EvaluationResults")
 }
 
 fn context_keys(c: &Call, principal: bool) -> Result<String, StsError> {
@@ -432,6 +450,8 @@ mod tests {
         assert_eq!(&one_line[s[0].0.1 - 1..s[0].1.1 - 1], r#"{"Effect":"Allow","Action":"s3:*","Resource":"*"}"#);
         let pretty = "{\n  \"Statement\": {\n    \"Effect\": \"Allow\",\n    \"Action\": \"s3:*\",\n    \"Resource\": \"*\"\n  }\n}";
         assert_eq!(statement_spans(pretty), vec![((2, 16), (6, 4))]);
+        let several = "{\"Statement\": [\n {\"Sid\": \"é\"}, {\"Sid\": \"b\"},\n\n  {\"Sid\": \"c\"}]}";
+        assert_eq!(statement_spans(several), vec![((2, 2), (2, 14)), ((2, 16), (2, 28)), ((4, 3), (4, 15))]);
         let tricky = r#"{"Id":"{[\"x","Statement":[{"Sid":"}]","Effect":"Allow","Action":"*","Resource":"*","Condition":{"Bool":{"aws:SecureTransport":"true"}}}]}"#;
         let t = statement_spans(tricky);
         assert_eq!(t.len(), 1);

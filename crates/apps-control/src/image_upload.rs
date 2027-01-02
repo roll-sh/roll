@@ -61,7 +61,8 @@ impl Archive {
     }
 }
 
-/// Bytes on the disk, counted until it's let go.
+/// Bytes on the disk, counted until it's let go. (All of them take half of what's free: the fleet's builder makes a file nearly as
+/// large of each. And what counts as free leaves some of the disk, `roll_uploads::disk_room`.)
 struct Held {
     all: Arc<AtomicU64>,
     mine: u64,
@@ -99,8 +100,9 @@ impl Write for Written {
         while self.left < b.len() as u64 {
             let free = roll_uploads::disk_room(&self.dir).unwrap_or(u64::MAX);
             if !self.held.more(LOOKS_AGAIN, free) {
-                tracing::warn!(free_mib = free >> 20, held_mib = self.held.all.load(Ordering::SeqCst) >> 20, "apps: no room on this node's disk for an uploaded image");
-                return Err(std::io::Error::other("this server's disk has no room for the image now: deploy it again in a moment"));
+                let (mine, all) = (self.held.mine, self.held.all.load(Ordering::SeqCst));
+                tracing::warn!(free_mib = free >> 20, held_mib = all >> 20, "apps: no room on this node's disk for an uploaded image");
+                return Err(std::io::Error::other(format!("this server's disk is too full for the image, of which {} MiB are unpacked: deploy it again later, or a smaller one", mine >> 20)));
             }
             self.left += LOOKS_AGAIN;
         }
@@ -129,9 +131,11 @@ impl<R: Read> Read for UpTo<R> {
 }
 
 impl Room {
-    /// `input` unpacked to the new file `out` without its names, and the image's platform.
-    pub(crate) async fn unpack(&self, input: impl Read + Send + 'static, out: PathBuf) -> anyhow::Result<(Archive, Option<String>)> {
+    /// What `input` fetches, unpacked to the new file `out` without its names, and the image's platform. (Fetched in its turn: it
+    /// lies on the disk too.)
+    pub(crate) async fn unpack<R: Read + Send + 'static>(&self, input: impl Future<Output = anyhow::Result<R>>, out: PathBuf) -> anyhow::Result<(Archive, Option<String>)> {
         let one = tokio::time::timeout(WAITS, self.one.clone().acquire_owned()).await.map_err(|_| anyhow::anyhow!("this server is unpacking other images: deploy it again in a moment"))??;
+        let input = input.await?;
         let held = Held { all: self.held.clone(), mine: 0 };
         // (It goes on if nobody waits for it any more, and all of it is let go when it ends.)
         tokio::task::spawn_blocking(move || {
@@ -406,7 +410,7 @@ mod tests {
         let room = std::sync::Arc::new(super::Room::default());
         let held = || room.held.load(std::sync::atomic::Ordering::SeqCst);
         let (a, b) = (dir.path().join("files/a"), dir.path().join("files/b"));
-        let image = || std::io::Cursor::new(archive(&[("manifest.json", "[]")]));
+        let image = async || Ok(std::io::Cursor::new(archive(&[("manifest.json", "[]")])));
         let ((one, _), (two, _)) = tokio::try_join!(room.unpack(image(), a.clone()), room.unpack(image(), b.clone())).unwrap();
         assert!(one.path() == a && a.exists() && b.exists() && held() > 0);
         let both = held();
@@ -414,7 +418,27 @@ mod tests {
         assert!(!a.exists() && held() == both / 2);
         drop(two);
         // One that isn't an image leaves nothing either.
-        assert!(room.unpack(std::io::Cursor::new(archive(&[("hello.txt", "hi")])), a.clone()).await.is_err());
+        assert!(room.unpack(async { Ok(std::io::Cursor::new(archive(&[("hello.txt", "hi")]))) }, a.clone()).await.is_err());
         assert!(!a.exists() && !b.exists() && held() == 0);
+    }
+
+    /// Storage that stops in the middle of one image doesn't keep the turn from the next.
+    #[tokio::test(start_paused = true)]
+    async fn an_image_that_stops_coming_gives_its_turn_back() {
+        use futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let room = super::Room::default();
+        let whole = archive(&[("manifest.json", "[]")]);
+        let image = async |stops: bool| {
+            let half = futures::stream::iter([Ok(bytes::Bytes::from(whole[..512].to_vec()))]);
+            let rest = futures::stream::iter((!stops).then(|| Ok(bytes::Bytes::from(whole[512..].to_vec()))));
+            let end = futures::stream::poll_fn(move |_| if stops { std::task::Poll::Pending } else { std::task::Poll::Ready(None) });
+            let mut file = Vec::new();
+            crate::uploads::arrives(half.chain(rest).chain(end), &mut file).await?;
+            Ok(std::io::Cursor::new(file))
+        };
+        let (stuck, next) = tokio::join!(room.unpack(image(true), dir.path().join("a")), room.unpack(image(false), dir.path().join("b")));
+        assert!(stuck.err().unwrap().to_string().contains("for 60 s"));
+        assert!(next.unwrap().0.path().exists());
     }
 }

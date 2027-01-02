@@ -1972,10 +1972,16 @@ async fn a_compaction_counts_once_the_catalog_has_it() {
             let db = f.db.clone();
             blocking(move || db.write(|c| -> code_sql::Result<()> { c.execute(q, ()).map(drop) }).unwrap())
         };
-        sql("CREATE TRIGGER refuse BEFORE INSERT ON chunks WHEN NEW.key LIKE '%.c%' BEGIN SELECT RAISE(ABORT, 'refused'); END").await;
+        let pg = f.db.backend() == code_sql::Backend::Postgres;
+        if pg {
+            sql("CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''refused''; END'").await;
+            sql("CREATE TRIGGER refuse BEFORE INSERT ON chunks FOR EACH ROW WHEN (NEW.key LIKE '%.c%') EXECUTE FUNCTION refuse()").await;
+        } else {
+            sql("CREATE TRIGGER refuse BEFORE INSERT ON chunks WHEN NEW.key LIKE '%.c%' BEGIN SELECT RAISE(ABORT, 'refused'); END").await;
+        }
         let was = chunks(&a, &id, "state");
         assert!(a.broker.compact_partition(&s, &t, &p, &log).await.is_err());
-        sql("DROP TRIGGER refuse").await;
+        sql(if pg { "DROP TRIGGER refuse ON chunks" } else { "DROP TRIGGER refuse" }).await;
         assert_eq!(chunks(&a, &id, "state"), was);
         let all = a.broker.objects.list(&format!("streams/{id}/")).await.unwrap();
         let (first, bytes) = all.into_iter().find(|(k, _)| k.contains(".c")).expect("the compacted chunk");

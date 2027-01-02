@@ -1400,67 +1400,109 @@ fn resource_matches(pattern: &[Place], resource: &str, one: Option<bool>) -> boo
 /// Every place in the pattern a name read so far can have come to is one bit, so a pattern full of `*`
 /// costs no more than another of its length: a replication configuration asks this for a thousand rules.
 fn matches_from(pattern: &[Place], stem: &str, one: bool) -> bool {
-    let mut p = pattern.to_vec();
-    // Several `*` in a row say what one says.
-    p.dedup_by(|b, a| *a == Place::Run && *b == Place::Run);
-    // The places are 0 to `p.len()`, its end.
-    let words = p.len() / 64 + 1;
-    let set = |bits: &mut [u64], i: usize| bits[i / 64] |= 1 << (i % 64);
-    // The places with a `*`, with a `?`, and with each character of `stem`.
-    let (mut stars, mut any) = (vec![0u64; words], vec![0u64; words]);
-    let mut of: HashMap<char, Vec<u64>> = stem.chars().map(|c| (c, Vec::new())).collect();
-    for (i, c) in p.iter().enumerate() {
-        match c {
-            Place::Run => set(&mut stars, i),
-            Place::One => set(&mut any, i),
-            Place::Is(c) => {
-                if let Some(bits) = of.get_mut(c) {
-                    if bits.is_empty() {
-                        bits.resize(words, 0);
-                    }
-                    set(bits, i);
-                }
-            }
-        }
-    }
-    // A `*` may take nothing, so its place is also the next one.
-    let pass = |at: &mut [u64]| {
-        let mut carry = 0;
-        for (a, s) in at.iter_mut().zip(&stars) {
-            let on = *a & s;
-            *a |= on << 1 | carry;
-            carry = on >> 63;
-        }
-    };
-    // One more character: a `*` stays where it is, `?` and the character itself go on. `None`: a
-    // character that only `*` and `?` take.
-    let step = |at: &mut [u64], c: Option<&[u64]>| {
-        let mut carry = 0;
-        for i in 0..words {
-            let on = at[i] & (any[i] | c.map_or(0, |c| c[i]));
-            at[i] = at[i] & stars[i] | on << 1 | carry;
-            carry = on >> 63;
-        }
-        pass(at);
-    };
-    let mut at = vec![0u64; words];
-    at[0] = 1;
-    pass(&mut at);
-    for c in stem.chars() {
-        step(&mut at, of.get(&c).map(Vec::as_slice).filter(|b| !b.is_empty()));
-        if at.iter().all(|w| *w == 0) {
-            return false;
-        }
+    let mut p = Reached::new(pattern, stem);
+    if !p.read(stem) {
+        return false;
     }
     if one {
         return true;
     }
     // Every length, as far as a pattern can tell them apart or a key can go.
-    (0..=p.len().clamp(1, 1024)).all(|_| {
-        let ends = at[p.len() / 64] >> (p.len() % 64) & 1 == 1;
-        step(&mut at, None);
+    (0..=p.len.clamp(1, 1024)).all(|_| {
+        let ends = p.ends();
+        p.step(None);
         ends
     })
+}
+
+/// The places of a pattern that a name read so far can have come to: 0 to `len`, its end, a bit each.
+struct Reached {
+    len: usize,
+    at: Vec<u64>,
+    /// The places with a `*`, with a `?`, and with each character of the name that the pattern has.
+    stars: Vec<u64>,
+    any: Vec<u64>,
+    of: Vec<Vec<u64>>,
+    /// Which of `of` is a character's, and one more: 0 is none.
+    ascii: [u8; 128],
+    others: HashMap<char, usize>,
+}
+
+impl Reached {
+    /// Before the first character of a `name`.
+    fn new(pattern: &[Place], name: &str) -> Self {
+        let mut p = pattern.to_vec();
+        // Several `*` in a row say what one says.
+        p.dedup_by(|b, a| *a == Place::Run && *b == Place::Run);
+        let words = p.len() / 64 + 1;
+        let set = |bits: &mut [u64], i: usize| bits[i / 64] |= 1 << (i % 64);
+        let (mut stars, mut any) = (vec![0u64; words], vec![0u64; words]);
+        let mut of: HashMap<char, Vec<u64>> = name.chars().map(|c| (c, Vec::new())).collect();
+        for (i, c) in p.iter().enumerate() {
+            match c {
+                Place::Run => set(&mut stars, i),
+                Place::One => set(&mut any, i),
+                Place::Is(c) => {
+                    if let Some(bits) = of.get_mut(c) {
+                        if bits.is_empty() {
+                            bits.resize(words, 0);
+                        }
+                        set(bits, i);
+                    }
+                }
+            }
+        }
+        let mut at = vec![0u64; words];
+        // (A `*` at the beginning may take nothing.)
+        at[0] = 1 | (stars[0] & 1) << 1;
+        let mut r = Self { len: p.len(), at, stars, any, of: Vec::new(), ascii: [0; 128], others: HashMap::new() };
+        for (c, bits) in of.into_iter().filter(|(_, bits)| !bits.is_empty()) {
+            r.of.push(bits);
+            // (At most 128 of them are ASCII, but others may come first.)
+            match (r.ascii.get_mut(c as usize), u8::try_from(r.of.len())) {
+                (Some(n), Ok(which)) => *n = which,
+                _ => drop(r.others.insert(c, r.of.len())),
+            }
+        }
+        r
+    }
+
+    /// One more character: a `*` stays where it is, `?` and the character itself go on. `None`: a
+    /// character that only `*` and `?` take. False: nothing is reached any more.
+    fn step(&mut self, c: Option<char>) -> bool {
+        let which = c.map_or(0, |c| match self.ascii.get(c as usize) {
+            Some(n) if *n > 0 => usize::from(*n),
+            _ if self.others.is_empty() => 0,
+            _ => self.others.get(&c).copied().unwrap_or(0),
+        });
+        let (mut went, mut passed, mut some) = (0, 0, 0);
+        let places = self.at.iter_mut().zip(&self.stars).zip(&self.any);
+        let mut go = |at: &mut u64, stars: u64, takes: u64| {
+            let on = *at & takes;
+            let now = *at & stars | on << 1 | went;
+            went = on >> 63;
+            // A `*` may take nothing, so its place is also the next one.
+            let on = now & stars;
+            *at = now | on << 1 | passed;
+            passed = on >> 63;
+            some |= *at;
+        };
+        match which.checked_sub(1) {
+            Some(n) => places.zip(&self.of[n]).for_each(|(((at, stars), any), is)| go(at, *stars, any | is)),
+            None => places.for_each(|((at, stars), any)| go(at, *stars, *any)),
+        }
+        some != 0
+    }
+
+    /// False: no name that begins so matches.
+    fn read(&mut self, name: &str) -> bool {
+        name.chars().all(|c| self.step(Some(c)))
+    }
+
+    /// Whether the name that was read matches.
+    fn ends(&self) -> bool {
+        self.at[self.len / 64] >> (self.len % 64) & 1 == 1
+    }
 }
 
 /// An ARN against a condition's, as IAM compares them: each of the six parts between the colons by
@@ -1488,7 +1530,14 @@ fn matches(p: &[Place], value: &str) -> bool {
     // Iterative matching with backtracking to the last `*` (linear in practice).
     let (mut i, mut j) = (0usize, 0usize);
     let (mut star, mut mark) = (None::<usize>, 0usize);
+    let mut left = 4 * (p.len() + v.len());
     while j < v.len() {
+        // (A pattern and a name can be made for each other so that it goes back again and again: that other way doesn't.)
+        if left == 0 {
+            let mut r = Reached::new(p, value);
+            return r.read(value) && r.ends();
+        }
+        left -= 1;
         match p.get(i) {
             Some(Place::Run) => {
                 star = Some(i);
@@ -1976,6 +2025,84 @@ mod tests {
         assert!(!wildcard("arn:aws:s3:::bkt/*", "arn:aws:s3:::bkt", false));
         assert!(wildcard("*a*b*", "xxaxxbxx", false));
         assert!(!wildcard("*a*b", "xxaxxbxxc", false));
+    }
+
+    /// Both ways of matching say the same as the plain definition, on many random patterns and names.
+    #[test]
+    fn all_ways_of_matching_agree() {
+        fn plain(p: &[Place], v: &[char]) -> bool {
+            let mut row = vec![false; v.len() + 1];
+            row[0] = true;
+            for c in p {
+                let was = row.clone();
+                for n in 0..=v.len() {
+                    row[n] = match c {
+                        Place::Run => was[..=n].contains(&true),
+                        Place::One => n > 0 && was[n - 1],
+                        Place::Is(c) => n > 0 && was[n - 1] && v[n - 1] == *c,
+                    };
+                }
+            }
+            row[v.len()]
+        }
+        let mut x = 42u64;
+        let mut below = |n: u64| {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (x >> 33) % n
+        };
+        let (mut yes, mut long) = (0, 0);
+        for round in 0..20_000 {
+            // Few characters, so that much fits nearly; some longer than a word of bits.
+            let most = if round % 10 == 0 { 200 } else { 12 };
+            let mut p: Vec<Place> = (0..below(most)).map(|_| [Place::Run, Place::One, Place::Is('a'), Place::Is('b'), Place::Is('é')][below(5) as usize]).collect();
+            let mut v: String = (0..below(most)).map(|_| ['a', 'a', 'b', 'é', '*'][below(5) as usize]).collect();
+            if round % 3 == 0 {
+                // A name made of the pattern.
+                v = p.iter().map(|c| match c { Place::Run => "ab".repeat(below(3) as usize), Place::One => "b".into(), Place::Is(c) => c.to_string() }).collect();
+            }
+            if round % 7 == 0 {
+                // One that goes back again and again.
+                p = [vec![Place::Run], vec![Place::Is('a'); below(70) as usize], vec![Place::Is('b')]].concat().repeat(1 + below(3) as usize);
+                v = "a".repeat(below(300) as usize) + ["", "b", "ab"][below(3) as usize];
+            }
+            let want = plain(&p, &v.chars().collect::<Vec<_>>());
+            let mut r = Reached::new(&p, &v);
+            assert_eq!((matches(&p, &v), r.read(&v) && r.ends()), (want, want), "{p:?} {v}");
+            yes += u32::from(want);
+            long += u32::from(p.len() > 64);
+        }
+        assert!(yes > 2000 && long > 500, "{yes} match, {long} are long");
+        // The names that begin with a stem, by every short ending: whether one matches, or all do ('x' stands for what no pattern has).
+        let mut endings = vec![String::new()];
+        let mut from = 0;
+        for _ in 0..5 {
+            let to = endings.len();
+            for n in from..to {
+                endings.extend(['a', 'b', 'é', 'x'].map(|c| format!("{}{c}", endings[n])));
+            }
+            from = to;
+        }
+        let (mut ones, mut alls) = (0, 0);
+        for _ in 0..1000 {
+            let p: Vec<Place> = (0..below(5)).map(|_| [Place::Run, Place::Run, Place::One, Place::Is('a'), Place::Is('b'), Place::Is('é')][below(6) as usize]).collect();
+            let stem: String = (0..below(5)).map(|_| ['a', 'b', 'é', 'x'][below(4) as usize]).collect();
+            let mut fit = endings.iter().map(|e| plain(&p, &format!("{stem}{e}").chars().collect::<Vec<_>>()));
+            let (one, all) = (fit.clone().any(|m| m), fit.all(|m| m));
+            assert_eq!((matches_from(&p, &stem, true), matches_from(&p, &stem, false)), (one, all), "{p:?} {stem}");
+            ones += u32::from(one && !all);
+            alls += u32::from(all);
+        }
+        assert!(ones > 50 && alls > 50, "{ones} have one, {alls} have all");
+        // More characters than a byte numbers, ASCII among them.
+        let all: Vec<char> = ('!'..='~').filter(|c| !"*?".contains(*c)).chain('\u{4e00}'..'\u{5000}').collect();
+        for (from, to) in [(0, all.len()), (80, 400), (0, 90)] {
+            let p: Vec<Place> = all[from..to].iter().flat_map(|c| [Place::Run, Place::Is(*c)]).collect();
+            let name: String = all[from..to].iter().flat_map(|c| ['x', *c]).collect();
+            let mut r = Reached::new(&p, &name);
+            assert!(r.read(&name) && r.ends());
+            let mut r = Reached::new(&p, &name[1..]);
+            assert!(!(r.read(name.trim_end_matches(all[to - 1])) && r.ends()));
+        }
     }
 
     /// A key may hold any character: a pattern covers what's under it whatever the names are.

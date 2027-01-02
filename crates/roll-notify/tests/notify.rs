@@ -72,7 +72,7 @@ async fn setup() -> Setup {
     let app = Router::new().route("/in", post(hear)).with_state(heard.clone());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     let dir = tempfile::tempdir().unwrap();
-    let db = code_sql::Db::open_sqlite(&dir.path().join("notify.db"), code_sql::SqliteOptions::default()).unwrap();
+    let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("notify.db")), "notify").unwrap();
     let keys = roll_keyring::DeploymentKeys::new("k".repeat(32).into(), None, None).unwrap();
     let mail = Arc::new(Mail::default());
     let on_call = OnCall { pagerduty_us: url.clone(), ..Default::default() };

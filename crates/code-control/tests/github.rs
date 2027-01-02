@@ -4493,3 +4493,76 @@ async fn attempts_cut_off_are_no_failures_but_not_without_end() {
     let (state, _, _, next_at) = row("fails").unwrap();
     assert!(state == "pending" && next_at - sql.now_ms().unwrap() <= 2_000, "{next_at}");
 }
+
+/// Commits of a fork on the mock GitHub, the newest last, which no branch there names: only its pull request `n` (from `eve/app`) does.
+async fn from_a_fork(g: &GitHub, tmp: &std::path::Path, w: &std::path::Path, n: u64, commits: usize) -> Vec<String> {
+    let branch = format!("fork-{n}");
+    git(tmp, w, &["checkout", "-q", "-b", &branch, "main"]);
+    let mut shas = Vec::new();
+    for i in 0..commits {
+        write(w, &format!("{branch}.txt"), &format!("{i}\n"));
+        git(tmp, w, &["add", "-A"]);
+        git(tmp, w, &["commit", "-qm", &format!("fork {n}: {i}")]);
+        shas.push(rev(tmp, w, &branch));
+    }
+    git(tmp, w, &["push", "-q", "origin", &branch]);
+    git(tmp, w, &["push", "-q", "origin", "--delete", &branch]);
+    git(tmp, w, &["checkout", "-q", "main"]);
+    let mut pr = pr_json(&g.mock, n, &branch, shas.last().unwrap(), &rev(tmp, w, "main"));
+    pr["head"]["repo"] = json!({ "id": 99, "name": "app", "full_name": "eve/app", "private": false, "default_branch": "main", "fork": true, "owner": { "login": "eve", "id": 66, "type": "User" } });
+    g.mock.pulls.lock().insert(n, pr);
+    shas
+}
+
+/// Which of `shas` the repo has, and whether each is known as code from outside.
+fn known(a: &App, repo_id: &str, shas: &[String]) -> Vec<Option<bool>> {
+    shas.iter()
+        .map(|sha| {
+            let cs = a.code.store.resolve(repo_id, sha).unwrap()?;
+            Some(!a.code.db.outside_of(repo_id, &[code_control::cs_id(&cs)]).unwrap().is_empty())
+        })
+        .collect()
+}
+
+/// Every commit of a fork's pull request is known as code from outside before it's there: with the repo's first import, and from a
+/// delivery, also when the first attempt ends in the middle. One that isn't marked is found when the repo is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_commit_of_a_fork_is_known_as_code_from_outside() {
+    let g = github_mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let w = seed(tmp.path(), &format!("{}/git/acme/app.git", g.base));
+    let first = from_a_fork(&g, tmp.path(), &w, 31, 3).await;
+    let a = app(None);
+    enable(&a, &g, quiet_mirror());
+    let id = connect(&a).await;
+    until("the pull request's change", || async { !a.code.db.sql().query("SELECT id FROM changes WHERE github_pr = 31", (), |r| r.get::<_, String>(0)).unwrap().is_empty() }).await;
+    assert_eq!(known(&a, &id, &first), [Some(true); 3], "with the first import");
+    assert_eq!(known(&a, &id, &[rev(tmp.path(), &w, "main"), rev(tmp.path(), &w, "feature")]), [Some(false); 2], "the repository's own");
+
+    // The mark can't be written: nothing of it is stored, so the next attempt brings all of it.
+    let second = from_a_fork(&g, tmp.path(), &w, 32, 3).await;
+    let opened = json!({ "action": "opened", "number": 32, "repository": repo_json(&g.mock), "installation": { "id": INSTALLATION }, "pull_request": g.mock.pulls.lock()[&32] });
+    let sql = a.code.db.sql();
+    sql.execute("ALTER TABLE outside_changesets RENAME TO outside_changesets_away", ()).unwrap();
+    assert!(!hook(&a, "pull_request", "fork-32", &opened, SECRET).await.is_success());
+    sql.execute("ALTER TABLE outside_changesets_away RENAME TO outside_changesets", ()).unwrap();
+    assert_eq!(known(&a, &id, &second), [None; 3], "stored without its mark");
+    assert_eq!(hook(&a, "pull_request", "fork-32", &opened, SECRET).await, StatusCode::OK);
+    assert_eq!(known(&a, &id, &second), [Some(true); 3]);
+
+    // Only the heads are marked. One grew from a branch of the team's.
+    for sha in [&first[0], &first[1], &second[0], &second[1]] {
+        let cs = code_control::cs_id(&a.code.store.resolve(&id, sha).unwrap().unwrap());
+        sql.execute("DELETE FROM outside_changesets WHERE repo_id = ? AND changeset = ?", [id.as_str(), cs.as_str()]).unwrap();
+    }
+    assert_eq!(known(&a, &id, &first), [Some(false), Some(false), Some(true)]);
+    let team = a.code.store.resolve(&id, &second[0]).unwrap();
+    a.code.store.update_ref(&id, "refs/heads/team", code_store::Expect::Absent, team).await.unwrap();
+    sql.execute("DELETE FROM github_marks WHERE key LIKE 'outside-found:%'", ()).unwrap();
+    let code = common::open_in(a.dir.path(), |_| {});
+    let b = App { router: code_control::api::router(code.clone()), code, dir: tempfile::tempdir().unwrap() };
+    enable(&b, &g, quiet_mirror());
+    until("they're looked for", || async { !sql.query("SELECT key FROM github_marks WHERE key LIKE 'outside-found:%'", (), |r| r.get::<_, String>(0)).unwrap().is_empty() }).await;
+    assert_eq!(known(&a, &id, &first), [Some(true); 3]);
+    assert_eq!(known(&a, &id, &second), [Some(false), Some(true), Some(true)], "the team's branch holds the first");
+}

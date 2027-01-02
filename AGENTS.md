@@ -398,6 +398,10 @@ The product should feel alive: dots react to the cursor and the marks "think". E
       touching the lander, `Store::advance` or the queue)
   - Local gates share one cargo package set (`scripts/lib/gate.sh`) so nothing builds twice. A
     new gate or suite uses it rather than its own `cargo test -p` calls.
+  - Before a release that touches SQL, run `pnpm test:stores [crate…]`: every suite whose product
+    keeps its records through `code-sql`, on one throwaway Postgres as on the fleet (CI has none
+    for them), and every statement written out in them prepared there. It says how many of a
+    suite's stores were on Postgres: a test opens its store with `Db::open_or_test`.
   - A test is added when it guards behaviour a person relies on and nothing else covers it: one
     per flow, not one per fix, and never for copy, layout, focus or animation details. The merge
     gate (`.github/workflows/ci.yml`) runs only what a change touches (`scripts/ci-changed.sh`; a

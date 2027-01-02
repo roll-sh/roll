@@ -190,6 +190,8 @@ pub struct Library {
 /// Only EVAL scripts count towards this; the oldest are dropped first.
 const MAX_EVAL_SCRIPTS: usize = 500;
 const LOAD_TIMEOUT_MS: u64 = 500;
+/// All libraries of one FUNCTION RESTORE, in a hosted database.
+const RESTORE_TIMEOUT_MS: u64 = 1000;
 /// A script during which Lua had more than this is logged.
 const LOGGED: usize = 40 << 20;
 
@@ -1242,7 +1244,9 @@ fn function_restore(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         crate::rdb::FunctionsPayloadError::Footer => Error::new("ERR DUMP payload version or checksum are wrong"),
         crate::rdb::FunctionsPayloadError::Message(m) => Error::msg(format!("ERR {m}")),
     })?;
-    cx.eng.scripting.restore_libraries(&codes, policy).map_err(|e| Error::msg(format!("ERR {e}")))?;
+    let stored = cx.client.internal || cx.mode == Mode::Replay || cx.cfg().maxmemory_cap == 0;
+    let (each, all) = if stored { (0, 0) } else { (LOAD_TIMEOUT_MS, RESTORE_TIMEOUT_MS) };
+    cx.eng.scripting.restore_libraries_within(&codes, policy, each, all).map_err(|e| Error::msg(format!("ERR {e}")))?;
     changed(cx);
     Ok(Reply::Ok)
 }

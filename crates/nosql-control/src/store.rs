@@ -264,9 +264,10 @@ pub const PG_SCHEMA: &str = "nosql_control";
 
 impl Store {
     /// The catalog in `target`: a SQLite file on one node (`<home>/nosql/nosql.db`), or the
-    /// system database's `nosql_control` schema in a cluster.
+    /// system database's `nosql_control` schema in a cluster. (In tests with
+    /// `ROLL_CODE_TEST_DATABASE` set, a fresh Postgres schema instead of the file.)
     pub fn open(target: &Target) -> anyhow::Result<Self> {
-        Self::on(Db::open(target)?)
+        Self::on(Db::open_or_test(target, PG_SCHEMA)?)
     }
 
     /// The catalog on an open database (creating or extending its tables).

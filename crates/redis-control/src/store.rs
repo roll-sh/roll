@@ -203,9 +203,10 @@ impl Store {
         Ok(Self { db })
     }
 
-    /// A catalog in a SQLite file of its own (one node).
+    /// A catalog in a SQLite file of its own (one node; in tests with `ROLL_CODE_TEST_DATABASE`
+    /// set, a fresh Postgres schema).
     pub fn sqlite(path: &std::path::Path) -> anyhow::Result<Self> {
-        Self::open(Db::open_sqlite(path, code_sql::SqliteOptions::default())?)
+        Self::open(Db::open_or_test(&code_sql::Target::Sqlite(path.to_path_buf()), "redis")?)
     }
 
     pub fn memory() -> anyhow::Result<Self> {

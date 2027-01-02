@@ -500,6 +500,7 @@ async fn execute_protocol_batch_inner(
     session: &mut SessionState,
     b: response::Batch,
 ) -> Result<Response> {
+    crate::auth::store::known(db).await?;
     let d = db.dialect();
     let kind = match b.kind {
         response::BatchKind::Logged => AstKind::Logged,

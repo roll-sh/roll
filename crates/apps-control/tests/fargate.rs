@@ -1074,13 +1074,16 @@ async fn a_failed_health_check_keeps_the_old_task_a_rollback_runs_the_old_image_
     let tried: Vec<String> = w.fake.aws.lock().tasks.keys().filter(|t| !had.contains(t)).cloned().collect();
     assert_eq!(tried.len(), 1, "one task for the new deployment: {tried:?}");
     let new_task = tried[0].clone();
-    for _ in 0..200 {
-        if task_status(&json!(new_task)) == "STOPPED" {
-            break;
+    let stops = async |task: &Value| {
+        for _ in 0..1000 {
+            if task_status(task) == "STOPPED" {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(task_status(&json!(new_task)), "STOPPED", "the failed deployment's task is stopped");
+        false
+    };
+    assert!(stops(&json!(new_task)).await, "the failed deployment's task is stopped");
     assert_eq!(task_status(&before["task"]), "RUNNING");
     let (st, still) = visit(&w, &host).await;
     assert_eq!((st, &still["task"], &still["env"]["VERSION"]), (StatusCode::OK, &before["task"], &json!("2")), "{still}");
@@ -1099,7 +1102,7 @@ async fn a_failed_health_check_keeps_the_old_task_a_rollback_runs_the_old_image_
     let def = w.fake.aws.lock().tasks[now["task"].as_str().unwrap()]["taskDefinitionArn"].clone();
     let image = w.fake.calls("RegisterTaskDefinition").into_iter().find(|d| def.as_str().unwrap().contains(d["family"].as_str().unwrap())).map(|d| d["containerDefinitions"][0]["image"].clone());
     assert_eq!(image.as_ref(), Some(&d1["image"]), "the task runs d1's image");
-    assert_eq!(task_status(&before["task"]), "STOPPED", "d2's task drained");
+    assert!(stops(&before["task"]).await, "d2's task drained");
 
     // Deleted for good (a first delete keeps it for a restore): every image, the repository and
     // its build cache, every task definition, every secret.

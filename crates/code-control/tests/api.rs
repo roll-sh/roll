@@ -2098,3 +2098,69 @@ async fn what_takes_long_has_places() {
     assert_eq!(anybody(&format!("{p}/tree/main/")).await.1["last_change_limit"], serde_json::Value::Null);
     assert!(anybody(&format!("{p}/ci")).await.1["problems"].to_string().contains("matches no file"));
 }
+
+/// The pages of a fork far behind: all its changesets are marked, those that landed aren't, and that takes one walk, however many they
+/// show and whoever asks. Where nobody can know, they count as the fork's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forks_pages_take_one_walk() {
+    let a = app(Some("admin-secret"));
+    let admin = async |method: &str, path: &str, body: serde_json::Value| {
+        let (s, v) = a.req(method, path, Some(body), Some("admin-secret")).await;
+        assert!(s.is_success(), "{method} {path}: {s} {v}");
+        v
+    };
+    admin("POST", "/v1/code/owners", json!({ "name": "acme", "kind": "org" })).await;
+    admin("POST", "/v1/code/repos", json!({ "owner": "acme", "name": "web", "visibility": "public" })).await;
+    let p = "/v1/code/repos/acme/web";
+    admin("POST", &format!("{p}/land"), json!({ "message": "first", "files": { "a.txt": { "content": "a\n" } } })).await;
+    let r = a.code.find_repo("acme", "web").unwrap();
+    let root = a.code.head(&r).unwrap();
+    let line = async |mut base: Option<code_store::ChangesetId>, dir: &str, n: usize| {
+        let mut made = Vec::new();
+        for i in 0..n {
+            let edit = (code_store::RepoPath::new(format!("{dir}/{}", i % 20)).unwrap(), code_store::Edit::Write { content: format!("{i}\n").into(), mode: code_store::Mode::Regular });
+            let new = code_store::NewChangeset { base, other_parents: vec![], author: code_store::Signature::now("octo", "octo@example.com"), committer: None, message: format!("{dir} {i}"), edits: vec![edit] };
+            base = Some(a.code.store.create_changeset(&r.id, new).await.unwrap());
+            made.push(base.unwrap());
+        }
+        made
+    };
+    let fork = line(root, "fork", 200).await;
+    let main = line(root, "main", 1_000).await;
+    a.code.land(&r, None, *main.last().unwrap(), None).await.unwrap();
+    let ids: Vec<String> = fork.iter().map(code_control::cs_id).collect();
+    a.code.db.mark_outside(&r.id, &ids).unwrap();
+    // (One that did land is known as the fork's too.)
+    a.code.db.mark_outside(&r.id, &[code_control::cs_id(&root.unwrap())]).unwrap();
+    let tip = ids.last().unwrap();
+    let get = async |path: String| {
+        let (s, v) = a.req("GET", &path, None, None).await;
+        assert_eq!(s.as_u16(), 200, "{path}: {v}");
+        v
+    };
+    let before = a.code.walks_apart();
+    let log = get(format!("{p}/log?rev={tip}&limit=200")).await;
+    let marked = |v: &serde_json::Value, list: &str| v[list].as_array().unwrap().iter().filter(|i| i["outside"] == true).count();
+    assert_eq!((log["outside"] == true, marked(&log, "items")), (true, 200));
+    let rest = get(format!("{p}/log?rev={tip}&limit=200&cursor={}", log["cursor"].as_str().unwrap())).await;
+    assert_eq!((rest["items"].as_array().unwrap().len(), marked(&rest, "items")), (1, 0), "what landed isn't the fork's");
+    for path in [format!("{p}/tree/{tip}/"), format!("{p}/changesets/{tip}"), format!("{p}/blame/{tip}/fork/1"), format!("{p}/compare/main...{tip}"), format!("{p}/compare/{tip}...main"), format!("{p}/statuses/{tip}")] {
+        assert_eq!(get(path.clone()).await["outside"], true, "{path}");
+    }
+    assert_eq!(a.req("GET", &format!("{p}/log?limit=500"), None, None).await.1["outside"], serde_json::Value::Null);
+    // (The short look, and the whole one with a place.)
+    assert_eq!(a.code.walks_apart() - before, 2);
+
+    // A page that goes on from a changeset of another fork's shows that fork's, whatever it was asked about.
+    let other: Vec<String> = line(root, "other", 3).await.iter().map(code_control::cs_id).collect();
+    a.code.db.mark_outside(&r.id, &other).unwrap();
+    for rev in ["".to_string(), "rev=main&".into(), format!("rev={tip}&"), format!("rev={}&", other[2])] {
+        let v = get(format!("{p}/log?{rev}cursor={}", other[2])).await;
+        let shown: Vec<(&str, bool)> = v["items"].as_array().unwrap().iter().map(|i| (i["id"].as_str().unwrap(), i["outside"] == true)).collect();
+        assert_eq!(shown, [(other[1].as_str(), true), (other[0].as_str(), true), (code_control::cs_id(&root.unwrap()).as_str(), false)], "{rev}");
+        assert_eq!(v["outside"], true, "{rev}");
+    }
+    assert_eq!(get(format!("{p}/log?rev=&cursor=")).await["items"][0]["id"], code_control::cs_id(main.last().unwrap()).as_str(), "empty ones are none");
+    let v = get(format!("{p}/log?cursor={}", code_control::cs_id(&main[99]))).await;
+    assert_eq!((&v["outside"], marked(&v, "items")), (&serde_json::Value::Null, 0), "the default branch's own pages");
+}

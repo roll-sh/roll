@@ -457,6 +457,87 @@ async fn batches_by_size_and_timeout() {
     assert_eq!(outs, vec![json!([4]), json!([1, 2, 3])]);
 }
 
+/// An event that's too much for a function's expression doesn't start that one, and is in nobody's way: not in
+/// another function's, nor in that of the events after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_too_large_for_an_expression_holds_up_nothing() {
+    let env = env().await;
+    let app = MockApp::start("large").await;
+    let much = vec!["event.data.s"; 250].join(" + ");
+    let n = |ctx: &mut common::Ctx| Ok(json!(ctx.events.iter().map(|e| e["data"]["n"].clone()).collect::<Vec<_>>()));
+    let on = json!([{ "event": "row" }]);
+    app.function(json!({ "id": "filtered", "triggers": [{ "event": "row", "if": format!("{much} != ''") }] }), n);
+    app.function(json!({ "id": "batched", "batch": { "max_size": 2, "timeout_ms": 60_000 }, "concurrency": [{ "limit": 9, "key": much }], "triggers": on }), n);
+    app.function(json!({ "id": "debounced", "debounce": { "period_ms": 200 }, "throttle": { "limit": 9, "period_ms": 1000, "key": much }, "triggers": on }), n);
+    app.function(json!({ "id": "counted", "rate_limit": { "limit": 2, "period_ms": 60_000 }, "idempotency": format!("event.data.n + {much}"), "triggers": on }), n);
+    app.function(json!({ "id": "other", "triggers": on }), n);
+    app.sync(&env).await;
+    for (n, size) in [(1, 900_000), (2, 3), (3, 3)] {
+        env.post("/events", json!({ "name": "row", "data": { "n": n, "s": "a".repeat(size) } })).await;
+    }
+    for (id, outputs) in [("other", vec![json!([1]), json!([2]), json!([3])]), ("filtered", vec![json!([2]), json!([3])]), ("counted", vec![json!([2]), json!([3])]), ("batched", vec![json!([2, 3])]), ("debounced", vec![json!([3])])] {
+        eventually(5000, id, || async { env.runs(id).await.iter().filter(|r| r["status"] == "completed").count() == outputs.len() }).await;
+        let mut got: Vec<Value> = env.runs(id).await.iter().map(|r| r["output"].clone()).collect();
+        got.sort_by_key(|o| o[0].as_i64());
+        assert_eq!(got, outputs, "{id}");
+    }
+}
+
+/// An event that many functions are asked about leaves room for everybody else in between. (On one thread, so
+/// whoever holds it is seen.)
+#[tokio::test]
+async fn an_event_many_functions_look_at_lets_others_go_on() {
+    let env = env().await;
+    let app = MockApp::start("many").await;
+    let cond = format!("{} == 1", vec!["event.data.n"; 200].join(" + "));
+    for i in 0..1500 {
+        app.function(json!({ "id": format!("f{i}"), "triggers": [{ "event": "row", "if": cond }] }), |_| Ok(json!(1)));
+    }
+    app.sync(&env).await;
+    // (Without a worker: this is about the event alone.)
+    env.take_worker().unwrap().shutdown().await;
+    let longest = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+    let other = tokio::spawn({
+        let longest = longest.clone();
+        async move {
+            let mut last = std::time::Instant::now();
+            loop {
+                tokio::task::yield_now().await;
+                let mut l = longest.lock().unwrap();
+                *l = l.max(last.elapsed());
+                last = std::time::Instant::now();
+            }
+        }
+    });
+    tokio::task::yield_now().await;
+    let began = std::time::Instant::now();
+    env.post("/events", json!({ "name": "row", "data": { "n": 1 } })).await;
+    let (all, longest) = (began.elapsed(), *longest.lock().unwrap());
+    other.abort();
+    println!("all of it {all:?}, the longest without a turn {longest:?}");
+    assert!(longest * 4 < all, "{longest:?} of {all:?} without a turn for anybody else");
+}
+
+/// So does a worker that has many queues to look through, with nothing in them. (On one thread, as above.)
+#[tokio::test]
+async fn a_worker_with_many_queues_lets_others_go_on() {
+    let env = env().await;
+    let app = MockApp::start("idle").await;
+    for i in 0..1500 {
+        app.function(json!({ "id": format!("f{i}"), "triggers": [{ "event": "never" }] }), |_| Ok(json!(1)));
+    }
+    app.sync(&env).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (began, mut last, mut longest) = (std::time::Instant::now(), std::time::Instant::now(), Duration::ZERO);
+    while began.elapsed() < Duration::from_secs(3) {
+        tokio::task::yield_now().await;
+        longest = longest.max(last.elapsed());
+        last = std::time::Instant::now();
+    }
+    println!("the longest without a turn {longest:?}");
+    assert!(longest < Duration::from_millis(200), "{longest:?} without a turn for anybody else");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn idempotency_rate_limits_and_trigger_filters() {
     let env = env().await;
@@ -518,6 +599,33 @@ async fn singleton_skip_and_cancel() {
     let done: Vec<_> = replace.iter().filter(|r| r["status"] == "completed").collect();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0]["output"], 2, "the newer run wins");
+}
+
+/// A start that can't be made, because a key of its is too much, leaves the run alone that it would have replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_fails_cancels_nothing() {
+    let env = env().await;
+    let app = MockApp::start("replaced").await;
+    let much = vec!["event.data.s"; 250].join(" + ");
+    for (id, flow) in [("by-concurrency", json!({ "concurrency": [{ "limit": 9, "key": much }] })), ("by-throttle", json!({ "throttle": { "limit": 9, "period_ms": 1000, "key": much } }))] {
+        let mut def = json!({ "id": id, "singleton": { "mode": "cancel" }, "triggers": [{ "event": "never" }] });
+        def.as_object_mut().unwrap().extend(flow.as_object().unwrap().clone());
+        app.function(def, |ctx| {
+            ctx.sleep("hold", 800)?;
+            Ok(ctx.event["data"]["s"].clone())
+        });
+    }
+    app.sync(&env).await;
+    for id in ["by-concurrency", "by-throttle"] {
+        let path = format!("/functions/{id}/invoke");
+        env.post(&path, json!({ "data": { "s": "first" } })).await;
+        eventually(3000, "the first run to go on", || async { env.runs(id).await.iter().any(|r| r["status"] == "waiting") }).await;
+        let (status, answer) = env.call(Method::POST, &path, Some(json!({ "data": { "s": "a".repeat(900_000) } }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        eventually(5000, "the first run to end", || async { env.runs(id).await.iter().any(|r| r["status"] == "completed") }).await;
+        let runs = env.runs(id).await;
+        assert!(runs.len() == 1 && runs[0]["output"] == "first", "{id}: {runs:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

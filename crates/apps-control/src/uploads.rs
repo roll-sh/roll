@@ -6,11 +6,14 @@
 
 use crate::{Apps, Error, Result};
 use budget::Hold;
-use futures::StreamExt;
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
 use roll_uploads::Sent;
 use std::io::{Read, Seek};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
 impl From<roll_uploads::Error> for Error {
@@ -23,6 +26,21 @@ impl From<roll_uploads::Error> for Error {
             roll_uploads::Error::Failed(_) => Error::Internal(said),
         }
     }
+}
+
+/// So long nothing may come of an upload that's fetched from storage. (However long all of it takes.)
+const STOPS: Duration = Duration::from_secs(60);
+
+fn stopped() -> anyhow::Error {
+    anyhow::anyhow!("nothing came of the upload from storage for {} s: deploy it again", STOPS.as_secs())
+}
+
+/// All of `bytes`, written to `to`.
+pub(crate) async fn arrives(mut bytes: impl Stream<Item = anyhow::Result<Bytes>> + Unpin, to: &mut (impl AsyncWrite + Unpin)) -> anyhow::Result<()> {
+    while let Some(some) = tokio::time::timeout(STOPS, bytes.next()).await.map_err(|_| stopped())? {
+        to.write_all(&some?).await?;
+    }
+    Ok(to.flush().await?)
 }
 
 /// An archive that is stored. Unless a deployment takes it, it goes again.
@@ -95,11 +113,12 @@ impl Apps {
     /// to read it (a build that unpacks it): storage doesn't wait for them.
     pub(crate) async fn fetch_upload(&self, key: &str) -> anyhow::Result<Option<(std::fs::File, u64)>> {
         let Some(o) = &self.deps.objects else { return self.stored_file(key) };
-        let Some(size) = o.size(key).await? else { return Ok(None) };
+        let stream = tokio::time::timeout(STOPS, o.get_stream(key, None)).await.map_err(|_| stopped())??;
+        let Some((bytes, size)) = stream else { return Ok(None) };
         let dir = self.cfg.home.join("apps/files");
         tokio::fs::create_dir_all(&dir).await?;
         let mut file = tokio::fs::File::from_std(tempfile::tempfile_in(&dir)?);
-        o.download(key, &mut file).await?;
+        arrives(bytes, &mut file).await?;
         let mut file = file.into_std().await;
         file.rewind()?;
         Ok(Some((file, size)))
