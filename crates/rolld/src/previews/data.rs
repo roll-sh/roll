@@ -1247,15 +1247,19 @@ impl Queue {
         Ok(all.iter().find(|v| v["id"] == r#ref).or_else(|| all.iter().find(by_name)).cloned())
     }
 
-    /// The copy named `name`, if there's one that nobody recorded (a crash). That a vhost has the name isn't enough: anybody can
-    /// guess it and make one. Its row has to say that previews made it, which those from before it could don't ("other").
+    /// The copy named `name`, if there's one that nobody recorded (a crash), to go on with it. Not another vhost of that name.
     async fn unrecorded(&self, name: &str) -> anyhow::Result<Option<Value>> {
-        let ours = |v: &Value| v["made_by"] == "preview" || v["made_by"] == "other" && v["goes_by_name"] == true;
         match self.vhosts().await?.into_iter().find(|v| v["name"] == name) {
-            Some(v) if !ours(&v) => anyhow::bail!("there is a vhost {name} that roll previews didn't make"),
+            Some(v) if !made_by_previews(&v) => anyhow::bail!("there is a vhost {name} that roll previews didn't make"),
             v => Ok(v),
         }
     }
+}
+
+/// That a vhost has a copy's name isn't enough: anybody can guess it and make one. Its row has to say that previews made it, which
+/// those from before it could don't ("other").
+fn made_by_previews(v: &Value) -> bool {
+    v["made_by"] == "preview" || v["made_by"] == "other" && v["goes_by_name"] == true
 }
 
 /// A vhost's id.
@@ -1270,7 +1274,9 @@ impl Brancher for Queue {
     }
 
     async fn find(&self, _parent: &str, name: &str) -> anyhow::Result<Option<String>> {
-        self.unrecorded(name).await?.map(|v| vhost_id(&v)).transpose()
+        // (If somebody else's vhost has the name there's no copy. Else a preview could never be taken down.)
+        let copy = self.vhosts().await?.into_iter().find(|v| v["name"] == name && made_by_previews(v));
+        copy.map(|v| vhost_id(&v)).transpose()
     }
 
     async fn branch(&self, parent: &str, name: &str, _mode: Mode) -> anyhow::Result<Branched> {
@@ -2092,7 +2098,7 @@ mod tests {
         let info = mq_core::vhost::VHostInfo { name: "pv-1".into(), ..Default::default() };
         broker.make_vhost(info, Some(mq_core::vhost::PROJECT)).await.unwrap();
         q.delete(&parent, &copy.r#ref, "pv-1").await.unwrap();
-        assert!(q.find(&parent, "pv-1").await.is_err() && q.branch(&parent, "pv-1", Mode::Branch).await.is_err());
+        assert!(q.find(&parent, "pv-1").await.unwrap().is_none() && q.branch(&parent, "pv-1", Mode::Branch).await.is_err());
         assert!(q.reset(&parent, &copy.r#ref, None, "pv-1", Mode::Branch).await.is_err());
         assert_eq!((q.usage(&parent, &copy.r#ref).await.unwrap().bytes, queues("pv-1")), (0, Some(0)), "it's as it was");
 
