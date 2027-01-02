@@ -936,8 +936,11 @@ impl Follower {
                     let me = self.clone();
                     tokio::task::spawn_blocking(move || {
                         // (Before any of it is applied: it isn't in our log either then.)
-                        let cfg = me.db.engine(0).cfg.clone();
-                        redis_engine::commands::scripting::loads_end(&whole.effects, &cfg, super::LIBRARY_MS, super::LIBRARIES_MS)
+                        let (cfg, room) = {
+                            let eng = me.db.engine(0);
+                            (eng.cfg.clone(), eng.scripting.functions_room(&eng.cfg, |_| false))
+                        };
+                        redis_engine::commands::scripting::loads_end(&whole.effects, &cfg, room, super::LIBRARY_MS, super::LIBRARIES_MS)
                             .map_err(|e| Refused(format!("the primary's function libraries can't be loaded here: {e}")))?;
                         me.apply_whole(me.db.engine(0), whole)
                     })
@@ -1350,8 +1353,9 @@ fn load_full(db: &Database, data: &[u8], limit: Option<u64>) -> anyhow::Result<(
         return Err(Refused(format!("the primary has data in logical database {i}, and there are {} here", eng.dbs.len())).into());
     }
     loaded.map_err(|e| Refused(format!("the primary's data can't be read here: {e}")))?;
+    let room = eng.scripting.functions_room(&cfg, |_| true);
     eng.scripting
-        .restore_libraries_within(&functions, redis_engine::commands::scripting::RestorePolicy::Flush, super::LIBRARY_MS, super::LIBRARIES_MS)
+        .restore_libraries_within(&functions, redis_engine::commands::scripting::RestorePolicy::Flush, super::LIBRARY_MS, super::LIBRARIES_MS, room)
         .map_err(|e| Refused(format!("the primary's function libraries can't be loaded here: {e}")))?;
     eng.take_effects();
     Ok(())

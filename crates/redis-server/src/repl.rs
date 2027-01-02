@@ -441,7 +441,7 @@ pub struct Follower {
 pub(crate) fn move_in(dst: &mut redis_engine::Engine, src: &mut redis_engine::Engine) -> anyhow::Result<()> {
     let libraries: Vec<Vec<u8>> = src.scripting.library_codes().iter().map(|c| c.to_vec()).collect();
     dst.scripting
-        .restore_libraries_within(&libraries, redis_engine::commands::scripting::RestorePolicy::Flush, LIBRARY_MS, LIBRARIES_MS)
+        .restore_libraries_within(&libraries, redis_engine::commands::scripting::RestorePolicy::Flush, LIBRARY_MS, LIBRARIES_MS, usize::MAX)
         .map_err(|e| anyhow::anyhow!("the primary's functions: {e}"))?;
     let have = dst.scripting.libraries().len();
     if have < libraries.len() {

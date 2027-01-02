@@ -185,6 +185,7 @@ typedef struct MatchState {
 /* roll: searching counts as work, like instructions do, and `match' checks its depth as in Lua 5.2, and the stack (glue.c). */
 extern int roll_room (void);
 extern void roll_worked (lua_State *L, size_t *work);
+extern void roll_read (lua_State *L, size_t l);  /* (lstring.c) */
 #define WORK		1000000
 #define worked(ms,n)	{ if (((ms)->work += (size_t)(n)) >= WORK) roll_worked((ms)->L, &(ms)->work); }
 #define MAXDEPTH	2000
@@ -528,6 +529,7 @@ static int str_find_aux (lua_State *L, int find) {
   const char *s = luaL_checklstring(L, 1, &l1);
   const char *p = luaL_checklstring(L, 2, &l2);
   ptrdiff_t init = posrelat(luaL_optinteger(L, 3, 1), l1) - 1;
+  roll_read(L, l1 + l2);  /* roll */
   if (init < 0) init = 0;
   else if ((size_t)(init) > l1) init = (ptrdiff_t)l1;
   if (find && (lua_toboolean(L, 4) ||  /* explicit request? */

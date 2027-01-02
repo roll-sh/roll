@@ -1014,6 +1014,13 @@ pub(crate) struct FnDef {
     pub lua_ref: c_int,
 }
 
+impl FnDef {
+    /// What it takes, about: its name is here, in the index of all functions, and in Lua.
+    pub fn bytes(&self) -> usize {
+        500 + 3 * self.name.len() + 2 * self.desc.as_ref().map_or(0, String::len)
+    }
+}
+
 unsafe extern "C" fn register_function(l: *mut lua_State) -> c_int {
     unsafe {
         guard(l, || {
@@ -1021,14 +1028,36 @@ unsafe extern "C" fn register_function(l: *mut lua_State) -> c_int {
                 push_error(l, b"server.register_function can only be called on FUNCTION LOAD command");
                 return RAISE;
             };
+            // (What it's given is read here, which the code isn't charged for.)
+            if load.timed_out() {
+                push_error(l, b"FUNCTION LOAD timeout");
+                return RAISE;
+            }
+            let room = load.room;
             let def = match lua_gettop(l) {
-                1 => named_args(l),
-                2 => positional_args(l),
+                _ if room == 0 => Err(super::TOO_MUCH),
+                1 => named_args(l, room),
+                2 => positional_args(l, room),
                 _ => Err("wrong number of arguments to server.register_function"),
             };
+            // (Whether the names are right is looked at once the code has run.)
+            let def = def.and_then(|d| match room.checked_sub(d.bytes()) {
+                Some(left) => {
+                    load.room = left;
+                    Ok(d)
+                }
+                None => {
+                    luaL_unref(l, LUA_REGISTRYINDEX, d.lua_ref);
+                    Err(super::TOO_MUCH)
+                }
+            });
             let def = match def {
                 Ok(d) => d,
                 Err(e) => {
+                    // (It stays so, whatever the code makes of the error.)
+                    if e == super::TOO_MUCH {
+                        load.room = 0;
+                    }
                     push_error(l, e.as_bytes());
                     return RAISE;
                 }
@@ -1039,18 +1068,21 @@ unsafe extern "C" fn register_function(l: *mut lua_State) -> c_int {
     }
 }
 
-unsafe fn string_arg(l: *mut lua_State, idx: c_int) -> Option<String> {
+/// A copy of a string, or `not` if it's none. One that has no room isn't copied, and copying counts as work.
+unsafe fn string_arg(l: *mut lua_State, idx: c_int, room: usize, not: &'static str) -> Result<String, &'static str> {
     unsafe {
-        if lua_isstring(l, idx) == 0 {
-            return None;
+        let b = if lua_isstring(l, idx) == 0 { None } else { to_bytes(l, idx) }.ok_or(not)?;
+        if b.len() > room {
+            return Err(super::TOO_MUCH);
         }
-        to_bytes(l, idx).map(|b| String::from_utf8_lossy(b).into_owned())
+        roll_read(l, b.len());
+        Ok(String::from_utf8_lossy(b).into_owned())
     }
 }
 
-unsafe fn positional_args(l: *mut lua_State) -> Result<FnDef, &'static str> {
+unsafe fn positional_args(l: *mut lua_State, room: usize) -> Result<FnDef, &'static str> {
     unsafe {
-        let name = string_arg(l, 1).ok_or("first argument to server.register_function must be a string")?;
+        let name = string_arg(l, 1, room, "first argument to server.register_function must be a string")?;
         if lua_type(l, 2) != LUA_TFUNCTION {
             return Err("second argument to server.register_function must be a function");
         }
@@ -1059,7 +1091,7 @@ unsafe fn positional_args(l: *mut lua_State) -> Result<FnDef, &'static str> {
     }
 }
 
-unsafe fn named_args(l: *mut lua_State) -> Result<FnDef, &'static str> {
+unsafe fn named_args(l: *mut lua_State, room: usize) -> Result<FnDef, &'static str> {
     unsafe {
         if lua_type(l, 1) != LUA_TTABLE {
             return Err("calling server.register_function with a single argument is only applicable to Lua table (representing named arguments).");
@@ -1078,16 +1110,18 @@ unsafe fn named_args(l: *mut lua_State) -> Result<FnDef, &'static str> {
             }
             // Copy the key: converting a number key in place would break lua_next.
             lua_pushvalue(l, -2);
-            let key = to_bytes(l, -1).unwrap_or_default().to_ascii_lowercase();
+            let key = to_bytes(l, -1).unwrap_or_default();
+            roll_read(l, key.len());
+            let key = key.to_ascii_lowercase();
             lua_pop(l, 1);
             match key.as_slice() {
-                b"function_name" => match string_arg(l, -1) {
-                    Some(n) => name = Some(n),
-                    None => return fail(l, lua_ref, "function_name argument given to server.register_function must be a string"),
+                b"function_name" => match string_arg(l, -1, room, "function_name argument given to server.register_function must be a string") {
+                    Ok(n) => name = Some(n),
+                    Err(e) => return fail(l, lua_ref, e),
                 },
-                b"description" => match string_arg(l, -1) {
-                    Some(d) => desc = Some(d),
-                    None => return fail(l, lua_ref, "description argument given to server.register_function must be a string"),
+                b"description" => match string_arg(l, -1, room, "description argument given to server.register_function must be a string") {
+                    Ok(d) => desc = Some(d),
+                    Err(e) => return fail(l, lua_ref, e),
                 },
                 b"callback" => {
                     if lua_type(l, -1) != LUA_TFUNCTION {
