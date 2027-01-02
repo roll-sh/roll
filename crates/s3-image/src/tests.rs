@@ -486,3 +486,28 @@ fn geometry_edge_cases() {
     let crop = geometry(400, 100, Some(50), Some(50), Resize::Cover, MAX_SIDE).crop.unwrap();
     assert_eq!(crop, (150.0, 0.0, 100.0, 100.0));
 }
+
+/// Transparency is weighed in place, to the same pixels that the resizer makes of a copy.
+#[test]
+fn transparency_is_weighed_in_place() {
+    let (w, h) = (257u32, 131u32);
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut byte = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 32) as u8
+    };
+    let data: Vec<u8> = (0..w * h * 4).map(|_| byte()).collect();
+    for (width, height, crop) in [(64, 33, None), (256, 130, None), (100, 100, Some((63.0, 0.0, 131.0, 131.0)))] {
+        let src = fr::images::ImageRef::new(w, h, &data, fr::PixelType::U8x4).unwrap();
+        let mut dst = fr::images::Image::new(width, height, fr::PixelType::U8x4);
+        let mut opts = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Lanczos3));
+        if let Some((l, t, w, h)) = crop {
+            opts = opts.crop(l, t, w, h);
+        }
+        fr::Resizer::new().resize(&src, &mut dst, &opts).unwrap();
+        let ours = Pixels { data: data.clone(), width: w, height: h, channels: 4 }.resize(&Geometry { width, height, crop }).unwrap();
+        assert!(ours.data == dst.into_vec(), "{width}x{height}");
+    }
+}

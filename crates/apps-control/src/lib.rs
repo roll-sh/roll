@@ -121,6 +121,7 @@ pub mod track;
 mod uploads;
 pub mod open;
 pub mod traffic;
+mod flow;
 pub mod flows;
 
 use integrations::{DomainTls, Resolver, Resources, SecretSource, Sources};
@@ -881,8 +882,8 @@ pub struct Apps {
     sampling_flows: std::sync::atomic::AtomicBool,
     /// Web services' answers a shared cache may keep, per environment (`resp_cache`).
     pub(crate) responses: resp_cache::ResponseCache,
-    /// Images made by `/__roll/image` on this node ([`images::ImageCache`]).
-    pub(crate) images: images::ImageCache,
+    /// Images made by `/__roll/image` on this node ([`images::Images`]).
+    pub(crate) images: Arc<images::Images>,
     /// Static sites' file indexes, by image digest, as this node read them.
     sites: Mutex<HashMap<String, Arc<sites::Site>>>,
     /// Per environment, for the live site's key: its earlier static deployments' site keys.
@@ -1420,7 +1421,7 @@ impl Apps {
             scaling: std::sync::atomic::AtomicBool::new(false),
             sampling_flows: std::sync::atomic::AtomicBool::new(false),
             responses: resp_cache::ResponseCache::default(),
-            images: images::ImageCache::default(),
+            images: Default::default(),
             sites: Mutex::new(HashMap::new()),
             earlier_sites: Mutex::new(HashMap::new()),
             skew: Mutex::new(HashMap::new()),

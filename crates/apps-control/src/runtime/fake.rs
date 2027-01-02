@@ -407,6 +407,9 @@ impl Fake {
     }
 }
 
+/// One pixel, as a PNG.
+const PICTURE: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9ccph8\x00\x00\x02\x84\x01\x81&\x97\xa7+\x00\x00\x00\x00IEND\xaeB`\x82";
+
 fn var<'a>(spec: &'a InstanceSpec, k: &str) -> Option<&'a str> {
     spec.vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
 }
@@ -484,6 +487,10 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
                     Some((Ok::<_, std::convert::Infallible>(bytes::Bytes::from(format!("{n} "))), n + 1))
                 });
                 return axum::response::Response::new(axum::body::Body::from_stream(pieces));
+            }
+            // `/pictures/<n>`: a picture, each of other bytes.
+            if let Some(n) = req.uri().path().strip_prefix("/pictures/") {
+                return ([(axum::http::header::CONTENT_TYPE, "image/png")], [PICTURE, n.as_bytes()].concat()).into_response();
             }
             // `/ws`: a WebSocket that says everything back.
             if req.uri().path() == "/ws" {
