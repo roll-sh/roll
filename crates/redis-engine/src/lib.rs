@@ -32,6 +32,7 @@ mod speed;
 pub mod types;
 pub mod util;
 pub mod value;
+mod written;
 
 pub use client::Client;
 pub use config::Config;

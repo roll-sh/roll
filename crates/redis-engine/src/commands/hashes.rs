@@ -358,7 +358,14 @@ pub fn hget(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
 
 pub fn hmget(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     read_hash(cx, &args[1])?;
+    fields_fit(cx, &args[1], &args[2..])?;
     Ok(Reply::Array(args[2..].iter().map(|f| field_reply(cx, &args[1], f)).collect()))
+}
+
+/// Whether the values of these fields fit into a reply: one can be named many times.
+fn fields_fit(cx: &Cx, key: &[u8], fields: &[Bytes]) -> Result<(), Error> {
+    let mut sum = cx.sum();
+    fields.iter().try_for_each(|f| sum.add(1, visible(cx, key, f).map_or(0, |(v, _)| v.len())))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1015,6 +1022,7 @@ pub fn hgetex(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let fields = counted_fields(args, fields_at + 1, 1)?;
     read_hash(cx, key)?;
     let ttl = opts.ttl(cx)?;
+    fields_fit(cx, key, fields)?;
     let mut out = Vec::with_capacity(fields.len());
     let (mut updated, mut deleted) = (Vec::new(), Vec::new());
     for f in fields {

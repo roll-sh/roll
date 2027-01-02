@@ -69,7 +69,7 @@ impl Detached {
             let mut blocked = None;
             let mut actions = Vec::new();
             if self.client.multi.is_none() && it.peek().is_some_and(|args| is_kill(args)) && self.db.can_end(0).await {
-                out.push(self.db.while_busy(&self.client, &it.next().unwrap()));
+                out.push(self.db.kill(&self.client, &it.next().unwrap()).await);
                 continue;
             }
             if it.peek().is_some_and(|args| crate::conn::is_long(args, &self.client)) {
@@ -95,7 +95,7 @@ impl Detached {
             } else {
                 let Some(mut eng) = self.db.engine_unless_busy_async(0).await else {
                     let args = it.next().unwrap();
-                    out.push(self.db.while_busy(&self.client, &args));
+                    out.push(self.db.kill(&self.client, &args).await);
                     continue;
                 };
                 while let Some(args) = it.next_if(|args| !crate::conn::is_long(args, &self.client)) {
@@ -109,7 +109,7 @@ impl Detached {
                         }
                     }
                     // What comes next finds it done, and so does whoever gets the answer.
-                    if !actions.is_empty() {
+                    if !actions.is_empty() || eng.keeps_much() {
                         break;
                     }
                 }

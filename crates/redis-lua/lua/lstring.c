@@ -118,6 +118,11 @@ uint32_t murmur32(const uint8_t* key, size_t len, uint32_t seed) {
     return hash;
 }
 
+void roll_read (lua_State *L, size_t l) {
+  luaS_worked(L, l);
+}
+
+
 TString *luaS_newlstr (lua_State *L, const char *str, size_t l) {
   GCObject *o;
   unsigned int h = murmur32((uint8_t *)str, l, (uint32_t)l);

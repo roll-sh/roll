@@ -187,11 +187,20 @@ pub struct Library {
     functions: Vec<FnDef>,
 }
 
+impl Library {
+    fn functions_take(&self) -> usize {
+        self.functions.iter().map(FnDef::bytes).sum()
+    }
+}
+
 /// Only EVAL scripts count towards this; the oldest are dropped first.
 const MAX_EVAL_SCRIPTS: usize = 500;
 const LOAD_TIMEOUT_MS: u64 = 500;
 /// All libraries that are loaded and restored while somebody has the engine once (an EXEC, a pipeline), in a hosted database.
 const LOADS_MS: u64 = 1000;
+/// What the functions of a hosted database may take ([`FnDef`]), beside their code. What is stored already is taken as it is.
+const FUNCTIONS: usize = 8 << 20;
+const TOO_MUCH: &str = "the functions of a database can't take more than 8 MB";
 const TIMEOUT: &str = "Error registering functions: ERR FUNCTION LOAD timeout";
 /// A script during which Lua had more than this is logged.
 const LOGGED: usize = 40 << 20;
@@ -226,6 +235,8 @@ pub(crate) struct Running {
     pub write_dirty: bool,
     /// `redis.set_repl(redis.REPL_NONE)` turns this off.
     pub propagate: bool,
+    /// It comes from a primary: nobody is told here of what it writes.
+    pub replayed: bool,
 }
 
 impl Scripting {
@@ -255,6 +266,14 @@ impl Scripting {
         }
         self.logged = Some((Instant::now(), self.most));
         Some(std::mem::take(&mut self.most))
+    }
+
+    /// What is left of [`FUNCTIONS`], in a database with a plan, without the libraries that go.
+    pub fn functions_room(&self, cfg: &crate::Config, goes: impl Fn(&str) -> bool) -> usize {
+        if cfg.maxmemory_cap == 0 {
+            return usize::MAX;
+        }
+        FUNCTIONS.saturating_sub(self.libs.iter().filter(|l| !goes(&l.name)).map(Library::functions_take).sum())
     }
 
     /// Whoever has the engine lets go of it.
@@ -432,8 +451,8 @@ impl Scripting {
     }
 
     /// FUNCTION LOAD (`functionsCreateWithLibraryCtx`). Returns the library name; errors are
-    /// the message without its code.
-    pub fn load_library(&mut self, code: &Bytes, replace: bool, timeout_ms: u64) -> Result<String, String> {
+    /// the message without its code. Its functions may take `room`.
+    pub fn load_library(&mut self, code: &Bytes, replace: bool, timeout_ms: u64, room: usize) -> Result<String, String> {
         let (engine, name, body) = library_metadata(code)?;
         if !valid_name(name.as_bytes()) {
             return Err("Library names can only contain letters, numbers, or underscores(_) and must be at least one character long".into());
@@ -445,7 +464,7 @@ impl Scripting {
         if old.is_some() && !replace {
             return Err(format!("Library '{name}' already exists"));
         }
-        let lib = self.compile_library(&name, code, body, timeout_ms)?;
+        let lib = self.compile_library(&name, code, body, timeout_ms, room)?;
         if let Some(f) = self.taken(&lib, std::slice::from_ref(&name)) {
             let e = format!("Function {f} already exists");
             self.release(&lib);
@@ -460,9 +479,9 @@ impl Scripting {
     }
 
     /// Run the library's code so it registers its functions.
-    fn compile_library(&mut self, name: &str, code: &Bytes, body: &[u8], timeout_ms: u64) -> Result<Library, String> {
+    fn compile_library(&mut self, name: &str, code: &Bytes, body: &[u8], timeout_ms: u64, room: usize) -> Result<Library, String> {
         let vm = self.fn_vm();
-        let functions = unsafe { run_library(vm, body, timeout_ms)? };
+        let functions = unsafe { run_library(vm, body, timeout_ms, room)? };
         let lib = Library { name: name.to_string(), code: code.clone(), functions };
         let mut bad = lib.functions.is_empty().then_some("No functions registered");
         let mut seen = std::collections::HashSet::new();
@@ -505,20 +524,21 @@ impl Scripting {
     /// FUNCTION RESTORE (and snapshot load): add these libraries, all or none. Errors are the
     /// message without its code.
     pub fn restore_libraries(&mut self, codes: &[Vec<u8>], policy: RestorePolicy) -> Result<(), String> {
-        self.restore_libraries_within(codes, policy, 0, 0)
+        self.restore_libraries_within(codes, policy, 0, 0, usize::MAX)
     }
 
     /// [`Scripting::restore_libraries`], giving each library's own code `timeout_ms` to run (0: no limit)
-    /// and all of them `total_ms`. One that kept to that at first and not once more is left out.
-    pub fn restore_libraries_within(&mut self, codes: &[Vec<u8>], policy: RestorePolicy, timeout_ms: u64, total_ms: u64) -> Result<(), String> {
-        let began = Instant::now();
+    /// and all of them `total_ms`, and their functions `room`. One that kept to that at first and not once more is left out.
+    pub fn restore_libraries_within(&mut self, codes: &[Vec<u8>], policy: RestorePolicy, timeout_ms: u64, total_ms: u64, mut room: usize) -> Result<(), String> {
+        let (began, mut again) = (Instant::now(), room);
         // Compiled into a context of their own first, so a bad payload changes nothing.
         let mut staged = Scripting::default();
         for code in codes {
             if total_ms > 0 && began.elapsed().as_millis() as u64 >= total_ms {
                 return Err("the function libraries take too long to load".into());
             }
-            staged.load_library(&Bytes::copy_from_slice(code), false, timeout_ms)?;
+            staged.load_library(&Bytes::copy_from_slice(code), false, timeout_ms, room)?;
+            room = room.saturating_sub(staged.libs.last().map_or(0, Library::functions_take));
         }
         if policy == RestorePolicy::Flush {
             // `functionsLibCtxSwapWithCurrent`.
@@ -539,7 +559,8 @@ impl Scripting {
         }
         for src in &staged.libs {
             let Ok((_, _, body)) = library_metadata(&src.code) else { continue };
-            if let Ok(lib) = self.compile_library(&src.name, &src.code, body, timeout_ms * 10) {
+            if let Ok(lib) = self.compile_library(&src.name, &src.code, body, timeout_ms * 10, again) {
+                again = again.saturating_sub(lib.functions_take());
                 self.libs.push(lib);
             }
         }
@@ -593,6 +614,8 @@ pub(crate) struct Load {
     functions: Vec<FnDef>,
     start: Instant,
     timeout_ms: u64,
+    /// What its functions may still take.
+    room: usize,
 }
 
 impl Load {
@@ -602,7 +625,7 @@ impl Load {
 }
 
 /// Run library code so it registers its functions.
-unsafe fn run_library(vm: &mut Vm, body: &[u8], timeout_ms: u64) -> Result<Vec<FnDef>, String> {
+unsafe fn run_library(vm: &mut Vm, body: &[u8], timeout_ms: u64, room: usize) -> Result<Vec<FnDef>, String> {
     let l = vm.l;
     unsafe {
         vm.set_load_globals(true);
@@ -612,7 +635,7 @@ unsafe fn run_library(vm: &mut Vm, body: &[u8], timeout_ms: u64) -> Result<Vec<F
             lua_pop(l, 1);
             result = Err(format!("Error compiling function: {msg}"));
         } else {
-            let mut load = Load { functions: Vec::new(), start: Instant::now(), timeout_ms };
+            let mut load = Load { functions: Vec::new(), start: Instant::now(), timeout_ms, room };
             vm::set_registry_ptr(l, vm::LOAD_CTX, Some(&mut load as *mut Load));
             roll_sethook(l, Some(vm::hook_check));
             if lua_pcall(l, 0, 0, 0) != 0 {
@@ -622,6 +645,11 @@ unsafe fn run_library(vm: &mut Vm, body: &[u8], timeout_ms: u64) -> Result<Vec<F
                     luaL_unref(l, LUA_REGISTRYINDEX, f.lua_ref);
                 }
                 result = Err(format!("Error registering functions: {}", redis_proto::escape(&info.msg)));
+            } else if load.room == 0 {
+                for f in &load.functions {
+                    luaL_unref(l, LUA_REGISTRYINDEX, f.lua_ref);
+                }
+                result = Err(format!("Error registering functions: ERR {TOO_MUCH}"));
             } else {
                 result = Ok(std::mem::take(&mut load.functions));
             }
@@ -836,7 +864,7 @@ unsafe fn invoke(cx: &mut Cx, l: *mut lua_State, cmd: &[Bytes], nkeys: usize, na
     ctl.eval.store(eval, Ordering::SeqCst);
     ctl.obey.store(cx.client.internal, Ordering::SeqCst);
     *ctl.info.lock() = Some((name.to_string(), cmd.to_vec(), Instant::now()));
-    cx.eng.scripting.running = Some(Running { allow_oom, write_dirty: false, propagate: true });
+    cx.eng.scripting.running = Some(Running { allow_oom, write_dirty: false, propagate: true, replayed: cx.mode == Mode::Replay });
     let threshold_ms = cx.eng.cfg.busy_reply_threshold;
     let caller_resp3 = cx.client.resp == 3;
     let mut run = Run {
@@ -1193,8 +1221,8 @@ fn function_help(_cx: &mut Cx, _args: &[Bytes]) -> CmdResult {
     ]))
 }
 
-/// Load libraries in what's left of [`LOADS_MS`] (in milliseconds, at least one).
-fn loads<T>(cx: &mut Cx, load: impl FnOnce(&mut Scripting, u64) -> Result<T, String>) -> Result<T, String> {
+/// Load libraries in what's left of [`LOADS_MS`], and of [`FUNCTIONS`] without those that go.
+fn loads<T>(cx: &mut Cx, goes: impl Fn(&str) -> bool, load: impl FnOnce(&mut Scripting, u64, usize) -> Result<T, String>) -> Result<T, String> {
     let s = &mut cx.eng.scripting;
     let left = match LOADS_MS.saturating_sub(s.loads.as_millis() as u64) {
         _ if cx.eng.cfg.maxmemory_cap == 0 => LOADS_MS,
@@ -1202,14 +1230,15 @@ fn loads<T>(cx: &mut Cx, load: impl FnOnce(&mut Scripting, u64) -> Result<T, Str
         left => left,
     };
     let began = Instant::now();
-    let r = load(s, left);
+    let room = s.functions_room(&cx.eng.cfg, goes);
+    let r = load(s, left, room);
     s.loads += began.elapsed();
     r
 }
 
 /// Whether the code of all libraries that these commands of another server load comes to an end: each within `each_ms`, and all
-/// within `all_ms`. (What else may be wrong with one is found when it's applied.)
-pub fn loads_end(effects: &[crate::Effect], cfg: &crate::Config, each_ms: u64, all_ms: u64) -> Result<(), String> {
+/// within `all_ms`, and whether their functions have `room`. (What else may be wrong with one is found when it's applied.)
+pub fn loads_end(effects: &[crate::Effect], cfg: &crate::Config, room: usize, each_ms: u64, all_ms: u64) -> Result<(), String> {
     let (mut tried, began) = (Scripting::default(), Instant::now());
     for e in effects {
         let [name, sub, .., last] = &e.args[..] else { continue };
@@ -1227,8 +1256,11 @@ pub fn loads_end(effects: &[crate::Effect], cfg: &crate::Config, each_ms: u64, a
             if began.elapsed().as_millis() as u64 >= all_ms {
                 return Err("the function libraries take too long to load".into());
             }
-            if let Err(e) = tried.load_library(&code, true, each_ms)
-                && e.ends_with(TIMEOUT)
+            // (One that comes again takes its own place.)
+            let new = library_metadata(&code).ok().map(|(_, name, _)| name);
+            let others = tried.libs.iter().filter(|l| Some(&l.name) != new.as_ref()).map(Library::functions_take).sum();
+            if let Err(e) = tried.load_library(&code, true, each_ms, room.saturating_sub(others))
+                && (e.ends_with(TIMEOUT) || e.ends_with(TOO_MUCH))
             {
                 return Err(e);
             }
@@ -1255,9 +1287,10 @@ fn function_load(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     }
     let stored = cx.client.internal || cx.mode == Mode::Replay;
     let name = if stored {
-        cx.eng.scripting.load_library(&args[pos], replace, 0)
+        cx.eng.scripting.load_library(&args[pos], replace, 0, usize::MAX)
     } else {
-        loads(cx, |s, left| s.load_library(&args[pos], replace, left.min(LOAD_TIMEOUT_MS)))
+        let new = library_metadata(&args[pos]).ok().filter(|_| replace).map(|(_, name, _)| name);
+        loads(cx, |l| new.as_deref() == Some(l), |s, left, room| s.load_library(&args[pos], replace, left.min(LOAD_TIMEOUT_MS), room))
     };
     let name = name.map_err(|e| Error::msg(format!("ERR {e}")))?;
     changed(cx);
@@ -1302,10 +1335,11 @@ fn function_restore(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
         crate::rdb::FunctionsPayloadError::Message(m) => Error::msg(format!("ERR {m}")),
     })?;
     let stored = cx.client.internal || cx.mode == Mode::Replay || cx.cfg().maxmemory_cap == 0;
+    let names: Vec<String> = codes.iter().filter_map(|c| library_metadata(c).ok().map(|(_, name, _)| name)).collect();
     let restored = if stored {
         cx.eng.scripting.restore_libraries(&codes, policy)
     } else {
-        loads(cx, |s, left| s.restore_libraries_within(&codes, policy, left.min(LOAD_TIMEOUT_MS), left))
+        loads(cx, |l| policy == RestorePolicy::Flush || policy == RestorePolicy::Replace && names.iter().any(|n| n == l), |s, left, room| s.restore_libraries_within(&codes, policy, left.min(LOAD_TIMEOUT_MS), left, room))
     };
     restored.map_err(|e| Error::msg(format!("ERR {e}")))?;
     changed(cx);

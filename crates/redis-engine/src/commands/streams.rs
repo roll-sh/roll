@@ -12,7 +12,8 @@ use crate::engine::{Effect, Mode};
 use crate::notify;
 use crate::types::stream::{Entries, EntryRef, Group, Stream, StreamId, Trim, TrimBy};
 use crate::util::{cstr, fmt_i64, parse_i64, string2ull};
-use crate::value::{Kind, Str};
+use crate::value::{Kind, Str, ValueRef};
+use std::collections::HashSet;
 use crate::{cmd, container};
 
 pub static COMMANDS: &[Command] = &[
@@ -177,6 +178,10 @@ fn entry_reply(e: &EntryRef) -> Reply {
     Reply::Array(vec![id_reply(e.id), fields_reply(e)])
 }
 
+fn counts(sum: &mut Sum, e: &EntryRef) -> Result<(), Error> {
+    sum.add(3 + 2 * e.len(), e.fields().map(|(f, v)| f.len() + v.len()).sum())
+}
+
 /// Propagate an effect now (skipped when replaying, where effects aren't recorded).
 fn prop(cx: &mut Cx, args: Vec<Bytes>) {
     if cx.mode != Mode::Replay {
@@ -200,6 +205,9 @@ fn wrap(cx: &mut Cx, start: usize) {
 fn nogroup(key: &[u8], group: &[u8]) -> Error {
     Error::msg(format!("NOGROUP No such key '{}' or consumer group '{}'", show(key), show(group)))
 }
+
+/// What one of those takes of [`Cx::effects_room`], about.
+const CLAIM: usize = 1500;
 
 /// `XCLAIM <key> <group> <consumer> 0 <id> TIME <ms> RETRYCOUNT <n> FORCE JUSTID LASTID <id>`.
 #[allow(clippy::too_many_arguments)]
@@ -713,6 +721,21 @@ fn xread_generic(cx: &mut Cx, args: &[Bytes], xreadgroup: bool) -> CmdResult {
     // Serve synchronously what we can.
     let resp = cx.resp();
     let limit = if count == 0 { usize::MAX } else { count as usize };
+    // (Each entry that's given to a consumer is a command of its own for whoever follows.)
+    let mut claims = if noack { usize::MAX } else { cx.effects_room() / CLAIM };
+    // One stream can be named many times. (New entries are delivered once.)
+    let (mut sum, named) = (cx.sum(), (0..nstreams).map(key_at).collect::<HashSet<_>>().len());
+    for (j, &gt) in ids.iter().enumerate().filter(|_| named < nstreams) {
+        let Some(ValueRef::Stream(s)) = cx.peek(key_at(j)).map(|e| e.value()) else { continue };
+        match group {
+            None => s.entries.range(incr_wrap(gt), StreamId::MAX).take(limit).try_for_each(|e| counts(&mut sum, &e))?,
+            Some(_) if gt == StreamId::MAX => {}
+            Some((g, c)) => {
+                let pending = s.groups.get(g).and_then(|g| g.consumer(c)).into_iter().flat_map(|c| c.pel_from(incr_wrap(gt)).take(limit));
+                pending.filter_map(|id| s.entries.get(id)).try_for_each(|e| counts(&mut sum, &e))?
+            }
+        }
+    }
     let mut out: Vec<(Bytes, Reply)> = Vec::new();
     for (j, gt) in ids.iter_mut().enumerate() {
         let key = key_at(j);
@@ -740,7 +763,7 @@ fn xread_generic(cx: &mut Cx, args: &[Bytes], xreadgroup: bool) -> CmdResult {
             Some(serve_history(entries, &mut g, &r, incr_wrap(*gt), limit))
         } else if entries.last_valid_id().is_some_and(|last| last > g.last_id) {
             let start = incr_wrap(g.last_id);
-            Some(serve_new(entries, &mut g, &r, start, limit, &mut props))
+            Some(serve_new(entries, &mut g, &r, start, limit.min(claims.max(1)), &mut props))
         } else {
             None
         };
@@ -756,6 +779,7 @@ fn xread_generic(cx: &mut Cx, args: &[Bytes], xreadgroup: bool) -> CmdResult {
         if let Some(items) = items {
             out.push((key.clone(), Reply::Array(items)));
         }
+        claims = claims.saturating_sub(props.len());
         let quiet = props.is_empty();
         if created && (noack || quiet) {
             prop(cx, vec![b("XGROUP"), b("CREATECONSUMER"), key.clone(), gname.clone(), cname.clone()]);
@@ -1356,12 +1380,21 @@ fn xclaim_inner(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if deliverytime == -1 || deliverytime < 0 || deliverytime > now {
         deliverytime = now;
     }
+    if ids.len().saturating_mul(CLAIM) > cx.effects_room() {
+        return Err(crate::written::TOO_LONG);
+    }
 
     let mut props: Vec<Vec<Bytes>> = Vec::new();
     let mut items = Vec::new();
     let replay = cx.mode == Mode::Replay;
+    let mut sum = cx.sum();
     let mut km = cx.get_mut(key).expect("checked");
     let (entries, groups) = km.stream().split_mut();
+    // (One entry can be named many times.)
+    if let Err(e) = ids.iter().filter(|_| !justid).filter_map(|(id, _)| entries.get(*id)).try_for_each(|e| counts(&mut sum, &e)) {
+        km.unchanged();
+        return Err(e);
+    }
     let mut g = groups.get_mut(gname).expect("checked");
     let mut propagate_last = false;
     if last_id > g.last_id {
@@ -1462,6 +1495,7 @@ fn xautoclaim_inner(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if !has_group {
         return Err(nogroup(key, gname));
     }
+    let claims = (cx.effects_room() / CLAIM).max(1);
     let now = cx.now;
     let mut props: Vec<Vec<Bytes>> = Vec::new();
     let mut claimed = Vec::new();
@@ -1473,6 +1507,7 @@ fn xautoclaim_inner(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if let Some(c) = g.consumer_mut(cname) {
         c.seen_time = now;
     }
+    count = count.min(claims.try_into().unwrap_or(i64::MAX));
     let mut attempts = count.saturating_mul(10);
     // Lower bound (inclusive) of the next PEL entry to look at; None past the maximal ID.
     let mut from = Some(start);

@@ -127,10 +127,12 @@ pub fn exec(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     // A debugging session ending inside the transaction closes the client after its reply:
     // the rest still runs, but its replies are dropped (a forked session's child has only the
     // ones before it).
-    let mut cut = None;
+    let (mut cut, mut sum) = (None, cx.sum());
     for args in &m.queued {
         let actions = cx.eng.server_actions.len();
-        let r = cx.call(args, Mode::Exec);
+        // Once the replies are too large together, what answers with what's stored isn't run: taken out, it would be nowhere.
+        let cmd = lookup(&args[0]);
+        let r = if sum.is_over() && cmd.is_some_and(|c| gives(c, args)) { Reply::error(NOT_RUN.0) } else { cx.call(args, Mode::Exec) };
         if cut.is_some() {
             continue;
         }
@@ -138,7 +140,10 @@ pub fn exec(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
             *prefix = partial_exec_reply(m.queued.len(), &replies, cx.client.resp);
             cut = Some(replies.len());
         }
-        replies.push(r);
+        let (elements, bytes) = size(&r);
+        // (What a write answers is kept: it's done.)
+        let fits = sum.add(elements, bytes).is_ok() || cmd.is_some_and(|c| !c.has(READONLY) && (c.is_write() || gives(c, args))) || elements < 4 && bytes <= 64;
+        replies.push(if fits { r } else { Reply::error(TOO_LARGE.0) });
         if cut.is_none() && cx.client.ldb_ended {
             cut = Some(replies.len());
         }
@@ -148,6 +153,34 @@ pub fn exec(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     match cut {
         Some(n) => Ok(Reply::Raw(partial_exec_reply(m.queued.len(), &replies[..n], cx.client.resp))),
         None => Ok(Reply::Array(replies)),
+    }
+}
+
+/// Whether a command may answer with as much as is stored. (Other writes answer in a few bytes.)
+fn gives(cmd: &Command, args: &[Bytes]) -> bool {
+    match cmd.name {
+        "set" => args.iter().skip(3).any(|a| eq(a, "get")),
+        // Not with STORE.
+        "sort" | "georadius" | "georadiusbymember" => cmd.key_positions(args).len() == 1,
+        "lpop" | "rpop" | "lmpop" | "blpop" | "brpop" | "blmpop" | "lmove" | "blmove" | "rpoplpush" | "brpoplpush" | "spop" | "zpopmin" | "zpopmax" | "zmpop"
+        | "bzpopmin" | "bzpopmax" | "bzmpop" | "getdel" | "getex" | "getset" | "hgetdel" | "hgetex" | "xreadgroup" | "xclaim" | "xautoclaim" | "pfdebug" | "eval"
+        | "eval_ro" | "evalsha" | "evalsha_ro" | "fcall" | "fcall_ro" => true,
+        _ => cmd.has(READONLY),
+    }
+}
+
+/// How many elements there are in a reply, and the bytes of all.
+fn size(r: &Reply) -> (usize, usize) {
+    let sum = |(n, b): (usize, usize), r: &Reply| {
+        let (m, c) = size(r);
+        (n + m, b + c)
+    };
+    match r {
+        Reply::Bulk(b) | Reply::Verbatim(_, b) | Reply::Raw(b) => (1, b.len()),
+        Reply::Status(s) | Reply::Error(s) | Reply::BigNum(s) => (1, s.len()),
+        Reply::Array(items) | Reply::Push(items) | Reply::Seq(items) | Reply::Set(items) => items.iter().fold((1, 0), sum),
+        Reply::Map(pairs) => pairs.iter().fold((1, 0), |n, (k, v)| sum(sum(n, k), v)),
+        _ => (1, 0),
     }
 }
 
@@ -167,6 +200,7 @@ pub fn wrap_effects(cx: &mut Cx, start: usize) {
         let db = cx.eng.effects[start].db;
         cx.eng.effects.insert(start, Effect { db, args: vec![Bytes::from_static(b"MULTI")] });
         cx.eng.effects.push(Effect { db, args: vec![Bytes::from_static(b"EXEC")] });
+        cx.eng.written.moved(start);
     }
 }
 

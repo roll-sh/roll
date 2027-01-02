@@ -32,7 +32,7 @@ pub mod streams;
 pub mod strings;
 pub mod zsets;
 
-use crate::cx::Cx;
+use crate::cx::{Cx, Sum};
 use bytes::Bytes;
 use redis_proto::Reply;
 use std::borrow::Cow;
@@ -76,6 +76,9 @@ pub const OVERFLOW: Error = Error::new("ERR increment or decrement would overflo
 pub const OUT_OF_RANGE: Error = Error::new("ERR index out of range");
 /// Instead of a reply ([`Cx::fits`]).
 pub const TOO_LARGE: Error = Error::new("OOM the reply takes more memory than there is for it");
+
+/// In a transaction, past the same bound.
+const NOT_RUN: Error = Error::new("OOM the command wasn't run: the transaction's replies take more memory than there is for them");
 
 pub const OOM: Error = Error::new("OOM command not allowed when used memory > 'maxmemory'.");
 
