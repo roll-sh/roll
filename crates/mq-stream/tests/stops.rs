@@ -1,7 +1,7 @@
 //! What a stream's clients left is stored by the time a node that drains goes on to stop.
 
 use mq_core::log::FileStore;
-use mq_core::meta::{Change, MemMeta, MetaStore, kind};
+use mq_core::meta::{Change, MemMeta, MetaStore, Of, Wrote, kind};
 use mq_core::{Broker, BrokerConfig};
 use rabbitmq_stream_client::types::{Message, OffsetSpecification};
 use rabbitmq_stream_client::{Client, ClientOptions, Environment};
@@ -32,6 +32,9 @@ impl MetaStore for Slow {
     }
     async fn cas(&self, kind: &str, key: &str, expected: Option<i64>, value: &Value) -> anyhow::Result<Option<i64>> {
         self.0.cas(kind, key, expected, value).await
+    }
+    async fn write_of(&self, of: &Of, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<Wrote> {
+        self.0.write_of(of, kind, key, value, expected).await
     }
     async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(Value, i64)>> {
         self.0.get_versioned(kind, key).await
