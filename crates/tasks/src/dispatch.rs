@@ -12,6 +12,7 @@ use crate::engine::Tasks;
 use crate::flow::{self, Acquire};
 use crate::model::*;
 use crate::store::{self, Expect};
+use crate::workflow::Turn;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use reqwest::redirect::Policy;
@@ -237,7 +238,10 @@ async fn run(t: Arc<Tasks>, mut stop: watch::Receiver<bool>) {
 
         let mut order: Vec<(String, Ms)> = lanes.iter().filter(|(_, n)| **n <= now).map(|(l, n)| (l.clone(), *n)).collect();
         order.sort_by_key(|(_, n)| *n);
+        // (Each function has a queue, and they're looked through even when nothing comes.)
+        let mut turn = Turn::begins();
         for (lane, _) in order {
+            turn.rest().await;
             if sem.available_permits() == 0 {
                 break;
             }
