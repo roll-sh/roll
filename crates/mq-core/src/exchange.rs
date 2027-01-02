@@ -617,6 +617,20 @@ mod tests {
         assert!(reached > 1000, "{reached}");
     }
 
+    /// However many `#` a pattern has.
+    #[test]
+    fn a_topic_with_many_wildcards_is_matched_at_once() {
+        let key = ["a"; 128].join(".");
+        for (pattern, reached) in [(format!("{}.b", ["#.a"; 62].join(".")), 0), (["#"; 127].join("."), 1), (["#.*"; 63].join("."), 1)] {
+            let mut trie = TopicTrie::default();
+            trie.insert(&pattern, Dest::queue("q"));
+            let (began, mut out) = (std::time::Instant::now(), vec![]);
+            trie.matches(&key, &mut out, &mut Work::new()).unwrap();
+            assert_eq!(out.len(), reached, "{pattern}");
+            assert!(began.elapsed() < std::time::Duration::from_secs(1), "{pattern}: {:?}", began.elapsed());
+        }
+    }
+
     #[test]
     fn headers() {
         let headers_match = |binding: &FieldTable, headers: Option<&FieldTable>| {
