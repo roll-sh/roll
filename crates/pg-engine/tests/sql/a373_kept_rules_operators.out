@@ -1,0 +1,243 @@
+> CREATE TYPE pt AS (x int, y text)
+-- CREATE TYPE
+
+> CREATE FUNCTION pick_pl(a anyelement, b anyelement) RETURNS anyelement LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN coalesce(a, b); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION pick_sql(a anyelement, b anyelement) RETURNS anyelement LANGUAGE sql IMMUTABLE AS 'SELECT coalesce($1, $2)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wrap(a anyelement, b anyelement) RETURNS anyarray LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN ARRAY[a, b]; END'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR ?! (LEFTARG = anyelement, RIGHTARG = anyelement, FUNCTION = pick_pl)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR ?? (LEFTARG = anyelement, RIGHTARG = anyelement, FUNCTION = pick_sql)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR ?+ (LEFTARG = anyelement, RIGHTARG = anyelement, FUNCTION = wrap)
+-- CREATE OPERATOR
+
+> CREATE DOMAIN small AS int CHECK ((VALUE ?? 0) < 50)
+-- CREATE DOMAIN
+
+> CREATE TABLE o (n serial, a int DEFAULT 7, b text DEFAULT 'def', p pt DEFAULT ROW(1, 'p')::pt, s small, g int GENERATED ALWAYS AS (a ?? -1) STORED,
+>   arr int[] DEFAULT ((random() * 0)::int ?+ 4), CHECK ((a ?! 1) > 0), CHECK ((p ?? ROW(1, 'q')::pt).x < 10), CHECK ((a ?+ 2)[1] <> 13))
+-- CREATE TABLE
+
+> CREATE INDEX o_i ON o ((a ?? 0), (b ?! 'none'))
+-- CREATE INDEX
+
+> CREATE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE NOTICE ''when: %'', NEW.a; RETURN NEW; END'
+-- CREATE FUNCTION
+
+> CREATE TRIGGER w BEFORE INSERT ON o FOR EACH ROW WHEN ((NEW.a ?! 0) > 20) EXECUTE FUNCTION tr()
+-- CREATE TRIGGER
+
+> CREATE TABLE oc (a int DEFAULT (NULL::int ?! 7), b text DEFAULT (NULL::text ?? 'def'), p pt DEFAULT (NULL::pt ?! ROW(1, 'p')::pt), arr int[] DEFAULT (3 ?+ 4))
+-- CREATE TABLE
+
+> INSERT INTO oc AS q1 DEFAULT VALUES RETURNING *
+a:int4 | b:text | p:user | arr:int4[]
+7 | def | (1,p) | {3,4}
+-- INSERT 0 1
+
+> INSERT INTO oc AS q2 DEFAULT VALUES RETURNING *
+a:int4 | b:text | p:user | arr:int4[]
+7 | def | (1,p) | {3,4}
+-- INSERT 0 1
+
+> INSERT INTO o AS q1 DEFAULT VALUES RETURNING *
+n:int4 | a:int4 | b:text | p:user | s:int4 | g:int4 | arr:int4[]
+1 | 7 | def | (1,p) | NULL | 7 | {0,4}
+-- INSERT 0 1
+
+> INSERT INTO o AS q2 (a) VALUES (21) RETURNING *
+NOTICE 00000: when: 21
+CONTEXT: PL/pgSQL function tr() line 1 at RAISE
+n:int4 | a:int4 | b:text | p:user | s:int4 | g:int4 | arr:int4[]
+2 | 21 | def | (1,p) | NULL | 21 | {0,4}
+-- INSERT 0 1
+
+> INSERT INTO o AS q3 (a, s) VALUES (22, 49) RETURNING *
+NOTICE 00000: when: 22
+CONTEXT: PL/pgSQL function tr() line 1 at RAISE
+n:int4 | a:int4 | b:text | p:user | s:int4 | g:int4 | arr:int4[]
+3 | 22 | def | (1,p) | 49 | 22 | {0,4}
+-- INSERT 0 1
+
+> INSERT INTO o AS q4 (a, s) VALUES (23, 50)
+ERROR 23514: value for domain small violates check constraint "small_check"
+OBJECTS: schema=public datatype=small constraint=small_check
+
+> INSERT INTO o AS q5 (a) VALUES (-3)
+ERROR 23514: new row for relation "o" violates check constraint "o_a_check"
+DETAIL: Failing row contains (5, -3, def, (1,p), null, -3, {0,4}).
+OBJECTS: schema=public table=o constraint=o_a_check
+
+> INSERT INTO o AS q6 (a) VALUES (13)
+ERROR 23514: new row for relation "o" violates check constraint "o_a_check1"
+DETAIL: Failing row contains (6, 13, def, (1,p), null, 13, {0,4}).
+OBJECTS: schema=public table=o constraint=o_a_check1
+
+> INSERT INTO o AS q7 (p) VALUES (ROW(10, 'z'))
+ERROR 23514: new row for relation "o" violates check constraint "o_p_check"
+DETAIL: Failing row contains (7, 7, def, (10,z), null, 7, {0,4}).
+OBJECTS: schema=public table=o constraint=o_p_check
+
+> INSERT INTO o AS q8 (a, b) VALUES (NULL, NULL) RETURNING *
+n:int4 | a:int4 | b:text | p:user | s:int4 | g:int4 | arr:int4[]
+8 | NULL | NULL | (1,p) | NULL | -1 | {0,4}
+-- INSERT 0 1
+
+> CREATE OR REPLACE FUNCTION pick_pl(a anyelement, b anyelement) RETURNS anyelement LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN coalesce(b, a); END'
+-- CREATE FUNCTION
+
+> INSERT INTO o AS q9 (a) VALUES (24) RETURNING *
+n:int4 | a:int4 | b:text | p:user | s:int4 | g:int4 | arr:int4[]
+9 | 24 | def | (1,p) | NULL | 24 | {0,4}
+-- INSERT 0 1
+
+> CREATE OR REPLACE FUNCTION pick_sql(a anyelement, b anyelement) RETURNS anyelement LANGUAGE sql IMMUTABLE AS 'SELECT coalesce($2, $1)'
+-- CREATE FUNCTION
+
+> INSERT INTO o AS q10 (a, s) VALUES (25, 49) RETURNING *
+n:int4 | a:int4 | b:text | p:user | s:int4 | g:int4 | arr:int4[]
+10 | 25 | def | (1,p) | 49 | -1 | {0,4}
+-- INSERT 0 1
+
+> INSERT INTO o AS q11 (a, p) VALUES (26, ROW(70, 'z')) RETURNING *
+n:int4 | a:int4 | b:text | p:user | s:int4 | g:int4 | arr:int4[]
+11 | 26 | def | (70,z) | NULL | -1 | {0,4}
+-- INSERT 0 1
+
+> CREATE OR REPLACE FUNCTION wrap(a anyelement, b anyelement) RETURNS anyarray LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN ARRAY[b, a]; END'
+-- CREATE FUNCTION
+
+> INSERT INTO o AS q12 (a) VALUES (13) RETURNING *
+n:int4 | a:int4 | b:text | p:user | s:int4 | g:int4 | arr:int4[]
+12 | 13 | def | (1,p) | NULL | -1 | {4,0}
+-- INSERT 0 1
+
+> INSERT INTO oc AS q3 DEFAULT VALUES RETURNING *
+a:int4 | b:text | p:user | arr:int4[]
+7 | def | (1,p) | {4,3}
+-- INSERT 0 1
+
+> ALTER TYPE pt ADD ATTRIBUTE z int
+-- ALTER TYPE
+
+> INSERT INTO o AS q13 (a) VALUES (1) RETURNING p, (p).z
+p:user | z:int4
+(1,p,) | NULL
+-- INSERT 0 1
+
+> INSERT INTO o AS q14 (a, p) VALUES (1, ROW(3, 'three', 33)) RETURNING p, (p).z
+p:user | z:int4
+(3,three,33) | 33
+-- INSERT 0 1
+
+> ALTER TYPE pt RENAME ATTRIBUTE x TO first
+-- ALTER TYPE
+
+> INSERT INTO o AS q15 (a) VALUES (1) RETURNING (p).first
+first:int4
+1
+-- INSERT 0 1
+
+> INSERT INTO oc AS q4 DEFAULT VALUES RETURNING *
+a:int4 | b:text | p:user | arr:int4[]
+7 | def | (1,p,) | {4,3}
+-- INSERT 0 1
+
+> ALTER TABLE o DROP COLUMN g
+-- ALTER TABLE
+
+> DROP INDEX o_i
+-- DROP INDEX
+
+> DROP TRIGGER w ON o
+-- DROP TRIGGER
+
+> ALTER TABLE o DROP CONSTRAINT o_a_check, DROP CONSTRAINT o_a_check1
+-- ALTER TABLE
+
+> ALTER TABLE o ALTER a DROP DEFAULT, ALTER a TYPE bigint, ALTER a SET DEFAULT 5000000000, ADD CHECK ((a ?! 1::bigint) < 6000000000)
+-- ALTER TABLE
+
+> INSERT INTO o AS q16 (b) VALUES ('big') RETURNING a, b, pg_typeof(a)
+a:int8 | b:text | pg_typeof:regtype
+5000000000 | big | bigint
+-- INSERT 0 1
+
+> INSERT INTO o AS q17 (b) VALUES ('big') RETURNING a, b, pg_typeof(a ?! 1::bigint)
+a:int8 | b:text | pg_typeof:regtype
+5000000000 | big | bigint
+-- INSERT 0 1
+
+> INSERT INTO o AS q17b (a) VALUES (7000000000)
+-- INSERT 0 1
+
+> UPDATE o AS q18 SET b = DEFAULT, a = DEFAULT WHERE n = 1 RETURNING n, a, b
+n:int4 | a:int8 | b:text
+1 | 5000000000 | def
+-- UPDATE 1
+
+> CREATE EXTENSION hstore
+-- CREATE EXTENSION
+
+> CREATE TABLE h (n serial, p pt DEFAULT (ROW(1, 'one', 1)::pt #= hstore('y', 'two')), CHECK ((p #= hstore('first', '5')).first = 5), CHECK ((p #= NULL::hstore).y <> 'bad'))
+-- CREATE TABLE
+
+> CREATE TRIGGER w BEFORE INSERT OR UPDATE ON h FOR EACH ROW WHEN ((NEW #= hstore('n', '9')).n = 9 AND NEW.n > 2) EXECUTE FUNCTION suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> INSERT INTO h AS q1 DEFAULT VALUES RETURNING *
+n:int4 | p:user
+1 | (1,two,1)
+-- INSERT 0 1
+
+> INSERT INTO h AS q2 DEFAULT VALUES RETURNING *
+n:int4 | p:user
+2 | (1,two,1)
+-- INSERT 0 1
+
+> INSERT INTO h AS q3 (n, p) VALUES (0, ROW(2, 'bad', 2))
+ERROR 23514: new row for relation "h" violates check constraint "h_p_check1"
+DETAIL: Failing row contains (0, (2,bad,2)).
+OBJECTS: schema=public table=h constraint=h_p_check1
+
+> DROP TRIGGER w ON h
+-- DROP TRIGGER
+
+> INSERT INTO h AS q4 (p) VALUES (ROW(2, 'good', 2)) RETURNING *
+n:int4 | p:user
+3 | (2,good,2)
+-- INSERT 0 1
+
+> ALTER TYPE pt RENAME ATTRIBUTE y TO second
+-- ALTER TYPE
+
+> INSERT INTO h AS q5 DEFAULT VALUES RETURNING *
+n:int4 | p:user
+4 | (1,one,1)
+-- INSERT 0 1
+
+> INSERT INTO h AS q6 (p) VALUES (ROW(2, 'bad', 2))
+ERROR 23514: new row for relation "h" violates check constraint "h_p_check1"
+DETAIL: Failing row contains (5, (2,bad,2)).
+OBJECTS: schema=public table=h constraint=h_p_check1
+
+> DROP TABLE o, oc, h
+-- DROP TABLE
+
+> DROP EXTENSION hstore
+-- DROP EXTENSION
+
+> DROP DOMAIN small
+-- DROP DOMAIN
+
+> DROP TYPE pt CASCADE
+-- DROP TYPE
+

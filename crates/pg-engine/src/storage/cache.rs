@@ -147,16 +147,36 @@ pub struct BlockCache {
     next_id: AtomicU64,
 }
 
+/// The process's caches (`let_all_go`).
+static ALL: parking_lot::Mutex<Vec<std::sync::Weak<BlockCache>>> = parking_lot::Mutex::new(Vec::new());
+
+/// Empty the process's block caches: memory is short.
+pub(crate) fn let_all_go() {
+    let all: Vec<Arc<BlockCache>> = ALL.lock().iter().filter_map(std::sync::Weak::upgrade).collect();
+    all.iter().for_each(|c| c.let_go());
+}
+
 impl BlockCache {
     pub fn new(capacity_bytes: usize) -> Arc<Self> {
         let capacity_per_shard = (capacity_bytes / SHARDS).max(1 << 20);
-        Arc::new(BlockCache {
+        let cache = Arc::new(BlockCache {
             shards: (0..SHARDS).map(|_| RwLock::new(Shard::default())).collect(),
             arenas: (0..SHARDS).map(|_| Arena::new(capacity_per_shard)).collect(),
             capacity_per_shard,
             ring_max: capacity_per_shard / RING_SHARE,
             next_id: AtomicU64::new(1),
-        })
+        });
+        let mut all = ALL.lock();
+        all.retain(|c| c.strong_count() > 0);
+        all.push(Arc::downgrade(&cache));
+        cache
+    }
+
+    /// Every block goes that nobody reads just now, and the memory with it.
+    fn let_go(&self) {
+        for shard in &self.shards {
+            drop(std::mem::take(&mut *shard.write()));
+        }
     }
 
     pub fn next_file_id(&self) -> u64 {

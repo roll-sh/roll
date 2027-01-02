@@ -807,6 +807,7 @@ impl Database {
             journal_base: 0,
             runs: None,
             buf_bytes: 0,
+            compact_rows: 0,
             rollbacks: 0,
             cid: 0,
             write_cid: 0,
@@ -1462,6 +1463,8 @@ pub struct TxnState {
     runs: Option<Box<Runs>>,
     /// About how many bytes `writes` and `journal` hold.
     buf_bytes: usize,
+    /// Rows locked one by one into the compact set so far.
+    compact_rows: usize,
     /// ROLLBACK TO SAVEPOINTs so far: the journal was cut back (`Snap`).
     rollbacks: u64,
     /// The command counter (CommandCounterIncrement): the last command id handed out.
@@ -1983,6 +1986,8 @@ impl TxnState {
 
     /// Start a statement: READ COMMITTED takes a fresh snapshot.
     pub fn begin_statement(&mut self, needs_snapshot: bool) -> Result<()> {
+        Ends::with(self);
+        crate::lastnet::begins();
         // (What an earlier statement deferred is the next one's to see.)
         self.flush_entry_deletes()?;
         self.close_sink()?;
@@ -5038,7 +5043,15 @@ impl TxnState {
             self.table_used = true;
             // (The transaction's own lock is in the main table once it has its id: `cur_xid`.)
             let xact_held = holder == self.id && self.xid != 0 && self.xact_locks.contains(&self.id);
-            match self.db.locks.hold_compact_unique_key(key, self.id, proc, holder, xid, row_key, xact_held) {
+            let hold = |may_grow| self.db.locks.hold_compact_unique_key(key, self.id, proc, holder, xid, row_key, xact_held, may_grow);
+            let took = match hold(false) {
+                Ok(t) => t,
+                Err(n) => {
+                    crate::lastnet::ask(n)?;
+                    hold(true).unwrap_or(None)
+                }
+            };
+            match took {
                 Some(true) => {
                     // (As `lock` and `hold_unique_key` do: the transaction's own lock, which
                     // waiting for it waits on, and its subtransaction's.)
@@ -5109,6 +5122,42 @@ impl TxnState {
         let kh = locks::KeyHolder { holder, xid, token, row, stored: None, row_key: row_key.map(<[u8]>::to_vec) };
         self.table_used = true;
         self.db.locks.set_key_holder(key, self.id, kh);
+    }
+
+    /// A speculative insertion is over: unique key lock `key` stands for this (sub)transaction's index entry from now on, as
+    /// `hold_unique_key` has it. Past the first few thousand it goes into the compact set, unless others need the row (`row`) or the
+    /// key was taken before this subtransaction.
+    pub fn settle_unique_key(&mut self, key: &[u8], row: Option<Arc<Vec<crate::types::Value>>>, row_key: Option<&[u8]>) -> Result<()> {
+        let held = HeldKey(key, LockMode::Exclusive);
+        if row.is_none() && self.unique_keys_taken >= bulklocks::compact_after() && self.locks_held.get(&held) == Some(&self.savepoints.len()) {
+            let (holder, xid, proc) = (self.holder(), self.cur_xid(), self.lock_proc());
+            let settle = |may_grow| self.db.locks.settle_compact_unique_key(key, self.id, proc, holder, xid, row_key, may_grow);
+            let moved = match settle(false) {
+                Ok(m) => m,
+                Err(n) => {
+                    crate::lastnet::ask(n)?;
+                    settle(true).unwrap_or(false)
+                }
+            };
+            if moved {
+                self.table_used = true;
+                // (As `lock_unique_key_as` has it for a key that went in at once.)
+                if !self.xact_locks.contains(&self.id) {
+                    self.db.locks.hold_xact_lock(self.id, self.id, proc, self.xid);
+                    self.xact_locks.push(self.id);
+                }
+                if !self.xact_locks.contains(&holder) {
+                    self.xact_locks.push(holder);
+                }
+                self.locks_held.remove(&held);
+                if let Some(i) = self.lock_journal.iter().rposition(|j| j.0.as_slice() == key && j.1 == LockMode::Exclusive) {
+                    self.lock_journal.remove(i);
+                }
+                return Ok(());
+            }
+        }
+        self.hold_unique_key(key, None, row, row_key);
+        Ok(())
     }
 
     /// Row `row_key` (values `row`) enters exclusion constraint `con`: others' checks see
@@ -5266,6 +5315,14 @@ impl TxnState {
         self.db.locks.mark_rows_modified_compact(keys, self.id, holder);
     }
 
+    /// A bulk statement is about to lock `rows` more: room for what its compact set would take at once (`lastnet::ask`).
+    pub(crate) fn room_for_row_locks(&self, rows: usize) -> Result<()> {
+        match self.row_locks.len() < bulklocks::compact_after() {
+            true => Ok(()),
+            false => crate::lastnet::ask(self.db.locks.compact_rows_grow_by(self.id, rows)),
+        }
+    }
+
     /// `lock_row` of a bulk statement's next rows `keys` of a table, in their order, in one
     /// trip to the lock manager where nothing can conflict: past the transaction's first row
     /// locks, those its compact set takes at once (`LockManager::lock_rows_compact`). Returns
@@ -5330,6 +5387,12 @@ impl TxnState {
         // an index built from that missed their rows, a rewrite dropped them.
         // (A DDL statement reads what committed while it waited for any lock: ANALYZE's and
         // VACUUM's SHARE UPDATE EXCLUSIVE too, `begin_latest_reads`.)
+        if got {
+            crate::exec::sizing::in_nobodys_hand(rel, &self.db, || {
+                self.check_cancel()?;
+                crate::exec::timed_out(self.deadline)
+            })?;
+        }
         if got && mode >= self.refresh_from {
             self.refresh_after_lock(mode);
         }
@@ -5390,6 +5453,13 @@ impl TxnState {
             }
             if !compacted {
                 self.row_locks.push((key.to_vec(), self.savepoints.len()));
+            } else {
+                // (From time to time: one at a time each would ask.)
+                const ROWS: usize = 4096;
+                self.compact_rows += 1;
+                if self.compact_rows.is_multiple_of(ROWS) {
+                    self.room_for_row_locks(ROWS + 1)?;
+                }
             }
         }
         // (A row lock may have waited for a transaction that committed DDL: a catalog row's
@@ -6422,6 +6492,42 @@ impl TxnState {
         let (cancel, limits) = (self.cancel.clone(), self.limits.clone());
         move || interrupted(&cancel, &limits)
     }
+}
+
+/// What ends this thread's statement, for waits far from its context, which can't fail but may end early (`statement_over`).
+#[derive(Clone)]
+pub(crate) struct Ends {
+    cancel: Arc<AtomicBool>,
+    limits: Arc<limits::Limits>,
+    deadline: Option<Instant>,
+}
+
+thread_local! {
+    static ENDS: RefCell<Option<Ends>> = const { RefCell::new(None) };
+}
+
+impl Ends {
+    /// Transaction `t`'s next statement begins on this thread.
+    pub fn with(t: &TxnState) {
+        ENDS.with_borrow_mut(|e| match e {
+            Some(e) if Arc::ptr_eq(&e.cancel, &t.cancel) && Arc::ptr_eq(&e.limits, &t.limits) => e.deadline = t.deadline,
+            _ => *e = Some(Ends { cancel: t.cancel.clone(), limits: t.limits.clone(), deadline: t.deadline }),
+        })
+    }
+
+    /// This thread's, for a helper's thread (`set`).
+    pub fn here() -> Option<Ends> {
+        ENDS.with_borrow(|e| e.clone())
+    }
+
+    pub fn set(of: Option<Ends>) {
+        ENDS.set(of);
+    }
+}
+
+/// Whether this thread's statement was cancelled, its session ended, or its time is over: it fails at its next check.
+pub(crate) fn statement_over() -> bool {
+    ENDS.with_borrow(|e| e.as_ref().is_some_and(|e| interrupted(&e.cancel, &e.limits).is_err() || e.deadline.is_some_and(|d| Instant::now() >= d)))
 }
 
 fn interrupted(cancel: &AtomicBool, limits: &limits::Limits) -> Result<()> {

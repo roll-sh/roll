@@ -1234,6 +1234,7 @@ impl Session {
     /// ResetPlanCache: what is prepared, or in a PL/pgSQL function, is analyzed anew at its next use, its literals read by the clock and the settings of then.
     fn reset_plans(&mut self) {
         crate::plpgsql::forget_plans();
+        self.state.kept_rules.borrow_mut().clear();
         self.state.pl_plans.borrow_mut().values_mut().for_each(|p| p.literals = None);
         for p in self.prepared.values() {
             *p.bound.lock() = None;

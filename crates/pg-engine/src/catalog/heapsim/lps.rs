@@ -12,6 +12,7 @@
 //! Readers see `Lp` values either way (`get`, `iter`); writers replace them (`set`,
 //! `update`), and each slot takes the smallest form that holds its value.
 
+use crate::catalog::modelmem::MVec;
 use super::{Lp, Tup, Vis, Xs};
 use crate::txn::xids::FIRST_NORMAL_XID;
 
@@ -128,9 +129,9 @@ const DEAD: Slot = Slot(T_EMPTY << TAG);
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Lps {
-    slots: Vec<Slot>,
+    slots: MVec<Slot>,
     /// The versions a small slot can't hold, in no order.
-    full: Vec<Tup>,
+    full: MVec<Tup>,
     /// The normal xmin small slots of code `OWN_XMIN` hold, while `own_n` (> 0) slots do.
     own: u64,
     own_n: u32,
@@ -188,7 +189,7 @@ impl Lps {
         }
         self.run = first;
         self.run_n = n as u16;
-        self.slots = Vec::new();
+        self.slots = MVec::new();
     }
 
     fn view(&self, s: Slot) -> Lp {
@@ -312,7 +313,7 @@ impl Lps {
             *m = Slot::of(T_FULL, i);
         }
         if self.full.is_empty() && self.full.capacity() > 8 {
-            self.full = Vec::new();
+            self.full = MVec::new();
         }
     }
 
@@ -410,7 +411,7 @@ impl Lps {
         // whole one into each freed place, and look for its slot).
         let old = std::mem::take(&mut self.full);
         // (At most what was there: no growing a version at a time.)
-        let mut keep = Vec::with_capacity(old.len());
+        let mut keep = MVec::with_capacity(old.len());
         for s in self.slots.iter_mut().rev().filter(|s| s.tag() == T_FULL).take(old.len()) {
             let mut t = old[s.low() as usize];
             if settles(&t) && v.removable(t.xmin) && v.state(t.xmin) == Xs::Committed {
@@ -454,6 +455,16 @@ impl Lps {
         self.slots.capacity() * size_of::<Slot>() + self.full.capacity() * size_of::<Tup>()
     }
 }
+
+impl crate::catalog::pack::Pack for Slot {
+    fn pack(&self, w: &mut crate::catalog::pack::Out) {
+        crate::catalog::pack::Pack::pack(&self.0, w);
+    }
+    fn unpack(r: &mut crate::catalog::pack::In) -> std::io::Result<Slot> {
+        Ok(Slot(crate::catalog::pack::Pack::unpack(r)?))
+    }
+}
+crate::catalog::pack::pack_struct!(Lps { slots, full, own, own_n, run_n, run });
 
 #[cfg(test)]
 mod tests {

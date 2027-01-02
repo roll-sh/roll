@@ -5831,9 +5831,9 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
     fixed 16 MB outside it; `memory_load`'s `statement_templates_hold_what_they_count`
     checks their accounting with the parse trees),
     `--memory-budget-mb` (both, 3 : 1; and the size models laid out as a database opens, up to
-    the whole of it: `kept::build_in_background`). Not under a byte bound yet: size models once
-    used (per table, up to 400,000 rows: agent 113; about 50 MB for 300,000 rows with three
-    indexes, never let go), generated catalog rows (32 per database: agent 115), hot
+    the whole of it: `kept::build_in_background`). Size models once used stay while the process
+    has memory for them ("Size models let go where memory is short"). Not under a byte bound yet:
+    generated catalog rows (32 per database: agent 115), hot
     ranges (64 x 1 MB per database), memtables (8 MB per database), a transaction's buffered
     writes (64 MB, then spilled).
   - Numbers (BENCH.md "Memory under load", cold engine per size): 100 sessions peak 3,172 MB
@@ -51803,3 +51803,90 @@ shape of its own; a session keeps 256 shapes, and large plans (over 32 parameter
 is planned each time, as before, and one not used for 2,048 queries makes room. Sessions share only plans with 64 or fewer. A statement with ten parameters or more never kept a plan before, a wide row neither: `same_plan`
 found `$1` in `$10` (`with_values`). **Still bound and planned each time:** a statement whose structure is new (its alias, its columns), a number for a domain over another number type, ARRAY[..] of literals, a cast
 with a length or to another type than the column's, a partitioned table, row security.
+
+**What a table prescribes for its rows is kept bound for a session** (`sql/binder/kept_rules.rs`; a373, 2027-01-01). A statement that runs no kept plan bound its table's defaults, CHECKs, domains, generated columns, index
+expressions and triggers anew each time (`Binder::table_rules`): for an INSERT of a new structure into a table with three CHECKs over functions that was 7 parts in 10 of its instructions (1,008 k, now 294 k; 18.6: 192 k). From a
+session's second such statement on, `statement_rules` takes them as they were kept, under the same catalog version, settings, search_path, role and row_security; never in a transaction with DDL of its own. They are bound for
+that by a binder of their own, which runs no function, and kept only if it is as new afterwards: `left` takes `Binder` apart without `..`, so **a field added to `Binder`, `Level`, `SelectState` or `TableRules` has to be decided about
+there.** What a binding may leave (the functions of generated columns, names a plan depends on, three flags) is kept with them and added to each statement. A call that runs a function (`PlCall`) has an id by which its result
+is cached: each statement's copy has new ones; anything else with an id isn't kept. No answer about rights is in them, nor row security. Builds with assertions bind them the usual way at every use and compare. DISCARD PLANS empties
+it. `RUST_LOG=pg_engine::kept_rules=debug` says why a table's aren't kept: 173 of
+the 5,451 tables that the golden scripts make, most of them for a sub-select or a function's call with a plan of its own (58), a user's IMMUTABLE function
+called with constants in a default or a generated column (41; in a CHECK it is kept), or the clock, a setting or a size read while binding (30). What they take: some 10 KB a table, about
+650 KB more in a session that keeps 64 tables, which is the most it keeps (`MAX_TABLES`); that counts on a server with many idle sessions. Not in it: COPY, DDL, the partitions rows are routed to.
+
+## Size models let go where memory is short (agent 375, 2026-12-31)
+
+A table's size model (up to 400,000 row versions) takes about 45 MB for 300,000 rows with three indexes, and once used it stayed. About 40 such tables in use killed a 2 GB server.
+Now single btree leaves go into a temporary file and come back one by one, and whole tables are packed where that isn't enough. Nothing is lost by either, so no answer depends on it.
+
+- **When** (`exec/sizing/packed.rs`): by the memory in use beside what the server may use. Past 78 % leaves go until it is 73 %; past 85 % whole tables. What fits stays: 20 tables at 1.38 GB of 2 GB lose nothing. Past 92 % (or with less than 24 MB left) sessions wait
+  for what is being let go before they bring more back: 60 tables of 40,000 rows in 256 MB reached 265 to 283 MB as six sessions began, and 234 with it, as fast (`comp.py` in `~/.cache/a375/rvc`). A fixed reserve of 60 to 80 MB instead made the same load 18 times slower:
+  what it keeps free is what the tables in use need.
+- **How much** it may use: `configuration::server_memory` (above). What counts against it (`memory_and_used`) is the process's own pages where the starter gave the memory, as the starter counts, else the cgroup's anonymous, shared and
+  kernel memory. Test `tests/compute_memory.rs`: the engine as roll's servers start it.
+- **What** (`to_go`): all leaves of tables unused for 10 s, then leaves nobody looked at since the last pass, then any; the table used longest ago first, of several the largest, those under 1 MB never by leaves.
+  Whole tables last: packing whole tables that were unused for 10 s first gave 7 statements/s with 60 tables, since once it is slow every table is unused for 10 s.
+- **Leaves** (`catalog/btsim/cell.rs`): `BPage::items` is a `LeafCell`. `Deref` reads the leaf back, `DerefMut` also gives up its place in the file. One only looked at is let go again without a write. Passes over all leaves (the close's
+  record, packing) use `look`, which keeps nothing. The file has no name (unlinked once open), so nothing of it outlives the process.
+- **Whole tables** (`catalog/pack.rs`, `packed.rs`): zstd files, 0600, in the spill directory's `models`; gone at the close, at the next opening after a kill, and when the table changes.
+- **The models' memory** (`catalog/modelmem.rs`) is the C library's, not mimalloc's. mimalloc gives a page back only through the thread that took it: with four idle sessions 2,339 MB stayed in use of which 506 were models. `give_back` is malloc_trim.
+- **Before a table is laid out** `room_for` makes room for it, one table at a time then: four sessions that each needed another table went past the limit together.
+- **Failures:** a full disk leaves models in memory, and after a write that failed none is tried for 10 s; whole tables are packed from 78 % on then, which takes a part of their memory there (with a file system of 15 MB for 30 tables in 600 MB every statement is right, at about 10 a second, `~/.cache/a375/qm/fullfs.py`; waiting until 85 % it was killed in 2 of 3 runs). A leaf that can't be read back (three tries, its hash compared) fails the statement with an internal error and marks the table (`Saved::damaged`); its next use lays it out from the rows, as after a
+  crash. A packed table that can't be read back is laid out from its rows at once. Whoever moves a table's models holds an `OnTheWay`: should it stop
+  half way, the table is laid out from its rows, and nobody waits for a mark left behind. A statement waits for another's move as it locks or opens the table (`sizing::in_nobodys_hand`), or lays it out (`packed::ready`), and hears a cancel
+  and its timeouts there. A COMMIT that only makes sessions forget where they insert next notes that in the packed table's entry (`forget_target`) and needn't bring it back. Nobody waits for more than 15 s (`TAKEN_OVER`): then the mover's hand is void (a ticket), and the table is laid out from its rows. Test `a_file_is_of_the_indexes_it_was_made_with`, 28 kinds of statements.
+- **The wait for room** (`packed::room_for`): where memory is short one table at a time is laid out, in the order the sessions came (`InLine`). Most who ask can't fail (`Database::models`), so their statement's end is known by the thread (`txn::Ends`, set as a statement
+  begins, and in a parallel scan's helpers): a cancel, statement_timeout, transaction_timeout or the session's end stops the wait, the table is laid out all the same, and the statement fails at its next check. With 24 tables of 30,000 rows and 12 sessions in 180 MB a
+  timeout of 200 ms was heard after up to 42 s, and within 0.5 s since. Statements there may still take 30 s: the tables in use don't fit, and a join brings them back again and again. Tests `a_file_is_of_the_indexes_it_was_made_with`, `nobody_is_passed_over_in_the_line`.
+- **The file's size:** a place given up is taken by the next leaf that fits, before the file grows, so it holds at most as many places as there were leaves out at once, each at most a leaf's size compressed.
+- **The close** drops each table's models once their record is made; with 100 tables it was killed at 1.55 GB before that. Tables only read since they came from their records keep those as they are (`as_kept`). roll's servers and its
+  containers kill what hasn't stopped after 60 s, so it records no more tables 32 s after the stop, and compacts L0 for its many files alone only in the first 10 (`Store::close_tidy`): with 60 % of one processor that compaction took 21 s of 52. Killed at 7, 20, 33 and 46 s of that close no row was lost (`close2.py`); those used last come first, and the others are laid out from their rows.
+- **It says so:** once a minute at most, when 256 MB or more came back within it: `this database needs more memory: N MB of its tables' layouts were read back from disk in the last minute`.
+- The kernel (6.12) kills a process in a memory-limited cgroup that writes many file pages while its own memory is far below the limit, PostgreSQL too. Reading memory.stat each time and `sync_file_range` after leaves were written ended that here.
+
+Measured in 2 GB without swap, four sessions for 60 s (half selects by key, 30 % updates, inserts, 300 rows by an index), tables of 300,000 rows with three indexes used evenly, each run followed by PostgreSQL 18.6's with
+the same limit, on four CPU threads of a shared server, an ordinary optimised build, single runs (`~/.cache/a375/qm/mix3.py`; bytes with a checkpoint at the end):
+
+| Tables | Statements/s, p99 | To disk, a statement | PostgreSQL 18.6 | Before |
+|---|---|---|---|---|
+| 20 | 3,638, 11 ms (nothing let go, 1.38 GB) | 0.1 kB | 8,617, 3 ms, 15.7 kB | ran, killed as it closed |
+| 40 | 4,495, 7 ms | 3.0 kB | 5,108, 6 ms, 19.3 kB | killed |
+| 60 | 2,955, 8 ms | 7.0 kB | 1,802, 28 ms, 21.8 kB | killed as it opened |
+| 60, only selects by key | 14,328, under 1 ms | nothing once the tables are loaded | not run | |
+
+- With 20 and 40 tables the statement that reads 300 rows by an index makes the difference (5 ms against 1.5 where nothing is let go, two thirds of the time): the bitmap heap scan, not this.
+- Leaves are compressed in the file (zstd 1) and written without their dead space: 14.6 kB a statement without, 7.0 with.
+- The first use of a table after opening takes up to 2 s where all are wanted at once: they are laid out whole, one at a time.
+- A close with 100 tables: 59 and 70 s, 1.75 GB at most. Killed at four points on its way, no row was missing by the table or an index, and no file was left (`close.py`).
+- Where memory isn't short it costs no measurable CPU (`ins.py`).
+Tests: `packed.rs` (`what_goes_first`, `packed_models_answer_as_models_do`, `leaves_lost_fail_one_statement`, `models_packed_under_the_sessions_using_them`, `packed_models_files`), `cell.rs`, `modelmem.rs`. In builds with assertions `ROLL_PACK_MODELS=1` packs
+every table after each statement and `ROLL_PACK_MODELS=leaves` puts every leaf out: golden, wire, twophase and models_kept pass with them.
+- A materialized view's rows are a table outside `Catalog::tables` (`ViewDef::storage`): what keeps models and lets them go looks tables up by `Catalog::index_table`. Until then a view lost its empty last pages and its visibility map over a
+  clean restart (128 pages became 85); no row moved. Test `a_materialized_views_pages_are_kept`.
+
+## The last net: a statement fails before the database is ended for its memory (agent 375, 2027-01-01)
+
+`lastnet.rs`. roll's servers end a compute whose own pages are over its size, looked at once a second. A statement may hold what has no bound (an array of millions of elements; until the next step a lock for each row it adds): one INSERT .. SELECT of 10 million rows
+into a table with a primary key, or of 3 million with two more unique indexes, got a database of 256 MB ended.
+
+- **Who watches:** a thread (`watch`, a server's only), by `configuration::memory_and_used`, the number the servers go by: 4 times a second at rest, every 2 ms from 88 % on.
+- **First** the caches, plans and freed memory go (`give_back`, every two seconds at most). Then the next statement that holds something large fails with 53200, where it might have been cancelled (`ExecCtx::check`); one, and the next after 20 ms at the earliest.
+- **Something large:** the allocator says when a block grows past a megabyte (`grew`, a thread's mark, gone with the next statement). Ordinary statements have none and never fail. COMMIT, ROLLBACK, recovery and the server's own sessions don't ask.
+- **A jump** is asked for first (`ask`): the slots of a compact lock set double at once (`KeySet::grows_by`).
+- **The allocator** (`Memory` in roll-engine): blocks of 8 MB and more are the C library's, each a mapping of its own. They grow in place; mimalloc takes the new one whole beside the old (226 MB at a size of 192). By the layout's size alone, which whoever frees a
+  block gives again. What that compares is won back by `mi_malloc` in place of `mi_malloc_aligned`: single-row statements take 1.4 to 1.9 % fewer instructions than before.
+- **Kept free:** 3 % of the memory, 14 MB at least, a tenth at most.
+- At 256 MB: INSERT .. SELECT, COPY, UPDATE of the key with 3 and 10 million rows finish or fail, peak 255 MB; sixteen sessions that load and update 80,000 rows each: some fail, the others go on, peak 251 MB (`~/.cache/a375/uq/uq.py`, `wr/writers.py`). Test
+  `compute_memory::a_statement_too_large_fails_alone` (not on gVisor, which counts a file's pages as the process's own).
+- Not covered: many small blocks (a hash table of small entries grows by its slots, which count; a tree of nodes doesn't), helpers of a parallel scan (their statement's own thread is asked), and memory that isn't any statement's.
+
+## The keys an INSERT .. ON CONFLICT entered go into the compact set (agent 375, 2027-01-01)
+
+A speculative insertion's unique-key lock has to be the lock manager's own entry (others wait for its token). It stayed that for the whole transaction: some 820 bytes a row, so an upsert of 300,000 rows took 262 MB. Once the row is in, the token is over, and the lock
+stands for the entry as a plain INSERT's does: `TxnState::settle_unique_key` moves it into the transaction's compact set, past its first 2,048 (`LockManager::settle_compact_unique_key`): **42 to 45 bytes a row.**
+
+- Asked and done under one hold of the mutex: only if nobody is queued for the key, nobody else holds it, and the transaction took it once, in the same subtransaction. Else it stays where it is.
+- Not for an index on expressions: others evaluate them on the row, which the set doesn't keep.
+- Who waits for whom is as before. Tests `compact_locks::compact_keys_of_on_conflict`, `upserts_of_the_same_keys_at_once`; `pg_isolation` runs the specs with ON CONFLICT with every lock compact, too.
+- Bytes a row by kind: `~/.cache/a375/uq/kinds.py`. SELECT .. FOR UPDATE's 600 aren't its lock (45) but what `estlocks` keeps of each row's xmax in a table past the model.

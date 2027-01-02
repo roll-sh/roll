@@ -369,6 +369,11 @@ pub(crate) fn set_parse_cache_bytes(bytes: usize) {
     drop(PARSED.set_capacity(bytes));
 }
 
+/// Empty it: memory is short (`lru::let_all_go`).
+pub(crate) fn let_parsed_go() {
+    drop(PARSED.clear());
+}
+
 /// A migration names a different relation in each command. Wait for reuse
 /// before retaining those trees, both by text and by template. A fingerprint
 /// collision can only affect admission. Cache lookups still use the full key.

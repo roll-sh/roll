@@ -536,14 +536,17 @@ impl Binder<'_, '_> {
         self.rowtype_deps.truncate(deps.1);
         let gen_funcs = std::mem::take(&mut self.perms.gen_funcs);
         self.perms = saved;
-        // The functions generated columns call are run by the statement: EXECUTE on them
-        // is checked (ExecInitFunc).
+        self.needs_gen_funcs(gen_funcs);
+        r
+    }
+
+    /// The functions generated columns call are run by the statement: EXECUTE on them is checked (ExecInitFunc).
+    pub(super) fn needs_gen_funcs(&mut self, gen_funcs: Vec<u32>) {
         for f in gen_funcs.into_iter().filter(|_| self.deps.is_none()) {
             if !self.perms.funcs.contains(&f) {
                 self.perms.funcs.push(f);
             }
         }
-        r
     }
 
     /// Column `i`'s default `d`, of a type and name. One that can't be bound fails the statements that use it
@@ -1252,7 +1255,7 @@ impl Binder<'_, '_> {
             .unwrap_or(pb::OverridingKind::OverridingNotSet);
         let over_system = overriding == pb::OverridingKind::OverridingSystemValue;
         let over_user = overriding == pb::OverridingKind::OverridingUserValue;
-        let mut rules = self.table_rules(&t)?;
+        let mut rules = self.statement_rules(&t)?;
         if let Some(v) = &view {
             v.defaults_insertable(&self.cat, "insert into", over_system || over_user)?;
         }
@@ -2543,7 +2546,7 @@ impl Binder<'_, '_> {
                     continue;
                 }
                 if rules.is_none() {
-                    rules = Some(self.table_rules(t)?);
+                    rules = Some(self.statement_rules(t)?);
                 }
                 self.needs_default(rules.as_ref().unwrap(), col)?;
                 rules.as_ref().unwrap().defaults[col]
@@ -3480,7 +3483,7 @@ impl Binder<'_, '_> {
         let _ = rv;
 
         // WHEN clauses.
-        let mut rules = self.table_rules(t)?;
+        let mut rules = self.statement_rules(t)?;
         self.apply_view_defaults(&mut rules, view, false)?;
         if let Some(v) = view {
             rules.view_checks = v.checks();
@@ -3602,7 +3605,7 @@ impl Binder<'_, '_> {
                     if let Some(v) = view {
                         v.defaults_insertable(&self.cat, "merge into", over_system || over_user)?;
                         if over_user {
-                            let mut r = self.table_rules(t)?;
+                            let mut r = self.statement_rules(t)?;
                             self.apply_view_defaults(&mut r, view, true)?;
                             own = Some(r);
                         }
@@ -3921,7 +3924,7 @@ impl Binder<'_, '_> {
             if let Some(v) = &view {
                 self.require_view_bodies(v, false);
             }
-            let mut rules = self.table_rules(&t)?;
+            let mut rules = self.statement_rules(&t)?;
             self.assign_domains(&mut rules, &set_cols)?;
             rules.view_checks = self.view_checks(view.as_ref(), &t)?;
             // The members' rows are checked against the named table's policies.

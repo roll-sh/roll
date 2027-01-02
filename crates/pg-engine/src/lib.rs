@@ -13,6 +13,7 @@ pub mod error_location;
 pub mod hba;
 pub mod exec;
 pub mod largeobj;
+pub mod lastnet;
 pub mod notify;
 pub mod plpgsql;
 pub mod published;
