@@ -466,6 +466,27 @@ fn join_req(group: &str, member: &str, instance: Option<&str>) -> JoinGroupReque
         .with_protocols(vec![join_group_request::JoinGroupRequestProtocol::default().with_name(s("range")).with_metadata(consumer_meta(&["g"]))])
 }
 
+/// What a member brings along has limits, and it's refused before anything is compared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_brings_so_many_protocols_and_no_more() {
+    let tb = TestBroker::start("proto-group-limits").await;
+    let mut c = Conn::connect(&tb.addr).await;
+    let named = |n: usize, bytes: usize| {
+        let one = |i: usize| join_group_request::JoinGroupRequestProtocol::default().with_name(s(&format!("p{i}"))).with_metadata(Bytes::from(vec![0; bytes]));
+        join_req("grp", "", None).with_protocols((0..n).map(one).collect())
+    };
+    let refused = code(ResponseError::InconsistentGroupProtocol);
+    for (n, bytes, want) in [(51, 1, refused), (20_000, 1, refused), (2, (512 << 10) + 1, refused), (0, 0, refused), (50, 1, 0), (2, 512 << 10, 0)] {
+        // (Version 3: no member id is asked for first.)
+        let r = c.call(3, &named(n, bytes)).await;
+        assert_eq!(r.error_code, want, "{n} of {bytes} bytes");
+        if want == 0 {
+            assert_eq!(r.members[0].metadata.len(), bytes);
+            c.call(0, &LeaveGroupRequest::default().with_group_id(GroupId(s("grp"))).with_member_id(r.member_id)).await;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn classic_group_protocol_paths() {
     let tb = TestBroker::start("proto-groups").await;
@@ -1369,4 +1390,22 @@ async fn populated_requests_at_every_version() {
         }
     }
     assert!(checked >= 147, "{checked}");
+}
+
+/// Names that a request repeats are answered once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_is_answered_once() {
+    let tb = TestBroker::start("proto-once").await;
+    let mut c = Conn::connect(&tb.addr).await;
+    create(&mut c, "a", 3, &[]).await;
+    create(&mut c, "b", 1, &[]).await;
+    let named = |n: &&str| metadata_request::MetadataRequestTopic::default().with_name(Some(tn(n)));
+    let names = ["a", "b", "a", "nowhere", "a", "nowhere"];
+    let r = c.call(9, &MetadataRequest::default().with_allow_auto_topic_creation(false).with_topics(Some(names.iter().map(named).collect()))).await;
+    assert_eq!(r.topics.iter().map(|t| (t.name.as_ref().unwrap().to_string(), t.partitions.len())).collect::<Vec<_>>(), [("a".into(), 3), ("b".into(), 1), ("nowhere".into(), 0)]);
+    let r = c.call(5, &DescribeGroupsRequest::default().with_groups(["g", "h", "g"].map(|g| GroupId(s(g))).to_vec())).await;
+    assert_eq!(r.groups.len(), 2);
+    let one = |t: &str, p: &[i32]| describe_producers_request::TopicRequest::default().with_name(tn(t)).with_partition_indexes(p.to_vec());
+    let r = c.call(0, &DescribeProducersRequest::default().with_topics(vec![one("a", &[0, 1, 0]), one("b", &[0]), one("a", &[1, 2])])).await;
+    assert_eq!(r.topics.iter().map(|t| t.partitions.iter().map(|p| p.partition_index).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec![0, 1], vec![0], vec![2]]);
 }
