@@ -576,4 +576,77 @@ mod tests {
         assert!(c.cache.disk_dir.is_none());
         assert!(Cli::try_parse_from(["rolld", "--nosql-memtable-budget", "big"]).is_err());
     }
+
+    /// A request of the DynamoDB API that comes to a node that doesn't have its database is answered by the one that does: the gate in front of
+    /// that one's API lets another node's request through, and only such a one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_dynamodb_api_answers_on_every_node() {
+        use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region, retry::RetryConfig};
+        use aws_sdk_dynamodb::types::{AttributeDefinition, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType};
+        use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
+        use serde_json::{Value, json};
+        use std::time::{Duration, Instant};
+        const OPERATOR: &str = "operator-token-0123456789abcdef-0123";
+        struct Node {
+            cluster: Arc<Cluster>,
+            api: String,
+            dynamodb: String,
+            _home: tempfile::TempDir,
+        }
+        let (leases, objects, catalog) = (MemoryStore::new(), nosql_storage::test_objects("rolld-dynamodb-hop"), Arc::new(nosql_control::store::Store::memory().unwrap()));
+        let mut nodes = Vec::new();
+        for id in ["a", "b"] {
+            let home = tempfile::tempdir().unwrap();
+            let (api_at, dynamodb_at) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let [api, dynamodb] = [&api_at, &dynamodb_at].map(|l| format!("http://{}", l.local_addr().unwrap()));
+            let (l, url) = (leases.clone(), api.clone());
+            let cluster = tokio::task::spawn_blocking(move || Cluster::join(Box::new(Memory::new(l)), ClusterConfig::for_tests(id, url, "0123456789abcdef0123"))).await.unwrap().unwrap();
+            let mut cfg = NosqlConfig::local(home.path().to_path_buf());
+            cfg.node_name = id.into();
+            cfg.gc_interval = None;
+            let control = Control::with_catalog(cfg, objects.clone(), catalog.clone()).await.unwrap();
+            control.join(cluster.clone(), Arc::new(|_| Box::pin(async { Err(std::io::Error::other("no CQL here")) })));
+            // (As in main.rs.)
+            let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), crate::auth::RULES.to_vec());
+            let app = nosql_control::api::router(control.clone())
+                .merge(nosql_control::cluster::internal_routes(control.clone(), Default::default()))
+                .layer(axum::middleware::from_fn_with_state(gate, roll_auth::check))
+                .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded));
+            tokio::spawn(async move { axum::serve(api_at, app.into_make_service_with_connect_info::<SocketAddr>()).await });
+            let app = nosql_control::cluster::alternator(control, Default::default());
+            tokio::spawn(async move { axum::serve(dynamodb_at, app).await });
+            nodes.push(Node { cluster, api, dynamodb, _home: home });
+        }
+        let until = Instant::now() + Duration::from_secs(20);
+        while nodes.iter().any(|n| n.cluster.nodes().len() != 2) {
+            assert!(Instant::now() < until, "the nodes never saw each other");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let made: Value = http.post(format!("{}/v1/nosql/databases", nodes[0].api)).bearer_auth(OPERATOR).json(&json!({ "name": "app", "durability": "sync" })).send().await.unwrap().json().await.unwrap();
+        let id = made["id"].as_str().unwrap_or_else(|| panic!("{made}")).to_string();
+        let keys: Value = http.get(format!("{}/v1/nosql/databases/{id}/alternator", nodes[0].api)).bearer_auth(OPERATOR).send().await.unwrap().json().await.unwrap();
+        let sdk = |n: &Node| {
+            let keys = Credentials::new(keys["access_key_id"].as_str().unwrap(), keys["secret_access_key"].as_str().unwrap(), None, None, "test");
+            let conf = aws_sdk_dynamodb::Config::builder().behavior_version(BehaviorVersion::latest()).region(Region::new("us-east-1"));
+            aws_sdk_dynamodb::Client::from_conf(conf.endpoint_url(&n.dynamodb).retry_config(RetryConfig::disabled()).credentials_provider(keys).build())
+        };
+        for (n, table) in nodes.iter().zip(["one", "two"]) {
+            let made = sdk(n)
+                .create_table()
+                .table_name(table)
+                .key_schema(KeySchemaElement::builder().attribute_name("id").key_type(KeyType::Hash).build().unwrap())
+                .attribute_definitions(AttributeDefinition::builder().attribute_name("id").attribute_type(ScalarAttributeType::S).build().unwrap())
+                .billing_mode(BillingMode::PayPerRequest);
+            made.send().await.unwrap_or_else(|e| panic!("through node {}: {e:?}", n.cluster.node_id()));
+        }
+        for n in &nodes {
+            assert_eq!(sdk(n).list_tables().send().await.unwrap().table_names(), ["one", "two"]);
+            // Who isn't a node doesn't come in there, whatever they bring.
+            for path in ["", "/", "/localnodes"] {
+                let r = http.post(format!("{}{}{path}", n.api, nosql_control::cluster::ALTERNATOR_INTERNAL)).bearer_auth(OPERATOR).body("{}").send().await.unwrap();
+                assert_eq!(r.status(), 401, "{path:?}");
+            }
+        }
+    }
 }

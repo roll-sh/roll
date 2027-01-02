@@ -354,6 +354,7 @@ pub fn rest_router(control: Arc<crate::Control>) -> axum::Router {
 /// The internal API's part: REST requests other nodes forwarded here ([`REST_FORWARDED`]),
 /// signed by a node of the cluster or refused (401): the client address a forward carries is
 /// believed only because a node signed it.
+/// rolld adds it after the API's gate, on purpose: what it nests has no route names, and those are the operator's alone at the gate.
 pub fn internal_router(control: Arc<crate::Control>, cluster: Arc<Cluster>) -> axum::Router {
     let notified = control.clone();
     axum::Router::new()

@@ -334,11 +334,14 @@ pub fn on_the_owner(control: Arc<Control>, app: axum::Router) -> axum::Router {
     app.layer(axum::middleware::from_fn_with_state(control, route_alternator))
 }
 
-/// Forwarded Alternator requests, on the internal API (signed by the forwarding node).
+/// Forwarded Alternator requests, on the internal API (signed by the forwarding node). Each is a route with a name: what has none is the
+/// operator's alone at rolld's gate, which comes first.
 pub fn internal_routes(control: Arc<Control>, opts: nosql_server::alternator::AlternatorOptions) -> axum::Router {
     let Some(cluster) = control.cluster().cloned() else { return axum::Router::new() };
-    axum::Router::new()
-        .nest(ALTERNATOR_INTERNAL, nosql_server::alternator::router(control.node.clone(), opts))
+    let app = nosql_server::alternator::router(control.node.clone(), opts).layer(axum::middleware::map_request(as_it_came));
+    ["", "/", "/{*path}"]
+        .into_iter()
+        .fold(axum::Router::new(), |r, rest| r.route_service(&format!("{ALTERNATOR_INTERNAL}{rest}"), app.clone().into_service::<axum::body::Body>()))
         .layer(axum::middleware::from_fn_with_state(cluster.clone(), passed_on))
         .layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::require_signed))
 }
@@ -346,6 +349,17 @@ pub fn internal_routes(control: Arc<Control>, opts: nosql_server::alternator::Al
 /// The same as [`uses`] for a request that another node passed on, and that never had a guard here.
 async fn passed_on(State(cluster): State<Arc<Cluster>>, req: Request, next: Next) -> Response {
     answered(cluster.stay(), next.run(req).await)
+}
+
+/// The path and the query as the client sent them, letter for letter: its signature is of those.
+async fn as_it_came(mut req: Request) -> Request {
+    let pq = req.uri().path_and_query().map_or("/", |p| p.as_str());
+    let own = pq.strip_prefix(ALTERNATOR_INTERNAL).unwrap_or(pq);
+    let own = if own.starts_with('/') { own.to_string() } else { format!("/{own}") };
+    if let Ok(uri) = own.parse() {
+        *req.uri_mut() = uri;
+    }
+    req
 }
 
 async fn route_alternator(State(control): State<Arc<Control>>, req: Request, next: Next) -> Response {
@@ -384,6 +398,14 @@ async fn route_alternator(State(control): State<Arc<Control>>, req: Request, nex
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_request_that_was_passed_on_is_as_it_came() {
+        for (came, own) in [("", "/"), ("/", "/"), ("?a=b", "/?a=b"), ("/x%2Fy/%7e?q=%20a+b&q", "/x%2Fy/%7e?q=%20a+b&q")] {
+            let req = Request::builder().uri(format!("{ALTERNATOR_INTERNAL}{came}")).body(axum::body::Body::empty()).unwrap();
+            assert_eq!(as_it_came(req).await.uri(), own);
+        }
+    }
 
     #[test]
     fn database_paths() {

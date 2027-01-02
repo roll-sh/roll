@@ -343,7 +343,7 @@ async fn uses(guard: Guard, answer: impl Future<Output = Response>) -> Response 
 }
 
 /// The internal API's part: REST requests other nodes forwarded here ([`REST_FORWARDED`]),
-/// checked as signed by a node of the cluster.
+/// checked as signed by a node of the cluster. rolld adds it after the API's gate, on purpose: what it nests has no route names, and those are the operator's alone at the gate.
 pub fn internal_router(control: Arc<Control>) -> axum::Router {
     let r = axum::Router::new().nest_service(REST_FORWARDED, rest_router(control.clone()));
     match control.cluster() {
