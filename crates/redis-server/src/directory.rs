@@ -59,6 +59,10 @@ impl Drop for Lease {
     }
 }
 
+/// On an answer: the request did nothing, as its database left this node before it was opened. Whoever passed it on can ask the next owner.
+#[derive(Clone, Copy, Debug)]
+pub struct NotOpened;
+
 #[derive(Debug, Clone)]
 pub enum AuthError {
     WrongPass,

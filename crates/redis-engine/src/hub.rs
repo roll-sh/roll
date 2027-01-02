@@ -12,8 +12,8 @@ use std::sync::Arc;
 pub trait Sink: Send + Sync {
     /// Pub/Sub messages, invalidations, MONITOR lines.
     fn push(&self, msg: Bytes);
-    /// The reply to a command the client was blocked on.
-    fn unblock(&self, reply: Bytes);
+    /// The reply to a command the client was blocked on, and whether that command wrote anything.
+    fn unblock(&self, reply: Bytes, wrote: bool);
     /// The client's ACL user was deleted or lost channel permissions: the connection should
     /// check [`crate::acl::must_disconnect`].
     fn acl_changed(&self) {}
@@ -290,7 +290,7 @@ impl Sink for VecSink {
     fn push(&self, msg: Bytes) {
         self.pushes.lock().push(msg);
     }
-    fn unblock(&self, reply: Bytes) {
+    fn unblock(&self, reply: Bytes, _wrote: bool) {
         self.unblocks.lock().push(reply);
     }
 }

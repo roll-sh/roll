@@ -309,6 +309,24 @@ impl Durability {
     }
 }
 
+impl Database {
+    /// After a write: wait until the stream is stored up to `until`, if the database keeps its writes before they're answered
+    /// (`sync_writes`). False: it never will be as far as this node knows, and nothing of it may be told as done.
+    ///
+    /// A database that closes here has nobody any more who stores it: what was written by then may have got there or not. (Where nobody ever
+    /// does, on a node without storage, there's nothing to wait for.)
+    pub async fn kept(&self, until: u64) -> bool {
+        if !self.sync_writes.load(Ordering::Relaxed) {
+            return true;
+        }
+        let durability = self.durability.lock().clone();
+        match durability {
+            Some(d) => d.wait(until, None).await,
+            None => !self.closed.load(Ordering::SeqCst),
+        }
+    }
+}
+
 /// Exclusive access to a shard's engine. Publishes the effects of whatever ran when dropped.
 pub struct EngineGuard<'a> {
     db: &'a Database,
@@ -328,6 +346,11 @@ impl<'a> EngineGuard<'a> {
         }
         let commands = eng.stats.commands;
         Self { db, shard, eng: std::mem::ManuallyDrop::new(eng), since: redis_engine::util::mono_us(), commands }
+    }
+
+    /// Whether anything was written with it.
+    pub fn wrote(&self) -> bool {
+        !self.eng.effects.is_empty()
     }
 }
 
@@ -1184,5 +1207,23 @@ impl Spreading {
             self.mark = (commands, now);
         }
         self.spread
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A write isn't told as done by a database that closed here meanwhile, as nobody stores it any more. One that never had storage has nothing
+    /// to wait for.
+    #[tokio::test]
+    async fn a_closed_database_keeps_nothing() {
+        let db = Database::new("closes", Config::default(), 1);
+        db.sync_writes.store(true, Ordering::Relaxed);
+        assert!(db.kept(1).await);
+        db.closed.store(true, Ordering::SeqCst);
+        assert!(!db.kept(1).await);
+        db.sync_writes.store(false, Ordering::Relaxed);
+        assert!(db.kept(1).await);
     }
 }

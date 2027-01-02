@@ -291,6 +291,8 @@ pub struct Ran {
     pub actions: Vec<ServerAction>,
     /// When it is to give up waiting, if it blocked.
     pub deadline: Option<i64>,
+    /// It wrote something ([`EngineGuard::wrote`]).
+    pub wrote: bool,
 }
 
 /// Run one that may take long ([`run`]).
@@ -298,7 +300,7 @@ pub async fn command(db: &Arc<Database>, client: Client, args: Vec<Bytes>) -> (C
     let ((client, args), ran) = run(db, (client, args), |(client, args), eng| {
         let out = eng.call(client, args);
         let deadline = matches!(out, Outcome::Blocked).then(|| eng.block_deadline(client.id).unwrap_or(0));
-        Ran { out, pushes: eng.take_after_reply(), actions: eng.take_server_actions(), deadline }
+        Ran { out, pushes: eng.take_after_reply(), actions: eng.take_server_actions(), deadline, wrote: eng.wrote() }
     })
     .await;
     (client, args, ran)

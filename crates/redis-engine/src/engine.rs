@@ -1403,7 +1403,7 @@ impl Engine {
                 e.stats.killed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             if let Some(sink) = &w.client.sink {
-                sink.unblock(r.to_bytes(w.client.resp));
+                sink.unblock(r.to_bytes(w.client.resp), false);
             }
         }
     }
@@ -1440,12 +1440,13 @@ impl Engine {
                     let (current, defer) = (self.clients.current, self.clients.defer_current);
                     self.clients.current = id;
                     self.clients.defer_current = false;
+                    let effects = self.effects.len();
                     match self.dispatch(&mut client, &args, now, Mode::Unblock) {
                         Outcome::Blocked => {}
                         Outcome::Reply(r) => {
                             self.unregister_waiter(id);
                             if let Some(sink) = &client.sink {
-                                sink.unblock(r.to_bytes(client.resp));
+                                sink.unblock(r.to_bytes(client.resp), self.effects.len() > effects);
                             }
                             self.clients.flush_pending();
                         }

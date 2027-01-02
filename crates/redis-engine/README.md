@@ -87,6 +87,11 @@ non-deterministic must be rewritten with `cx.propagate_as(args)`:
 - `XADD *` → the generated ID; `XREADGROUP`/`XCLAIM` → `XCLAIM … JUSTID`-style deterministic forms
   (match what Redis propagates).
 
+A database made with `durability: sync` answers a write once its effects are stored, on a connection
+and over HTTP (commands, pipelines, transactions and the console), and so is a command that waited
+for a key and then wrote (`BLPOP`, `BLMOVE`, `XREADGROUP`). Reads don't wait, on either: a read can
+see a write of somebody else's that isn't stored yet.
+
 Replicas replay effects with `Mode::Replay` (no expiry checks, no rewriting). `cx.no_propagate()`
 skips the command itself (EXEC, EVAL propagate their inner effects instead).
 

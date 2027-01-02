@@ -129,7 +129,7 @@
 //! answer is Unavailable. HTTP/1.1 upgrades (WebSockets) go over a
 //! connection of their own: once the owner switches protocols, bytes are copied both ways. A safe
 //! request (`GET`, `HEAD`, `OPTIONS`) with a buffered body whose connection breaks before an
-//! answer is sent again. A node that is gone counts as a broken connection, for a request that waits for its
+//! answer is sent again, unless it has [`Once`] on it. A node that is gone counts as a broken connection, for a request that waits for its
 //! answer, an answer that still comes and an upgrade: no member any more, and no answer from it for about a
 //! lease. The receiving side runs
 //! [`accept_forwarded`]: requests carrying `x-roll-code-*` headers must verify (else 401), and
@@ -160,7 +160,7 @@ pub use cluster::{Cluster, Guard, Node, Ownership, Route, Stats, Stay};
 pub use config::ClusterConfig;
 pub use forward::{Acting, ClientAddr, Decided, FORWARD_FAILED, Forwarded, Indexing, MAX_HOPS, Mark, Pin, accept_forwarded, carry, client_addr, client_in, hops, is_upgrade, ran, require_signed, unavailable};
 pub use hop::{Attached, while_client_is_there};
-pub use keep::{Counted, Filled, Keep, Kept, Visitor, fill, read_off};
+pub use keep::{Counted, Filled, Keep, Kept, Once, Visitor, fill, read_off};
 pub use sign::VerifyError;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
