@@ -1048,6 +1048,12 @@ pub fn with_forwarded(api: axum::Router, apps: Arc<Apps>) -> axum::Router {
 }
 
 async fn forwarded_public(axum::extract::State(apps): axum::extract::State<Arc<Apps>>, req: Request) -> Response {
+    // roll's own headers on it ([`strip_ours`]) are believed, as only [`serve`] sends a request by this door, and it took a visitor's off.
+    // (A node of the release before doesn't say how it sends it.)
+    let by_door = |f: &roll_cluster::Forwarded| matches!(f.whose, roll_cluster::Whose::Door(_) | roll_cluster::Whose::Before);
+    if !req.extensions().get::<roll_cluster::Forwarded>().is_some_and(by_door) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let Some(target) = req.headers().get(TARGET).and_then(|v| v.to_str().ok()).map(str::to_string) else {
         return page(StatusCode::BAD_REQUEST, "Bad request", "No service named.");
     };
