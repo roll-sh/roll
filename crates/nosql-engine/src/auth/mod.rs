@@ -428,6 +428,21 @@ fn decode_plain(d: Dialect, b: &[u8]) -> Result<(String, String)> {
 /// once they are applied.
 pub struct Observer;
 
+/// A write to the auth tables on its way: once it's over, however it ended, they're read again. (Before that they'd be read without it.)
+struct Written(Arc<Database>);
+
+impl Drop for Written {
+    fn drop(&mut self) {
+        self.0.auth.mark_dirty();
+        let db = self.0.clone();
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move {
+                let _ = store::ensure_fresh(&db).await;
+            });
+        }
+    }
+}
+
 impl WriteObserver for Observer {
     fn on_write<'a>(
         &'a self,
@@ -439,12 +454,7 @@ impl WriteObserver for Observer {
                 .iter()
                 .any(|(table, _)| tables::is_auth_table(db.dialect(), &table.keyspace, &table.name))
             {
-                db.auth.mark_dirty();
-                let db = db.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    let _ = store::ensure_fresh(&db).await;
-                });
+                return Ok(crate::hooks::Derived { guards: vec![Box::new(Written(db.clone()))], ..Default::default() });
             }
             Ok(crate::hooks::Derived::default())
         })

@@ -440,6 +440,94 @@ async fn roles_grants_and_levels_survive_a_reopen() {
     }
 }
 
+/// A right that's taken away by hand, with a write that takes a while to be there.
+#[tokio::test]
+async fn slow_writes_to_auth_tables_apply() {
+    struct Slow;
+    impl crate::hooks::WriteObserver for Slow {
+        fn on_write<'a>(&'a self, _: &'a Arc<Database>, _: &'a [(Arc<crate::schema::Table>, nosql_storage::PartitionUpdate)]) -> futures::future::BoxFuture<'a, Result<crate::hooks::Derived, Error>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(Default::default())
+            })
+        }
+    }
+    let store = Store::start(nosql_storage::test_objects("auth"), small_store_config()).await.unwrap();
+    let handle = store.open("db", Default::default()).await.unwrap();
+    let cfg = auth_config("db", Dialect::Cassandra);
+    let mut hooks = crate::hooks::Hooks::default();
+    crate::hooks::install(&mut hooks, &cfg);
+    hooks.observers.push(Arc::new(Slow));
+    let db = Database::open_with(cfg, handle, hooks).await.unwrap();
+    let mut s = login(&db, "cassandra", "cassandra").await;
+    for cql in [
+        "CREATE KEYSPACE ks WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}",
+        "CREATE TABLE ks.t (pk int PRIMARY KEY)",
+        "CREATE ROLE a WITH PASSWORD = 'a' AND LOGIN = true",
+        "GRANT SELECT ON KEYSPACE ks TO a",
+    ] {
+        ok(&mut s, cql).await;
+    }
+    let granted = |db: &Arc<Database>| db.auth.snapshot().granted("a", "data/ks").len();
+    assert_eq!(granted(&db), 1);
+    ok(&mut s, "DELETE FROM system_auth.role_permissions WHERE role = 'a'").await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while granted(&db) != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the right is still there");
+}
+
+/// Once the roles can't be read, nobody is allowed anything on what was known of them before; as soon as they can, all is as they say.
+#[tokio::test]
+async fn nothing_is_allowed_while_the_roles_cant_be_read() {
+    for d in [Dialect::Scylla, Dialect::Cassandra] {
+        let dir = tempfile::tempdir().unwrap();
+        let objects = || nosql_storage::Objects::new(&nosql_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+        let store = Store::start(objects(), small_store_config()).await.unwrap();
+        let h = H::on_config(store, auth_config("db", d)).await;
+        let mut s = login(&h.db, "cassandra", "cassandra").await;
+        for cql in [
+            "CREATE KEYSPACE ks WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}",
+            "CREATE TABLE ks.t (pk int PRIMARY KEY)",
+            "CREATE ROLE a WITH PASSWORD = 'a' AND LOGIN = true",
+            "GRANT SELECT ON KEYSPACE ks TO a",
+        ] {
+            ok(&mut s, cql).await;
+        }
+        drop(s);
+        h.store.unload("db").await.unwrap();
+        // Another server: nothing of it is in memory.
+        let mut cfg = small_store_config();
+        cfg.cache.memory_bytes = 0;
+        let h = H::on_config(Store::start(objects(), cfg).await.unwrap(), auth_config("db", d)).await;
+        let (mut s, mut a) = (login(&h.db, "cassandra", "cassandra").await, login(&h.db, "a", "a").await);
+        ok(&mut a, "SELECT * FROM ks.t").await;
+        // The data is out of reach when the roles are read after the change.
+        let (there, away) = (dir.path().join("objects/nosql/db/db/sst"), dir.path().join("away"));
+        std::fs::rename(&there, &away).unwrap();
+        let _ = q(&mut s, "REVOKE SELECT ON KEYSPACE ks FROM a").await.unwrap_err();
+        for who in [&mut a, &mut s] {
+            let (code, message) = err(who, "SELECT * FROM ks.t").await;
+            assert_eq!((code, message.as_str()), (0x1001, "The roles of this database can't be read at the moment, try again"), "{d:?}");
+        }
+        std::fs::rename(&away, &there).unwrap();
+        // It's read again, by whoever asks next once a moment is over, and the change holds.
+        let allowed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match q(&mut a, "SELECT * FROM ks.t").await {
+                    Err(e) if e.code == ErrorCode::Overloaded => tokio::time::sleep(Duration::from_millis(50)).await,
+                    r => break r,
+                }
+            }
+        });
+        assert_eq!(allowed.await.unwrap().unwrap_err().code, ErrorCode::Unauthorized, "{d:?}");
+        ok(&mut s, "SELECT * FROM ks.t").await;
+    }
+}
+
 /// A copy given logins of its own: the superuser has the new password, nobody else has one, and the
 /// old hashes aren't found under the new ones either. It holds for a state made from it, too.
 #[tokio::test]
