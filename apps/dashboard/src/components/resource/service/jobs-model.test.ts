@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Job } from "@/lib/apps-api";
-import { asBefore, byHand, fits, nameFrom, rowsOf, type State } from "./jobs-model";
+import { asBefore, byHand, fits, nameFrom, neverComes, rowsOf, type State } from "./jobs-model";
 
 const job = (id: string, command: string) => ({ id, command, status: "succeeded" }) as Job;
 const state = (name: string, last?: string) => ({ name, next_run_at: 1, last: last ? { job: last, status: "succeeded", started_at: 1 } : null }) as State;
@@ -46,4 +46,9 @@ test("a server that names the schedule tells its runs from the same command run 
   expect(asBefore(digests, live)).toBe(false);
   expect(asBefore({ ...digests, timezone: "Europe/Berlin" }, live)).toBe(true);
   expect(asBefore({ ...digests, schedule: "0 8 * * *" }, live)).toBe(true);
+});
+
+test("a schedule whose months never have its days", () => {
+  for (const s of ["0 0 30 2 *", "0 0 31 2,4,6,9,11 *", "0 0 30-31 2 *", "0 0 30/1 2 *"]) expect(neverComes(s), s).toBe(true);
+  for (const s of ["0 0 29 2 *", "0 0 31 * *", "0 0 30 2 MON", "0 0 30,1 2 *", "0 0 L 2 *", "0 0 31 FEB *", "@daily", "*/5 * * * *"]) expect(neverComes(s), s).toBe(false);
 });

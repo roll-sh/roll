@@ -509,6 +509,17 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
                 }
                 return r;
             }
+            // `/breaks`: an answer that breaks off a moment after its first piece.
+            if req.uri().path() == "/breaks" {
+                let pieces = futures::stream::unfold(0u8, |n| async move {
+                    if n == 0 {
+                        return Some((Ok(bytes::Bytes::from_static(b"the first piece")), 1));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Some((Err(std::io::Error::other("gone")), n + 1))
+                });
+                return axum::response::Response::new(axum::body::Body::from_stream(pieces));
+            }
             // `/ws`: a WebSocket that says everything back.
             if req.uri().path() == "/ws" {
                 use axum::extract::{FromRequest, WebSocketUpgrade};

@@ -859,6 +859,8 @@ pub struct Apps {
     /// Path schedules whose call is still out (`sched:<service>/<env>/<name>`): the next due
     /// time is skipped, as a command's is while its job runs.
     pub(crate) calling: Mutex<std::collections::HashSet<String>>,
+    /// Schedules that never come round, and whose log says so (`sched-never:<its key>`, its times).
+    pub(crate) never: Mutex<std::collections::HashSet<(String, String)>>,
     /// Environments a scheduled restart (`run.restart_every_h`) is replacing an instance of, or
     /// waits to try again after a failed one: until when (unix ms; `i64::MAX` while it goes).
     pub(crate) cycling: Mutex<HashMap<String, i64>>,
@@ -910,7 +912,7 @@ pub struct Apps {
     /// [`profiles::BUDGET`].
     pub(crate) profile_stored: Mutex<HashMap<String, std::collections::BTreeMap<i64, u64>>>,
     /// Merged reads of profiles at once ([`profiles::MERGES`]).
-    pub(crate) profile_merges: tokio::sync::Semaphore,
+    pub(crate) profile_merges: Arc<tokio::sync::Semaphore>,
     /// `(service, name)` → the id of the service of that name in its project, as of when.
     service_names: Mutex<HashMap<(String, String), NameLookup>>,
     /// A site being loaded, per key: one load at a time (the rest wait for it).
@@ -1415,6 +1417,7 @@ impl Apps {
             errors_seen: Mutex::new(HashMap::new()),
             rollout_waits: Mutex::new(HashMap::new()),
             calling: Mutex::new(std::collections::HashSet::new()),
+            never: Default::default(),
             cycling: Mutex::new(HashMap::new()),
             needs: Mutex::new(HashMap::new()),
             settings_gen: std::sync::atomic::AtomicU64::new(0),
@@ -1437,7 +1440,7 @@ impl Apps {
             otlp_project_sends: Mutex::new(HashMap::new()),
             profile_rate: Mutex::new(HashMap::new()),
             profile_stored: Mutex::new(HashMap::new()),
-            profile_merges: tokio::sync::Semaphore::new(profiles::MERGES),
+            profile_merges: Arc::new(tokio::sync::Semaphore::new(profiles::MERGES)),
             site_loads: Mutex::new(HashMap::new()),
             service_names: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -1449,7 +1452,8 @@ impl Apps {
             transfer_locks: Mutex::new(HashMap::new()),
             services_moved: Default::default(),
             notify_client: net::client(cfg_allow, Duration::from_secs(10)),
-            site_proxy_client: net::client(cfg_allow, Duration::from_secs(30)),
+            // (What passes through has limits of its own, by its pauses: `public::proxy_external`.)
+            site_proxy_client: net::client(cfg_allow, Duration::from_secs(24 * 3600)),
             scrape_client: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().timeout(Duration::from_secs(10)).build().expect("a client"),
             scrape_errors: Mutex::new(Default::default()),
             edge_key: Mutex::new(None),
@@ -1613,6 +1617,7 @@ impl Apps {
             Some(t) => Run::default().merged(Some(&t.run()))?.merged(o.get("run"))?,
             None => Run::default().merged(o.get("run"))?,
         };
+        run.schedules_come(&[])?;
         if let Some(t) = template {
             t.check_run(&name, &run)?;
         }
@@ -2437,7 +2442,9 @@ impl Apps {
         row.build.check()?;
         function::check_settings(&row.source, &row.build)?;
         let was_tcp = row.run.tcp;
-        row.run = row.run.merged(o.get("run"))?;
+        let run = row.run.merged(o.get("run"))?;
+        run.schedules_come(&[&row.run])?;
+        row.run = run;
         if let Some(t) = row.template.as_deref().and_then(|t| template::Template::parse(t).ok()) {
             t.check_run(&row.name, &row.run)?;
         }

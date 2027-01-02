@@ -129,26 +129,27 @@ impl Site {
                 return None;
             }
         }
-        let _permit = GZIPPING.try_acquire().ok()?;
-        self.compress(name).await.ok()
-    }
-
-    async fn compress(self: &std::sync::Arc<Self>, name: &str) -> std::io::Result<bytes::Bytes> {
-        let &(off, len) = self.files.get(name).ok_or_else(|| std::io::Error::other("no such file"))?;
-        let tar = self.tar.clone();
-        let gz = tokio::task::spawn_blocking(move || {
-            use std::io::{Read, Seek, Write};
-            let mut f = std::fs::File::open(&tar)?;
-            f.seek(std::io::SeekFrom::Start(off))?;
-            let mut raw = Vec::with_capacity(len as usize);
-            f.take(len).read_to_end(&mut raw)?;
-            let mut e = flate2::write::GzEncoder::new(Vec::with_capacity(raw.len() / 3), flate2::Compression::new(6));
-            e.write_all(&raw)?;
-            e.finish()
+        let permit = GZIPPING.try_acquire().ok()?;
+        let (site, name) = (self.clone(), name.to_string());
+        // (Its turn lasts as long as its work, which is kept whether or not its asker is still there.)
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            site.compress(&name).ok()
         })
         .await
-        .map_err(std::io::Error::other)??;
-        let gz = bytes::Bytes::from(gz);
+        .ok()?
+    }
+
+    fn compress(&self, name: &str) -> std::io::Result<bytes::Bytes> {
+        use std::io::{Read, Seek, Write};
+        let &(off, len) = self.files.get(name).ok_or_else(|| std::io::Error::other("no such file"))?;
+        let mut f = std::fs::File::open(&self.tar)?;
+        f.seek(std::io::SeekFrom::Start(off))?;
+        let mut raw = Vec::with_capacity(len as usize);
+        f.take(len).read_to_end(&mut raw)?;
+        let mut e = flate2::write::GzEncoder::new(Vec::with_capacity(raw.len() / 3), flate2::Compression::new(6));
+        e.write_all(&raw)?;
+        let gz = bytes::Bytes::from(e.finish()?);
         let mut c = self.gzipped.lock();
         if !c.files.contains_key(name) {
             if c.bytes + gz.len() <= GZIP_KEPT {

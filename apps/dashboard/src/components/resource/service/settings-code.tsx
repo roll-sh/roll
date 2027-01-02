@@ -6,7 +6,7 @@ import { appsApi, type Reset, type Run, type ServiceType, type Source as From } 
 import { Choice, Folded, Setting } from "../settings";
 import { oftenOf } from "../tasks/words";
 import { goingSaid, USUAL } from "./backups-model";
-import { wrongTimes, wrongZone } from "./jobs-model";
+import { neverComes, wrongTimes, wrongZone } from "./jobs-model";
 import { rebuildsOf } from "./model";
 import type { Settings } from "./settings-save";
 import { Count, Field, InPlace, Is, Names, OneOf, Text, Toggle } from "./settings-parts";
@@ -281,7 +281,7 @@ export function Start({ s }: Props) {
       <OneOf name="What it does" may={may.service} value={r.type} options={KINDS} set={(type) => void become(type)} />
       {r.type === "cron" && (
         <>
-          <Text name="Schedule" hint={r.schedule ? oftenOf(r.schedule, r.timezone) : "Minute, hour, day, month and day of the week."} may={may.service} value={r.schedule} none="0 4 * * *" wrong={wrongTimes} save={(schedule) => schedule && start({ schedule })} />
+          <Text name="Schedule" hint={r.schedule ? (neverComes(r.schedule) ? "It never runs: no date is like that." : oftenOf(r.schedule, r.timezone)) : "Minute, hour, day, month and day of the week."} may={may.service} value={r.schedule} none="0 4 * * *" wrong={wrongTimes} save={(schedule) => schedule && start({ schedule })} />
           <Text name="Time zone" may={may.service} value={r.timezone} none="UTC" wrong={wrongZone} save={(timezone) => start({ timezone })} />
           <Count name="Try again when it fails" may={may.service} value={r.retries || undefined} unit="times" none="Never" most={5} set={(retries, say) => start({ retries }, say)} />
         </>

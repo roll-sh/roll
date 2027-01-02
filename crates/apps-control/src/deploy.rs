@@ -2498,6 +2498,12 @@ impl Apps {
             Some(app) => {
                 let (b, r, said) = app.apply(&svc.build, &svc.run, Some(scope)).map_err(|e| anyhow::anyhow!("{e}"))?;
                 self.cfg.check_run(&r).map_err(|e| anyhow::anyhow!("roll.toml [app.run]: {e}"))?;
+                if r.schedules_come(&[&svc.run]).is_err() {
+                    // One that runs with it already may go on deploying as it is.
+                    let sid = svc.id.clone();
+                    let live = self.db(move |s| Ok(s.environments(&sid)?.into_iter().filter_map(|e| s.deployment(&e.active?).ok()).map(|d| d.run).collect::<Vec<_>>())).await?;
+                    r.schedules_come(&live.iter().chain([&svc.run]).collect::<Vec<_>>()).map_err(|e| anyhow::anyhow!("roll.toml [app.run]: {e}"))?;
+                }
                 for l in said {
                     log.line(l);
                 }
@@ -2712,7 +2718,9 @@ impl Apps {
         if run.kind == RunType::Web && !run.tcp && !run.udp {
             for (i, c) in plan.crons.iter().enumerate() {
                 let name = format!("vercel-{}", i + 1);
-                if run.schedules.len() < 20 && !run.schedules.iter().any(|s| s.path.as_deref() == Some(c.path.as_str()) || s.name == name) {
+                if crate::cron::Schedule::parse(&c.schedule, None).is_ok_and(|s| !s.comes()) {
+                    log.line(format!("plan: vercel.json's cron {} for {} is left out: it never runs, as no date matches it", c.schedule, c.path));
+                } else if run.schedules.len() < 20 && !run.schedules.iter().any(|s| s.path.as_deref() == Some(c.path.as_str()) || s.name == name) {
                     log.line(format!("plan: vercel.json's cron {} calls {}", c.schedule, c.path));
                     run.schedules.push(crate::model::Scheduled { name, schedule: c.schedule.clone(), command: String::new(), path: Some(c.path.clone()), timezone: None, timeout_s: None, auth: None, cpu: None, memory_mb: None });
                 }
@@ -4730,6 +4738,8 @@ impl Apps {
         let unscheduled = self.db(|s| s.unscheduled()).await.unwrap_or_default();
         for svc in services.into_iter().filter(|s| s.run.kind == RunType::Cron && self.owns(&s.id) && !self.capped(&s.id)) {
             let Some(schedule) = svc.run.schedule.as_deref().and_then(|s| crate::cron::Schedule::parse(s, svc.run.timezone.as_deref()).ok()) else { continue };
+            // (Whoever else waits for this thread goes between two services.)
+            tokio::task::yield_now().await;
             let sid = svc.id.clone();
             let Ok(envs) = self.db(move |s| s.environments(&sid)).await else { continue };
             for e in envs.into_iter().filter(|e| e.active.is_some()) {
@@ -4748,7 +4758,10 @@ impl Apps {
                     let _ = self.db(move |s| s.set_state(&k, &v)).await;
                     continue;
                 }
-                let Some(due) = schedule.next_after(last) else { continue };
+                let Some(due) = schedule.next_after(last) else {
+                    self.never_runs(&key, &svc.id, &e.name, "its schedule", svc.run.schedule.as_deref().unwrap_or_default()).await;
+                    continue;
+                };
                 if due > now {
                     continue;
                 }
@@ -4763,12 +4776,33 @@ impl Apps {
         }
     }
 
+    /// Says in its environment's log, once, that a schedule (`what`, of these `times`) never comes round.
+    async fn never_runs(self: &Arc<Self>, key: &str, service: &str, env: &str, what: &str, times: &str) {
+        if !self.never.lock().insert((key.to_string(), times.to_string())) {
+            return;
+        }
+        let (k, t) = (format!("sched-never:{key}"), times.to_string());
+        let new = self
+            .db(move |s| {
+                let new = s.get_state(&k)?.as_deref() != Some(t.as_str());
+                if new {
+                    s.set_state(&k, &t)?;
+                }
+                Ok(new)
+            })
+            .await;
+        if new.unwrap_or(true) {
+            self.logs.sink(format!("env:{service}/{env}"), Stream::System).line(format!("{what} {times:?} never runs: no date matches it"));
+        }
+    }
+
     /// Any owned service's `run.schedules` (the environment's own run first): each due one
     /// starts a job, unless the last it started still runs; a paused environment's move on.
     async fn schedules_pass(self: &Arc<Self>, services: &[crate::store::ServiceRow], now: i64) {
         // One read of every environment a pass, not one per service.
         let Ok((all_envs, unscheduled)) = self.db(|s| Ok((s.all_environments()?, s.unscheduled()?))).await else { return };
         for svc in services.iter().filter(|s| self.owns(&s.id) && !self.capped(&s.id)) {
+            tokio::task::yield_now().await;
             // A preview environment never runs production's schedules (one per open pull request).
             // In maintenance, nothing is called on a schedule (it would be answered roll's page).
             for e in all_envs.iter().filter(|e| e.service == svc.id && e.active.is_some() && !e.ephemeral && e.maintenance.is_none()) {
@@ -4789,7 +4823,13 @@ impl Apps {
                         let _ = self.db(move |s| s.set_state(&k, &v)).await;
                         continue;
                     };
-                    let Some(due) = schedule.next_after(last).filter(|d| *d <= now) else { continue };
+                    let Some(due) = schedule.next_after(last) else {
+                        self.never_runs(&key, &svc.id, &e.name, &format!("scheduled {}:", sc.name), &sc.schedule).await;
+                        continue;
+                    };
+                    if due > now {
+                        continue;
+                    }
                     // The latest due time that has passed: after an outage one run, not every one missed.
                     let due = latest_due(&schedule, due, now);
                     let (k, v) = (key.clone(), due.to_string());

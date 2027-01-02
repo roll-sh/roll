@@ -35,8 +35,28 @@ export function rowsOf(set: readonly Scheduled[], states: readonly State[], jobs
 export const byHand = (jobs: readonly Job[], rows: readonly Row[]) => jobs.filter((j) => !rows.some((r) => r.runs.includes(j)));
 
 const FIVE = /^\S+(\s+\S+){4}$/;
+const LONGEST = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+/** The numbers a part stands for, if it's written in numbers. */
+function numbers(part: string, most: number) {
+  const all = part.split(",").map((p) => {
+    const m = /^(\*|\d+)(?:-(\d+))?(?:\/(\d+))?$/.exec(p);
+    if (!m) return;
+    const from = m[1] === "*" ? 1 : +m[1];
+    const to = m[2] ? +m[2] : m[1] === "*" || m[3] ? most : from;
+    return Array.from({ length: most }, (_, i) => i + 1).filter((n) => n >= from && n <= to && (n - from) % +(m[3] ?? 1) === 0);
+  });
+  return all.every((a) => a) ? all.flatMap((a) => a!) : undefined;
+}
+/** Whether its months never have its days, as far as that shows here. */
+export function neverComes(schedule: string) {
+  const [, , day, month, week] = schedule.trim().split(/\s+/);
+  if (week !== "*") return false;
+  const [days, months] = [numbers(day, 31), numbers(month, 12)];
+  return !!days?.length && !!months?.length && !months.some((m) => days.some((d) => d <= LONGEST[m - 1]));
+}
 /** What's wrong with how often it runs, as far as that shows here. */
-export const wrongTimes = (v: string) => (/^@(yearly|annually|monthly|weekly|daily|midnight|hourly)$/.test(v) || FIVE.test(v) ? undefined : "Write it in five parts, as 0 9 * * 1, or as @daily");
+export const wrongTimes = (v: string) =>
+  /^@(yearly|annually|monthly|weekly|daily|midnight|hourly)$/.test(v) ? undefined : !FIVE.test(v) ? "Write it in five parts, as 0 9 * * 1, or as @daily" : neverComes(v) ? "No date is like that, so it would never run" : undefined;
 /** Whether a moment is one of a schedule's. What's live may still run as it was set before. A part that isn't read here is taken to fit. */
 export function fits(schedule: string, timeZone = "UTC", ms: number) {
   const parts = (CRON_MACROS[schedule] ?? schedule).trim().split(/\s+/);

@@ -53,7 +53,7 @@ percent-encoding.workspace = true
 ipnet.workspace = true
 chrono-tz.workspace = true
 pg-storage.workspace = true
-reqwest = { workspace = true, features = ["rustls"] }
+reqwest = { workspace = true, features = ["rustls", "stream"] }
 code-git.workspace = true
 roll-cluster.workspace = true
 roll-auth.workspace = true
