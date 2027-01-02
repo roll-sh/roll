@@ -1006,7 +1006,7 @@ impl Conn {
                     if let Some(args) = eng.lend(args) {
                         self.recycle_args(args);
                     }
-                    if !go_on {
+                    if !go_on || eng.keeps_much() {
                         break;
                     }
                 }

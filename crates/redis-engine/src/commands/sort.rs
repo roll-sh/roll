@@ -248,6 +248,9 @@ fn sort_generic(cx: &mut Cx, args: &[Bytes], readonly: bool) -> CmdResult {
             values.push(lookup_by_pattern(cx, g, &it.obj).map(Bytes::from).unwrap_or_default());
         }
     }
+    if crate::written::loose(&values) > cx.effects_room() {
+        return Err(crate::written::TOO_LONG);
+    }
     // The stored list is replicated as its contents: the order of ties (and of a set read as
     // is) depends on the source's encoding, which a replica or a restore needn't share.
     cx.no_propagate();

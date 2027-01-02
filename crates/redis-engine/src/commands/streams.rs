@@ -201,6 +201,9 @@ fn nogroup(key: &[u8], group: &[u8]) -> Error {
     Error::msg(format!("NOGROUP No such key '{}' or consumer group '{}'", show(key), show(group)))
 }
 
+/// What one of those takes of [`Cx::effects_room`], about.
+const CLAIM: usize = 1500;
+
 /// `XCLAIM <key> <group> <consumer> 0 <id> TIME <ms> RETRYCOUNT <n> FORCE JUSTID LASTID <id>`.
 #[allow(clippy::too_many_arguments)]
 fn xclaim_effect(key: &Bytes, group: &Bytes, consumer: &[u8], id: Bytes, time: i64, count: u64, last: &Bytes) -> Vec<Bytes> {
@@ -713,6 +716,8 @@ fn xread_generic(cx: &mut Cx, args: &[Bytes], xreadgroup: bool) -> CmdResult {
     // Serve synchronously what we can.
     let resp = cx.resp();
     let limit = if count == 0 { usize::MAX } else { count as usize };
+    // (Each entry that's given to a consumer is a command of its own for whoever follows.)
+    let mut claims = if noack { usize::MAX } else { cx.effects_room() / CLAIM };
     let mut out: Vec<(Bytes, Reply)> = Vec::new();
     for (j, gt) in ids.iter_mut().enumerate() {
         let key = key_at(j);
@@ -740,7 +745,7 @@ fn xread_generic(cx: &mut Cx, args: &[Bytes], xreadgroup: bool) -> CmdResult {
             Some(serve_history(entries, &mut g, &r, incr_wrap(*gt), limit))
         } else if entries.last_valid_id().is_some_and(|last| last > g.last_id) {
             let start = incr_wrap(g.last_id);
-            Some(serve_new(entries, &mut g, &r, start, limit, &mut props))
+            Some(serve_new(entries, &mut g, &r, start, limit.min(claims.max(1)), &mut props))
         } else {
             None
         };
@@ -756,6 +761,7 @@ fn xread_generic(cx: &mut Cx, args: &[Bytes], xreadgroup: bool) -> CmdResult {
         if let Some(items) = items {
             out.push((key.clone(), Reply::Array(items)));
         }
+        claims = claims.saturating_sub(props.len());
         let quiet = props.is_empty();
         if created && (noack || quiet) {
             prop(cx, vec![b("XGROUP"), b("CREATECONSUMER"), key.clone(), gname.clone(), cname.clone()]);
@@ -1356,6 +1362,9 @@ fn xclaim_inner(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if deliverytime == -1 || deliverytime < 0 || deliverytime > now {
         deliverytime = now;
     }
+    if ids.len().saturating_mul(CLAIM) > cx.effects_room() {
+        return Err(crate::written::TOO_LONG);
+    }
 
     let mut props: Vec<Vec<Bytes>> = Vec::new();
     let mut items = Vec::new();
@@ -1462,6 +1471,7 @@ fn xautoclaim_inner(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if !has_group {
         return Err(nogroup(key, gname));
     }
+    let claims = (cx.effects_room() / CLAIM).max(1);
     let now = cx.now;
     let mut props: Vec<Vec<Bytes>> = Vec::new();
     let mut claimed = Vec::new();
@@ -1473,6 +1483,7 @@ fn xautoclaim_inner(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     if let Some(c) = g.consumer_mut(cname) {
         c.seen_time = now;
     }
+    count = count.min(claims.try_into().unwrap_or(i64::MAX));
     let mut attempts = count.saturating_mul(10);
     // Lower bound (inclusive) of the next PEL entry to look at; None past the maximal ID.
     let mut from = Some(start);

@@ -109,7 +109,7 @@ impl Detached {
                         }
                     }
                     // What comes next finds it done, and so does whoever gets the answer.
-                    if !actions.is_empty() {
+                    if !actions.is_empty() || eng.keeps_much() {
                         break;
                     }
                 }

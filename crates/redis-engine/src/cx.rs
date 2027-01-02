@@ -569,6 +569,11 @@ impl<'a> Cx<'a> {
         self.no_propagate = true;
     }
 
+    /// What there is room for of effects that aren't the command as it came ([`crate::written`]).
+    pub fn effects_room(&self) -> usize {
+        self.eng.written.room(matches!(self.mode, Mode::Top | Mode::Unblock), &self.eng.cfg)
+    }
+
     /// Propagate an extra effect now (before the command's own).
     pub fn also_propagate(&mut self, db: usize, args: Vec<Bytes>) {
         self.eng.effects.push(Effect { db: db as u16, args });

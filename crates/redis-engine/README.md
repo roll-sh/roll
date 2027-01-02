@@ -154,6 +154,13 @@ it does). `mem()` must be O(1).
   or 10 million values, and a command's arguments from a script at 576 MB.
 - On a cluster or behind the edge, `MIGRATE`, `REPLICAOF` and `FAILOVER` connect to public addresses
   only (`Config::refused_addr`; rolld's `ROLL_REDIS_ALLOW_PRIVATE` allows the others).
+- In a database with a plan what one script or transaction writes has an end, as it's kept until all of it goes out: the plan's memory,
+  64 to 128 MB. A `DEL` of a key of 30 bytes takes 200, so that's 300,000 of them on the smallest plan. Past it each write answers
+  `OOM command not allowed: this script or transaction writes too much at once. Do it in parts`, and what was written stays. So does a
+  `SORT … STORE` of some two million values, and an `XCLAIM` of some 180,000 ids. `XREADGROUP` and `XAUTOCLAIM` give no more than some 180,000 entries at once, the rest the
+  next time. (`src/written.rs`)
+- The functions of a database with a plan take 8 MB at the most, their names and descriptions. All that one transaction or pipeline loads
+  of them has a second together.
 - Unordered listings (`KEYS`, `SMEMBERS` of a hash table) come in another order.
 - A script can be ended between its commands too, and not only every 100,000 instructions. And after five seconds also
   where `busy-reply-threshold` is 0 or more than that.

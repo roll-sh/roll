@@ -245,6 +245,8 @@ pub struct Engine {
     pub start_ms: i64,
     /// Effects of executed writes, drained by the server into the replication log.
     pub effects: Vec<Effect>,
+    /// What they take.
+    pub(crate) written: crate::written::Written,
     /// Argument vectors of published effects, reused for the next ones ([`Engine::recycle_effects`]).
     spare_args: Vec<Vec<Bytes>>,
     /// [`Engine::call_lending`]'s state.
@@ -369,6 +371,7 @@ impl Engine {
             persist: Default::default(),
             start_ms: now,
             effects: Vec::new(),
+            written: Default::default(),
             spare_args: Vec::new(),
             lending: Lending::Off,
             scripting: Default::default(),
@@ -489,6 +492,7 @@ impl Engine {
     /// (no allocation per propagated command).
     pub fn recycle_effects(&mut self) {
         debug_assert_ne!(self.lending, Lending::Pending);
+        self.written.over();
         for e in self.effects.drain(..) {
             let mut v = e.args;
             if self.spare_args.len() < SPARE_ARGS && v.capacity() <= 16 {
@@ -496,6 +500,11 @@ impl Engine {
                 self.spare_args.push(v);
             }
         }
+    }
+
+    /// Whether what was written takes so much that it should go out before the next command of a pipeline.
+    pub fn keeps_much(&self) -> bool {
+        self.written.much()
     }
 
     /// Pushes for the client of the last [`Engine::call`] that go after its reply (when it set
@@ -608,6 +617,7 @@ impl Engine {
     }
 
     pub fn take_effects(&mut self) -> Vec<Effect> {
+        self.written.over();
         std::mem::take(&mut self.effects)
     }
 
@@ -844,6 +854,16 @@ impl Engine {
             }
         }
 
+        // What a script or a transaction writes is kept until it's over, so there's an end to it, also for one that began within
+        // `maxmemory` and stays within it. What was written so far stays. (A transaction's own commands are there already.)
+        if matches!(mode, Mode::Script { .. } | Mode::Exec) && (cmd.is_write() || cmd.has(commands::MAY_REPLICATE) && !cmd.has(commands::SCRIPT_RUNNER)) {
+            let more = if mode == Mode::Exec { 0 } else { crate::written::size(args) };
+            let room = self.written.room(false, &self.cfg);
+            if more > room || room == 0 {
+                return Outcome::Reply(self.reject(full_name, crate::written::TOO_MUCH.into()));
+            }
+        }
+
         let monitored = top || matches!(mode, Mode::Script { .. });
         if monitored && !cmd.has(commands::SKIP_MONITOR) && !cmd.has(commands::ADMIN) && self.hub.has_monitors() {
             self.feed_monitor(client, &redacted(full_name, args), now);
@@ -873,7 +893,9 @@ impl Engine {
 
         let changed = self.sig.dirty != dirty_before;
         let propagate = !matches!(mode, Mode::Script { .. }) || self.scripting.running.as_ref().is_none_or(|r| r.propagate);
-        if (changed || force) && !no_propagate && propagate && mode != Mode::Replay {
+        let goes_out = (changed || force) && !no_propagate && propagate && mode != Mode::Replay;
+        let as_sent = goes_out && rewrite.is_none() && !matches!(mode, Mode::Script { .. });
+        if goes_out {
             let args = match rewrite {
                 Some(r) => r,
                 // The caller hands its own argument vector over after the call
@@ -890,11 +912,14 @@ impl Engine {
             };
             self.effects.push(Effect { db: db_at_start, args });
         }
+        let sent = (!matches!(mode, Mode::Script { .. })).then_some(args);
+        self.written.count(&mut self.effects, sent, as_sent, &self.cfg);
         // `propagatePendingCommands`: what a client's command propagated (lazily expired keys'
         // DELs and fields' HDELs included) goes out as one MULTI/EXEC when it is more than one
         // command, except for the commands that touch arbitrary keys.
         if matches!(mode, Mode::Top | Mode::Unblock) && !matches!(cmd.name, "scan" | "randomkey") {
             wrap_unit(&mut self.effects, effects_before);
+            self.written.seen(self.effects.len());
         }
         self.process_touched();
         self.flush_events();

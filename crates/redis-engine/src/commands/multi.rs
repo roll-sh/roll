@@ -167,6 +167,7 @@ pub fn wrap_effects(cx: &mut Cx, start: usize) {
         let db = cx.eng.effects[start].db;
         cx.eng.effects.insert(start, Effect { db, args: vec![Bytes::from_static(b"MULTI")] });
         cx.eng.effects.push(Effect { db, args: vec![Bytes::from_static(b"EXEC")] });
+        cx.eng.written.moved(start);
     }
 }
 
