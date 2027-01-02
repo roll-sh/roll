@@ -140,6 +140,7 @@ fn what_a_disconnect_stops() {
         (es, "POST", "/_sql/translate"),
         (es, "POST", "/_render/template"),
         (es, "POST", "/_scripts/painless/_execute"),
+        (es, "POST", "/_ingest/pipeline/p/_simulate"),
         (es, "POST", "/_security/_query/api_key"),
     ];
     let completes = [
@@ -153,7 +154,6 @@ fn what_a_disconnect_stops() {
         (es, "PUT", "/_inference/text_embedding/e"),
         (es, "POST", "/_inference/text_embedding/e"),
         (es, "POST", "/_inference/chat_completion/e/_stream"),
-        (es, "POST", "/_ingest/pipeline/p/_simulate"),
         (es, "DELETE", "/_search/scroll"),
         (es, "DELETE", "/_pit"),
         (es, "POST", "/_sql/close"),
@@ -165,7 +165,9 @@ fn what_a_disconnect_stops() {
     for (d, m, uri) in completes {
         assert!(!on_disconnect(d, m, uri).stops, "{m} {uri} should complete");
     }
-    assert!(on_disconnect(es, "POST", "/i/_search").searches && !on_disconnect(es, "POST", "/_analyze").searches);
+    for (m, uri, apart) in [("POST", "/i/_search", true), ("POST", "/_analyze", true), ("GET", "/_analyze", true), ("GET", "/i/_doc/1", false), ("GET", "/i/_flush", false), ("POST", "/_bulk", false)] {
+        assert_eq!(on_disconnect(es, m, uri).apart, apart, "{m} {uri}");
+    }
     // Every route of both dialects: no `PUT` or `DELETE` stops, nothing whose action writes
     // stops, and a `_flush` (a `GET` one too) completes.
     let mut wrong = Vec::new();
@@ -188,7 +190,7 @@ fn what_a_disconnect_stops() {
                 for m in Method::ALL.into_iter().filter(|m| ps.methods & m.bit() != 0) {
                     let Routed::Found(r) = routes::route_in(d, m, &path) else { continue };
                     let action = crate::xpack::security::privileges::action_of(r.api.name()).1;
-                    let completes = matches!(m.as_str(), "PUT" | "DELETE") || action.starts_with("indices:data/write/") || r.api == Api::IndicesFlush;
+                    let completes = matches!(m.as_str(), "PUT" | "DELETE") || (action.starts_with("indices:data/write/") && r.api != Api::SimulateIngest) || r.api == Api::IndicesFlush;
                     if completes && on_disconnect(d, m.as_str(), &path).stops {
                         wrong.push(format!("{d:?} {} {path} ({action})", m.as_str()));
                     }

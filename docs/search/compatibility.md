@@ -1796,7 +1796,7 @@ Checked against Elasticsearch 9.5.5 (captures in
 - A client that disconnects stops only a search, as on Elasticsearch, which cancels only what
   runs on a `RestCancellableNodeClient`. Everything else that changes something runs to its end.
   roll also stops the other requests that only read, such as `_analyze`, `_transform/_preview`,
-  `_sql/translate` and painless `_execute`. They change nothing, so the client can't tell the
+  `_sql/translate`, a pipeline's `_simulate` and painless `_execute`. They change nothing, so the client can't tell the
   difference. The rows marked ✓ were checked on Elasticsearch 9.5.5: a mock inference endpoint
   held each call for 15 s, and the client gave up after 2 s.
 
@@ -1807,10 +1807,10 @@ Checked against Elasticsearch 9.5.5 (captures in
   | `_update_by_query` ✓, `_delete_by_query`, `_reindex` (remote too) | completes |
   | index creation, mappings, settings, aliases, `_refresh`, `_flush`, `_forcemerge`, `_open`/`_close`, resizes, rollovers | completes |
   | `_snapshot` create and restore with `wait_for_completion` | completes |
-  | `PUT _inference/…` ✓ (its check call to the endpoint), pipelines, `_ingest/…/_simulate` | completes |
+  | `PUT _inference/…` ✓ (its check call to the endpoint), pipelines | completes |
   | `POST _inference/…` ✓ (a call to the endpoint, streamed ones too), OpenSearch's `_predict` | completes; the upstream call answers |
   | `DELETE` of a scroll, a point in time or an async result | completes |
-- A node can cap how long one request that searches runs, so that no tenant's request holds a
+- A node can cap how long one request computes, so that no tenant's request holds a
   worker of a node that many tenants share. Elasticsearch has no such cap. The cap is the node
   setting `roll.search.max_time` (rolld's `--search-max-time`): 60 s on a daemon with an
   operator token, none on an open daemon, and `0` turns it off. A value that isn't a time
@@ -1856,8 +1856,18 @@ Checked against Elasticsearch 9.5.5 (captures in
     enrich policies' loads, downsampling and the rollup indexer page through their sources with
     `allow_partial_search_results=false`, so a page the cap cut short is a failed search that
     the job reports and retries, never a short page taken as complete.
-  - **Not covered:** the scripts of `_update` and of by-query writes, and ingest scripts. They
-    keep Painless's loop limit (`max_loop_counter`), so one run of a script is bounded.
+  - **Other requests that only read** (`_analyze`, painless `_execute`, `_render/template`, a
+    pipeline's `_simulate`, previews, …): they end as a whole, with a 429
+    `search_timeout_exception`.
+  - **Writes** aren't cut off. The cap counts what is computed for a request's documents, all
+    together: ingest pipelines, `_update` scripts, index-time scripts and analysis, but no
+    waiting (an inference endpoint, a disk). A document that doesn't get done in what is left
+    fails with a 400 `time_exceeded_exception`, in a `_bulk` as its item's error, and nothing
+    of it is written, whatever its pipeline's `ignore_failure` and `on_failure` say. In a by-query
+    run, and in a watch, each document's (each condition's) script has a cap of its own.
+  - **What counts:** everything a script does, its library calls too (streams, `BigInteger`,
+    `equals` of nested lists), and every step of a pattern that backtracks (`pattern_replace`,
+    `gsub`, `grok`, ES|QL's `REPLACE`). Painless's loop limit (`max_loop_counter`) applies besides.
 - Thread pools gate requests: `search` (int(p * 3 / 2) + 1, queue size * 1000), `write` (p,
   queue max(10000, 750 * p)), `get` and `analyze` (1, queue 16) take a slot per request and
   queue FIFO behind a full pool; a full queue refuses with 429

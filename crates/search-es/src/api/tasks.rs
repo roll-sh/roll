@@ -412,7 +412,7 @@ pub async fn persist_result(ctx: &Ctx<'_>, id: u64) -> EsResult<()> {
     let doc_id = format!("{}:{id}", cluster.node.id);
     let source = bytes::Bytes::from(doc.to_json());
     let p = crate::write::prepare(cluster, idx, &doc_id, None, &source, &doc, None).await?;
-    crate::write::apply_index(p, &crate::write::WriteArgs::default(), false, &doc_id)?;
+    crate::write::apply_index(cluster, p, &crate::write::WriteArgs::default(), false, &doc_id)?;
     Ok(())
 }
 

@@ -1168,7 +1168,7 @@ thread_local! {
 }
 
 /// `SearchTimeoutException`: a timed-out shard of a search that allows no partial results.
-fn search_timeout_error() -> EsError {
+pub(crate) fn search_timeout_error() -> EsError {
     EsError::new(429, "search_timeout_exception", "Time exceeded").with_meta("timed_out", true)
 }
 
@@ -1177,11 +1177,11 @@ fn is_time_exceeded(e: &EsError) -> bool {
     e.kind == "time_exceeded_exception"
 }
 
-/// Node setting: the longest one request that searches may run on this node (roll's own;
+/// Node setting: the longest one request may compute on this node (roll's own;
 /// Elasticsearch has no such cap). Shared nodes set it so no tenant's request holds a worker
 /// indefinitely. The time is fixed once per request ([`bound_request`]) and bounds every
-/// phase, shard and nested search of it, below the search's own `timeout`. Unset, `0` or
-/// `-1`: no cap.
+/// phase, shard and nested search of it, below the search's own `timeout`; a write's documents
+/// share it instead ([`crate::computing`]). Unset, `0` or `-1`: no cap.
 pub const MAX_TIME: &str = "roll.search.max_time";
 
 /// The node's [`MAX_TIME`], if it has one. [`check_max_time`] refused an unreadable value

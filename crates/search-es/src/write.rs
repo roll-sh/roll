@@ -578,7 +578,9 @@ pub async fn prepare_checked(
             idx = set_model_settings(cluster, &idx, std::mem::take(&mut parsed.model_settings)).await?;
             continue;
         }
-        crate::search::index_time::apply(&cluster.scripts, &st, &idx.mapping, value, &mut parsed)?;
+        if crate::search::index_time::has_scripts(&idx.mapping) {
+            crate::computing::for_a_document(cluster, || crate::search::index_time::apply(&cluster.scripts, &st, &idx.mapping, value, &mut parsed))?;
+        }
         // `dense_vector` and `rank_vectors` fields without `dims` take them from their first
         // vector.
         let mut dims: Vec<(String, i64)> = Vec::new();
@@ -644,7 +646,7 @@ pub async fn prepare_checked(
                 }
             })?;
             let meta = DocMeta { id: &gen_id, routing: None, source: stored.source, ignored_source: stored.ignored_source, tsid: Some((&tsid, routing.unwrap_or(""))) };
-            let doc = convert::to_indexable(&table, &parsed, &meta)?;
+            let doc = crate::computing::for_a_document(cluster, || convert::to_indexable(&table, &parsed, &meta))?;
             let shard_id = crate::meta::routing::shard_for(&idx, &gen_id, routing);
             let shard = engine.shard(shard_id).clone();
             return Ok(Prepared { engine, shard, index: idx, doc, id: gen_id, tsdb: Some(desc), source: source.clone(), routing: routing.map(str::to_string) });
@@ -664,7 +666,7 @@ pub async fn prepare_checked(
             }
         }
         let meta = DocMeta { id, routing, source: stored.source, ignored_source: stored.ignored_source, tsid: None };
-        let doc = convert::to_indexable(&table, &parsed, &meta)?;
+        let doc = crate::computing::for_a_document(cluster, || convert::to_indexable(&table, &parsed, &meta))?;
         let shard_id = crate::meta::routing::shard_for(&idx, id, routing);
         let shard = engine.shard(shard_id).clone();
         return Ok(Prepared { engine, shard, index: idx, doc, id: id.to_string(), tsdb: None, source: source.clone(), routing: routing.map(str::to_string) });
@@ -996,7 +998,7 @@ fn slow_index(shard: &ShardEngine, index: &IndexMeta, id: &str, routing: Option<
 }
 
 /// Applies an index operation to its shard.
-pub fn apply_index(p: Prepared, args: &WriteArgs, auto_id: bool, id: &str) -> EsResult<WriteOutcome> {
+pub fn apply_index(cluster: &Cluster, p: Prepared, args: &WriteArgs, auto_id: bool, id: &str) -> EsResult<WriteOutcome> {
     if args.if_seq_no.is_some() && seq_no_disabled(&p.index) {
         return Err(seq_no_unsupported(&p.index, p.shard.id, "o_c_c_not_supported_exception", "Optimistic concurrency control is"));
     }
@@ -1009,7 +1011,8 @@ pub fn apply_index(p: Prepared, args: &WriteArgs, auto_id: bool, id: &str) -> Es
     op.auto_generated_id = auto_id;
     p.shard.check_write()?;
     let t = std::time::Instant::now();
-    let r = p.shard.shard.index(op);
+    // (Analysis, and what it takes, is the shard's.)
+    let (r, over) = crate::computing::timed(cluster, || p.shard.shard.index(op));
     let c = &p.shard.counters;
     let took = t.elapsed().as_nanos() as u64;
     c.index_time_nanos.fetch_add(took, std::sync::atomic::Ordering::Relaxed);
@@ -1024,7 +1027,8 @@ pub fn apply_index(p: Prepared, args: &WriteArgs, auto_id: bool, id: &str) -> Es
                 p.shard.wrote();
                 log_op(&p.shard, &LoggedOp::NoOp { seq_no, primary_term })?;
             }
-            return Err(convert::index_error(e));
+            let e = convert::index_error(e);
+            return Err(if over.is_some() { crate::computing::late(cluster, Some(e)) } else { e });
         }
     };
     p.shard.wrote();

@@ -222,7 +222,7 @@ impl Run<'_> {
                     search_painless::Compiled::Painless(sc) => {
                         let mut inst = sc.instance();
                         inst.set_params(&crate::scripting::to_serde(&params));
-                        let v = inst.execute(&mut search_painless::NoHost).map_err(crate::scripting::script_error)?;
+                        let v = crate::computing::for_a_document(self.cluster, || inst.execute(&mut search_painless::NoHost).map_err(crate::scripting::script_error))?;
                         Ok((v.to_java_string(), false))
                     }
                     _ => Err(EsError::illegal_argument("only mustache and painless scripts render watch templates")),
@@ -248,7 +248,7 @@ impl Run<'_> {
         let mut inst = sc.instance();
         inst.set_params(&bound.params);
         inst.set_var("ctx", painless_value(&self.ctx(payload)));
-        inst.execute(&mut search_painless::NoHost).map_err(crate::scripting::script_error)
+        crate::computing::for_a_document(self.cluster, || inst.execute(&mut search_painless::NoHost).map_err(crate::scripting::script_error))
     }
 
     // --- search -----------------------------------------------------------------------------------

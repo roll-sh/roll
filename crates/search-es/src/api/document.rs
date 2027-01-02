@@ -186,7 +186,7 @@ pub async fn index(ctx: &Ctx<'_>, create_api: bool) -> EsResult<Reply> {
 pub async fn index_one(ctx: &Ctx<'_>, expr: &str, args: WriteArgs, source: Bytes, auto_id: bool) -> EsResult<WriteOutcome> {
     match index_one_ahead(ctx, expr, args, source, auto_id, None).await? {
         Indexed::Done(o) => Ok(o),
-        Indexed::Ready(w) => w.apply(),
+        Indexed::Ready(w) => w.apply(ctx.cluster),
     }
 }
 
@@ -220,8 +220,8 @@ pub struct ReadyWrite {
 }
 
 impl ReadyWrite {
-    pub fn apply(self) -> EsResult<WriteOutcome> {
-        write::apply_index(self.prepared, &self.args, self.auto_id, &self.id)
+    pub fn apply(self, cluster: &crate::cluster::Cluster) -> EsResult<WriteOutcome> {
+        write::apply_index(cluster, self.prepared, &self.args, self.auto_id, &self.id)
     }
 }
 
@@ -478,7 +478,7 @@ async fn index_resolved(ctx: &Ctx<'_>, target: write::Target, mut args: WriteArg
         let check = |idx: &IndexMeta| crate::xpack::security::check_mapping_update(ctx, idx);
         let prepared = write::prepare_checked(cluster, target.index.clone(), &given, Some(&routing), &source, &value, Some(&args), Some(&check)).await?;
         let id = prepared.id.clone();
-        return write::apply_index(prepared, &args, false, &id).map(|o| with_executed(o, &args, executed));
+        return write::apply_index(cluster, prepared, &args, false, &id).map(|o| with_executed(o, &args, executed));
     }
     let routing = write::effective_routing(&target, args.routing.as_deref(), &id)?;
     write::check_routing(&target.index, &id, routing.as_deref())?;
@@ -489,7 +489,7 @@ async fn index_resolved(ctx: &Ctx<'_>, target: write::Target, mut args: WriteArg
     let ingested = |e: EsError| if executed.is_empty() { e } else { e.with_hidden("ingested_source", value.clone()) };
     let check = |idx: &IndexMeta| crate::xpack::security::check_mapping_update(ctx, idx);
     let prepared = write::prepare_checked(cluster, target.index.clone(), &id, routing.as_deref(), &source, &value, Some(&args), Some(&check)).await.map_err(ingested)?;
-    write::apply_index(prepared, &args, auto_id, &id).map(|o| with_executed(o, &args, executed))
+    write::apply_index(cluster, prepared, &args, auto_id, &id).map(|o| with_executed(o, &args, executed))
 }
 
 /// Lists the pipelines a write ran when the bulk item asked (`list_executed_pipelines`).
@@ -525,7 +525,7 @@ async fn index_prepared(ctx: &Ctx<'_>, target: &write::Target, args: &WriteArgs,
         let shard = crate::meta::routing::shard_for(idx, id, routing.as_deref());
         check_active_shards(ctx, idx, shard).await?;
         let w = ReadyWrite { prepared: p, args: args.clone(), auto_id, id: id.to_string() };
-        if defer { Ok(Indexed::Ready(Box::new(w))) } else { w.apply().map(Indexed::Done) }
+        if defer { Ok(Indexed::Ready(Box::new(w))) } else { w.apply(ctx.cluster).map(Indexed::Done) }
     };
     Some(r.await)
 }

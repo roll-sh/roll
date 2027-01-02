@@ -10758,6 +10758,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "thread-time",
 ]
 
 [[package]]
@@ -10775,6 +10776,7 @@ dependencies = [
  "search-test-support",
  "serde_json",
  "smallvec",
+ "thread-time",
  "unicode-normalization",
  "unicode-segmentation",
  "zstd 0.14.3",
@@ -10921,6 +10923,7 @@ dependencies = [
  "serde_yaml_ng",
  "socket2 0.6.5",
  "steps",
+ "thread-time",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
@@ -10949,6 +10952,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror 2.0.21",
+ "thread-time",
  "tracing",
  "unicode-segmentation",
 ]
@@ -10979,6 +10983,7 @@ dependencies = [
  "search-test-support",
  "serde_json",
  "thread-heap",
+ "thread-time",
  "unicode-normalization",
 ]
 
@@ -12265,6 +12270,10 @@ dependencies = [
 
 [[package]]
 name = "thread-heap"
+version = "0.1.0"
+
+[[package]]
+name = "thread-time"
 version = "0.1.0"
 
 [[package]]

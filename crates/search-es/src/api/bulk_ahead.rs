@@ -180,8 +180,10 @@ impl Ahead {
         let budget = &self.budget;
         // The request's dialect follows the work onto the workers (document grammar differs).
         let opensearch = crate::opensearch::active();
+        // And so does how long it may still compute.
+        let share = crate::computing::share();
         search_index::search::pool::for_each_index(search_index::search::pool::Kind::BulkPrep, chunks.len(), cores - 1, &|c| {
-            crate::opensearch::with(opensearch, || {
+            crate::computing::within(&share, || crate::opensearch::with(opensearch, || {
                 let part = chunks[c];
                 let mut out = Vec::with_capacity(part.len());
                 // The mapping context of the chunk's index (building one per document cost
@@ -197,9 +199,10 @@ impl Ahead {
                         Some((p, cx)) if std::ptr::eq(*p, t) => cx,
                         slot => &mut slot.insert((t as *const Target, t.idx.mapping_ctx())).1,
                     };
-                    // A panic leaves the item to the sequential path, which reports it.
-                    let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare_one(t, cx, id, it.args.routing.as_deref(), &it.data)));
-                    if let Ok(Some(p)) = p {
+                    // A panic leaves the item to the sequential path, which reports it. So does the
+                    // end of its time.
+                    let p = crate::computing::timed(cluster, || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare_one(t, cx, id, it.args.routing.as_deref(), &it.data))));
+                    if let (Ok(Some(p)), None) = p {
                         let bytes = charge_of(&p);
                         if !budget.try_reserve(bytes) {
                             refused.store(true, Ordering::Relaxed);
@@ -209,7 +212,7 @@ impl Ahead {
                     }
                 }
                 *results[c].lock() = out;
-            })
+            }))
         });
         let prepared = results.into_iter().flat_map(parking_lot::Mutex::into_inner);
         for (i, p, bytes) in prepared {

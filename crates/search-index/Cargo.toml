@@ -12,6 +12,7 @@ publish.workspace = true
 test-hooks = []
 
 [dependencies]
+thread-time.workspace = true
 bytes.workspace = true
 foldhash.workspace = true
 hashbrown.workspace = true

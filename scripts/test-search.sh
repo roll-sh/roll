@@ -37,10 +37,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CRATES=()
-for d in crates/search-*/ crates/roll-otlp/ crates/roll-net/; do
+for d in crates/search-*/ crates/roll-otlp/ crates/roll-net/ crates/thread-time/; do
   CRATES+=(-p "$(basename "$d")")
 done
-PATHS=(crates/search-* crates/roll-otlp crates/roll-net crates/thread-heap crates/snowball crates/pg-storage crates/roll-cluster crates/code-sql crates/rolld crates/roll-cli
+PATHS=(crates/search-* crates/roll-otlp crates/roll-net crates/thread-heap crates/thread-time crates/snowball crates/pg-storage crates/roll-cluster crates/code-sql crates/rolld crates/roll-cli
        Cargo.toml Cargo.lock scripts/test-search.sh scripts/search-yaml-suites.sh scripts/search-repo-emulators.sh scripts/search-connectors-e2e.sh
        docs/search/compatibility.md .github/workflows/search.yml tests/search
        apps/dashboard/src/lib/search-console.ts apps/dashboard/src/lib/search-docs.ts

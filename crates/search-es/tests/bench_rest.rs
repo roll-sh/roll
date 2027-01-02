@@ -25,6 +25,28 @@ async fn rest_path_cost() {
     }
 }
 
+/// What one document sent alone costs, on a server's runtime, where its computing leaves the reactor's threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn single_write_cost() {
+    let c = std::sync::Arc::new(Cluster::in_memory("bench").await);
+    search_es::handle(&c, EsRequest::json("PUT", "/idx", r#"{"mappings":{"properties":{"a":{"type":"keyword"},"b":{"type":"text"}}}}"#)).await;
+    search_es::handle(&c, EsRequest::json("PUT", "/_ingest/pipeline/p", r#"{"processors":[{"set":{"field":"c","value":1}},{"script":{"source":"ctx.d = ctx.c + 1"}}]}"#)).await;
+    for round in 0..3 {
+        for (label, uri) in [("a document", "/idx/_doc"), ("through a pipeline", "/idx/_doc?pipeline=p")] {
+            let (c, n) = (c.clone(), 20_000);
+            let took = tokio::spawn(async move {
+                let t = Instant::now();
+                for _ in 0..n {
+                    assert_eq!(search_es::handle(&c, EsRequest::json("POST", uri, r#"{"a":"x","b":"some words of a text that is short"}"#)).await.status, 201);
+                }
+                t.elapsed()
+            });
+            println!("{round} {label:>18}: {:>6} ns/request", took.await.unwrap().as_nanos() / n);
+        }
+    }
+}
+
 /// Server-side bulk indexing cost: 50k generated documents in 1k-document `_bulk` requests,
 /// bodies built before the clock starts (run with `--release -- --ignored --nocapture`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

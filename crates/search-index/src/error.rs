@@ -47,6 +47,15 @@ pub enum Error {
     Rejected { seq_no: i64, primary_term: i64, source: Box<Error> },
 }
 
+impl From<thread_time::Over> for Error {
+    fn from(o: thread_time::Over) -> Error {
+        match o {
+            thread_time::Over::Late => Error::TimeExceeded,
+            thread_time::Over::Gone => Error::Cancelled,
+        }
+    }
+}
+
 impl Error {
     /// `illegal_argument_exception` (400).
     pub fn illegal(reason: impl Into<String>) -> Error {

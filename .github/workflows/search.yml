@@ -63,7 +63,7 @@ jobs:
       - name: Swap
         run: scripts/ci-swap.sh
       - name: The crates of search
-        run: echo "CRATES=$(printf -- '-p %s ' $(basename -a crates/search-*/ crates/roll-otlp crates/roll-net))" >> "$GITHUB_ENV"
+        run: echo "CRATES=$(printf -- '-p %s ' $(basename -a crates/search-*/ crates/roll-otlp crates/roll-net crates/thread-time))" >> "$GITHUB_ENV"
       - run: ${{ matrix.run }}
 
   # The dashboard's search helpers and the Playground's Chat, the last of the script's `--unit`.
