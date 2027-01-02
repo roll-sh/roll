@@ -512,7 +512,7 @@ impl EdgeProbe {
 /// roll's own request headers, off a visitor's request where it comes in: from here on, one is
 /// roll's ([`VIA_SITE`] lets a rewrite past its target's access check).
 fn strip_ours(req: &mut Request) {
-    for h in [VIA_SITE, VIA_EDGE, MIRROR, TARGET, ORIGINAL] {
+    for h in [VIA_SITE, VIA_EDGE, MIRROR, ASK, ALIKE, TARGET, ORIGINAL] {
         req.headers_mut().remove(h);
     }
 }
@@ -785,13 +785,18 @@ fn maintenance_page(message: &str) -> Response {
 fn site_rewrite(apps: &Arc<Apps>, tpl: &crate::live::Template, req: &Request) -> impl std::future::Future<Output = Option<Rewrite>> + Send + use<> {
     // Read off the request here: the future never holds it.
     let args = (!req.headers().contains_key(VIA_SITE)).then(|| tpl.site.clone()).flatten().map(|key| {
-        (key, percent_encoding::percent_decode_str(req.uri().path()).decode_utf8_lossy().into_owned(), req.uri().query().map(str::to_string), crate::site_rules::Visitor::of(req.headers()))
+        (key, site_path(req.uri().path()), req.uri().query().map(str::to_string), crate::site_rules::Visitor::of(req.headers()))
     });
     let apps = apps.clone();
     async move {
         let (key, path, query, visitor) = args?;
         rewrite_of(&apps, key, path, query, visitor).await
     }
+}
+
+/// A request's path as a site's rules and files are looked up by.
+fn site_path(asked: &str) -> String {
+    percent_encoding::percent_decode_str(asked).decode_utf8_lossy().into_owned()
 }
 
 /// Where a site's rewrite sends a request: one of the project's services (its name and the
@@ -898,6 +903,60 @@ static MIRRORS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MIRRO
 /// Marks an edge function's `context.next()` ([`crate::edge`]): the site's files answer, no edge
 /// function again (roll's own, as [`VIA_SITE`] is).
 const VIA_EDGE: &str = "x-roll-via-edge";
+
+/// An answer that only its visitor's browser may keep: what it says of its age stays, and nothing in it
+/// is for a cache that others read ([`RFC 9111`](https://www.rfc-editor.org/rfc/rfc9111), a CDN's own headers).
+pub(crate) fn visitors_own(h: &mut axum::http::HeaderMap) {
+    let said: Vec<String> = h.get_all(header::CACHE_CONTROL).iter().flat_map(|v| v.to_str().unwrap_or("no-store").split(',').map(|d| d.trim().to_string()).collect::<Vec<_>>()).filter(|d| !d.is_empty()).collect();
+    if !said.iter().any(|d| d.eq_ignore_ascii_case("private") || d.eq_ignore_ascii_case("no-store")) {
+        let others = |d: &str| ["public", "private", "s-maxage", "proxy-revalidate"].iter().any(|n| d.split('=').next().unwrap_or("").trim().eq_ignore_ascii_case(n));
+        let kept: Vec<&str> = std::iter::once("private").chain(said.iter().map(String::as_str).filter(|d| !others(d) && d.matches('"').count() % 2 == 0)).collect();
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_str(&kept.join(", ")).unwrap_or(HeaderValue::from_static("private")));
+    }
+    let cdns: Vec<HeaderName> = h.keys().filter(|k| k.as_str().ends_with("cdn-cache-control") || k.as_str() == "surrogate-control").cloned().collect();
+    for k in cdns {
+        h.remove(k);
+    }
+    h.insert(HeaderName::from_static("cdn-cache-control"), HeaderValue::from_static("no-store"));
+}
+
+/// On a request for what roll has kept (roll's own, as [`VIA_SITE`] is): a 204 before anything wakes, where
+/// everybody who got this far is answered alike ([`alike`]). Else it's a request like any other.
+const ASK: &str = "x-roll-ask";
+
+/// On a request for what roll may keep, and then on its answer: the deployment that gave it, where
+/// everybody who is let in is answered alike. (Apart from [`ASK`]: the release that began with that one
+/// answers each with a 204, whatever it says.)
+pub(crate) const ALIKE: &str = "x-roll-alike";
+
+/// The two on their way through the owner, and the deployment that answers everybody alike.
+#[derive(Clone)]
+struct Asks {
+    kept: bool,
+    alike: Arc<parking_lot::Mutex<Option<String>>>,
+}
+
+/// The request as one for what roll may keep, and has (`kept`) or hasn't.
+pub(crate) fn mark_ask(req: &mut Request, kept: bool) {
+    req.headers_mut().insert(HeaderName::from_static(ALIKE), HeaderValue::from_static("?"));
+    if kept {
+        req.headers_mut().insert(HeaderName::from_static(ASK), HeaderValue::from_static("1"));
+    }
+}
+
+/// Whether nothing of `tpl` that comes after an environment's gates looks at who asks for `path` (as it was
+/// asked): no edge function runs there, and no rule of a site sends it elsewhere or has a condition.
+async fn alike(apps: &Arc<Apps>, tpl: &crate::live::Template, path: &str) -> bool {
+    if !tpl.edge.is_empty() {
+        let read = crate::model::normal_path(path);
+        if tpl.edge.iter().any(|f| apps_build::edge::runs_on(f, &read)) {
+            return false;
+        }
+    }
+    let Some(key) = &tpl.site else { return true };
+    let path = site_path(path);
+    apps.site(key).await.is_ok_and(|s| s.rules.alike(&path, crate::sites::exists(&s, &path)))
+}
 
 /// A request roll sends on to another service, past its target's access check ([`VIA_SITE`]).
 pub(crate) fn mark_rewritten(req: &mut Request) {
@@ -1681,7 +1740,7 @@ async fn serve_site(apps: &Arc<Apps>, live: &Arc<crate::live::EnvLive>, tpl: &cr
         && let Ok(site) = apps.site(&key).await
         && !site.forms.is_empty()
     {
-        let path = percent_encoding::percent_decode_str(&req.path).decode_utf8_lossy().into_owned();
+        let path = site_path(&req.path);
         match apps.form_post(&site.forms, service, env, &path, client.as_deref(), ct.as_deref(), body.as_deref()).await {
             Some(Ok(next)) => {
                 // Its action's page when the site has it; else roll's thanks.
@@ -1717,7 +1776,7 @@ async fn serve_site(apps: &Arc<Apps>, live: &Arc<crate::live::EnvLive>, tpl: &cr
             return retry_soon(page(StatusCode::SERVICE_UNAVAILABLE, "Starting up", "The site's files are on their way. Try again in a few seconds."));
         }
     };
-    let path = percent_encoding::percent_decode_str(&req.path).decode_utf8_lossy().into_owned();
+    let path = site_path(&req.path);
     // Its own rules first (`_redirects`): a redirect, or another of its files.
     let not_found = || page(StatusCode::NOT_FOUND, "Not found", "There's no page at this address.");
     if crate::site_rules::is_rules_file(&path) {
@@ -2077,16 +2136,25 @@ fn strip_roll_headers(h: &mut axum::http::HeaderMap) {
 
 /// The waking proxy on the owner: an instance (woken if need be), the request forwarded, the
 /// answer metered.
-pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, req: Request) -> Response {
+pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, mut req: Request) -> Response {
     let (began, seen) = (Instant::now(), Seen::of(&req));
     let path = crate::model::normal_path(&seen.path);
     let (method, raw_path) = (roll_net::said::method_start(req.method().as_str()), req.uri().path().chars().take(300).collect::<String>());
     let (mut passed, mut keeper) = (false, None);
+    // (A site's rewrite is let past its target's access, not past its allow list.)
+    let through_site = req.headers().contains_key(VIA_SITE);
+    // (Taken off here: it's this environment's to answer, never one's that the request is sent on to.)
+    let (kept, may) = (req.headers_mut().remove(ASK).is_some(), req.headers_mut().remove(ALIKE).is_some());
+    let asks = (kept || may).then(|| Asks { kept, alike: Default::default() });
+    req.extensions_mut().remove::<Asks>();
+    if let Some(a) = &asks {
+        req.extensions_mut().insert(a.clone());
+    }
     let r = proxy_inner(apps.clone(), service, env, deployment, req, &mut passed, &mut keeper).await;
     // roll's own answer: anything before the gate let the request in (an allow list's, the
     // firewall's, the gate's 401s and redirects), on `/__roll/`, or a page of roll's.
     let rolls = !passed || seen.path.starts_with("/__roll/") || r.extensions().get::<By>().is_some() || r.extensions().get::<RollPage>().is_some();
-    let private = matches!(apps.access(service, env).await, Ok(Some(_)));
+    let private = !matches!(apps.access(service, env).await, Ok(None));
     // An answer roll gave itself, before any instance (an allow list's, a rate limit's, a wake
     // that failed): in the access log with why, and metered, so its errors count.
     if let Some(By(by)) = r.extensions().get::<By>().copied() {
@@ -2176,6 +2244,18 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
         if rolls {
             r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
         }
+    }
+    r.headers_mut().remove(ALIKE);
+    if let Some(by) = asks.and_then(|a| a.alike.lock().take())
+        && let Ok(by) = HeaderValue::from_str(&by)
+    {
+        r.headers_mut().insert(HeaderName::from_static(ALIKE), by);
+    }
+    // What not everybody is let in to see is its visitor's alone to keep, whatever the app, a file or the
+    // headers above say: a cache in between asks nobody.
+    let listed = gate.as_ref().is_none_or(|g| !g.allow.is_empty());
+    if ((private && !through_site) || listed) && r.status() != StatusCode::SWITCHING_PROTOCOLS {
+        visitors_own(r.headers_mut());
     }
     // A fork's preview's pages: its policy beside the page's own (a browser enforces both).
     if let Some(csp) = gate.as_ref().and_then(|g| g.fork_csp.clone())
@@ -2269,6 +2349,8 @@ const NOT_ON_ROLLS: [&str; 7] = ["refresh", "referrer-policy", "location", "nel"
 /// ([`crate::feedback::session`]'s rule), once the gate let them in.
 async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, mut req: Request, passed: &mut bool, keeper: &mut Option<String>) -> Response {
     let began = Instant::now();
+    // (Out of the request, which may be sent on to another environment.)
+    let asks = req.extensions_mut().remove::<Asks>();
     // Came in through roll: the private environment's access cookie (checked just below).
     let cookie = format!("{}=", host_only(&apps, format!("roll_access_{env}")));
     let via_link = env.starts_with("pv-") && req.headers().get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).any(|v| v.split(';').any(|c| c.trim().starts_with(&cookie)));
@@ -2588,6 +2670,18 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
         _ => None,
     };
     let deployment = deployment.or(skewed.as_deref());
+    if let Some(asks) = asks
+        && deployment.is_none()
+        && gate.split.is_none()
+        && live.canary().is_none()
+        && let Some(t) = live.template()
+        && alike(&apps, &t, req.uri().path()).await
+    {
+        if asks.kept {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        *asks.alike.lock() = Some(t.deployment.clone());
+    }
     // A page load gets the deployment that answers it in a cookie (below).
     let skew_cookie = deployment.is_none() && live.template().is_some_and(|t| t.run.skew_protection) && crate::skew::navigation(&req);
     // A static site's rewrite to one of the project's services, before its own cookies (a

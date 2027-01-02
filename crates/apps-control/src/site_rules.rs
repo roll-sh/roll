@@ -332,6 +332,13 @@ impl SiteRules {
         None
     }
 
+    /// Whether `path` is the same for everybody, as far as the redirect rules go (`exists`: a file
+    /// answers it): none there looks at who asks, or hands the request to somebody else, who may.
+    pub fn alike(&self, path: &str, exists: bool) -> bool {
+        let elsewhere = |to: &str| service_target(to).is_some() || to.starts_with("https://") || to.starts_with("http://");
+        !self.redirects.iter().any(|r| !(r.status == 200 && exists) && (r.when != Conditions::default() || elsewhere(&r.to)) && r.from.matches(path).is_some())
+    }
+
     /// The headers every block matching `path` adds, in order.
     pub fn headers(&self, path: &str) -> Vec<(String, String)> {
         self.headers.iter().filter(|(p, _)| p.matches(path).is_some()).flat_map(|(_, h)| h.iter().cloned()).collect()
