@@ -30,6 +30,9 @@ const SENDS_FIRST: usize = 6;
 const SENDS_UNSIGNED: usize = 12;
 /// Those of them whose address isn't known count as one caller, who has as many as there are besides the last ones.
 const SENDS_UNKNOWN: usize = SENDS - SENDS_FIRST;
+/// Packs unpacked at once as they arrive, of them one caller's, and those for callers who have none. Each has a thread for as long as its
+/// client takes to send it.
+pub(crate) const RECEIVES: (usize, usize, usize) = (64, 16, 16);
 /// Requests passed on to another node, of them one address's, and those for addresses that have none.
 const PASSES: (usize, usize, usize) = (64, 32, 16);
 /// Packs planned at once, of them one caller's, and those whose caller isn't known. Planning mostly waits for the database, so it's no
@@ -39,8 +42,14 @@ const PLANS: (usize, usize, usize) = (4, 2, 3);
 const PLANS_UNSIGNED: usize = 3;
 /// Of all of them, and of those of all without a token: never for plans that are known to take long.
 const PLANS_SHORT: usize = 1;
-/// Waiting for one kind of place, and of them one caller's. (Each has a thread.)
-const LINE: (usize, usize) = (64, 16);
+/// Waiting for one kind of place, of them one caller's, and besides those so many callers who have no place yet and aren't in line: as
+/// with the places, there's some room kept for them. (Of those who wait to send, look up or pass on each has a thread.)
+const LINE: (usize, usize, usize) = (48, 16, 16);
+/// The same for lookups, which are short, and for what's passed on.
+const LINE_LOOKUPS: (usize, usize, usize) = (24, 16, 8);
+const LINE_PASSES: (usize, usize, usize) = (16, 16, 8);
+/// The same for pushes, which wait without a thread.
+const LINE_RECEIVES: (usize, usize, usize) = (256, 32, 32);
 /// A pull stands in line as if it had come this much earlier: past the clones that came just before it, but not past them for good.
 pub(crate) const AHEAD: Duration = Duration::from_secs(5);
 /// How long one computes before whoever waits for the processor has a turn.
@@ -53,6 +62,7 @@ pub struct Gate {
     pub asks: Places,
     pub lookups: Places,
     pub sends: Places,
+    pub receives: Places,
     pub passes: Places,
     pub plans: Places,
     closed: AtomicBool,
@@ -65,9 +75,10 @@ impl Gate {
         let processors = std::thread::available_parallelism().map_or(1, |n| (n.get() - 1).max(1));
         Gate {
             asks: Places::new(ASKS.0, ASKS.2),
-            lookups: Places::new(LOOKUPS.0, LOOKUPS.2),
+            lookups: Places(Arc::new(Inner { line: LINE_LOOKUPS, ..Inner::new(LOOKUPS.0, LOOKUPS.2) })),
             sends: Places(Arc::new(Inner { unsigned: SENDS_UNSIGNED, ..Inner::new(SENDS, SENDS_FIRST) })),
-            passes: Places::new(PASSES.0, PASSES.2),
+            receives: Places(Arc::new(Inner { line: LINE_RECEIVES, ..Inner::new(RECEIVES.0, RECEIVES.2) })),
+            passes: Places(Arc::new(Inner { line: LINE_PASSES, ..Inner::new(PASSES.0, PASSES.2) })),
             plans: Places(Arc::new(Inner { unsigned: PLANS_UNSIGNED, short: PLANS_SHORT, ..Inner::new(PLANS.0, 0) })),
             closed: AtomicBool::new(false),
             work: Desks::new(processors),
@@ -78,7 +89,7 @@ impl Gate {
     /// begun, and no other node could go on with it.)
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        [&self.asks, &self.lookups, &self.sends, &self.passes].into_iter().for_each(Places::close);
+        [&self.asks, &self.lookups, &self.sends, &self.receives, &self.passes].into_iter().for_each(Places::close);
     }
 
     pub fn is_closed(&self) -> bool {
@@ -148,6 +159,8 @@ struct Inner {
     unsigned: usize,
     /// Of both, those that aren't for what takes long.
     short: usize,
+    /// Who may wait: [`LINE`].
+    line: (usize, usize, usize),
     state: Mutex<State>,
 }
 
@@ -225,7 +238,7 @@ impl Who {
 
 impl Inner {
     fn new(total: usize, first: usize) -> Inner {
-        Inner { total, first, unsigned: total, short: 0, state: Mutex::default() }
+        Inner { total, first, unsigned: total, short: 0, line: LINE, state: Mutex::default() }
     }
 
     /// Whether `who` can go on with what takes `long` or doesn't, if `given` were given back before.
@@ -245,6 +258,16 @@ impl Inner {
             0 => taken < self.total && most > 0,
             has => taken < self.total - self.first && has < most,
         }
+    }
+
+    /// Whether there's room for `who` in line.
+    fn may_wait(&self, st: &State, who: &Who) -> bool {
+        let (all, each, first) = self.line;
+        let theirs = st.line.iter().filter(|n| n.who == *who).count();
+        if theirs == 0 && !st.by.contains_key(who) {
+            return st.line.len() < all + first;
+        }
+        st.line.len() < all && theirs < each
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -298,7 +321,7 @@ impl Places {
                 let id = st.take(who, long);
                 return Some(Place { of: self.0.clone(), id });
             }
-            if st.closed || st.line.len() >= LINE.0 || st.line.iter().filter(|n| n.who == *who).count() >= LINE.1 {
+            if st.closed || !self.0.may_wait(&st, who) {
                 return None;
             }
             st.came += 1;
@@ -624,6 +647,29 @@ mod tests {
         assert_eq!(p.count(), (3, 0));
         drop((a, a3, c));
         assert_eq!((p.count(), p.callers().len()), ((0, 0), 0));
+    }
+
+    /// Thirty people who come while others have every place find room in line, and a place each after that, for a clone as for a long
+    /// lookup. Whoever is in line already has no more than the rest of it.
+    #[tokio::test]
+    async fn a_burst_of_newcomers_has_room() {
+        let gate = Gate::new();
+        for p in [&gate.sends, &gate.lookups] {
+            let mut others = Vec::new();
+            while let Some(place) = p.enter(&who(&format!("other {}", others.len())), 1, Instant::now()).await {
+                others.push(place);
+            }
+            let mut all = Vec::new();
+            for i in 0..30 {
+                all.push(in_line(p, who(&format!("p{i}"))).await);
+            }
+            assert!(p.enter(&who("p1"), 2, Instant::now()).await.is_none());
+            drop(others);
+            for next in all {
+                assert!(next.await.unwrap().is_some());
+            }
+            assert_eq!(p.count(), (0, 0));
+        }
     }
 
     /// A pull goes past the clones that came just before it, and not past one that has waited longer.

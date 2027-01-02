@@ -340,6 +340,10 @@ pub fn router(code: Arc<Code>) -> Router {
         {
             req.extensions_mut().insert(who);
         }
+        if req.uri().path().ends_with("/git-receive-pack") {
+            let who = crate::git::pushes_for(&code, &req);
+            req.extensions_mut().insert(who);
+        }
         let reads = !req.uri().path().ends_with("/git-receive-pack");
         let answer = crate::profile::GIT_PERSON.scope(person, next.run(req)).await;
         match reads && answer.status() == StatusCode::SERVICE_UNAVAILABLE && code.git_budget.gate().is_closed() {

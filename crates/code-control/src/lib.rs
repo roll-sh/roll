@@ -165,6 +165,8 @@ pub struct Config {
     pub git_memory_wait: std::time::Duration,
     /// How long a client may take to say what it wants to read: it has a place to start meanwhile. (A push has the time it needs.)
     pub git_asks_within: std::time::Duration,
+    /// How long a client may take nothing of an archive before its download ends.
+    pub archive_stall: std::time::Duration,
     /// In a cluster: an owner gives up a repo it has served no request for and run no work for
     /// this long (and that has none waiting), so leases don't pile up; the next request takes
     /// it again.
@@ -233,6 +235,7 @@ impl std::fmt::Debug for Config {
             git_max_request_memory_bytes,
             git_memory_wait,
             git_asks_within,
+            archive_stall,
             repo_idle_release,
             sandboxes,
             ci_retry,
@@ -275,6 +278,7 @@ impl std::fmt::Debug for Config {
             .field("git_max_request_memory_bytes", git_max_request_memory_bytes)
             .field("git_memory_wait", git_memory_wait)
             .field("git_asks_within", git_asks_within)
+            .field("archive_stall", archive_stall)
             .field("repo_idle_release", repo_idle_release)
             .field("sandboxes", sandboxes)
             .field("ci_retry", ci_retry)
@@ -386,6 +390,7 @@ impl Config {
             git_max_request_memory_bytes: None,
             git_memory_wait: std::time::Duration::from_secs(30),
             git_asks_within: std::time::Duration::from_secs(30),
+            archive_stall: std::time::Duration::from_secs(30),
             repo_idle_release: std::time::Duration::from_secs(30 * 60),
             sandboxes: agents::sandbox::SandboxConfig::default(),
             ci_retry: ci::Retry::default(),
