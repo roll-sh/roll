@@ -29,6 +29,17 @@ impl Value {
         matches!(self, Value::Missing | Value::Null)
     }
 
+    /// The bytes it takes in memory: with what JSON makes of it, many times its text.
+    pub(crate) fn memory(&self) -> usize {
+        let own = size_of::<Value>();
+        match self {
+            Value::Str(s) => own + s.len(),
+            Value::List(items) => own + items.iter().map(Value::memory).sum::<usize>(),
+            Value::Struct(fields) => own + fields.iter().map(|(k, v)| size_of::<String>() + k.len() + v.memory()).sum::<usize>(),
+            _ => own,
+        }
+    }
+
     pub(crate) fn type_name(&self) -> &'static str {
         match self {
             Value::Missing => "MISSING",

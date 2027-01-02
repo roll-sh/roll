@@ -6,6 +6,7 @@ use crate::request::{Output as OutputSpec, QuoteFields};
 use crate::value::{Value, write_json, write_json_str};
 
 /// One output column's value: raw CSV field text, or a value.
+#[derive(Clone, Copy)]
 pub(crate) enum Cell<'a> {
     Text(&'a str),
     Value(&'a Value),
@@ -22,6 +23,8 @@ pub(crate) struct Output {
     pub produced: u64,
     format: Format,
     scratch: String,
+    /// Of the record being written.
+    cells: usize,
 }
 
 impl Output {
@@ -36,75 +39,80 @@ impl Output {
             },
             OutputSpec::Json(j) => Format::Json { rd: j.record_delimiter.clone() },
         };
-        Output { buf: Vec::new(), produced: 0, format, scratch: String::new() }
+        Output { buf: Vec::new(), produced: 0, format, scratch: String::new(), cells: 0 }
     }
 
-    /// Write one record. A record over 1 MiB is OverMaxRecordSize (and nothing is written).
-    pub fn record(&mut self, cells: &[(&str, Cell<'_>)]) -> Result<()> {
+    /// Write one record, a column at a time: [`Output::cell`] for each, then [`Output::end`]. Nothing of it is in `buf` before that.
+    pub fn begin(&mut self) {
+        self.scratch.clear();
+        self.cells = 0;
+        if matches!(self.format, Format::Json { .. }) {
+            self.scratch.push('{');
+        }
+    }
+
+    /// A record over 1 MiB is OverMaxRecordSize, as soon as it's that long.
+    pub fn cell(&mut self, name: &str, cell: Cell<'_>) -> Result<()> {
         let s = &mut self.scratch;
-        s.clear();
         match &self.format {
             Format::Csv { fd, rd, quote, esc, always } => {
-                for (i, (_, cell)) in cells.iter().enumerate() {
-                    if i > 0 {
-                        s.push_str(fd);
-                    }
-                    let owned;
-                    let text: Option<&str> = match cell {
-                        Cell::Text(t) => Some(t),
-                        Cell::Value(Value::Str(t)) => Some(t),
-                        Cell::Value(v) => {
-                            owned = v.text();
-                            owned.as_deref()
-                        }
-                    };
-                    let text = text.unwrap_or("");
-                    let needs = *always
-                        || text.contains(fd.as_str())
-                        || text.contains(quote.as_str())
-                        || text.contains(rd.as_str())
-                        || text.contains(['\n', '\r']);
-                    if needs {
-                        s.push_str(quote);
-                        for c in text.chars() {
-                            let mut b = [0u8; 4];
-                            let cs: &str = c.encode_utf8(&mut b);
-                            if cs == quote.as_str() || (esc != quote && cs == esc.as_str()) {
-                                s.push_str(esc);
-                            }
-                            s.push(c);
-                        }
-                        s.push_str(quote);
-                    } else {
-                        s.push_str(text);
-                    }
-                    if s.len() > MAX_RECORD_BYTES {
-                        return Err(SelectError::over_max_record());
-                    }
+                if self.cells > 0 {
+                    s.push_str(fd);
                 }
-                s.push_str(rd);
+                let owned;
+                let text: Option<&str> = match cell {
+                    Cell::Text(t) => Some(t),
+                    Cell::Value(Value::Str(t)) => Some(t),
+                    Cell::Value(v) => {
+                        owned = v.text();
+                        owned.as_deref()
+                    }
+                };
+                let text = text.unwrap_or("");
+                let needs = *always
+                    || text.contains(fd.as_str())
+                    || text.contains(quote.as_str())
+                    || text.contains(rd.as_str())
+                    || text.contains(['\n', '\r']);
+                if needs {
+                    s.push_str(quote);
+                    for c in text.chars() {
+                        let mut b = [0u8; 4];
+                        let cs: &str = c.encode_utf8(&mut b);
+                        if cs == quote.as_str() || (esc != quote && cs == esc.as_str()) {
+                            s.push_str(esc);
+                        }
+                        s.push(c);
+                    }
+                    s.push_str(quote);
+                } else {
+                    s.push_str(text);
+                }
             }
-            Format::Json { rd } => {
-                s.push('{');
-                let mut first = true;
-                for (name, cell) in cells {
-                    if matches!(cell, Cell::Value(Value::Missing)) {
-                        continue;
-                    }
-                    if !first {
-                        s.push(',');
-                    }
-                    first = false;
-                    write_json_str(s, name);
-                    s.push(':');
-                    match cell {
-                        Cell::Text(t) => write_json_str(s, t),
-                        Cell::Value(v) => write_json(s, v),
-                    }
-                    if s.len() > MAX_RECORD_BYTES {
-                        return Err(SelectError::over_max_record());
-                    }
+            Format::Json { .. } => {
+                if matches!(cell, Cell::Value(Value::Missing)) {
+                    return Ok(());
                 }
+                if self.cells > 0 {
+                    s.push(',');
+                }
+                write_json_str(s, name);
+                s.push(':');
+                match cell {
+                    Cell::Text(t) => write_json_str(s, t),
+                    Cell::Value(v) => write_json(s, v),
+                }
+            }
+        }
+        self.cells += 1;
+        if s.len() > MAX_RECORD_BYTES { Err(SelectError::over_max_record()) } else { Ok(()) }
+    }
+
+    pub fn end(&mut self) -> Result<()> {
+        let s = &mut self.scratch;
+        match &self.format {
+            Format::Csv { rd, .. } => s.push_str(rd),
+            Format::Json { rd } => {
                 s.push('}');
                 s.push_str(rd);
             }
@@ -118,6 +126,15 @@ impl Output {
             *s = String::new();
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn record(&mut self, cells: &[(&str, Cell<'_>)]) -> Result<()> {
+        self.begin();
+        for (name, cell) in cells {
+            self.cell(name, *cell)?;
+        }
+        self.end()
     }
 }
 

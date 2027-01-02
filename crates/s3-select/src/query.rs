@@ -3,6 +3,7 @@
 
 use std::cell::Cell as StdCell;
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use crate::ast::{AggFunc, Expr, FromStep, Name, Select, SelectList};
@@ -10,7 +11,7 @@ use crate::bind::{Bound, Schema, bind};
 use crate::csv::{BOM, Flow, Quoting, Splitter, split_fields};
 use crate::decompress::Decoder;
 use crate::error::{Result, SelectError};
-use crate::eval::{Ctx, Fields, Row, eval};
+use crate::eval::{Ctx, Fields, MAX_HELD_CSV, MAX_HELD_JSON, Row, eval};
 use crate::jsondoc::{DocReader, from_path};
 use crate::output::{Cell, Output};
 use crate::request::{
@@ -483,8 +484,7 @@ fn on_csv_record(
         match header_info {
             FileHeaderInfo::Use => {
                 split_fields(rec, fd, quote, esc, usize::MAX, fields);
-                let names = (0..fields.len()).map(|i| fields.text(i).map(|t| t.unwrap_or("").to_string())).collect::<Result<Vec<_>>>()?;
-                eng.set_header(names)?;
+                eng.set_header(std::mem::take(fields))?;
                 return Ok(Flow::Continue);
             }
             FileHeaderInfo::Ignore => return Ok(Flow::Continue),
@@ -597,8 +597,8 @@ impl Acc {
         }
     }
 
-    /// Add a value (`None`: a COUNT(*) row).
-    fn add(&mut self, v: Option<Value>) -> Result<()> {
+    /// Add a value (`None`: a COUNT(*) row). `held`: the bytes all of the query's keep.
+    fn add(&mut self, v: Option<Value>, held: &mut usize) -> Result<()> {
         let Some(v) = v else {
             if let Acc::Count(n) = self {
                 *n += 1;
@@ -640,9 +640,15 @@ impl Acc {
                     v => v,
                 };
                 match cur {
-                    None => *cur = Some(v),
+                    None => {
+                        *held += v.memory();
+                        *cur = Some(v);
+                    }
                     Some(c) => match compare(&v, c) {
-                        Some(o) if (is_min && o.is_lt()) || (!is_min && o.is_gt()) => *cur = Some(v),
+                        Some(o) if (is_min && o.is_lt()) || (!is_min && o.is_gt()) => {
+                            *held = *held + v.memory() - c.memory();
+                            *c = v;
+                        }
                         Some(_) => {}
                         None => {
                             return Err(SelectError::new(
@@ -657,15 +663,15 @@ impl Acc {
         Ok(())
     }
 
-    fn result(&self) -> Value {
+    fn result(self) -> Value {
         match self {
-            Acc::Count(n) => Value::Int(*n),
+            Acc::Count(n) => Value::Int(n),
             Acc::Sum { any: false, .. } => Value::Null,
-            Acc::Sum { float, is_float: true, .. } => Value::Float(*float),
-            Acc::Sum { int, .. } => Value::Int(*int),
+            Acc::Sum { float, is_float: true, .. } => Value::Float(float),
+            Acc::Sum { int, .. } => Value::Int(int),
             Acc::Avg { n: 0, .. } => Value::Null,
-            Acc::Avg { sum, n } => Value::Float(*sum / *n as f64),
-            Acc::Min(v) | Acc::Max(v) => v.clone().unwrap_or(Value::Null),
+            Acc::Avg { sum, n } => Value::Float(sum / n as f64),
+            Acc::Min(v) | Acc::Max(v) => v.unwrap_or(Value::Null),
         }
     }
 }
@@ -675,13 +681,15 @@ struct Engine {
     select: Select,
     kind: Kind,
     bound: Option<Bound>,
-    header: Option<Vec<String>>,
-    /// `_1`, `_2`, … for `SELECT *` output names.
-    positional: Vec<String>,
+    header: Option<Fields>,
     out: Output,
     now: Timestamp,
     emitted: u64,
     accs: Vec<Acc>,
+    /// What they keep, in bytes.
+    held: usize,
+    /// The most of it, and of what one expression keeps.
+    most: usize,
     /// Finishing: never pause.
     draining: bool,
     done: bool,
@@ -690,16 +698,18 @@ struct Engine {
 impl Engine {
     fn new(select: Select, kind: Kind, out: &crate::request::Output) -> Engine {
         let done = select.limit == Some(0);
+        let most = if matches!(kind, Kind::Csv { .. }) { MAX_HELD_CSV } else { MAX_HELD_JSON };
         Engine {
             select,
             kind,
             bound: None,
             header: None,
-            positional: Vec::new(),
             out: Output::new(out),
             now: Timestamp::now(),
             emitted: 0,
             accs: Vec::new(),
+            held: 0,
+            most,
             draining: false,
             done,
         }
@@ -708,7 +718,7 @@ impl Engine {
     fn bind(&mut self) -> Result<()> {
         let schema = match &self.kind {
             Kind::Csv { header_info } => Schema::Csv {
-                header: self.header.as_deref(),
+                header: self.header.as_ref(),
                 quoted_literals: *header_info != FileHeaderInfo::Use,
                 alias: self.select.from.alias.as_ref(),
             },
@@ -720,7 +730,10 @@ impl Engine {
         Ok(())
     }
 
-    fn set_header(&mut self, names: Vec<String>) -> Result<()> {
+    fn set_header(&mut self, names: Fields) -> Result<()> {
+        for i in 0..names.len() {
+            names.text(i)?;
+        }
         self.header = Some(names);
         self.bind()
     }
@@ -738,7 +751,7 @@ impl Engine {
             return Ok(Flow::Done);
         }
         let Some(b) = &self.bound else { return Err(SelectError::internal("the query isn't bound")) };
-        let cx = Ctx { now: &self.now, aggs: &[] };
+        let cx = Ctx { now: &self.now, aggs: &[], held: StdCell::new(0), most: self.most };
         if let Some(f) = &b.filter
             && eval(f, row, &cx)? != Value::Bool(true)
         {
@@ -747,37 +760,45 @@ impl Engine {
         if b.aggregate {
             for (acc, (_, arg)) in self.accs.iter_mut().zip(&b.aggs) {
                 let v = arg.as_ref().map(|a| eval(a, row, &cx)).transpose()?;
-                acc.add(v)?;
+                acc.add(v, &mut self.held)?;
+                if self.held > self.most {
+                    return Err(SelectError::over_max_record());
+                }
             }
             return Ok(Flow::Continue);
         }
+        // A column is written before the next is worked out: a record that gets too long ends there, and nothing of it was kept.
+        self.out.begin();
         if b.star {
             match row {
                 Row::Csv(f) => {
-                    while self.positional.len() < f.len() {
-                        self.positional.push(format!("_{}", self.positional.len() + 1));
+                    let mut unnamed = String::new();
+                    for i in 0..f.len() {
+                        let name = match self.header.as_ref().map(|h| h.text(i)).transpose()?.flatten() {
+                            Some(name) => name,
+                            None => {
+                                unnamed.clear();
+                                let _ = write!(unnamed, "_{}", i + 1);
+                                &unnamed
+                            }
+                        };
+                        self.out.cell(name, Cell::Text(f.text(i)?.unwrap_or("")))?;
                     }
-                    let header = self.header.as_deref().unwrap_or(&[]);
-                    let mut cells = Vec::with_capacity(f.len());
-                    for (i, unnamed) in self.positional.iter().enumerate().take(f.len()) {
-                        let name = header.get(i).unwrap_or(unnamed);
-                        cells.push((name.as_str(), Cell::Text(f.text(i)?.unwrap_or(""))));
-                    }
-                    self.out.record(&cells)?;
                 }
                 Row::Json(Value::Struct(fields)) => {
-                    let cells: Vec<(&str, Cell)> = fields.iter().map(|(k, v)| (k.as_str(), Cell::Value(v))).collect();
-                    self.out.record(&cells)?;
+                    for (k, v) in fields {
+                        self.out.cell(k, Cell::Value(v))?;
+                    }
                 }
-                Row::Json(Value::Missing) => self.out.record(&[])?,
-                Row::Json(v) => self.out.record(&[("_1", Cell::Value(v))])?,
-                Row::None => {}
+                Row::Json(Value::Missing) | Row::None => {}
+                Row::Json(v) => self.out.cell("_1", Cell::Value(v))?,
             }
         } else {
-            let vals = b.columns.iter().map(|(_, e)| eval(e, row, &cx)).collect::<Result<Vec<_>>>()?;
-            let cells: Vec<(&str, Cell)> = b.columns.iter().zip(&vals).map(|((n, _), v)| (n.as_str(), Cell::Value(v))).collect();
-            self.out.record(&cells)?;
+            for (name, e) in &b.columns {
+                self.out.cell(name, Cell::Value(&eval(e, row, &cx)?))?;
+            }
         }
+        self.out.end()?;
         self.emitted += 1;
         if self.select.limit.is_some_and(|l| self.emitted >= l) {
             self.done = true;
@@ -803,18 +824,20 @@ impl Engine {
             if !self.has_aggregates() {
                 return Ok(());
             }
-            self.header = Some(Vec::new());
+            self.header = Some(Fields::default());
             self.bind()?;
         }
         let Some(b) = &self.bound else { return Ok(()) };
         if !b.aggregate || self.select.limit == Some(0) {
             return Ok(());
         }
-        let vals: Vec<Value> = self.accs.iter().map(Acc::result).collect();
-        let cx = Ctx { now: &self.now, aggs: &vals };
-        let out = b.columns.iter().map(|(_, e)| eval(e, Row::None, &cx)).collect::<Result<Vec<_>>>()?;
-        let cells: Vec<(&str, Cell)> = b.columns.iter().zip(&out).map(|((n, _), v)| (n.as_str(), Cell::Value(v))).collect();
-        self.out.record(&cells)?;
+        let vals: Vec<Value> = std::mem::take(&mut self.accs).into_iter().map(Acc::result).collect();
+        let cx = Ctx { now: &self.now, aggs: &vals, held: StdCell::new(0), most: self.most };
+        self.out.begin();
+        for (name, e) in &b.columns {
+            self.out.cell(name, Cell::Value(&eval(e, Row::None, &cx)?))?;
+        }
+        self.out.end()?;
         self.emitted += 1;
         Ok(())
     }

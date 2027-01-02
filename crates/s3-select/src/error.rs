@@ -2,6 +2,9 @@
 
 use std::fmt;
 
+/// Bytes of a message.
+const MAX_MESSAGE: usize = 1000;
+
 /// An S3 Select error: S3 Select's own error code (e.g. `ParseUnexpectedToken`), a message and
 /// the HTTP status it maps to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,7 +17,13 @@ pub struct SelectError {
 impl SelectError {
     /// A client error (HTTP 400), the status of almost every S3 Select error.
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        SelectError { code, message: message.into(), status: 400 }
+        let mut message = message.into();
+        // It may quote a value, which may be a whole record.
+        if message.len() > MAX_MESSAGE {
+            message.truncate(message.floor_char_boundary(MAX_MESSAGE));
+            message.push('…');
+        }
+        SelectError { code, message, status: 400 }
     }
 
     pub fn with_status(mut self, status: u16) -> Self {
