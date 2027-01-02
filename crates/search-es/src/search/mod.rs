@@ -1435,6 +1435,10 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
         None => shard_query_knn(&qctx, t, src, knn),
     }
     .map_err(|e| query::shard_exception(&t.idx, e))?;
+    // A pattern of the query's analysis that was told to end left terms out: that's another query.
+    if let Some(o) = thread_time::over() {
+        return Err(crate::engine::convert::index_error(o.into()));
+    }
     // OpenSearch's searcher sets its search context on the query it runs: only that one
     // approximates (`ApproximateScoreQuery.setContext`).
     let q = if crate::opensearch::active() { crate::opensearch::approximate::ApproximateScoreQuery::mark_top(q) } else { q };
@@ -2004,6 +2008,10 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
             Some(u64::MAX) => false,
             Some(_) => relation == TotalRelation::GreaterThanOrEqualTo && (wrapped || searcher.count_if_cheap(&q).ok().flatten().is_none()),
         };
+    }
+    // (The same in an aggregation's or a rescorer's query.)
+    if thread_time::over().is_some() {
+        SHARD_TIMED_OUT.with(|c| c.set(true));
     }
     if let Some((hash, key)) = cache_key.filter(|_| !SHARD_TIMED_OUT.with(|c| c.get())) {
         // What the entry holds: its key twice (the map's hash, the entry's text) and its
