@@ -88,7 +88,7 @@ export function End() {
           </button>
         </form>
         <p className="mx-auto mt-4 max-w-2xl text-[14px] leading-relaxed text-pretty text-muted sm:text-[15px]">
-          {copied ? "Paste it into Claude Code, Codex or Cursor. It signs you up and starts." : "Your agent signs you up, then builds it."}{" "}
+          {copied ? "Paste it into Claude Code, Codex or Cursor. It gives you a link to sign up, then starts." : "Your agent gives you a link to sign up, then builds it."}{" "}
           <Link href="/dashboard" className={`rounded-sm font-medium whitespace-nowrap text-fg underline decoration-line-2 underline-offset-4 hover:decoration-fg ${FOCUS}`}>Or sign up yourself</Link>
         </p>
       </div>

@@ -36,7 +36,7 @@ Yes. All of its code is on GitHub at github.com/roll-sh/roll, under the Apache 2
 
 ### How do I start?
 
-Paste this into your coding agent: “Read https://roll.sh/SKILL.md and set me up on roll.” It signs you up, asks what you want and builds it. Or sign in at roll.sh and do it yourself.
+Paste this into your coding agent: “Read https://roll.sh/SKILL.md and set me up on roll.” It gives you a link to sign in or sign up, asks what you want and builds it. Or sign in at roll.sh and do it yourself.
 
 ## Products you can use
 

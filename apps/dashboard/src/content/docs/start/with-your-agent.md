@@ -15,15 +15,14 @@ The agent reads [the instructions at that address](/SKILL.md) and does the rest.
 ## What the agent does
 
 1. It installs the `roll` command line in `~/.local/bin`. That needs no administrator password.
-2. It asks which email address to use for roll.
-3. It signs in with that address. If you're new, roll emails you a 6-digit code and you read it to the agent, which makes your account. If you have an account, you open a link and press Allow.
-4. It looks at the project you're in, suggests what fits and waits for your yes before it deploys anything.
+2. It gives you a link and a short code. You open the link, sign in or make your account, check that the page shows the same code, and press Allow.
+3. It looks at the project you're in, suggests what fits and waits for your yes before it deploys anything.
 
-Reading the code to your agent makes your account and means you agree to [roll's terms](/legal/terms). The code and the link work for 10 minutes.
+The link works for 10 minutes. Ask the agent for a new one after that.
 
 ## If roll says you're on the list
 
-roll is in beta, and an account waits until someone lets it in. The agent tells you when that's the case. roll emails you when you can come in. Ask the agent again then, with the same address.
+roll is in beta, and an account waits until someone lets it in. The page says so when that's the case. roll emails you when you can come in. Ask the agent again then, and sign in with the same address.
 
 ## Let your next sessions know roll too
 

@@ -36,35 +36,9 @@ async fn serve_access() -> (String, tempfile::TempDir, Arc<roll_access::Access>)
         .merge(roll_access::api::router(access.clone()))
         .layer(axum::middleware::from_fn_with_state(gate, roll_auth::check))
         // Discovery, registration, token and revocation sit in front of the gate, as in rolld.
-        .merge(roll_access::oauth::public_router(access.clone()))
-        .merge(agent_sign_up(api.clone()));
+        .merge(roll_access::oauth::public_router(access.clone()));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (api, dir, access)
-}
-
-/// A stand-in for accounts' `/v1/accounts/agent/…`: the code is 123456, `old@` has an account, and
-/// `eve@` waits for the beta. The right code allows the device as rolld does.
-fn agent_sign_up(api: String) -> axum::Router {
-    use axum::http::StatusCode;
-    let start = |axum::Json(b): axum::Json<Value>| async move {
-        (StatusCode::ACCEPTED, axum::Json(json!({ "challenge": format!("{} {}", b["email"].as_str().unwrap(), b["user_code"].as_str().unwrap()) })))
-    };
-    let verify = move |axum::Json(b): axum::Json<Value>| {
-        let api = api.clone();
-        async move {
-            let refuse = |status, code: &str| (status, axum::Json(json!({ "error": code, "code": code })));
-            let (email, device) = b["challenge"].as_str().unwrap().split_once(' ').unwrap();
-            if b["code"] != "123456" || email.starts_with("old@") {
-                return refuse(StatusCode::BAD_REQUEST, "bad_code");
-            }
-            if email.starts_with("eve@") {
-                return refuse(StatusCode::FORBIDDEN, "beta_requested");
-            }
-            allow_device(&api, device).await;
-            (StatusCode::OK, axum::Json(json!({ "status": "connected" })))
-        }
-    };
-    axum::Router::new().route("/v1/accounts/agent/start", axum::routing::post(start)).route("/v1/accounts/agent/verify", axum::routing::post(verify))
 }
 
 /// Someone lets the device waiting on `code` read Postgres.
@@ -481,11 +455,11 @@ async fn roll_login_signs_the_cli_in_through_the_browser() {
     assert!(kept[&api]["dpop_key"].is_string(), "a device's login is bound too: {kept}");
 }
 
-/// An agent signs its person up in two commands that both return: `--email`, then `--code` with
-/// what they read out, or `--wait` once they allowed the link. What waits in between is private,
-/// and gone once it's over.
+/// An agent connects its person in two commands that both return: `--link`, and `--wait` once they
+/// allowed it. `--email` is the same link, and `--code` points to it. What waits in between is
+/// private, and gone once it's over.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_agent_signs_its_person_in_by_code_or_by_link() {
+async fn an_agent_connects_its_person_by_a_link() {
     let (api, _dir) = serve().await;
     let home = tempfile::tempdir().unwrap();
     let bare = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_roll")).env_clear().env("PATH", std::env::var("PATH").unwrap_or_default()).env("XDG_CONFIG_HOME", home.path()).args(args).output().unwrap();
@@ -493,32 +467,23 @@ async fn an_agent_signs_its_person_in_by_code_or_by_link() {
     let pending = home.path().join("roll/pending-login.json");
 
     let none = bare(&["login", "--code", "123456"]);
-    assert!(!none.status.success() && said(&none).contains("no sign-in is waiting"), "{none:?}");
+    assert!(!none.status.success() && said(&none).contains("no sign-in is waiting") && said(&none).contains("--link"), "{none:?}");
 
-    // Someone new reads out the code; a wrong one can be tried again.
+    // The address an older guide gives is taken, and kept nowhere.
     let out = bare(&["login", &api, "--email", "ada@example.com"]);
-    assert!(out.status.success() && said(&out).contains("6-digit code") && said(&out).contains("roll login --wait"), "{out:?}");
+    assert!(out.status.success() && said(&out).contains("/oauth/device?code=") && said(&out).contains("roll login --wait"), "{out:?}");
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(&pending).unwrap().permissions().mode() & 0o777, 0o600);
-    let wrong = bare(&["login", "--code", "000000"]);
-    assert!(!wrong.status.success() && said(&wrong).contains("isn't right") && pending.exists(), "{wrong:?}");
-    let out = bare(&["login", "--code", "123456"]);
+    assert!(!std::fs::read_to_string(&pending).unwrap().contains("ada@example.com"));
+    let code = bare(&["login", "--code", "123456"]);
+    assert!(!code.status.success() && said(&code).contains("/oauth/device?code=") && said(&code).contains("roll login --wait") && pending.exists(), "{code:?}");
+
+    let out = json_of(&bare(&["--json", "login", &api, "--link"]));
+    allow_device(&api, out["user_code"].as_str().unwrap()).await;
+    let out = bare(&["login", "--wait"]);
     assert!(out.status.success() && said(&out).contains("Signed in"), "{out:?}");
     assert!(!pending.exists());
     assert!(bare(&["db", "list"]).status.success(), "commands use it, and know which roll");
-
-    // Someone with an account opens the link.
-    let out = json_of(&bare(&["--json", "login", &api, "--email", "old@example.com"]));
-    let link = url::Url::parse(out["link"].as_str().unwrap()).unwrap();
-    let code = link.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
-    allow_device(&api, &code).await;
-    let out = bare(&["login", "--wait"]);
-    assert!(out.status.success() && said(&out).contains("Signed in"), "{out:?}");
-
-    // The beta's list: said so, and nothing is left waiting.
-    assert!(bare(&["login", &api, "--email", "eve@example.com"]).status.success());
-    let listed = bare(&["login", "--code", "123456"]);
-    assert!(!listed.status.success() && said(&listed).contains("on the list") && !pending.exists(), "{listed:?}");
 }
 
 /// `roll token suspend` stops a token from its next request (the CLI says it's suspended), keeping

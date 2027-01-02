@@ -15,8 +15,8 @@ API, once, in front of every route, so no surface can do more than another.
   Each connection has a page, `/dashboard/access/tokens/<id>`: how much it may do (full access, ask
   first, read only, or rules of its own), what it did lately, its limits, and under "Details" its
   exact rules, its approvals, and edit and rotate. An agent connects itself from
-  `/SKILL.md` (`apps/dashboard/public/SKILL.md`), in one yes, and signs someone new up with a
-  code from their mail ([accounts.md](accounts.md#signing-up-from-an-agent)).
+  `/SKILL.md` (`apps/dashboard/public/SKILL.md`), in one yes: a link its person opens,
+  where someone new makes their account first ([accounts.md](accounts.md#signing-up-from-an-agent)).
 - CLI: `roll access …` (one home: [One CLI home](#one-cli-home)), `roll token …` and `roll mcp …`.
 - Guides: [access/](access/README.md) (getting started, steps only; this page has the rules).
 - Tests: `crates/roll-access/tests/access.rs` (scoped tokens, ask, tokens making tokens, OAuth end
@@ -123,9 +123,9 @@ Infisical's and 1Password's CLIs do, rather than a token pasted into a shell pro
   tells a hit from a miss. (Many IPv6 /48s could still fill the 10,000 live requests for ten
   minutes: device sign-in waits, nothing leaks.) On a roll
   without the device endpoint, the address the browser ends on is pasted back instead.
-- **An agent signing its person up** uses the same device request with `--email`, then `--code` or
-  `--wait` ([accounts.md](accounts.md#signing-up-from-an-agent)): each returns, so nothing waits in
-  a shell for someone to read their mail.
+- **An agent signing its person up** uses the same device request with `--link`, then `--wait`
+  ([accounts.md](accounts.md#signing-up-from-an-agent)): each returns, so nothing waits in a shell
+  while someone signs up.
 - `$BROWSER` names the browser to open, as `gh` reads it.
 - `roll token whoami` says which credential runs and where it came from (`ROLL_TOKEN`,
   `ROLL_ADMIN_TOKEN`, `ROLL_API_KEY`, or `roll login` and its file), what it may do, and each other
