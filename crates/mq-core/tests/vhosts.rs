@@ -20,13 +20,18 @@ struct Meta(Arc<MemMeta>, Late, Refused);
 /// Rows of this kind can't be read.
 type Refused = Arc<parking_lot::Mutex<Option<&'static str>>>;
 
-/// A row that takes so many seconds to arrive, once.
+/// A row that takes so many seconds to arrive, once. With `written ` before its key: the answer to writing it does.
 type Late = Arc<parking_lot::Mutex<Option<(&'static str, String, u64)>>>;
 
 #[async_trait::async_trait]
 impl MetaStore for Meta {
     async fn write_of(&self, of: &mq_core::meta::Of, kind: &str, key: &str, value: Option<&Value>, expected: Option<Option<i64>>) -> anyhow::Result<mq_core::meta::Wrote> {
-        self.0.write_of(of, kind, key, value, expected).await
+        let wrote = self.0.write_of(of, kind, key, value, expected).await;
+        let late = self.1.lock().take_if(|(k, x, _)| *k == kind && x.strip_prefix("written ") == Some(key));
+        if let Some((_, _, secs)) = late {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+        }
+        wrote
     }
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<Value>> {
         anyhow::ensure!(*self.2.lock() != Some(kind), "out of reach");
@@ -581,4 +586,53 @@ async fn what_is_kept_by_name_is_not_for_a_strangers_vhost() {
         }
         assert!(n.find_vhost("vh_00000000000000000000").is_none() && n.kept_vhost("nowhere").is_none());
     }
+}
+
+/// A node writes what somebody may do in a vhost, and hears late that it's written. Meanwhile the vhost was deleted, the next one of its name
+/// made, and this node has heard of both. It doesn't keep what was for the one before.
+#[tokio::test(start_paused = true)]
+async fn what_was_written_late_is_not_for_the_next_vhost() {
+    let meta = MemMeta::new();
+    let (mut a, b) = (Node::start(&meta).await, Node::start(&meta).await);
+    a.make_vhost(named("shop"), Some(OPERATOR)).await.unwrap();
+    let old = a.of("shop").unwrap();
+    for late in [kind::PERMISSION, kind::TOPIC_PERMISSION, kind::POLICY, kind::PARAMETER] {
+        let name = if late == kind::PARAMETER { key(&["shovel", "shop", "ann"]) } else { key(&["shop", "ann"]) };
+        *a.2.lock() = Some((late, format!("written {name}"), 5));
+        let (writer, of) = (a.0.clone(), a.of("shop").unwrap());
+        let writes = tokio::spawn(async move {
+            let all = || ".*".to_string();
+            match late {
+                kind::PERMISSION => writer.set_permission(&of, "ann", Permission { configure: all(), write: all(), read: all() }).await,
+                kind::TOPIC_PERMISSION => writer.set_topic_permission(&of, "ann", TopicPermission { exchange: "x".into(), write: all(), read: all() }).await,
+                kind::POLICY => writer.put_policy(&of, Policy { vhost: "shop".into(), name: "ann".into(), pattern: all(), apply_to: "queues".into(), definition: json!({ "max-length": 1 }), priority: 0 }, false).await,
+                _ => writer.put_parameter("shovel", &of, "ann", json!({})).await,
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(a.2.lock().is_none() && !writes.is_finished(), "{late}: it's written, and not answered");
+        b.apply_changes(b.meta.changes_since(0).await.unwrap().0).await;
+        b.delete_vhost("shop").await.unwrap();
+        b.make_vhost(named("shop"), Some(OPERATOR)).await.unwrap();
+        a.follow().await;
+        writes.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let kept = (a.permission("shop", "ann").is_some(), a.topic_permissions().len(), a.export_definitions(None).await.unwrap()["policies"].as_array().map_or(0, |p| p.len()), a.parameters(None, None).len());
+        assert_eq!(kept, (false, 0, 0, 0), "{late}");
+    }
+    assert!(a.id("shop") != old.id);
+}
+
+/// A deleted vhost's own user goes with it, and not the one that the next vhost of its name got meanwhile.
+#[tokio::test(start_paused = true)]
+async fn the_user_of_a_gone_vhost_is_that_one_only() {
+    let meta = MemMeta::new();
+    let a = Node::start(&meta).await;
+    let (was, next) = (User::new("shop", "old", vec!["management".into()]), User::new("shop", "new", vec!["management".into()]));
+    a.put_user(was.clone()).await.unwrap();
+    a.put_user(next).await.unwrap();
+    assert!(!a.delete_user_of_gone_vhost(&was).await.unwrap() && a.user("shop").is_some_and(|u| u.check_password("new")));
+    a.put_user(was.clone()).await.unwrap();
+    assert!(a.delete_user_of_gone_vhost(&was).await.unwrap() && a.user("shop").is_none());
+    assert!(meta.get(kind::USER, "shop").await.unwrap().is_none());
 }

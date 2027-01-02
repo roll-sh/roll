@@ -849,6 +849,15 @@ impl Broker {
         }
     }
 
+    /// This node has put a row's value into its memory, from what it wrote. By then the row may be another, or gone with its vhost,
+    /// and that applied here already: it's read once more, as other nodes' changes are. Nobody waits for that.
+    fn look_again(&self, kind: &str, key: &str) {
+        if let Some(me) = self.me.upgrade() {
+            me.picture.miss(kind, key, false);
+            me.take_changes(Vec::new());
+        }
+    }
+
     /// Make a vhost like this, or give the one that's there these settings. (Its limits stay.)
     pub async fn create_vhost(self: &Arc<Self>, info: VHostInfo) -> Result<Arc<VHost>> {
         let (vh, new) = self.make_vhost(info.clone(), None).await?;
@@ -1234,6 +1243,19 @@ impl Broker {
         Ok(existed)
     }
 
+    /// Delete a user if it's still this one, whose vhost was the only one it had rights in and is deleted: not one of that name
+    /// that somebody made since, for the next vhost say. (Its rights went with the vhost.)
+    pub async fn delete_user_of_gone_vhost(&self, was: &User) -> anyhow::Result<bool> {
+        let Some((row, version)) = self.meta.get_versioned(kind::USER, &was.name).await? else { return Ok(false) };
+        if row["password_hash"] != serde_json::to_value(was)?["password_hash"] || !self.meta.delete_at(kind::USER, &was.name, version).await? {
+            return Ok(false);
+        }
+        self.users.write().remove(&was.name);
+        self.look_again(kind::USER, &was.name);
+        self.close_deleted_user(&was.name);
+        Ok(true)
+    }
+
     /// Closes what `name` still has open on this node, as RabbitMQ does when a user is deleted.
     fn close_deleted_user(&self, name: &str) {
         for c in self.connections().into_iter().filter(|c| c.user == name) {
@@ -1268,14 +1290,18 @@ impl Broker {
     }
 
     pub async fn set_permission(&self, of: &Of, user: &str, p: Permission) -> Result<()> {
-        self.put_row(Some(of), kind::PERMISSION, &perm_key(&of.vhost, user), &p).await?;
+        let key = perm_key(&of.vhost, user);
+        self.put_row(Some(of), kind::PERMISSION, &key, &p).await?;
         self.permissions.write().insert((of.vhost.clone(), user.into()), p);
+        self.look_again(kind::PERMISSION, &key);
         Ok(())
     }
 
     pub async fn clear_permission(&self, of: &Of, user: &str) -> Result<()> {
-        self.write_of(of, kind::PERMISSION, &perm_key(&of.vhost, user), None, None).await?;
+        let key = perm_key(&of.vhost, user);
+        self.write_of(of, kind::PERMISSION, &key, None, None).await?;
         self.permissions.write().remove(&(of.vhost.clone(), user.to_string()));
+        self.look_again(kind::PERMISSION, &key);
         Ok(())
     }
 
@@ -1313,11 +1339,14 @@ impl Broker {
             let row = if list.is_empty() { None } else { Some(serde_json::to_value(&list).map_err(AmqpError::internal)?) };
             let nothing = row.is_none() && version.is_none();
             if nothing || self.write_of(of, kind::TOPIC_PERMISSION, &key, row.as_ref(), Some(version)).await? {
-                let (mut all, who) = (self.topic_permissions.write(), (of.vhost.clone(), user.to_string()));
-                match list.is_empty() {
-                    true => _ = all.remove(&who),
-                    false => _ = all.insert(who, list),
+                {
+                    let (mut all, who) = (self.topic_permissions.write(), (of.vhost.clone(), user.to_string()));
+                    match list.is_empty() {
+                        true => _ = all.remove(&who),
+                        false => _ = all.insert(who, list),
+                    }
                 }
+                self.look_again(kind::TOPIC_PERMISSION, &key);
                 return Ok(());
             }
         }
@@ -1383,13 +1412,15 @@ impl Broker {
         crate::auth::check_pattern(&p.pattern).map_err(|e| AmqpError::precondition(format!("invalid pattern: {e}")))?;
         let p = Policy { vhost: of.vhost.clone(), ..p };
         let k = if operator { kind::OPERATOR_POLICY } else { kind::POLICY };
-        self.put_row(Some(of), k, &meta::key(&[&p.vhost, &p.name]), &p).await?;
+        let key = meta::key(&[&p.vhost, &p.name]);
+        self.put_row(Some(of), k, &key, &p).await?;
         {
             let list = if operator { &self.operator_policies } else { &self.policies };
             let mut l = list.write();
             l.retain(|x| !(x.vhost == p.vhost && x.name == p.name));
             l.push(p);
         }
+        self.look_again(k, &key);
         self.policies_changed(&of.vhost).await;
         Ok(())
     }
@@ -1397,13 +1428,15 @@ impl Broker {
     /// Whether there was one.
     pub async fn delete_policy(&self, of: &Of, name: &str, operator: bool) -> Result<bool> {
         let k = if operator { kind::OPERATOR_POLICY } else { kind::POLICY };
-        let gone = self.write_of(of, k, &meta::key(&[&of.vhost, name]), None, None).await?;
+        let key = meta::key(&[&of.vhost, name]);
+        let gone = self.write_of(of, k, &key, None, None).await?;
         let known = {
             let mut l = if operator { self.operator_policies.write() } else { self.policies.write() };
             let before = l.len();
             l.retain(|x| !(x.vhost == of.vhost && x.name == name));
             before != l.len()
         };
+        self.look_again(k, &key);
         if known {
             self.policies_changed(&of.vhost).await;
         }
@@ -1431,16 +1464,20 @@ impl Broker {
     }
 
     pub async fn put_parameter(&self, component: &str, of: &Of, name: &str, value: Value) -> Result<()> {
-        self.write_of(of, kind::PARAMETER, &meta::key(&[component, &of.vhost, name]), Some(&value), None).await?;
+        let key = meta::key(&[component, &of.vhost, name]);
+        self.write_of(of, kind::PARAMETER, &key, Some(&value), None).await?;
         self.parameters.write().insert((component.into(), of.vhost.clone(), name.into()), value);
+        self.look_again(kind::PARAMETER, &key);
         self.emit(Event::ParameterChanged { component: component.into(), vhost: of.vhost.clone(), name: name.into() });
         Ok(())
     }
 
     /// Whether there was one.
     pub async fn delete_parameter(&self, component: &str, of: &Of, name: &str) -> Result<bool> {
-        let gone = self.write_of(of, kind::PARAMETER, &meta::key(&[component, &of.vhost, name]), None, None).await?;
+        let key = meta::key(&[component, &of.vhost, name]);
+        let gone = self.write_of(of, kind::PARAMETER, &key, None, None).await?;
         let known = self.parameters.write().remove(&(component.into(), of.vhost.clone(), name.into())).is_some();
+        self.look_again(kind::PARAMETER, &key);
         if known {
             self.emit(Event::ParameterChanged { component: component.into(), vhost: of.vhost.clone(), name: name.into() });
         }

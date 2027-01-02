@@ -557,8 +557,15 @@ async fn provision_user(c: &QueuesControl, of: &Of, user: &str) -> ApiResult<Val
         u.limits = e.limits;
     }
     // (First the rights: if the vhost isn't there any more, no user is made and nobody's password changes.)
+    let had = c.broker.permission(vhost, user);
     c.broker.set_permission(of, user, Permission { configure: ".*".into(), write: ".*".into(), read: ".*".into() }).await?;
-    c.broker.put_user(u).await?;
+    if let Err(e) = c.broker.put_user(u).await {
+        // (They aren't for whoever makes a user of that name later.)
+        if had.is_none() {
+            let _ = c.broker.clear_permission(of, user).await;
+        }
+        return Err(e.into());
+    }
     Ok(json!({
         "user": user,
         "password": password,
@@ -663,10 +670,10 @@ async fn delete_vhost(State(c): State<AppState>, At(name, of): At<String>) -> Ap
     // The one that this node knows, and that whoever asks may delete: not another that has the name by now.
     // Its own user (`credentials`) goes with it, or its password would be good for the next vhost of this name.
     let rights: Vec<_> = c.broker.permissions().into_iter().filter(|(_, u, _)| *u == name).map(|(vh, _, _)| vh).collect();
-    let own = rights == [name.clone()] && c.broker.user(&name).is_some_and(|u| u.tags == ["management"]);
+    let own = c.broker.user(&name).filter(|u| rights == [name.clone()] && u.tags == ["management"]);
     c.broker.delete_the_vhost(&name, of.id.as_deref()).await?;
-    if own {
-        c.broker.delete_user(&name).await?;
+    if let Some(own) = own {
+        c.broker.delete_user_of_gone_vhost(&own).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
