@@ -128,6 +128,8 @@ pub struct Exchange {
 
 #[derive(Default, Debug)]
 pub struct ExchangeStats {
+    /// When it was last said that a message had too much to go through here.
+    pub too_many_warned_ms: AtomicU64,
     pub publish_in: AtomicU64,
     pub publish_out: AtomicU64,
     pub unroutable: AtomicU64,
@@ -136,6 +138,37 @@ pub struct ExchangeStats {
 impl std::fmt::Debug for Exchange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Exchange").field("name", &self.name).field("kind", &self.kind).finish()
+    }
+}
+
+/// What's left of the work one message's routing may take, see [`Work::MAX`].
+pub struct Work(u64);
+
+/// A message has more bindings to go through than it may.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TooMany;
+
+impl Work {
+    /// The most that's gone through for one message, over all its names and all the exchanges it passes: a
+    /// pattern's node for each word of a name (and again for each 64 bytes of a long word), a binding's header
+    /// that's compared, by its length, a header where there are many, a name, a policy that's asked for an
+    /// alternate exchange, and a queue that's found again. Whom it reaches isn't counted, so a message can have
+    /// any number of receivers. An ordinary one takes fewer than a hundred.
+    pub const MAX: u64 = 250_000;
+
+    pub fn new() -> Self {
+        Work(Self::MAX)
+    }
+
+    pub fn take(&mut self, n: usize) -> Result<(), TooMany> {
+        self.0 = self.0.checked_sub(n as u64).ok_or(TooMany)?;
+        Ok(())
+    }
+}
+
+impl Default for Work {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -244,7 +277,7 @@ impl Exchange {
     }
 
     /// Destinations for a message (one hop; the vhost follows exchange-to-exchange bindings).
-    pub fn route(&self, msg: &Message, routing_key: &str, out: &mut Vec<Dest>) {
+    pub fn route(&self, msg: &Message, routing_key: &str, out: &mut Vec<Dest>, work: &mut Work) -> Result<(), TooMany> {
         let ix = self.index.read();
         match self.kind.routing() {
             ExchangeKind::Direct => {
@@ -253,25 +286,29 @@ impl Exchange {
                 }
             }
             ExchangeKind::Fanout => {
-                let mut seen = HashSet::new();
-                out.extend(ix.all.iter().filter(|b| seen.insert(&b.dest)).map(|b| b.dest.clone()));
+                each_once(ix.all.iter().map(|b| &b.dest), out, work)?;
             }
-            ExchangeKind::Topic => ix.topic.matches(routing_key, out),
+            ExchangeKind::Topic => ix.topic.matches(routing_key, out, work)?,
             ExchangeKind::Headers => {
-                let headers = msg.props.headers.as_ref();
-                out.extend(ix.all.iter().filter(|b| headers_match(&b.args, headers)).map(|b| b.dest.clone()));
+                let headers = Headers::new(msg.props.headers.as_ref(), work)?;
+                for b in &ix.all {
+                    if headers_match(&b.args, &headers, work)? {
+                        out.push(b.dest.clone());
+                    }
+                }
             }
             ExchangeKind::ConsistentHash => {
                 if ix.ring.is_empty() {
-                    return;
+                    return Ok(());
                 }
                 let key = self.hash_input(msg, routing_key);
-                let Some(key) = key else { return };
+                let Some(key) = key else { return Ok(()) };
                 let h = hash32(key.as_bytes());
                 let d = ix.ring.range(h..).next().or_else(|| ix.ring.iter().next()).map(|(_, d)| d.clone());
                 out.extend(d);
             }
             ExchangeKind::Random | ExchangeKind::LocalRandom => {
+                work.take(ix.all.len())?;
                 let dests: Vec<&Dest> = {
                     let mut seen = HashSet::new();
                     ix.all.iter().map(|b| &b.dest).filter(|d| seen.insert(*d)).collect()
@@ -282,6 +319,7 @@ impl Exchange {
             }
             ExchangeKind::Delayed(_) | ExchangeKind::Dedup => unreachable!("routing() unwraps these"),
         }
+        Ok(())
     }
 
     /// What a consistent-hash exchange hashes: the routing key, a header or a property.
@@ -304,9 +342,47 @@ impl Exchange {
     }
 }
 
+/// A message's headers, to look many of them up.
+pub struct Headers<'a> {
+    table: Option<&'a FieldTable>,
+    /// The first of each name, where there are many.
+    by_name: HashMap<&'a str, &'a FieldValue>,
+}
+
+impl<'a> Headers<'a> {
+    const FEW: usize = 16;
+
+    pub fn new(table: Option<&'a FieldTable>, work: &mut Work) -> Result<Self, TooMany> {
+        let mut by_name = HashMap::new();
+        if let Some(t) = table.filter(|t| t.len() > Self::FEW) {
+            work.take(t.len())?;
+            for (k, v) in t.iter() {
+                by_name.entry(k).or_insert(v);
+            }
+        }
+        Ok(Headers { table, by_name })
+    }
+
+    fn get(&self, name: &str) -> Option<&'a FieldValue> {
+        if self.by_name.is_empty() { self.table?.get(name) } else { self.by_name.get(name).copied() }
+    }
+}
+
+/// What comparing with `v` takes at most, in steps. (In a table, each name is looked for among all the others.)
+fn compares(v: &FieldValue) -> usize {
+    match v {
+        FieldValue::ShortStr(_) | FieldValue::LongStr(_) => 1 + v.as_str().map_or(0, str::len) / 64,
+        FieldValue::Bytes(b) => 1 + b.len() / 64,
+        FieldValue::Array(a) => a.iter().map(compares).fold(1, usize::saturating_add),
+        FieldValue::Table(t) => t.iter().map(|(_, v)| compares(v).saturating_add(t.len())).fold(1, usize::saturating_add),
+        _ => 1,
+    }
+}
+
 /// Headers-exchange matching, following RabbitMQ: `x-match` is `all` (default), `any`,
 /// `all-with-x` or `any-with-x`; a void binding value tests presence only.
-pub fn headers_match(binding: &FieldTable, headers: Option<&FieldTable>) -> bool {
+pub fn headers_match(binding: &FieldTable, headers: &Headers, work: &mut Work) -> Result<bool, TooMany> {
+    work.take(1 + binding.len() / Headers::FEW)?;
     let mode = binding.get_str("x-match").unwrap_or("all");
     let (any, with_x) = match mode {
         "any" => (true, false),
@@ -314,29 +390,41 @@ pub fn headers_match(binding: &FieldTable, headers: Option<&FieldTable>) -> bool
         "any-with-x" => (true, true),
         _ => (false, false),
     };
-    let empty = FieldTable::new();
-    let headers = headers.unwrap_or(&empty);
-    let mut checked = 0;
     for (k, v) in binding.iter() {
         if k == "x-match" || (!with_x && k.starts_with("x-")) {
             continue;
         }
-        checked += 1;
+        work.take(1)?;
         let hit = match headers.get(k) {
             None => false,
             Some(_) if matches!(v, FieldValue::Void) => true,
-            Some(h) => h.equivalent(v),
+            Some(h) => {
+                work.take(compares(v))?;
+                h.equivalent(v)
+            }
         };
         if any && hit {
-            return true;
+            return Ok(true);
         }
         if !any && !hit {
-            return false;
+            return Ok(false);
         }
     }
     // `all` with nothing to check matches everything; `any` with nothing matches nothing.
-    let _ = checked;
-    !any
+    Ok(!any)
+}
+
+/// Each of `dests` once. One that's there again counts; whom a message reaches doesn't.
+fn each_once<'a>(dests: impl Iterator<Item = &'a Dest>, out: &mut Vec<Dest>, work: &mut Work) -> Result<(), TooMany> {
+    let mut seen = HashSet::new();
+    for d in dests {
+        if seen.insert(d) {
+            out.push(d.clone());
+        } else {
+            work.take(1)?;
+        }
+    }
+    Ok(())
 }
 
 /// Topic routing trie with `*` (one word) and `#` (zero or more words).
@@ -382,7 +470,7 @@ impl TopicTrie {
 
     /// The destinations `key` reaches, each once. It goes through the words once, with every node that's reached
     /// by then, so it's at most words times nodes, however many `#` a pattern has.
-    pub fn matches(&self, key: &str, out: &mut Vec<Dest>) {
+    pub fn matches(&self, key: &str, out: &mut Vec<Dest>, work: &mut Work) -> Result<(), TooMany> {
         // The nodes reached by exactly the words so far, and the `#` nodes reached by any number of them: such a
         // node takes the next word too, and stays.
         let (mut here, mut next) = (vec![&self.root], Vec::new());
@@ -390,6 +478,7 @@ impl TopicTrie {
         hashes.behind(&self.root);
         // (An empty key is one empty word.)
         for word in key.split('.') {
+            work.take((here.len() + hashes.nodes.len()).saturating_mul(1 + word.len() / 64))?;
             for node in here.drain(..).chain(hashes.nodes.iter().copied()) {
                 // (A `#` in the key is a word like any other, and the node behind a pattern's `#` is here already.)
                 if word != "#" {
@@ -404,15 +493,17 @@ impl TopicTrie {
             }
             std::mem::swap(&mut here, &mut next);
             if here.is_empty() && hashes.nodes.is_empty() {
-                return;
+                return Ok(());
             }
         }
+        // (What the last word reached is gone through now.)
+        work.take(here.len() + hashes.nodes.len())?;
         // (One node has each of its destinations once.)
         if let ([node], []) | ([], [node]) = (&here[..], &hashes.nodes[..]) {
-            return out.extend(node.dests.iter().cloned());
+            out.extend(node.dests.iter().cloned());
+            return Ok(());
         }
-        let mut seen = HashSet::new();
-        out.extend(here.into_iter().chain(hashes.nodes).flat_map(|n| &n.dests).filter(|d| seen.insert(*d)).cloned());
+        each_once(here.into_iter().chain(hashes.nodes).flat_map(|n| &n.dests), out, work)
     }
 }
 
@@ -463,7 +554,7 @@ mod tests {
 
     fn route(ex: &Exchange, key: &str) -> Vec<String> {
         let mut out = vec![];
-        ex.route(&msg(None), key, &mut out);
+        ex.route(&msg(None), key, &mut out, &mut Work::new()).unwrap();
         let mut v: Vec<String> = out.into_iter().map(|d| d.name).collect();
         v.sort();
         v
@@ -513,7 +604,7 @@ mod tests {
                 let key = words(&["a", "b", "c", "", "*", "#"], 7);
                 let split: Vec<&str> = key.split('.').collect();
                 let mut found = vec![];
-                trie.matches(&key, &mut found);
+                trie.matches(&key, &mut found, &mut Work::new()).unwrap();
                 let mut found: Vec<String> = found.into_iter().map(|d| d.name).collect();
                 found.sort();
                 let mut due: Vec<String> =
@@ -528,6 +619,10 @@ mod tests {
 
     #[test]
     fn headers() {
+        let headers_match = |binding: &FieldTable, headers: Option<&FieldTable>| {
+            let work = &mut Work::new();
+            headers_match(binding, &Headers::new(headers, work).unwrap(), work).unwrap()
+        };
         let all: FieldTable = [("x-match", FieldValue::str("all")), ("a", 1i64.into()), ("b", "x".into())].into_iter().collect();
         let any: FieldTable = [("x-match", FieldValue::str("any")), ("a", 1i64.into()), ("b", "x".into())].into_iter().collect();
         let h1: FieldTable = [("a", FieldValue::I32(1)), ("b", "x".into())].into_iter().collect();
@@ -538,6 +633,15 @@ mod tests {
         assert!(!headers_match(&any, None));
         let presence: FieldTable = [("a", FieldValue::Void)].into_iter().collect();
         assert!(headers_match(&presence, Some(&h2)));
+        // Among many headers as among few, and of two with one name it's the first.
+        for many in [0, 100] {
+            let twice = [("a".to_string(), FieldValue::I32(1)), ("a".to_string(), FieldValue::I32(2))];
+            let t: FieldTable = (0..many).map(|i| (format!("h{i}"), FieldValue::I64(i))).chain(twice).collect();
+            for (n, hit) in [(1i64, true), (2, false)] {
+                let b: FieldTable = [("a", FieldValue::I64(n))].into_iter().collect();
+                assert_eq!(headers_match(&b, Some(&t)), hit, "{n} among {many}");
+            }
+        }
     }
 
     #[test]

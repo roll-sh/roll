@@ -29,7 +29,7 @@ async fn names_are_looked_up_only_where_they_matter() {
     for (exchange, reached) in [("", 3), ("direct", 3), ("topic", 3), ("fanout", 4), ("headers", 4), ("x-random", 1), ("x-consistent-hash", 1)] {
         let msg = Message::new(exchange, "a", Properties { headers: Some(headers.clone()), ..Default::default() }, Bytes::new());
         for _ in 0..20 {
-            let mut to = vh.route(&vh.exchange(exchange).unwrap(), &msg);
+            let mut to = vh.route(&vh.exchange(exchange).unwrap(), &msg).unwrap();
             to.sort();
             assert_eq!(to.len(), reached, "{exchange}: {to:?}");
             assert!(reached != 3 || to == ["a", "b", "c"], "{exchange}: {to:?}");

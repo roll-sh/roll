@@ -38,6 +38,8 @@ const MAILBOX: usize = 1024;
 const FIRE: usize = 1024;
 /// And the most bytes that go at once, all copies together.
 const FIRE_BYTES: usize = 16 << 20;
+/// How long it goes on finding out where they go before others get the thread; the rest comes right after.
+const FIRES_FOR: std::time::Duration = std::time::Duration::from_millis(20);
 /// How long it waits for those on their way when it's asked to stop.
 const LAST_ONES: Duration = Duration::from_secs(1);
 /// How long a message waits for somebody to hold it.
@@ -676,7 +678,9 @@ impl Actor {
         let pass = Arc::new(pass);
         let mut due = Vec::new();
         let (mut copies, mut bytes) = (0, 0);
+        let began = std::time::Instant::now();
         while self.out.len() < FIRE
+            && (due.is_empty() || began.elapsed() < FIRES_FOR)
             && copies < FIRE
             && bytes < FIRE_BYTES
             && let Some(first) = self.pending.first_entry()
@@ -692,7 +696,7 @@ impl Actor {
             }
             h.tries += 1;
             h.pass = Some(pass.clone());
-            let to = vh.route(&ex, &h.msg).iter().filter(|q| !h.at.contains(q)).count();
+            let to = vh.route(&ex, &h.msg).unwrap_or_default().iter().filter(|q| !h.at.contains(q)).count();
             copies += to;
             bytes += to.max(1) * h.msg.size();
             due.push(Handed { msg: h.msg.clone(), at: h.at.clone(), tries: h.tries, keep: false, tell: Tell::new(id, &self.tell) });
