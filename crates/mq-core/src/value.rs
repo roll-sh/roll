@@ -333,17 +333,18 @@ impl FieldTable {
 
     /// Same keys with equivalent values, ignoring order.
     pub fn equivalent(&self, other: &FieldTable) -> bool {
-        if self.len() != other.len() {
+        // (Most that differ do so early on. Only for many that don't it's worth to make a map.)
+        if self.len() != other.len() || !self.iter().take(FEW).all(|(k, v)| other.get(k).is_some_and(|o| v.equivalent(o))) {
             return false;
         }
         if self.len() <= FEW {
-            return self.iter().all(|(k, v)| other.get(k).is_some_and(|o| v.equivalent(o)));
+            return true;
         }
         let mut of = HashMap::new();
         for (k, v) in other.iter() {
             of.entry(k).or_insert(v);
         }
-        self.iter().all(|(k, v)| of.get(k).is_some_and(|o| v.equivalent(o)))
+        self.iter().skip(FEW).all(|(k, v)| of.get(k).is_some_and(|o| v.equivalent(o)))
     }
 
     pub fn encode(&self, out: &mut BytesMut) {

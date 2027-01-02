@@ -1504,9 +1504,7 @@ impl Engine {
             let msg = &u.entry.msg;
             let mut props = msg.props.clone();
             let headers = props.headers.get_or_insert_with(FieldTable::new);
-            for (k, v) in m.annotations.iter() {
-                headers.insert(k, v.clone());
-            }
+            headers.insert_all(m.annotations.iter().map(|(k, v)| (k, v.clone())));
             u.entry.msg = Arc::new(msg.with_props(&msg.exchange, &msg.routing_key, props));
         }
         if m.undeliverable_here {

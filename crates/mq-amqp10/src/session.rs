@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 use tracing::debug;
 
+/// So many annotations an outcome may bring.
+const ANNOTATIONS: usize = 1_000;
 /// Our session incoming window (transfer frames), refreshed when half used.
 const IN_WINDOW: u32 = 8192;
 const OUT_WINDOW: u32 = u32::MAX;
@@ -1169,6 +1171,10 @@ impl Session {
         };
         // RabbitMQ 4 merges a `modified` outcome's `x-opt-*` annotations into the message.
         let modification = match &d.state {
+            // (Each message of the range gets them.)
+            Some(DeliveryState::Modified { message_annotations: Some(Value::Map(anns)), .. }) if anns.len() > ANNOTATIONS => {
+                return self.fail(out, AmqpErr::new("amqp:not-allowed", format!("more than {ANNOTATIONS} annotations in one outcome")));
+            }
             Some(DeliveryState::Modified { delivery_failed, undeliverable_here, message_annotations: Some(Value::Map(anns)) }) => {
                 let mut annotations = mq_core::FieldTable::new();
                 annotations.insert_all(anns.iter().filter_map(|(k, v)| Some((k.as_str().filter(|k| k.starts_with("x-opt-"))?, message::to_091(v)?))));
