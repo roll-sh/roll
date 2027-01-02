@@ -3506,8 +3506,6 @@ async fn unattended_turns_wait_at_80_percent_until_the_reset() {
     w.a.code.automations.set_tick(std::time::Duration::from_millis(50));
     let url = w.a.serve().await;
     let home = Home::start(&w, &url).await;
-    let resets = (code_control::db::now_ms() + 6_000) as u64;
-    home.plan_window(&w, "acme", 82.0, resets).await;
     let (change, session) = w.mention("ana", "@rev make the retry test pass").await;
     let (_, _, _, _, token) = started(&home.nth("bot.start", 1).await);
     let (s, v) = w.a.req("POST", &format!("/v1/code/changes/{change}/revise"), Some(json!({ "message": "try", "files": { "retry.rs": { "content": "// try\n" } } })), Some(&token)).await;
@@ -3515,6 +3513,9 @@ async fn unattended_turns_wait_at_80_percent_until_the_reset() {
     assert_eq!(w.report(&session, &token, json!({ "status": "done", "summary": "Pushed a fix." })).await, StatusCode::NO_CONTENT);
     home.finish("thr_bot1", 1, "completed");
     w.session_until(&session, "Ana's turn done", |v| v["turns"][0]["state"] == "done").await;
+    // (From here on, so that what came before may take as long as it likes.)
+    let resets = (code_control::db::now_ms() + 12_000) as u64;
+    home.plan_window(&w, "acme", 82.0, resets).await;
     let fail = json!({ "name": "test", "status": "failure", "summary": "FAILED retry::backoff" });
     assert_eq!(w.a.req("POST", &format!("/v1/code/changes/{change}/checks"), Some(fail), A).await.0, StatusCode::OK);
     let v = w.session_until(&session, "the check turn paced", |v| v["turns"][1]["reason"] == "plan_paced").await;
