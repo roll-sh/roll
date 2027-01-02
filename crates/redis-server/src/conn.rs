@@ -1720,8 +1720,7 @@ pub(crate) async fn carry_out(db: &Arc<Database>, actions: Vec<ServerAction>, li
 /// must get scheduled meanwhile; MIGRATE: waits on the target over the network; DEBUG: SLEEP,
 /// RELOAD, POPULATE).
 pub(crate) fn long_running<R>(args: &[Bytes], f: impl FnOnce() -> R) -> R {
-    let long = [&b"eval"[..], b"evalsha", b"eval_ro", b"evalsha_ro", b"fcall", b"fcall_ro", b"migrate", b"debug"].iter().any(|n| args[0].eq_ignore_ascii_case(n));
-    blocking(long, f)
+    blocking(may_last(args), f)
 }
 
 fn blocking<R>(long: bool, f: impl FnOnce() -> R) -> R {
@@ -1764,9 +1763,13 @@ pub(crate) fn is_long(args: &[Bytes], client: &Client) -> bool {
     if !matches!(args.first().and_then(|n| n.first()).map(|c| c | 0x20), Some(b'e' | b'f' | b'm' | b'd')) {
         return false;
     }
+    may_last(args) || (eq(&args[0], "exec") && client.multi.as_ref().is_some_and(|m| m.queued.iter().any(|q| may_last(q))))
+}
+
+/// Whether the command by itself is one of those.
+pub(crate) fn may_last(args: &[Bytes]) -> bool {
     const LONG: [&[u8]; 8] = [b"eval", b"evalsha", b"eval_ro", b"evalsha_ro", b"fcall", b"fcall_ro", b"migrate", b"debug"];
-    let long = |a: &[Bytes]| a.first().is_some_and(|n| LONG.iter().any(|l| n.eq_ignore_ascii_case(l)));
-    long(args) || (eq(&args[0], "exec") && client.multi.as_ref().is_some_and(|m| m.queued.iter().any(|q| long(q))))
+    args.first().is_some_and(|n| LONG.iter().any(|l| n.eq_ignore_ascii_case(l)))
 }
 
 fn is_intercepted(args: &[Bytes], client: &Client) -> bool {
