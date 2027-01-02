@@ -2620,7 +2620,7 @@ mod tests {
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let (s1, s2, s3) = (seen.clone(), seen.clone(), seen.clone());
         let router = axum::Router::new()
-            .route("/v1/queues/vhosts", get(|| async { axum::Json(serde_json::json!([{ "name": "orders", "amqp_url": "amqp://admin:admin-pw@127.0.0.1:5672/orders" }])) }))
+            .route("/v1/queues/vhosts", get(|| async { axum::Json(serde_json::json!([{ "name": "orders", "id": "vh_1", "goes_by_name": true, "amqp_url": "amqp://admin:admin-pw@127.0.0.1:5672/orders" }])) }))
             .route("/v1/queues/users/{user}", put(move |axum::extract::Path(u): axum::extract::Path<String>| async move {
                 s1.lock().unwrap().push(format!("user {}", u.starts_with("roll-")));
                 axum::http::StatusCode::NO_CONTENT
@@ -2639,7 +2639,7 @@ mod tests {
         let url = &m.vars.iter().find(|(k, _)| k == "AMQP_URL").expect("AMQP_URL").1;
         assert!(url.starts_with("amqp://roll-") && url.ends_with("@127.0.0.1:5672/orders") && !url.contains("admin"), "{url}");
         r.unlink(LinkKind::Queue, "orders", &m.kept).await.unwrap();
-        assert_eq!(*seen.lock().unwrap(), ["user true", r#"permissions orders ".*""#, "deleted true"]);
+        assert_eq!(*seen.lock().unwrap(), ["user true", r#"permissions vh_1 ".*""#, "deleted true"]);
     }
 
     /// A worker following a queue reads its depth from roll queues' own route: the messages it

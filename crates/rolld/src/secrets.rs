@@ -2017,18 +2017,20 @@ impl LinkProvider for Mysql {
 struct Queue(Api);
 
 impl Queue {
-    /// The vhost's AMQP URL as roll queues answers it (the admin's user in it: only its scheme,
+    /// The AMQP URL of a vhost as roll queues answers it (the admin's user in it: only its scheme,
     /// host, port, path and query are used, never edited into a link's value).
-    fn amqp_url(&self, vhost: &str) -> roll_secrets::Result<url::Url> {
-        let v = self.vhost(vhost)?;
+    fn amqp_url(v: &Json) -> roll_secrets::Result<url::Url> {
         let u = v["amqp_url"].as_str().ok_or_else(|| Error::Link("the product didn't return amqp_url".into()))?;
         url::Url::parse(u).map_err(|_| Error::Link("the vhost's AMQP URL doesn't parse".into()))
     }
 
+    /// The vhost that a link stands for: by its id, or by a name that's sure to be meant for it
+    /// (`Broker::kept_vhost`). One that somebody else made since under that name isn't it.
     fn vhost(&self, vhost: &str) -> roll_secrets::Result<Json> {
         let list = self.0.call(Method::GET, "/v1/queues/vhosts", None)?;
         let all = || list.as_array().into_iter().flatten();
-        all().find(|v| v["id"] == vhost).or_else(|| all().find(|v| v["name"] == vhost)).cloned().ok_or_else(|| Error::Link(format!("roll queues has no vhost {vhost}")))
+        let by_name = || all().find(|v| v["name"] == vhost && v["goes_by_name"] == true);
+        all().find(|v| v["id"] == vhost).or_else(by_name).cloned().ok_or_else(|| Error::Link(format!("roll queues has no vhost {vhost}")))
     }
 
     /// RabbitMQ's `configure`, `write` and `read` patterns for `permission`. A pattern that
@@ -2087,14 +2089,12 @@ impl LinkProvider for Queue {
         &[("url", Mode::Managed)]
     }
     fn read(&self, r#ref: &str, field: &str, _: &Link) -> roll_secrets::Result<Value> {
+        let v = self.vhost(r#ref)?;
         if field == "vhost" {
             // What clients know it by is its name.
-            return match mq_core::vhost::reads_like_an_id(r#ref) {
-                true => Ok(Value::new(self.vhost(r#ref)?["name"].as_str().unwrap_or(r#ref))),
-                false => Ok(Value::new(r#ref)),
-            };
+            return Ok(Value::new(v["name"].as_str().unwrap_or(r#ref)));
         }
-        let u = self.amqp_url(r#ref)?;
+        let u = Self::amqp_url(&v)?;
         match field {
             "host" => Ok(Value::new(u.host_str().unwrap_or_default())),
             "port" => Ok(Value::new(u.port().unwrap_or(if u.scheme() == "amqps" { 5671 } else { 5672 }).to_string())),
@@ -2103,7 +2103,10 @@ impl LinkProvider for Queue {
     }
     fn issue(&self, r#ref: &str, _: &str, link: &Link, _: &str, _: Option<u64>) -> roll_secrets::Result<Issued> {
         let (configure, write, read) = Self::patterns(Self::permission(link)).ok_or_else(|| Error::BadRequest("a queue link's permission is read, write or configure".into()))?;
-        let admin = self.amqp_url(r#ref)?;
+        let v = self.vhost(r#ref)?;
+        // (By its id from here on: if it's deleted meanwhile, the next one of its name gets no user.)
+        let id = v["id"].as_str().unwrap_or(r#ref);
+        let admin = Self::amqp_url(&v)?;
         // Only letters and digits we made: nothing to escape.
         let user = format!("roll-{}", random(12));
         let password = random(32);
@@ -2111,7 +2114,7 @@ impl LinkProvider for Queue {
         let url = Self::user_url(&admin, &user, &password)?;
         // No tags: the user can't sign in to the management API.
         self.0.call(Method::PUT, &format!("/v1/queues/users/{}", enc(&user)), Some(json!({ "password": password, "tags": [] })))?;
-        let granted = self.0.call(Method::PUT, &format!("/v1/queues/permissions/{}/{}", enc(r#ref), enc(&user)), Some(json!({ "configure": configure, "write": write, "read": read })));
+        let granted = self.0.call(Method::PUT, &format!("/v1/queues/permissions/{}/{}", enc(id), enc(&user)), Some(json!({ "configure": configure, "write": write, "read": read })));
         if let Err(e) = granted {
             // A user without its permission is no use: it goes again.
             let _ = self.0.delete_gone(&format!("/v1/queues/users/{}", enc(&user)));
@@ -5224,6 +5227,44 @@ mod tests {
             Ok(confirm) => confirm.await.is_ok_and(|c| c.is_ack()),
             Err(_) => false,
         }
+    }
+
+    /// Once others can make vhosts, a link by a name stands only for a vhost that's sure to be meant: not for one
+    /// that somebody made since. One by an id always stands for the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_to_a_queue_is_never_for_a_strangers_vhost() {
+        let meta = mq_core::meta::MemMeta::new();
+        mq_core::meta::MetaStore::put(&*meta, mq_core::meta::kind::VHOST_IDS, "opened", &json!({ "at": 1 })).await.unwrap();
+        let broker = mq_core::Broker::start(mq_core::BrokerConfig::default(), meta, mq_core::log::MemStore::new()).await.unwrap();
+        let endpoints = mq_control::Endpoints { amqp: Some("amqp://127.0.0.1:5672".into()), ..Default::default() };
+        let control = mq_control::QueuesControl::with_config(broker.clone(), endpoints, mq_control::ControlConfig::default()).unwrap();
+        let api = super::Api::default();
+        api.set(mq_control::api::router(control));
+        let make = async |name: &str, by: Option<&'static str>| {
+            let info = mq_core::vhost::VHostInfo { name: name.into(), ..Default::default() };
+            broker.make_vhost(info, by).await.unwrap();
+            broker.of(name).unwrap().id.unwrap()
+        };
+        let (ours, theirs) = (make("orders", Some(mq_core::vhost::OPERATOR)).await, make("theirs", None).await);
+        // Whether a link by `r#ref` gets a login, and the vhost's name.
+        let link = async |r#ref: &str| {
+            let (q, r#ref) = (super::Queue(api.clone()), r#ref.to_string());
+            let link: roll_secrets::Link = serde_json::from_value(json!({ "kind": "queue", "ref": r#ref, "field": "url", "mode": "managed" })).unwrap();
+            let both = move || {
+                use roll_secrets::LinkProvider as _;
+                (q.issue(&r#ref, "url", &link, "", None).is_ok(), q.read(&r#ref, "vhost", &link).ok().map(|v| v.expose().to_string()), q.read(&r#ref, "host", &link).is_ok())
+            };
+            tokio::task::spawn_blocking(both).await.unwrap()
+        };
+        let named = |name: &str| (true, Some(name.to_string()), true);
+        let none = (false, None, false);
+        assert_eq!((link("orders").await, link(&ours).await), (named("orders"), named("orders")));
+        assert_eq!((link("theirs").await, link(&theirs).await), (none.clone(), named("theirs")));
+        broker.delete_vhost("orders").await.unwrap();
+        let next = make("orders", None).await;
+        assert_eq!((link("orders").await, link(&ours).await, link(&next).await), (none.clone(), none, named("orders")));
+        // Who was refused left no user behind.
+        assert_eq!(broker.users().iter().filter(|u| u.name.starts_with("roll-")).count(), 4);
     }
 
     /// A queue links live (where it is), managed (a user of its own, rotated by replacing it) and
