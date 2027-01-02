@@ -13,6 +13,8 @@
 //! if the client had called it by name. Search mode only changes what `tools/list` answers.
 
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub const FIND: &str = "roll_find_tools";
 pub const RUN_READ: &str = "roll_run_read";
@@ -266,22 +268,39 @@ fn reads(query: &str) -> bool {
     READS.iter().any(|r| lead.strip_prefix(r).is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| !c.is_ascii_alphanumeric())))
 }
 
+/// The searches of one request: each text they look through is taken apart once ([`words`]), however many there are.
+#[derive(Default)]
+pub struct Searches {
+    words: HashMap<String, Arc<Vec<String>>>,
+}
+
+impl Searches {
+    fn words(&mut self, text: &str) -> Arc<Vec<String>> {
+        if let Some(w) = self.words.get(text) {
+            return w.clone();
+        }
+        let w = Arc::new(words(text));
+        self.words.insert(text.to_string(), w.clone());
+        w
+    }
+
+    fn doc<'a>(&mut self, tool: &'a Value) -> Doc<'a> {
+        let text = |k: &str| tool[k].as_str().unwrap_or("");
+        let title = match SAYS.iter().find(|(name, _)| text("name") == *name) {
+            Some((_, says)) => self.words(&format!("{} {says}", text("title"))),
+            None => self.words(text("title")),
+        };
+        Doc { tool, fields: [self.words(text("name")), title, self.words(text("description"))] }
+    }
+}
+
 /// A tool's words by field: name, title, description.
 struct Doc<'a> {
     tool: &'a Value,
-    fields: [Vec<String>; 3],
+    fields: [Arc<Vec<String>>; 3],
 }
 
-impl<'a> Doc<'a> {
-    fn of(tool: &'a Value) -> Self {
-        let f = |k: &str| words(tool[k].as_str().unwrap_or(""));
-        let mut title = f("title");
-        if let Some((_, says)) = SAYS.iter().find(|(name, _)| tool["name"].as_str() == Some(name)) {
-            title.extend(words(says));
-        }
-        Doc { tool, fields: [f("name"), title, f("description")] }
-    }
-
+impl Doc<'_> {
     /// How well `field` holds `q`: the word itself, or one starting with it (or it with that
     /// word: `deploy`, `deployment`) at half.
     fn has(&self, field: usize, q: &str) -> f64 {
@@ -298,23 +317,22 @@ impl<'a> Doc<'a> {
 
 /// Each query word counts by how rare it is among the tools (`run` is in dozens, `sql` in a few),
 /// more in the name than the title than the description.
-fn rank<'a>(pool: &[&'a Value], query: &[String]) -> Vec<(f64, &'a Value)> {
+fn rank<'a>(by: &mut Searches, pool: &[&'a Value], query: &[String]) -> Vec<(f64, &'a Value)> {
     const FIELD: [f64; 3] = [6.0, 3.0, 1.0];
-    let docs: Vec<Doc> = pool.iter().map(|t| Doc::of(t)).collect();
+    let docs: Vec<Doc> = pool.iter().map(|t| by.doc(t)).collect();
     let n = docs.len() as f64;
-    let weight: Vec<f64> = query
-        .iter()
-        .map(|q| {
-            let df = docs.iter().filter(|d| (0..3).any(|f| d.has(f, q) > 0.0)).count() as f64;
+    // How well each tool holds each word of the query, in the best of its fields.
+    let held: Vec<Vec<f64>> = docs.iter().map(|d| query.iter().map(|q| (0..3).map(|f| FIELD[f] * d.has(f, q)).fold(0.0, f64::max)).collect()).collect();
+    let weight: Vec<f64> = (0..query.len())
+        .map(|i| {
+            let df = held.iter().filter(|h| h[i] > 0.0).count() as f64;
             if df == 0.0 { 0.0 } else { (1.0 + n / df).ln() }
         })
         .collect();
     docs.iter()
-        .map(|d| {
-            let mut s = 0.0;
-            for (q, w) in query.iter().zip(&weight) {
-                s += w * (0..3).map(|f| FIELD[f] * d.has(f, q)).fold(0.0, f64::max);
-            }
+        .zip(&held)
+        .map(|(d, held)| {
+            let mut s: f64 = held.iter().zip(&weight).map(|(h, w)| w * h).sum();
             // Every word of the query in the name: what was asked for, by name.
             if !query.is_empty() && query.iter().all(|q| d.has(0, q) == 1.0) {
                 s *= 1.5;
@@ -343,13 +361,13 @@ const MAX_WORKFLOWS: usize = 3;
 /// `held`: upstreams' pinned tools held since a change (`_meta["roll/held"]` says why), which a
 /// query that matches one says are held rather than offering the next best name.
 /// `search`: whether the connection runs tools through the run tools.
-pub fn find(all: &[Value], held: &[Value], search: bool, args: &Value) -> Value {
+pub fn find(by: &mut Searches, all: &[Value], held: &[Value], search: bool, args: &Value) -> Value {
     let names: Vec<String> = all.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
     if let Some(name) = args.get("workflow").filter(|w| !w.is_null()) {
         return workflow(name.as_str().unwrap_or(""), args.get("arguments").unwrap_or(&Value::Null), &names, search);
     }
     let workflows = crate::prompts::list(&names)["prompts"].as_array().cloned().unwrap_or_default();
-    let mut found = tools(all, held, search, args);
+    let mut found = tools(by, all, held, search, args);
     let query = asked_for(args);
     let query = query.trim();
     let matched: Vec<Value> = if query.is_empty() {
@@ -362,7 +380,8 @@ pub fn find(all: &[Value], held: &[Value], search: bool, args: &Value) -> Value 
             .map(|w| json!({ "name": w["name"], "title": format!("{} {}", w["title"].as_str().unwrap_or(""), crate::prompts::asks(w["name"].as_str().unwrap_or(""))), "description": w["description"] }))
             .collect();
         let pool: Vec<&Value> = docs.iter().collect();
-        let mut scored = rank(&pool, &query_words(query, &pool));
+        let asked = query_words(by, query, &pool);
+        let mut scored = rank(by, &pool, &asked);
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1["name"].as_str().cmp(&b.1["name"].as_str())));
         // Only those close to the best: a word shared in passing ("check") isn't the workflow asked for.
         let best = scored.first().map_or(0.0, |s| s.0);
@@ -416,10 +435,11 @@ fn asked_for(args: &Value) -> String {
 /// The query's words that say which (stop words out), and two words a name has as one ("roll
 /// back" → `rollback`, "log in" → `login`): the stop words would otherwise drop half of it. Only
 /// a pair that is a name's word, so "deploy my" never becomes a word that half-matches `deploy`.
-fn query_words(query: &str, pool: &[&Value]) -> Vec<String> {
+fn query_words(by: &mut Searches, query: &str, pool: &[&Value]) -> Vec<String> {
     let raw = words(query);
     let mut q: Vec<String> = raw.iter().filter(|w| !STOP.contains(&w.as_str())).cloned().collect();
-    let names: std::collections::HashSet<String> = pool.iter().flat_map(|t| words(t["name"].as_str().unwrap_or(""))).collect();
+    let names: Vec<Arc<Vec<String>>> = pool.iter().map(|t| by.words(t["name"].as_str().unwrap_or(""))).collect();
+    let names: HashSet<&String> = names.iter().flat_map(|n| n.iter()).collect();
     for pair in raw.windows(2) {
         let joined = format!("{}{}", pair[0], pair[1]);
         if names.contains(&joined) && !q.contains(&joined) {
@@ -447,7 +467,7 @@ const ALSO: &[(&str, &[&str])] = &[
 /// names roll code, and `code_my_work` says pull requests). Otherwise that word is a word like any
 /// other: "search logs for an error" is a search of logs (`apps_logs`), not roll search's audit
 /// log, and "pause a task queue" names two products in a task queue's words.
-fn narrow<'a>(pool: &[&'a Value], query: Vec<String>) -> (Vec<&'a Value>, Vec<String>) {
+fn narrow<'a>(by: &mut Searches, pool: &[&'a Value], query: Vec<String>) -> (Vec<&'a Value>, Vec<String>) {
     let names = |w: &str, p: &str| words(p).iter().any(|n| n == w) || ALSO.iter().any(|(q, also)| *q == p && also.contains(&w));
     let products = products(pool.iter().copied());
     let mut named = query.iter().filter_map(|w| products.iter().find(|p| names(w, p)).copied()).collect::<Vec<_>>();
@@ -456,12 +476,8 @@ fn narrow<'a>(pool: &[&'a Value], query: Vec<String>) -> (Vec<&'a Value>, Vec<St
     let [p] = named[..] else { return (pool.to_vec(), query) };
     let rest: Vec<String> = query.iter().filter(|w| !names(w, p)).cloned().collect();
     let own: Vec<&Value> = pool.iter().copied().filter(|t| product(t) == p).collect();
-    let holds = |words: &[String]| {
-        own.iter().any(|t| {
-            let d = Doc::of(t);
-            words.iter().all(|w| d.has(0, w) > 0.0 || d.has(1, w) > 0.0)
-        })
-    };
+    let docs: Vec<Doc> = own.iter().map(|t| by.doc(t)).collect();
+    let holds = |words: &[String]| docs.iter().any(|d| words.iter().all(|w| d.has(0, w) > 0.0 || d.has(1, w) > 0.0));
     if rest.is_empty() || holds(&query) {
         (own, query)
     } else if holds(&rest) {
@@ -472,7 +488,7 @@ fn narrow<'a>(pool: &[&'a Value], query: Vec<String>) -> (Vec<&'a Value>, Vec<St
 }
 
 /// The tools part of [`find`]'s answer.
-fn tools(all: &[Value], held: &[Value], search: bool, args: &Value) -> Value {
+fn tools(by: &mut Searches, all: &[Value], held: &[Value], search: bool, args: &Value) -> Value {
     let only = args["product"].as_str();
     let pool: Vec<&Value> = all.iter().filter(|t| t["name"] != FIND && !t["name"].as_str().is_some_and(is_run) && only.is_none_or(|p| product(t) == p)).collect();
     // Held pins are ranked with the tools, so what was asked for is found held, not swapped for
@@ -501,9 +517,9 @@ fn tools(all: &[Value], held: &[Value], search: bool, args: &Value) -> Value {
         let mut scored: Vec<(f64, &Value)> = match exact {
             Some(t) => vec![(f64::MAX, *t)],
             None => {
-                let words = query_words(&query, &with_held);
-                let (pool, words) = if only.is_some() { (with_held.clone(), words) } else { narrow(&with_held, words) };
-                rank(&pool, &words)
+                let words = query_words(by, &query, &with_held);
+                let (pool, words) = if only.is_some() { (with_held.clone(), words) } else { narrow(by, &with_held, words) };
+                rank(by, &pool, &words)
             }
         };
         // Best first; a tie by the query's small words its name says ("my pull requests": three
@@ -654,7 +670,7 @@ mod tests {
         let shown = listed(&all);
         let ann = |n: &str| shown.iter().find(|t| t["name"] == n).unwrap()["annotations"].clone();
         assert_eq!((ann(RUN_READ)["readOnlyHint"].clone(), ann(RUN)["destructiveHint"].clone(), ann(RUN_DESTRUCTIVE)["destructiveHint"].clone()), (json!(true), json!(false), json!(true)));
-        let found = find(&all, &[], true, &json!({ "query": "delete a project" }));
+        let found = find(&mut Default::default(), &all, &[], true, &json!({ "query": "delete a project" }));
         assert_eq!(found["structuredContent"]["tools"][0]["run_with"], RUN_DESTRUCTIVE);
     }
 
@@ -663,17 +679,17 @@ mod tests {
     #[test]
     fn finds_by_words_and_runs_only_what_the_connection_has() {
         {
-            let found = find(&sample(), &[], true, &json!({ "query": "create a postgres branch" }));
+            let found = find(&mut Default::default(), &sample(), &[], true, &json!({ "query": "create a postgres branch" }));
             let names: Vec<&str> = found["structuredContent"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
             assert_eq!(names[0], "postgres_create_branch");
             assert!(!names.contains(&"access_check"), "nothing it doesn't match");
             // Access's tools that search mode doesn't list are found as any product's are.
-            let audit = find(&sample(), &[], true, &json!({ "query": "audit log" }));
+            let audit = find(&mut Default::default(), &sample(), &[], true, &json!({ "query": "audit log" }));
             assert_eq!((&audit["structuredContent"]["tools"][0]["name"], &audit["structuredContent"]["tools"][0]["run_with"]), (&json!("access_audit_log"), &json!(RUN_READ)));
             assert_eq!(found["structuredContent"]["tools"][0]["run_with"], RUN);
-            let by_name = find(&sample(), &[], true, &json!({ "query": "redis_keys" }));
+            let by_name = find(&mut Default::default(), &sample(), &[], true, &json!({ "query": "redis_keys" }));
             assert_eq!(by_name["structuredContent"]["tools"].as_array().unwrap().len(), 1);
-            let none = find(&sample(), &[], true, &json!({ "query": "kafka" }));
+            let none = find(&mut Default::default(), &sample(), &[], true, &json!({ "query": "kafka" }));
             assert!(none["content"][0]["text"].as_str().unwrap().starts_with("No tool matches"));
         }
         {
@@ -826,7 +842,7 @@ mod finds {
         ]
         .iter()
         .filter_map(|(q, want)| {
-            let r = super::find(&all, &[], true, &serde_json::json!({ "query": q, "limit": 3 }));
+            let r = super::find(&mut Default::default(), &all, &[], true, &serde_json::json!({ "query": q, "limit": 3 }));
             let got: Vec<&str> = r["structuredContent"]["tools"].as_array().map(|a| a.iter().filter_map(|t| t["name"].as_str()).collect()).unwrap_or_default();
             (got.first() != Some(want)).then(|| format!("{q:?}: wanted {want}, got {got:?}"))
         })
@@ -845,7 +861,7 @@ mod finds {
         use serde_json::{Value, json};
         let all: Vec<Value> = crate::tools::all().iter().map(crate::tools::Tool::definition).collect();
         let names: Vec<String> = all.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        let read = |tools: &[Value], name: &str, args: Value| super::find(tools, &[], false, &json!({ "workflow": name, "arguments": args }));
+        let read = |tools: &[Value], name: &str, args: Value| super::find(&mut Default::default(), tools, &[], false, &json!({ "workflow": name, "arguments": args }));
         let wrong: Vec<String> = [
             ("deploy my app and check it's healthy", "ship_a_service"),
             ("my app returns 500 errors", "debug_failing_service"),
@@ -855,13 +871,13 @@ mod finds {
         ]
         .iter()
         .filter_map(|(q, want)| {
-            let r = super::find(&all, &[], true, &json!({ "query": q }));
+            let r = super::find(&mut Default::default(), &all, &[], true, &json!({ "query": q }));
             let got: Vec<&str> = r["structuredContent"]["workflows"].as_array().map(|a| a.iter().filter_map(|w| w["name"].as_str()).collect()).unwrap_or_default();
             (got.first() != Some(want)).then(|| format!("{q:?}: wanted {want}, got {got:?}"))
         })
         .collect();
         assert!(wrong.is_empty(), "roll_find_tools ranks these workflows wrong:\n{}", wrong.join("\n"));
-        let found = super::find(&all, &[], true, &json!({ "query": "deploy my app and check it's healthy" }));
+        let found = super::find(&mut Default::default(), &all, &[], true, &json!({ "query": "deploy my app and check it's healthy" }));
         assert_eq!(found["structuredContent"]["workflows"][0]["arguments"][0]["name"], "project");
         assert!(found["content"][0]["text"].as_str().unwrap().starts_with("Workflows"), "workflows first: {found}");
         // The text is prompts/get's for the same arguments, an id quoted as data.
@@ -877,7 +893,7 @@ mod finds {
         }
         // Without apps' tools it isn't offered: neither found nor read, as an unknown one.
         let narrow: Vec<Value> = all.iter().filter(|t| !t["name"].as_str().unwrap().starts_with("apps_")).cloned().collect();
-        let found = super::find(&narrow, &[], true, &json!({ "query": "deploy my app and check it's healthy" }));
+        let found = super::find(&mut Default::default(), &narrow, &[], true, &json!({ "query": "deploy my app and check it's healthy" }));
         assert!(!found["structuredContent"]["workflows"].as_array().into_iter().flatten().any(|w| w["name"] == "ship_a_service"), "{found}");
         let refused = read(&narrow, "ship_a_service", json!({ "project": "prj_a" }));
         let unknown = read(&narrow, "ship_a_servic", json!({ "project": "prj_a" }));
@@ -920,7 +936,7 @@ mod finds {
         }
         assert!(checked >= 7, "the contract's 202 rows went unread ({checked})");
         // Found together: the deploy, then its wait.
-        let r = super::find(&all, &[], true, &json!({ "query": "deploy my app", "limit": 3 }));
+        let r = super::find(&mut Default::default(), &all, &[], true, &json!({ "query": "deploy my app", "limit": 3 }));
         let tools = r["structuredContent"]["tools"].as_array().unwrap();
         assert_eq!((&tools[0]["name"], &tools[0]["then"], &tools[1]["name"]), (&json!("apps_deploy"), &json!("apps_wait_deploy"), &json!("apps_wait_deploy")), "{r}");
     }
