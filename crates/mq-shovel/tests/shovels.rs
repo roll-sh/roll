@@ -9,6 +9,7 @@ use lapin::types::{AMQPValue, FieldTable};
 use mq_core::policy::Policy;
 use serde_json::json;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn status_of(n: &Node, name: &str) -> serde_json::Value {
@@ -329,4 +330,30 @@ async fn sent_death_headers_are_no_history_from_an_upstream() {
     let Some(AMQPValue::FieldArray(deaths)) = headers.inner().get("x-death") else { panic!("no x-death") };
     let [AMQPValue::FieldTable(death)] = deaths.as_slice() else { panic!("not one death: {deaths:?}") };
     assert_eq!(death.inner().get("queue"), Some(&text("work")));
+}
+
+/// A message whose routing takes too much is as one that no queue is bound for: the next ones don't wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_with_too_much_to_go_through_holds_up_no_shovel() {
+    use mq_core::{FieldTable as Table, FieldValue, Message, Properties, exchange::Dest};
+    let a = Node::start("a").await;
+    let (_ca, cha) = a.channel().await;
+    declare(&cha, "src").await;
+    declare(&cha, "landing").await;
+    let vh = a.broker.vhost("/").unwrap();
+    vh.declare_exchange("t", "topic", true, false, false, Table::new(), false).await.unwrap();
+    for key in ["#".to_string(), format!("{}.b", ["#.a"; 60].join("."))] {
+        vh.bind("t", Dest::queue("landing"), &key, Table::new(), None).await.unwrap();
+    }
+    for names in [0, 5000, 5000, 0] {
+        let names = (0..names).map(|i| FieldValue::str(format!("{}.{i}", ["a"; 120].join(".")))).collect();
+        let headers: Table = [("CC", FieldValue::Array(names))].into_iter().collect();
+        let msg = Message::new("", "src", Properties { headers: Some(headers), ..Default::default() }, "x".into());
+        vh.publish_to_queue("src", Arc::new(msg), None).await.unwrap();
+    }
+    let def = json!({ "src-uri": "amqp://", "src-queue": "src", "dest-uri": "amqp://", "dest-exchange": "t", "dest-exchange-key": "a" });
+    a.broker.put_parameter("shovel", "/", "within", def).await.unwrap();
+    until(15, "both others to arrive", async || a.queue_len("landing") == 2).await;
+    until(5, "the source to be empty", async || a.queue_len("src") == 0).await;
+    assert_eq!(status_of(&a, "within")["state"], "running");
 }

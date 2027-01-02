@@ -385,6 +385,35 @@ async fn ack_nack_extend_and_bad_receipts() {
     h.wait_depth("work", (0, 1)).await;
 }
 
+/// A new token has a bounded number of scopes, each of a bounded size. One that's there already goes on working.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tokens_scopes_are_bounded() {
+    let h = H::start().await;
+    let long = format!("orders{}", "x".repeat(200));
+    for q in [long.as_str(), "orders"] {
+        h.queue(q, json!({})).await;
+    }
+    let ask = async |scopes: Vec<String>| h.post("/v1/tokens", json!({ "name": "t", "vhost": "/", "scopes": scopes })).await;
+    let many = |n: usize| (0..n).map(|i| format!("consume:^q{i}$")).collect::<Vec<_>>();
+    assert_eq!(ask(many(100)).await.0, StatusCode::CREATED);
+    let large = r"publish:^orders\w{200}$".to_string();
+    for (scopes, why) in [(many(101), "100 scopes"), (vec![format!("consume:{}", "a".repeat(1024))], "1024 bytes"), (vec![large.clone()], "size limit")] {
+        let (s, v) = ask(scopes).await;
+        assert!(s == StatusCode::BAD_REQUEST && v["error"]["message"].as_str().unwrap().contains(why), "{v}");
+        assert!(v.to_string().len() < 700, "{v}");
+    }
+    let (_, t) = ask(vec!["consume:x".into()]).await;
+    let (id, token) = (t["id"].as_str().unwrap(), t["token"].as_str().unwrap());
+    let mut row = h.broker.meta.get("token", id).await.unwrap().unwrap();
+    row["scopes"] = json!([large, "publish:(", "consume:x"]);
+    h.broker.meta.put("token", id, &row).await.unwrap();
+    for (q, status) in [(long.as_str(), StatusCode::OK), ("orders", StatusCode::FORBIDDEN)] {
+        let r = h.http.post(h.url(&format!("/v1/vhosts/%2F/queues/{q}/messages"))).bearer_auth(token).json(&json!({ "body": "x" }));
+        let (s, v) = h.send(r).await;
+        assert_eq!(s, status, "{v}");
+    }
+}
+
 #[tokio::test]
 async fn token_scopes() {
     let h = H::start().await;

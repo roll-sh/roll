@@ -109,6 +109,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn many_wildcards_are_matched_at_once() {
+        let began = std::time::Instant::now();
+        assert!(!amqp_matches(&format!("{}.b", ["#.a"; 62].join(".")), &["a"; 128].join(".")));
+        assert!(amqp_matches(&["#"; 127].join("."), &["a"; 128].join(".")));
+        assert!(began.elapsed() < std::time::Duration::from_secs(1), "{:?}", began.elapsed());
+    }
+
+    #[test]
     fn mapping_follows_rabbitmq() {
         assert_eq!(mqtt_to_amqp("a/b/c", false), "a.b.c");
         assert_eq!(mqtt_to_amqp("a/+/#", false), "a.*.#");
