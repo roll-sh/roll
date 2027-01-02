@@ -418,10 +418,10 @@ impl Run<'_> {
         }
         let empty = search_painless::Value::from_json_map(&serde_json::Value::Object(Default::default()));
         inst.set_var("ctx", ctx.cloned().unwrap_or(empty));
-        match inst.execute(&mut search_painless::NoHost) {
+        match crate::computing::for_a_document(self.cluster, || inst.execute(&mut search_painless::NoHost).map_err(crate::scripting::script_error)) {
             Ok(search_painless::Value::Bool(b)) => Ok(b),
             Ok(other) => Err(format!("trigger condition returned [{}], not a boolean", other.to_java_string())),
-            Err(e) => Err(str_of(&crate::scripting::script_error(e))),
+            Err(e) => Err(str_of(&e)),
         }
     }
 

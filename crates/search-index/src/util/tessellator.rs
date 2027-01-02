@@ -341,11 +341,15 @@ impl Tess {
         self.n[i as usize].idx
     }
 
+    /// A step: fails past the work bound, or once the thread's time has passed.
     fn tick(&mut self) -> Result<()> {
         if self.budget == 0 {
             return Err(Error::illegal(MALFORMED));
         }
         self.budget -= 1;
+        if self.budget.is_multiple_of(64) {
+            thread_time::spend(1)?;
+        }
         Ok(())
     }
 

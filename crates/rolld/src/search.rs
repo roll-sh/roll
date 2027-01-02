@@ -183,9 +183,9 @@ pub struct SearchArgs {
     /// `ROLL_SEARCH_REINDEX_DENY` are its old names.
     #[arg(long = "search-egress-deny", alias = "search-reindex-deny", env = "ROLL_SEARCH_EGRESS_DENY")]
     pub search_egress_deny: Option<String>,
-    /// The longest one request that searches may run on this node, in seconds (0: no cap),
-    /// counted once for all its shards and phases. A request's own larger `timeout` is lowered
-    /// to it; past it a search answers with what it collected, `timed_out: true`
+    /// The longest one request may compute on this node, in seconds (0: no cap), counted once for
+    /// all its shards and phases, or for all documents it writes. A request's own larger `timeout`
+    /// is lowered to it; past it a search answers with what it collected, `timed_out: true`
     /// (Elasticsearch has no such cap). Unset: 60 on a daemon that serves
     /// others (ROLL_ADMIN_TOKEN set), none on an open one.
     #[arg(long = "search-max-time", env = "ROLL_SEARCH_MAX_TIME")]

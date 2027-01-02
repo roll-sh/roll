@@ -186,7 +186,7 @@ pub async fn index(ctx: &Ctx<'_>, create_api: bool) -> EsResult<Reply> {
 pub async fn index_one(ctx: &Ctx<'_>, expr: &str, args: WriteArgs, source: Bytes, auto_id: bool) -> EsResult<WriteOutcome> {
     match index_one_ahead(ctx, expr, args, source, auto_id, None).await? {
         Indexed::Done(o) => Ok(o),
-        Indexed::Ready(w) => w.apply(),
+        Indexed::Ready(w) => w.apply(ctx.cluster),
     }
 }
 
@@ -220,8 +220,8 @@ pub struct ReadyWrite {
 }
 
 impl ReadyWrite {
-    pub fn apply(self) -> EsResult<WriteOutcome> {
-        write::apply_index(self.prepared, &self.args, self.auto_id, &self.id)
+    pub fn apply(self, cluster: &crate::cluster::Cluster) -> EsResult<WriteOutcome> {
+        write::apply_index(cluster, self.prepared, &self.args, self.auto_id, &self.id)
     }
 }
 
@@ -280,7 +280,7 @@ pub async fn index_one_ahead(ctx: &Ctx<'_>, expr: &str, args: WriteArgs, source:
     let Some(initial_ds) = initial_ds else {
         return index_resolved(ctx, target, args, source, auto_id, &named).await.map(Indexed::Done);
     };
-    let original = parse_doc(&source).ok();
+    let original = crate::computing::read(source.len(), || parse_doc(&source)).ok();
     let mut args = args;
     // The failure document names the id a write was given or generated (ingest runs before
     // ids are generated, so its failures name only a given one).
@@ -385,7 +385,7 @@ async fn index_resolved(ctx: &Ctx<'_>, target: write::Target, mut args: WriteArg
     let cluster = ctx.cluster;
     let mut id = args.id.clone().unwrap_or_else(crate::meta::names::time_based_id);
     let mut executed = Vec::new();
-    let value = parse_doc(&source)?;
+    let value = crate::computing::read(source.len(), || parse_doc(&source))?;
     // Ingest runs before auto ids exist.
     let ingest_args = if auto_id { std::borrow::Cow::Owned(WriteArgs { id: None, ..args.clone() }) } else { std::borrow::Cow::Borrowed(&args) };
     let requested = target.index.name.clone();
@@ -478,7 +478,7 @@ async fn index_resolved(ctx: &Ctx<'_>, target: write::Target, mut args: WriteArg
         let check = |idx: &IndexMeta| crate::xpack::security::check_mapping_update(ctx, idx);
         let prepared = write::prepare_checked(cluster, target.index.clone(), &given, Some(&routing), &source, &value, Some(&args), Some(&check)).await?;
         let id = prepared.id.clone();
-        return write::apply_index(prepared, &args, false, &id).map(|o| with_executed(o, &args, executed));
+        return write::apply_index(cluster, prepared, &args, false, &id).map(|o| with_executed(o, &args, executed));
     }
     let routing = write::effective_routing(&target, args.routing.as_deref(), &id)?;
     write::check_routing(&target.index, &id, routing.as_deref())?;
@@ -489,7 +489,7 @@ async fn index_resolved(ctx: &Ctx<'_>, target: write::Target, mut args: WriteArg
     let ingested = |e: EsError| if executed.is_empty() { e } else { e.with_hidden("ingested_source", value.clone()) };
     let check = |idx: &IndexMeta| crate::xpack::security::check_mapping_update(ctx, idx);
     let prepared = write::prepare_checked(cluster, target.index.clone(), &id, routing.as_deref(), &source, &value, Some(&args), Some(&check)).await.map_err(ingested)?;
-    write::apply_index(prepared, &args, auto_id, &id).map(|o| with_executed(o, &args, executed))
+    write::apply_index(cluster, prepared, &args, auto_id, &id).map(|o| with_executed(o, &args, executed))
 }
 
 /// Lists the pipelines a write ran when the bulk item asked (`list_executed_pipelines`).
@@ -525,7 +525,7 @@ async fn index_prepared(ctx: &Ctx<'_>, target: &write::Target, args: &WriteArgs,
         let shard = crate::meta::routing::shard_for(idx, id, routing.as_deref());
         check_active_shards(ctx, idx, shard).await?;
         let w = ReadyWrite { prepared: p, args: args.clone(), auto_id, id: id.to_string() };
-        if defer { Ok(Indexed::Ready(Box::new(w))) } else { w.apply().map(Indexed::Done) }
+        if defer { Ok(Indexed::Ready(Box::new(w))) } else { w.apply(ctx.cluster).map(Indexed::Done) }
     };
     Some(r.await)
 }
@@ -680,15 +680,15 @@ pub fn get_one(ctx: &Ctx, idx: &Arc<IndexMeta>, id: &str, args: &GetArgs) -> EsR
     }
     let t = std::time::Instant::now();
     if args.realtime {
-        shard.shard.note_realtime_get(id.as_bytes()).map_err(crate::engine::convert::index_error)?;
+        crate::computing::beside_others(|| shard.shard.note_realtime_get(id.as_bytes())).map_err(crate::engine::convert::index_error)?;
     }
     // Vectors kept out of the stored source come back from the vector values: every reader of
     // a get (the get APIs, `_update`, the knn `lookup` builder) sees them as Elasticsearch's does.
     let table = engine.table();
     let mut doc = if table.stripped_vectors.is_empty() {
-        shard.shard.get(id.as_bytes(), args.realtime)
+        crate::computing::beside_others(|| shard.shard.get(id.as_bytes(), args.realtime))
     } else {
-        shard.shard.get_with_vectors(id.as_bytes(), args.realtime, &crate::engine::source_vectors::numbers(&table.stripped_vectors))
+        crate::computing::beside_others(|| shard.shard.get_with_vectors(id.as_bytes(), args.realtime, &crate::engine::source_vectors::numbers(&table.stripped_vectors)))
     }
     .map_err(crate::engine::convert::index_error)?;
     if let Some(d) = &mut doc {

@@ -13,6 +13,7 @@ foldhash.workspace = true
 hashbrown = { workspace = true, features = ["serde"] }
 search-codec.workspace = true
 search-index.workspace = true
+thread-time.workspace = true
 serde = { workspace = true, features = ["rc"] }
 postcard.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }

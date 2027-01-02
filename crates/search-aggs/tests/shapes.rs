@@ -10,7 +10,7 @@
 use search_aggs::Json;
 use search_aggs::bucket::composite::GeoBounds;
 use search_aggs::bucket::geogrid::HashBounds;
-use search_aggs::bucket::shape_grid::{HashTiler, TileTiler};
+use search_aggs::bucket::shape_grid::{Cells, HashTiler, TileTiler};
 use search_aggs::bucket::shape_hex::{HexBounds, HexTiler};
 use search_aggs::geo::TileBounds;
 use search_aggs::shape_field::{CentroidCalculator, Coords, Geometry, ShapeValue, encode_centroid, shape_triangles};
@@ -132,7 +132,7 @@ fn shapes_match_elasticsearch() {
                     let b = boxes[bi as usize];
                     TileBounds::new(p, b.top, b.left, b.bottom, b.right)
                 });
-                TileTiler { precision: p, bounds: tb.as_ref() }.cells(&v, &mut cells).unwrap();
+                TileTiler { precision: p, bounds: tb.as_ref() }.cells(&v, &mut Cells::new(&mut cells, &mut search_aggs::memory::MemTracker::with_label(None, ""), 0)).unwrap();
                 check_cells(cells.clone(), &t[2], &format!("geo {n}: geotile {p} box {bi} of {g:?}"));
             }
             for t in arr(s.get("hexes").unwrap()) {
@@ -142,7 +142,7 @@ fn shapes_match_elasticsearch() {
                     let b = boxes[bi as usize];
                     HexBounds::new(p, b.top, b.left, b.bottom, b.right)
                 });
-                HexTiler { precision: p, bounds: hb.as_ref() }.cells(&v, &mut cells).unwrap();
+                HexTiler { precision: p, bounds: hb.as_ref() }.cells(&v, &mut Cells::new(&mut cells, &mut search_aggs::memory::MemTracker::with_label(None, ""), 0)).unwrap();
                 cells.sort_unstable();
                 check_cells(cells.clone(), &t[2], &format!("geo {n}: geohex {p} box {bi} of {g:?}"));
             }
@@ -151,7 +151,7 @@ fn shapes_match_elasticsearch() {
                 let (p, bi) = (i(&t[0]) as u32, i(&t[1]));
                 let hb = (bi >= 0).then(|| HashBounds::new(boxes[bi as usize]));
                 let valid = |c: i64| hb.is_none_or(|h| h.valid_hash(c));
-                HashTiler { precision: p, valid: hb.is_some().then_some(&valid as &dyn Fn(i64) -> bool) }.cells(&v, &mut cells).unwrap();
+                HashTiler { precision: p, valid: hb.is_some().then_some(&valid as &dyn Fn(i64) -> bool) }.cells(&v, &mut Cells::new(&mut cells, &mut search_aggs::memory::MemTracker::with_label(None, ""), 0)).unwrap();
                 check_cells(cells.clone(), &t[2], &format!("geo {n}: geohash {p} box {bi} of {g:?}"));
             }
         }

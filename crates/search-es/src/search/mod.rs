@@ -1168,7 +1168,7 @@ thread_local! {
 }
 
 /// `SearchTimeoutException`: a timed-out shard of a search that allows no partial results.
-fn search_timeout_error() -> EsError {
+pub(crate) fn search_timeout_error() -> EsError {
     EsError::new(429, "search_timeout_exception", "Time exceeded").with_meta("timed_out", true)
 }
 
@@ -1177,11 +1177,11 @@ fn is_time_exceeded(e: &EsError) -> bool {
     e.kind == "time_exceeded_exception"
 }
 
-/// Node setting: the longest one request that searches may run on this node (roll's own;
+/// Node setting: the longest one request may compute on this node (roll's own;
 /// Elasticsearch has no such cap). Shared nodes set it so no tenant's request holds a worker
 /// indefinitely. The time is fixed once per request ([`bound_request`]) and bounds every
-/// phase, shard and nested search of it, below the search's own `timeout`. Unset, `0` or
-/// `-1`: no cap.
+/// phase, shard and nested search of it, below the search's own `timeout`; a write's documents
+/// share it instead ([`crate::computing`]). Unset, `0` or `-1`: no cap.
 pub const MAX_TIME: &str = "roll.search.max_time";
 
 /// The node's [`MAX_TIME`], if it has one. [`check_max_time`] refused an unreadable value
@@ -1435,6 +1435,10 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
         None => shard_query_knn(&qctx, t, src, knn),
     }
     .map_err(|e| query::shard_exception(&t.idx, e))?;
+    // A pattern of the query's analysis that was told to end left terms out: that's another query.
+    if let Some(o) = thread_time::over() {
+        return Err(crate::engine::convert::index_error(o.into()));
+    }
     // OpenSearch's searcher sets its search context on the query it runs: only that one
     // approximates (`ApproximateScoreQuery.setContext`).
     let q = if crate::opensearch::active() { crate::opensearch::approximate::ApproximateScoreQuery::mark_top(q) } else { q };
@@ -2004,6 +2008,10 @@ fn query_phase_inner(cluster: &Cluster, st: &ClusterState, req: &SearchRequest, 
             Some(u64::MAX) => false,
             Some(_) => relation == TotalRelation::GreaterThanOrEqualTo && (wrapped || searcher.count_if_cheap(&q).ok().flatten().is_none()),
         };
+    }
+    // (The same in an aggregation's or a rescorer's query.)
+    if thread_time::over().is_some() {
+        SHARD_TIMED_OUT.with(|c| c.set(true));
     }
     if let Some((hash, key)) = cache_key.filter(|_| !SHARD_TIMED_OUT.with(|c| c.get())) {
         // What the entry holds: its key twice (the map's hash, the entry's text) and its

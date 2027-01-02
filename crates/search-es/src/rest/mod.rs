@@ -803,7 +803,7 @@ async fn handle_inner(cluster: &Cluster, req: &EsRequest, admitted: Option<Admit
 
 /// APIs whose handlers run queries, scripts or aggregations synchronously, for as long as
 /// the search takes (Elasticsearch runs them on its `search` thread pool, off the network
-/// threads).
+/// threads). With `allow_partial_search_results`, what one found within its time is its answer.
 fn runs_searches(api: Api) -> bool {
     matches!(
         api,
@@ -842,15 +842,42 @@ fn runs_by_query(api: Api) -> bool {
     matches!(api, Api::DeleteByQuery | Api::UpdateByQuery | Api::Reindex)
 }
 
-/// `_bulk`: hundreds of milliseconds of indexing a request, which the reactor's workers must
-/// not run. On them, a node indexing as fast as its bulk clients send held every worker, and a
-/// search's request waited for one to be read at all (a top-10 match at 23 ms p50 and 406 ms
-/// p99 with the search itself taking 36 ms at p99; docs/benchmarks/search.md, "Searches ahead
-/// of bulk"). Off the reactor like searches, on threads of their own (Elasticsearch's `write`
-/// pool, gated by [`crate::thread_pool`]); like a by-query run, a client that disconnects
-/// doesn't cancel it.
-fn runs_bulk(api: Api) -> bool {
-    matches!(api, Api::Bulk)
+/// APIs by whose name alone it's known that they only list or describe what the cluster holds,
+/// or get a document by its id: no query, script or other work their caller sizes.
+fn describes(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "info", "ping", "get", "exists", "get_source", "exists_source",
+        "cluster.health", "cluster.state", "cluster.stats", "cluster.get_settings", "cluster.pending_tasks",
+        "cluster.get_component_template", "cluster.exists_component_template",
+        "indices.recovery", "indices.segments", "indices.stats", "indices.resolve_index",
+        "nodes.info", "nodes.stats", "tasks.get", "tasks.list", "security.authenticate",
+        "snapshot.status", "ingest.get_pipeline", "ilm.get_lifecycle", "ilm.get_status",
+        "slm.get_lifecycle", "slm.get_stats", "slm.get_status", "query_rules.list_rulesets",
+        // OpenSearch's: ISM policies, and (with the prefix below) the security plugin's reads.
+        "ism.get_policy", "ism.get_policies", "ism.explain",
+    ];
+    const PREFIXES: &[&str] = &["indices.get", "indices.exists", "security.get_", "snapshot.get", "synonyms.get", "query_rules.get_", "plugins_security."];
+    (name.starts_with("cat.") && name != "cat.count")
+        || EXACT.contains(&name)
+        || (PREFIXES.iter().any(|p| name.starts_with(p)) && name != "security.get_token")
+}
+
+/// Whether a request of `api` runs on the reactor's own threads, which also read and answer
+/// everybody else's (and every other product's): the exceptions, named here. Every other one may
+/// take as long as its caller likes, so it runs aside: a search, a script tried out, a `_bulk`
+/// (hundreds of milliseconds of indexing: with those on the reactor a search's request waited for
+/// a worker to be read at all, 406 ms at p99 with the search itself taking 36 ms;
+/// docs/benchmarks/search.md, "Searches ahead of bulk").
+fn stays_on_reactor(api: Api) -> bool {
+    static STAYS: std::sync::LazyLock<Vec<bool>> = std::sync::LazyLock::new(|| {
+        // These wait for somebody else, for minutes perhaps, and would hold a thread meanwhile:
+        // for a model's answer, or the end of a search that runs by itself. What is computed for
+        // a single document (which a model may embed first) leaves the reactor by itself when it
+        // takes long (`computing`); going aside for every one cost half of their rate.
+        let waits = |n: &str| n.starts_with("inference.") || matches!(n, "index" | "create" | "update" | "ml.predict" | "roll.chat.answer" | "roll.chat.completions" | "async_search.get" | "eql.get" | "esql.async_query_get" | "sql.get_async");
+        routes::ALL_APIS.iter().map(|a| describes(a.name()) || waits(a.name())).collect()
+    });
+    STAYS[api as usize]
 }
 
 /// Whether this thread is a tokio worker that may hand its other tasks to another thread.
@@ -858,31 +885,44 @@ pub(crate) fn can_block_in_place() -> bool {
     tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
 }
 
-/// Runs the API handler. A search, a by-query run or a bulk runs with its worker thread taken
-/// out of the reactor (`block_in_place`): the worker's other connections move to another
-/// thread, so a long search or bulk doesn't stall `GET /`, `_cluster/health` or searches
+/// Runs the API handler. All but those that [stay](stays_on_reactor) run with their worker
+/// thread taken out of the reactor (`block_in_place`): the worker's other connections move to
+/// another thread, so a long search or bulk doesn't stall `GET /`, `_cluster/health` or searches
 /// behind it. Run on the
 /// worker itself, it would also stall the runtime's I/O and timers when that worker was the
 /// last to poll them: other workers take the I/O driver over only when there is work to steal.
 ///
-/// The node's cap on one request ([`crate::search::MAX_TIME`]) starts here for a searching API,
-/// once the request holds its thread pool slot, and bounds everything it runs. A by-query run
-/// is capped per search instead (each slice's scan), never across its writes. On a runtime
-/// that can't block in place, the searches fix their own limits: a guard held across an
-/// `.await` there would hand this request's limit to the next one on the thread.
+/// The node's cap on one request ([`crate::search::MAX_TIME`]) starts here, once the request
+/// holds its thread pool slot:
+/// - One that only reads ends as a whole when it has passed, and with its client.
+/// - One that writes isn't cut off: its documents share the cap for what is computed for them
+///   ([`crate::computing`]), and one that doesn't get done is its own error.
+/// - A by-query run goes on for as long as there are documents; each of its searches, and what it
+///   computes for each document, is capped.
+///
+/// On a runtime that can't block in place, the searches fix their own limits: a guard held across
+/// an `.await` there would hand this request's limit to the next one on the thread.
 async fn dispatch_off_reactor(ctx: &Ctx<'_>) -> EsResult<Reply> {
-    if (runs_searches(ctx.api) || runs_by_query(ctx.api) || runs_bulk(ctx.api)) && can_block_in_place() {
-        return steps::aside(|| {
-            // Registered on the thread the search runs on (the task is thread-bound).
-            let _task = crate::tasks::RequestTask::start(ctx);
-            let _bound = runs_searches(ctx.api).then(|| crate::search::bound_request(ctx.cluster)).flatten();
-            let r = tokio::runtime::Handle::current().block_on(crate::api::dispatch(ctx));
-            // A deadline that interrupted a phase with no partial answer is the search's timeout.
-            r.map_err(|e| if crate::search::limit_passed() { crate::search::timeout_error(e) } else { e })
-        });
+    let reads = only_reads(ctx.method.as_str(), ctx.api);
+    let handled = Box::pin(async {
+        if reads || runs_by_query(ctx.api) { crate::api::dispatch(ctx).await } else { crate::computing::shared(ctx.cluster, matches!(ctx.api, Api::Bulk), crate::api::dispatch(ctx)).await }
+    });
+    if stays_on_reactor(ctx.api) || !can_block_in_place() {
+        let _task = crate::tasks::RequestTask::start(ctx);
+        return handled.await;
     }
-    let _task = crate::tasks::RequestTask::start(ctx);
-    crate::api::dispatch(ctx).await
+    steps::aside(|| {
+        // Registered on the thread the search runs on (the task is thread-bound).
+        let _task = crate::tasks::RequestTask::start(ctx);
+        let _bound = reads.then(|| crate::search::bound_request(ctx.cluster)).flatten();
+        match tokio::runtime::Handle::current().block_on(handled) {
+            // A deadline that interrupted a phase with no partial answer is the search's timeout.
+            Err(e) if crate::search::limit_passed() => Err(crate::search::timeout_error(e)),
+            // What was told to end half way (a pattern finds nothing then) is no answer either.
+            Ok(_) if reads && !runs_searches(ctx.api) && thread_time::over().is_some() => Err(crate::search::search_timeout_error()),
+            r => r,
+        }
+    })
 }
 
 /// Runs `f` with the context `req` would get, without running its handler or any check
@@ -966,37 +1006,16 @@ pub fn reads_only(dialect: Dialect, method: &str, uri: &str) -> bool {
     let raw_path = uri.split_once('?').map(|(p, _)| p).unwrap_or(uri);
     let Some(m) = Method::parse(&method.to_ascii_uppercase()) else { return false };
     let Routed::Found(r) = routes::route_in(dialect, m, if raw_path.is_empty() { "/" } else { raw_path }) else { return false };
-    let name = r.api.name();
-    const EXACT: &[&str] = &[
-        "info", "ping", "get", "exists", "get_source", "exists_source",
-        "cluster.health", "cluster.state", "cluster.stats", "cluster.get_settings", "cluster.pending_tasks",
-        "cluster.get_component_template", "cluster.exists_component_template",
-        "indices.recovery", "indices.segments", "indices.stats", "indices.resolve_index",
-        "nodes.info", "nodes.stats", "tasks.get", "tasks.list", "security.authenticate",
-        "snapshot.status", "ingest.get_pipeline", "ilm.get_lifecycle", "ilm.get_status",
-        "slm.get_lifecycle", "slm.get_stats", "slm.get_status", "query_rules.list_rulesets",
-        // OpenSearch's: ISM policies, and (with the prefix below) the security plugin's reads.
-        "ism.get_policy", "ism.get_policies", "ism.explain",
-    ];
-    const PREFIXES: &[&str] = &["indices.get", "indices.exists", "security.get_", "snapshot.get", "synonyms.get", "query_rules.get_", "plugins_security."];
-    (name.starts_with("cat.") && name != "cat.count")
-        || EXACT.contains(&name)
-        || (PREFIXES.iter().any(|p| name.starts_with(p)) && name != "security.get_token")
-}
-
-/// Whether `method` `uri` runs a search (a query, an aggregation, ES|QL or SQL, a count) on a
-/// cluster of `dialect`: what a read that only lists or describes doesn't do.
-pub fn searches(dialect: Dialect, method: &str, uri: &str) -> bool {
-    api_of(dialect, method, uri).is_some_and(runs_searches)
+    describes(r.api.name())
 }
 
 /// What a request does when its client disconnects, read from its route once
 /// ([`on_disconnect`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OnDisconnect {
-    /// It runs a search ([`searches`]): [`handle_shared_admitted`] runs it on a thread of its own
-    /// and cancels it when its future is dropped.
-    pub searches: bool,
+    /// It computes and only reads, as a search does: [`handle_shared_admitted`] runs it on a
+    /// thread of its own and cancels it when its future is dropped.
+    pub apart: bool,
     /// It stops with its client: a search, or another request that only reads. Everything else
     /// runs to its end, as on Elasticsearch, which cancels only what runs on a
     /// `RestCancellableNodeClient` (the searches): every write, a by-query run, an index's
@@ -1009,7 +1028,7 @@ pub struct OnDisconnect {
 /// `POST` known to read stops: its action, the name authorization knows it by, is listed
 /// ([`privileges::listed_action`], never a name-built guess) and reads (`indices:data/read/…`,
 /// `indices:monitor/…` or `cluster:monitor/…`), or it's one of the reads Elasticsearch files
-/// under an admin action (`_analyze`, a datafeed's preview, the security queries). A call to an
+/// under an admin action (`_analyze`, a pipeline's simulation, a datafeed's preview, the security queries). A call to an
 /// inference endpoint completes, as Elasticsearch lets it answer. Completing is the safe side:
 /// a read that runs on costs a permit and some CPU, a write cut short can leave a state save
 /// without its publish.
@@ -1017,23 +1036,30 @@ pub struct OnDisconnect {
 /// [`privileges::listed_action`]: crate::xpack::security::privileges::listed_action
 pub fn on_disconnect(dialect: Dialect, method: &str, uri: &str) -> OnDisconnect {
     let Some(api) = api_of(dialect, method, uri) else { return OnDisconnect::default() };
-    let searches = runs_searches(api);
-    let reads = || {
-        let name = api.name();
-        if !method.eq_ignore_ascii_case("POST") || name.starts_with("inference.") {
-            return false;
-        }
-        if matches!(name, "indices.analyze" | "ml.preview_datafeed") || name.starts_with("security.query_") {
-            return true;
-        }
-        // Closing a cursor frees it, as a scroll's or a point in time's clear does: it completes.
-        if name == "sql.clear_cursor" {
-            return false;
-        }
-        crate::xpack::security::privileges::listed_action(name)
-            .is_some_and(|(_, action)| ["indices:data/read/", "indices:monitor/", "cluster:monitor/"].iter().any(|p| action.starts_with(p)))
-    };
-    OnDisconnect { searches, stops: searches || reads() }
+    OnDisconnect { apart: only_reads(method, api) && !stays_on_reactor(api), stops: runs_searches(api) || post_reads(method, api) }
+}
+
+/// Whether a `method` request of `api` changes nothing: a search, a `GET` but the two that Elasticsearch
+/// also takes as one (`_flush`, `_refresh`), or a `POST` known to read ([`post_reads`]).
+fn only_reads(method: &str, api: Api) -> bool {
+    let get = method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
+    runs_searches(api) || if get { !matches!(api, Api::IndicesFlush | Api::IndicesRefresh) } else { post_reads(method, api) }
+}
+
+fn post_reads(method: &str, api: Api) -> bool {
+    let name = api.name();
+    if !method.eq_ignore_ascii_case("POST") || name.starts_with("inference.") {
+        return false;
+    }
+    if matches!(name, "indices.analyze" | "ml.preview_datafeed" | "ingest.simulate" | "simulate.ingest") || name.starts_with("security.query_") {
+        return true;
+    }
+    // Closing a cursor frees it, as a scroll's or a point in time's clear does: it completes.
+    if name == "sql.clear_cursor" {
+        return false;
+    }
+    crate::xpack::security::privileges::listed_action(name)
+        .is_some_and(|(_, action)| ["indices:data/read/", "indices:monitor/", "cluster:monitor/"].iter().any(|p| action.starts_with(p)))
 }
 
 fn api_of(dialect: Dialect, method: &str, uri: &str) -> Option<Api> {
@@ -1045,22 +1071,23 @@ fn api_of(dialect: Dialect, method: &str, uri: &str) -> Option<Api> {
     }
 }
 
-/// [`handle`] for a cluster the caller shares: a search runs on a blocking thread and is
+/// [`handle`] for a cluster the caller shares: a search, or another request that computes and only
+/// reads (a script tried out, `_analyze`), runs on a blocking thread and is
 /// cancelled when this future is dropped (the client closed the connection), as
 /// Elasticsearch cancels a search task whose REST channel closed
 /// (`RestCancellableNodeClient`). Its scripts and collectors poll the flag, so a script that
 /// loops forever stops instead of burning a core.
 pub async fn handle_shared(cluster: &std::sync::Arc<Cluster>, req: EsRequest) -> EsResponse {
-    let searches = searches(cluster.dialect, &req.method, &req.uri);
-    handle_shared_admitted(cluster, req, searches, None, None).await
+    let apart = on_disconnect(cluster.dialect, &req.method, &req.uri).apart;
+    handle_shared_admitted(cluster, req, apart, None, None).await
 }
 
 /// [`handle_shared`] for a request whose pool slot the caller took, holding `node`'s slots too
-/// ([`handle_admitted`]); `searches`: whether it [`searches`], which the caller read already.
-pub async fn handle_shared_admitted(cluster: &std::sync::Arc<Cluster>, req: EsRequest, searches: bool, admitted: Option<Admitted>, node: Option<std::sync::Arc<dyn crate::thread_pool::NodeSlots>>) -> EsResponse {
+/// ([`handle_admitted`]); `apart`: whether it runs [apart](OnDisconnect::apart), which the caller read already.
+pub async fn handle_shared_admitted(cluster: &std::sync::Arc<Cluster>, req: EsRequest, apart: bool, admitted: Option<Admitted>, node: Option<std::sync::Arc<dyn crate::thread_pool::NodeSlots>>) -> EsResponse {
     // A client's request: its audit context covers the calls it makes to the cluster too.
     let audit = crate::xpack::security::audit::scope(cluster, &req);
-    if !searches || !can_block_in_place() {
+    if !apart || !can_block_in_place() {
         return crate::xpack::security::audit::run(audit, handle_admitted(cluster, req, admitted, node)).await;
     }
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

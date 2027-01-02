@@ -685,7 +685,7 @@ impl crate::cluster::Cluster {
                     let value = async_result_doc(e);
                     let source = Bytes::from(value.to_json());
                     let p = crate::write::prepare(self, idx.clone(), id, None, &source, &value, None).await?;
-                    crate::write::apply_index(p, &args, false, id)?;
+                    crate::write::apply_index(self, p, &args, false, id)?;
                 }
                 None => {
                     crate::write::apply_delete(self, &idx, id, None, &args)?;

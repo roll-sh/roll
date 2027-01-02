@@ -307,14 +307,14 @@ pub async fn bulk(ctx: &Ctx<'_>) -> EsResult<Reply> {
             continue;
         }
         if !ahead.has(i) {
-            apply_queued(&mut queued, &mut slots);
+            apply_queued(ctx.cluster, &mut queued, &mut slots);
         }
         let expr = it.index.clone().unwrap_or_default();
         let generated = auto[i].then(|| ids[i].clone()).flatten();
         let run = {
             let (q, sl) = (&mut queued, &mut slots);
             let mut take = |idx: &std::sync::Arc<crate::meta::IndexMeta>| ahead.take(ctx.cluster, &items, &ids, i, idx);
-            let mut barrier = || apply_queued(q, sl);
+            let mut barrier = || apply_queued(ctx.cluster, q, sl);
             run_item(ctx, it, &expr, generated, document::Ahead { take: &mut take, defer: Some(&mut barrier) }).await
         };
         match run {
@@ -322,7 +322,7 @@ pub async fn bulk(ctx: &Ctx<'_>) -> EsResult<Reply> {
             Run::Ready(w) => queued.push((i, w)),
         }
     }
-    apply_queued(&mut queued, &mut slots);
+    apply_queued(ctx.cluster, &mut queued, &mut slots);
     // Items are written straight into one pre-rendered JSON array (`json::raw`): about 200
     // bytes each, instead of a tree of maps per item.
     let mut out_items = crate::json::raw::buffer(items.len() * 200 + 2);
@@ -515,7 +515,7 @@ type Queue = Vec<(usize, Box<document::ReadyWrite>)>;
 
 /// Applies the queued writes, each shard's in order, different shards in parallel on the search
 /// pool workers (a single shard's on the calling thread).
-fn apply_queued(queued: &mut Queue, slots: &mut [Option<Slot>]) {
+fn apply_queued(cluster: &crate::cluster::Cluster, queued: &mut Queue, slots: &mut [Option<Slot>]) {
     if queued.is_empty() {
         return;
     }
@@ -531,7 +531,7 @@ fn apply_queued(queued: &mut Queue, slots: &mut [Option<Slot>]) {
         q.into_iter()
             .map(|(i, w)| {
                 let id = w.id.clone();
-                (i, Slot::Applied(w.apply(), id))
+                (i, Slot::Applied(w.apply(cluster), id))
             })
             .collect()
     };
@@ -544,9 +544,11 @@ fn apply_queued(queued: &mut Queue, slots: &mut [Option<Slot>]) {
     let work: Vec<parking_lot::Mutex<Queue>> = shards.into_iter().map(|(_, q)| parking_lot::Mutex::new(q)).collect();
     let done: Vec<parking_lot::Mutex<Vec<(usize, Slot)>>> = work.iter().map(|_| parking_lot::Mutex::new(Vec::new())).collect();
     let opensearch = crate::opensearch::active();
+    let share = crate::computing::share();
     let helpers = search_index::search::pool::cores().saturating_sub(1).min(work.len() - 1);
     search_index::search::pool::for_each_index(search_index::search::pool::Kind::BulkApply, work.len(), helpers, &|g| {
-        crate::opensearch::with(opensearch, || *done[g].lock() = run(std::mem::take(&mut *work[g].lock())));
+        let run = || *done[g].lock() = run(std::mem::take(&mut *work[g].lock()));
+        crate::computing::within(&share, || crate::opensearch::with(opensearch, run));
     });
     for (i, s) in done.into_iter().flat_map(parking_lot::Mutex::into_inner) {
         slots[i] = Some(s);

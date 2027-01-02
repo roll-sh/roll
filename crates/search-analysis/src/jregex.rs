@@ -437,6 +437,10 @@ impl JavaRegex {
             }
             return true;
         }
+        // (A search of its own may take few steps, and there may be very many.)
+        if thread_time::spend(1).is_err() {
+            return false;
+        }
         let mut bt = Backtracker::new(text, self.groups, start, &mut caps.scratch);
         let mut s = start;
         let found = loop {
@@ -915,8 +919,12 @@ fn render(n: &Node, out: &mut String) {
 /// Recursion budget of one match attempt (Java overflows its stack instead). The stack itself
 /// is also measured ([`crate::stack::Depth`]): frames are much larger in unoptimized builds.
 const MAX_DEPTH: u32 = 3000;
-/// Work budget of one search (pathological patterns).
+/// Work budget of one search (pathological patterns). All of a request's together have its time
+/// ([`thread_time`]): what a search cut short by that found isn't what the pattern means, and
+/// whoever set the time asks ([`thread_time::over`]) before using it.
 const MAX_STEPS: u64 = 50_000_000;
+/// Steps between two looks at the time.
+const LOOK_EVERY: u64 = 256;
 
 type K<'k> = &'k mut dyn FnMut(&mut Backtracker<'_>, usize) -> Option<usize>;
 
@@ -929,6 +937,8 @@ struct Backtracker<'t> {
     search_start: usize,
     depth: u32,
     steps: u64,
+    /// The steps at which the time is looked at next ([`Self::in_time`]).
+    look_at: u64,
     stack: crate::stack::Depth,
 }
 
@@ -975,6 +985,7 @@ impl<'t> Backtracker<'t> {
             search_start,
             depth: 0,
             steps: 0,
+            look_at: LOOK_EVERY,
             stack: crate::stack::Depth::start(),
         }
     }
@@ -989,6 +1000,23 @@ impl<'t> Backtracker<'t> {
         self.slots.iter_mut().for_each(|s| *s = None);
         self.save.clear();
         self.depth = 0;
+    }
+
+    /// One step: whether another may follow.
+    #[inline]
+    fn step(&mut self) -> bool {
+        self.steps += 1;
+        self.steps < self.look_at || self.in_time()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn in_time(&mut self) -> bool {
+        if self.steps > MAX_STEPS || thread_time::spend(1).is_err() {
+            return false;
+        }
+        self.look_at = self.steps + LOOK_EVERY;
+        true
     }
 
     /// Pushes a copy of the groups; returns its mark for [`Self::restore`]/[`Self::release`].
@@ -1012,8 +1040,7 @@ impl<'t> Backtracker<'t> {
 
     /// Matches `n` at `pos` and then the continuation; returns the continuation's result.
     fn run(&mut self, n: &Node, pos: usize, k: K<'_>) -> Option<usize> {
-        self.steps += 1;
-        if self.steps > MAX_STEPS
+        if !self.step()
             || self.depth > MAX_DEPTH
             || self.stack.exceeded(crate::stack::MATCH_STACK_BUDGET)
         {
@@ -1306,8 +1333,7 @@ impl<'t> Backtracker<'t> {
                 }
                 p = step(self.text, p)?;
                 count += 1;
-                self.steps += 1;
-                if self.steps > MAX_STEPS {
+                if !self.step() {
                     return None;
                 }
             }
@@ -1340,8 +1366,7 @@ impl<'t> Backtracker<'t> {
                 Node::Str(s) => s.len(),
                 _ => char_before(self.text, p).map_or(1, char::len_utf8),
             };
-            self.steps += 1;
-            if self.steps > MAX_STEPS {
+            if !self.step() {
                 return None;
             }
         }

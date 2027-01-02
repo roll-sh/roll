@@ -855,6 +855,7 @@ fn coll_clear(_: &mut Vm, a: &mut [Value]) -> VR {
 }
 
 fn contains_value(vm: &mut Vm, recv: &Value, x: &Value) -> Result<bool, Thrown> {
+    crate::guard::work(1)?;
     Ok(match recv {
         Value::List(l) => l.v.borrow().iter().any(|e| e.java_equals(x)),
         Value::Set(s) => set_contains(vm, s, x)?,

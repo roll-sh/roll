@@ -21,6 +21,7 @@ pub mod blob;
 pub mod branch;
 pub mod breaker;
 pub mod cluster;
+mod computing;
 pub mod document;
 pub mod egress;
 pub mod engine;

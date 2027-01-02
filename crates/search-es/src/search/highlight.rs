@@ -430,7 +430,11 @@ pub fn highlight_hit(
             }
             Ok(Map::new())
         }
-        r => r,
+        // A pattern that was told to end found fewer words to mark than there are.
+        r => match thread_time::over() {
+            Some(o) => Err(crate::engine::convert::index_error(o.into())),
+            None => r,
+        },
     }
 }
 

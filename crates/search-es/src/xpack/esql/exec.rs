@@ -1216,7 +1216,18 @@ impl Compiler<'_> {
 
 /// Recurses once per level of `c` (bounded by the parser's expression depth).
 fn eval(c: &CE, row: &[V], aggs: &[V], w: &mut Warnings) -> EsResult<V> {
+    in_time()?;
     crate::stack::maybe_grow(|| eval_at(c, row, aggs, w))
+}
+
+/// Fails once the request's time has passed or its client has left.
+fn in_time() -> EsResult<()> {
+    thread_time::spend(1).map_err(|o| crate::engine::convert::index_error(o.into()))
+}
+
+/// The same for what a pattern found just now: told to end, it found nothing.
+fn found_in_time() -> EsResult<()> {
+    thread_time::over().map_or(Ok(()), |o| Err(crate::engine::convert::index_error(o.into())))
 }
 
 fn eval_at(c: &CE, row: &[V], aggs: &[V], w: &mut Warnings) -> EsResult<V> {
@@ -1403,7 +1414,9 @@ fn eval_at(c: &CE, row: &[V], aggs: &[V], w: &mut Warnings) -> EsResult<V> {
             {
                 return Err(EsError::illegal_argument(format!("Invalid order value in [{}], expected one of [ASC, DESC] but got [{o}]", at.text)));
             }
-            match functions::eval(*f, &vals, types) {
+            let made = functions::eval(*f, &vals, types);
+            found_in_time()?;
+            match made {
                 Ok(v) => v,
                 Err(Fail::Warn(msg)) => {
                     warn_failure(w, at, &msg);
@@ -1894,6 +1907,7 @@ fn run_stage(stage: &Stage, in_cols: usize, rows: Vec<Vec<V>>, w: &mut Warnings,
                     V::Str(s) => grok.captures(s).ok().flatten(),
                     _ => None,
                 };
+                found_in_time()?;
                 let mut n: Vec<V> = keep.iter().map(|i| r[*i].clone()).collect();
                 for (name, _) in outputs {
                     n.push(caps.as_ref().and_then(|c| c.iter().find(|(k, _)| k == name)).map(|(_, g)| conv(g)).unwrap_or(V::Null));

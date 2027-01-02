@@ -8,6 +8,9 @@
 //! cells and taking every sub-cell of cells lying inside the shape. With `bounds`, cells outside
 //! them are skipped (`GeoTileBoundedPredicate` / `GeoHashBoundedPredicate`). The aggregator then
 //! sorts the cells and counts each once per doc.
+//!
+//! One shape can have more cells than a node has room for (4^29 tiles), so they are charged and the
+//! search's time is looked at as they are made ([`Cells`]).
 
 use search_codec::points::encode::{encode_latitude, encode_longitude};
 
@@ -16,6 +19,7 @@ use crate::geo::{
     GEOHASH_BASE_32, TileBounds, geohash_cell_bounds, geohash_cell_size, geohash_long, geohash_long_of, geohash_neighbor, geohash_string,
     geotile_long_tiles, tile_to_lat, tile_to_lon, tile_x, tile_y,
 };
+use crate::memory::MemTracker;
 use crate::shape_field::{GeoRelation, ShapeValue};
 
 /// `GeoTileUtils.LATITUDE_MASK`.
@@ -28,6 +32,44 @@ fn overflow() -> AggError {
 /// Cells must stay addressable by an `int` (`getNewSize`).
 fn check_size(len: usize, add: u64) -> Result<()> {
     if len as u64 + add > i32::MAX as u64 { Err(overflow()) } else { Ok(()) }
+}
+
+/// The cells of a shape as a tiler makes them.
+pub struct Cells<'a> {
+    cells: &'a mut Vec<i64>,
+    tracker: &'a mut MemTracker,
+    /// What the aggregation holds besides.
+    held: usize,
+}
+
+impl<'a> Cells<'a> {
+    /// Into `cells`, whose bytes `tracker` charges beside the `held` ones.
+    pub fn new(cells: &'a mut Vec<i64>, tracker: &'a mut MemTracker, held: usize) -> Cells<'a> {
+        cells.clear();
+        Cells { cells, tracker, held }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// A cell looked at: fails once the search's time has passed.
+    pub(super) fn look(&self) -> Result<()> {
+        Ok(thread_time::spend(1).map_err(search_index::Error::from)?)
+    }
+
+    pub(super) fn push(&mut self, cell: i64) -> Result<()> {
+        self.look()?;
+        let cap = self.cells.capacity();
+        if self.cells.len() == cap {
+            let more = cap.max(64);
+            // (While they move there are the old places and the new ones.)
+            self.tracker.ensure(self.held + (2 * cap + more) * 8)?;
+            self.cells.reserve_exact(more);
+        }
+        self.cells.push(cell);
+        Ok(())
+    }
 }
 
 /// `GeoTileGridTiler`.
@@ -56,8 +98,7 @@ impl TileTiler<'_> {
     }
 
     /// `setValues`: the doc's tiles (unsorted).
-    pub fn cells(&self, v: &ShapeValue, out: &mut Vec<i64>) -> Result<()> {
-        out.clear();
+    pub fn cells(&self, v: &ShapeValue, out: &mut Cells) -> Result<()> {
         let b = v.bounding_box();
         if b.bottom > crate::geo::quantize_lat(LATITUDE_MASK) || b.top < crate::geo::quantize_lat(-LATITUDE_MASK) {
             return Ok(());
@@ -73,7 +114,7 @@ impl TileTiler<'_> {
         let count = (max_x - min_x + 1) * (max_y - min_y + 1);
         if count == 1 {
             if self.valid(min_x, min_y, self.precision) {
-                out.push(geotile_long_tiles(self.precision, min_x as u32, min_y as u32));
+                out.push(geotile_long_tiles(self.precision, min_x as u32, min_y as u32))?;
             }
             Ok(())
         } else if count <= 8 * self.precision as i64 {
@@ -83,21 +124,22 @@ impl TileTiler<'_> {
         }
     }
 
-    fn brute_force(&self, v: &ShapeValue, min_x: i64, min_y: i64, max_x: i64, max_y: i64, out: &mut Vec<i64>) -> Result<()> {
+    fn brute_force(&self, v: &ShapeValue, min_x: i64, min_y: i64, max_x: i64, max_y: i64, out: &mut Cells) -> Result<()> {
         for i in min_x..=max_x {
             for j in min_y..=max_y {
                 if self.relate(v, i, j, self.precision) != GeoRelation::Disjoint {
-                    out.push(geotile_long_tiles(self.precision, i as u32, j as u32));
+                    out.push(geotile_long_tiles(self.precision, i as u32, j as u32))?;
                 }
             }
         }
         Ok(())
     }
 
-    fn rasterize(&self, v: &ShapeValue, x: i64, y: i64, z: u32, out: &mut Vec<i64>) -> Result<()> {
+    fn rasterize(&self, v: &ShapeValue, x: i64, y: i64, z: u32, out: &mut Cells) -> Result<()> {
         let z = z + 1;
         for i in 0..2 {
             for j in 0..2 {
+                out.look()?;
                 let (nx, ny) = (2 * x + i, 2 * y + j);
                 let rel = self.relate(v, nx, ny, z);
                 if rel == GeoRelation::Disjoint {
@@ -105,11 +147,11 @@ impl TileTiler<'_> {
                 }
                 if z == self.precision {
                     check_size(out.len(), 1)?;
-                    out.push(geotile_long_tiles(z, nx as u32, ny as u32));
+                    out.push(geotile_long_tiles(z, nx as u32, ny as u32))?;
                 } else if rel == GeoRelation::Inside {
                     let n = (1u64 << (2 * (self.precision - z))).min(self.max_cells());
                     check_size(out.len(), n + 1)?;
-                    self.fully_contained(nx, ny, z, out);
+                    self.fully_contained(nx, ny, z, out)?;
                 } else {
                     self.rasterize(v, nx, ny, z, out)?;
                 }
@@ -129,14 +171,15 @@ impl TileTiler<'_> {
     }
 
     /// `setValuesForFullyContainedTile`: every tile at the target precision under `(x, y, z)`.
-    fn fully_contained(&self, x: i64, y: i64, z: u32, out: &mut Vec<i64>) {
+    fn fully_contained(&self, x: i64, y: i64, z: u32, out: &mut Cells) -> Result<()> {
         let splits = 1i64 << (self.precision - z);
         let mut fill = |min_x: i64, max_x: i64, min_y: i64, max_y: i64| {
             for i in min_x..max_x {
                 for j in min_y..max_y {
-                    out.push(geotile_long_tiles(self.precision, i as u32, j as u32));
+                    out.push(geotile_long_tiles(self.precision, i as u32, j as u32))?;
                 }
             }
+            Ok(())
         };
         match self.bounds {
             None => fill(x * splits, x * splits + splits, y * splits, y * splits + splits),
@@ -146,11 +189,11 @@ impl TileTiler<'_> {
                 if b.crosses_dateline {
                     let west_min = b.left_x.max(x * splits);
                     let west_max = x * splits + splits;
-                    fill(west_min, west_max, min_y, max_y);
+                    fill(west_min, west_max, min_y, max_y)?;
                     let east_max = west_min.min(b.right_x.min(x * splits + splits));
-                    fill(x * splits, east_max, min_y, max_y);
+                    fill(x * splits, east_max, min_y, max_y)
                 } else {
-                    fill(b.left_x.max(x * splits), b.right_x.min(x * splits + splits), min_y, max_y);
+                    fill(b.left_x.max(x * splits), b.right_x.min(x * splits + splits), min_y, max_y)
                 }
             }
         }
@@ -176,15 +219,15 @@ impl HashTiler<'_> {
         v.relate_tile(min_x, if max_x == i32::MAX { max_x } else { max_x - 1 }, min_y, if max_y == i32::MAX { max_y } else { max_y - 1 })
     }
 
-    fn add(&self, v: &ShapeValue, hash: &[u8], out: &mut Vec<i64>) {
+    fn add(&self, v: &ShapeValue, hash: &[u8], out: &mut Cells) -> Result<()> {
         if self.relate(v, hash) != GeoRelation::Disjoint {
-            out.push(geohash_long_of(hash));
+            out.push(geohash_long_of(hash))?;
         }
+        Ok(())
     }
 
     /// `setValues`: the doc's geohashes (unsorted).
-    pub fn cells(&self, v: &ShapeValue, out: &mut Vec<i64>) -> Result<()> {
-        out.clear();
+    pub fn cells(&self, v: &ShapeValue, out: &mut Cells) -> Result<()> {
         if self.precision == 0 {
             return Ok(());
         }
@@ -192,8 +235,7 @@ impl HashTiler<'_> {
         let p = self.precision;
         if b.min_x() == b.max_x() && b.min_y() == b.max_y() {
             let h = geohash_string(geohash_long(b.min_x(), b.min_y(), p));
-            self.add(v, h.as_bytes(), out);
-            return Ok(());
+            return self.add(v, h.as_bytes(), out);
         }
         let (w, h) = geohash_cell_size(p);
         let dx = ((b.max_x() - b.min_x()) / w).ceil() as i64;
@@ -201,7 +243,7 @@ impl HashTiler<'_> {
         if dx.saturating_mul(dy) <= 32 * p as i64 { self.brute_force(v, out) } else { self.rasterize(v, &[], out) }
     }
 
-    fn brute_force(&self, v: &ShapeValue, out: &mut Vec<i64>) -> Result<()> {
+    fn brute_force(&self, v: &ShapeValue, out: &mut Cells) -> Result<()> {
         let b = v.bounding_box();
         let p = self.precision;
         let encode = |lon: f64, lat: f64| geohash_string(geohash_long(lon, lat, p)).into_bytes();
@@ -227,7 +269,7 @@ impl HashTiler<'_> {
                     }
                     Some(c) => geohash_neighbor(&c, p as usize, 1, 0).ok_or_else(npe)?,
                 };
-                self.add(v, &c, out);
+                self.add(v, &c, out)?;
                 let done = c == last;
                 current = Some(c);
                 if done {
@@ -240,22 +282,23 @@ impl HashTiler<'_> {
         }
     }
 
-    fn rasterize(&self, v: &ShapeValue, hash: &[u8], out: &mut Vec<i64>) -> Result<()> {
+    fn rasterize(&self, v: &ShapeValue, hash: &[u8], out: &mut Cells) -> Result<()> {
         let mut s = hash.to_vec();
         s.push(b'0');
         for &c in GEOHASH_BASE_32 {
             *s.last_mut().expect("non-empty") = c;
+            out.look()?;
             let rel = self.relate(v, &s);
             if rel == GeoRelation::Disjoint {
                 continue;
             }
             if s.len() == self.precision as usize {
                 check_size(out.len(), 1)?;
-                out.push(geohash_long_of(&s));
+                out.push(geohash_long_of(&s))?;
             } else if rel == GeoRelation::Inside {
                 let n = 32u64.saturating_pow(self.precision - hash.len() as u32).saturating_add(1).min(self.max_cells());
                 check_size(out.len(), n + 1)?;
-                self.fully_contained(&s, out);
+                self.fully_contained(&s, out)?;
             } else {
                 self.rasterize(v, &s, out)?;
             }
@@ -268,7 +311,7 @@ impl HashTiler<'_> {
         32u64.saturating_pow(self.precision)
     }
 
-    fn fully_contained(&self, hash: &[u8], out: &mut Vec<i64>) {
+    fn fully_contained(&self, hash: &[u8], out: &mut Cells) -> Result<()> {
         let mut s = hash.to_vec();
         s.push(b'0');
         for &c in GEOHASH_BASE_32 {
@@ -276,11 +319,12 @@ impl HashTiler<'_> {
             let cell = geohash_long_of(&s);
             if self.valid.is_none_or(|f| f(cell)) {
                 if s.len() == self.precision as usize {
-                    out.push(cell);
+                    out.push(cell)?;
                 } else {
-                    self.fully_contained(&s, out);
+                    self.fully_contained(&s, out)?;
                 }
             }
         }
+        Ok(())
     }
 }

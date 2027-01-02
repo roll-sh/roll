@@ -1733,7 +1733,8 @@ impl Limit {
     }
 }
 
-/// Raised when the limit is hit; converted to the Elasticsearch error by the caller.
+/// Raised when the limit is hit, or when the thread's time has passed ([`thread_time`]);
+/// converted to the Elasticsearch error by the caller.
 pub struct LimitHit;
 
 enum Frame {
@@ -1760,6 +1761,8 @@ struct Exec<'a> {
     caps: Vec<usize>,
     regs: Vec<usize>,
     stack: Vec<Frame>,
+    /// Steps back so far.
+    back: u32,
     limit: Option<&'a mut Limit>,
     hit_end: bool,
 }
@@ -2230,6 +2233,10 @@ impl Exec<'_> {
             // backtrack
             loop {
                 let Some(f) = self.stack.pop() else { return Ok(None) };
+                self.back = self.back.wrapping_add(1);
+                if self.back.is_multiple_of(64) && thread_time::spend(1).is_err() {
+                    return Err(LimitHit);
+                }
                 if let Some(l) = self.limit.as_deref_mut() {
                     l.step()?;
                 }
@@ -2350,12 +2357,14 @@ impl Regex {
             caps: vec![NONE; 2 * (self.ngroups + 1)],
             regs: vec![0; self.nregs],
             stack: Vec::new(),
+            back: 0,
             limit,
             hit_end: false,
         };
         let need_end = if mode == Mode::Whole { Some(to) } else { None };
         let mut s = start;
         loop {
+            thread_time::spend(1).map_err(|_| LimitHit)?;
             e.stack.clear();
             for c in e.caps.iter_mut() {
                 *c = NONE;
@@ -2471,7 +2480,10 @@ impl MatcherState {
                 Ok(false)
             }
             Err(LimitHit) if self.interrupted() => Err(Throw::new(cls::RUNTIME_EXCEPTION, Some("regular expression matching was interrupted".into()))),
-            Err(LimitHit) => Err(limit_error(&self.regex, &self.text, self.limit.as_ref().unwrap(), mode != Mode::Search)),
+            Err(LimitHit) => Err(match thread_time::over() {
+                Some(o) => crate::guard::timed_out(o),
+                None => limit_error(&self.regex, &self.text, self.limit.as_ref().unwrap(), mode != Mode::Search),
+            }),
         }
     }
 

@@ -915,6 +915,13 @@ impl Drop for Handle {
     }
 }
 
+/// How long a document waits for a lock before it says so ([`Shard::state_for_doc`]).
+const PATIENCE: Duration = Duration::from_millis(3);
+
+fn lock_for_doc<T>(m: &Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
+    m.try_lock_for(PATIENCE).unwrap_or_else(|| thread_time::waits(|| m.lock()))
+}
+
 /// The version-map stripe of an id and the id's term hash (the codec's Bloom hash, so segment
 /// lookups don't hash again).
 fn stripe_of(id: &[u8]) -> (usize, u64) {
@@ -1372,6 +1379,17 @@ impl Shard {
         self.inner.max_seq.fetch_max(seq, Ordering::AcqRel);
     }
 
+    /// The writer state, for one document: another document that takes long may hold it, when a refresh waits behind that one. Who
+    /// has to wait says so ([`thread_time::waits`]), as it may stand on a thread that others need.
+    fn state_for_doc(&self) -> parking_lot::RwLockReadGuard<'_, State> {
+        self.inner.state.try_read_for(PATIENCE).unwrap_or_else(|| thread_time::waits(|| self.inner.state.read()))
+    }
+
+    /// The stripe of a document's id, likewise.
+    fn stripe_for_doc(&self, si: usize) -> parking_lot::MutexGuard<'_, Stripe> {
+        lock_for_doc(&self.inner.stripes[si])
+    }
+
     /// Indexes (creates or replaces) a document.
     pub fn index(&self, op: IndexOp) -> Result<OpResult> {
         self.check_open()?;
@@ -1383,9 +1401,9 @@ impl Shard {
         let (si, hash) = stripe_of(&id);
         let docs = op.doc.doc_count() as u64;
         let result = {
-            let st = self.inner.state.read();
+            let st = self.state_for_doc();
             crate::buffer::precheck(&st.schema, &op.doc)?;
-            let mut stripe = self.inner.stripes[si].lock();
+            let mut stripe = self.stripe_for_doc(si);
             let skip_lookup = op.auto_generated_id && matches!(op.origin, Origin::Primary);
             let cutoff = matches!(op.origin, Origin::Primary).then(|| self.gc_cutoff()).flatten();
             let cur = if skip_lookup { Current::NotFound } else { Self::resolve(&st, &stripe, &id, hash, cutoff) };
@@ -1488,8 +1506,8 @@ impl Shard {
         let id = op.id.clone();
         let (si, hash) = stripe_of(&id);
         let r = {
-            let st = self.inner.state.read();
-            let mut stripe = self.inner.stripes[si].lock();
+            let st = self.state_for_doc();
+            let mut stripe = self.stripe_for_doc(si);
             let cutoff = matches!(op.origin, Origin::Primary).then(|| self.gc_cutoff()).flatten();
             let cur = Self::resolve(&st, &stripe, &id, hash, cutoff);
             let (cur_seq, cur_version, deleted) = match &cur {
@@ -1656,8 +1674,8 @@ impl Shard {
             return get_from_searcher_with_vectors(&self.searcher(), id, vectors);
         }
         let (si, hash) = stripe_of(id);
-        let st = self.inner.state.read();
-        let stripe = self.inner.stripes[si].lock();
+        let st = self.state_for_doc();
+        let stripe = self.stripe_for_doc(si);
         match Self::resolve(&st, &stripe, id, hash, None) {
             Current::NotFound | Current::Deleted { .. } => Ok(None),
             Current::Live { seq_no, term, version, loc } => {
@@ -1667,7 +1685,7 @@ impl Shard {
                 let (fields, vectors) = match loc {
                     Loc::Buffer(slot, d) => {
                         let mut bytes = Vec::new();
-                        let buf = slot.buf.read();
+                        let buf = slot.buf.try_read_for(PATIENCE).unwrap_or_else(|| thread_time::waits(|| slot.buf.read()));
                         buf.stored(d, &mut bytes);
                         let mut v: Vec<(u32, OwnedStoredValue)> = Vec::new();
                         decode_doc(&bytes, &mut v)?;
@@ -1687,8 +1705,8 @@ impl Shard {
     /// The seq no / term / version of the current doc of `id` (realtime), without reading it.
     pub fn version_of(&self, id: &[u8]) -> Option<(i64, i64, i64)> {
         let (si, hash) = stripe_of(id);
-        let st = self.inner.state.read();
-        let stripe = self.inner.stripes[si].lock();
+        let st = self.state_for_doc();
+        let stripe = self.stripe_for_doc(si);
         match Self::resolve(&st, &stripe, id, hash, None) {
             Current::Live { seq_no, term, version, .. } => Some((seq_no, term, version)),
             _ => None,
@@ -1711,7 +1729,7 @@ impl Shard {
         if matches!(origin, Origin::Replay { .. }) || !self.inner.throttled.load(Ordering::Acquire) {
             return None;
         }
-        Some(self.inner.throttle.lock())
+        Some(lock_for_doc(&self.inner.throttle))
     }
 
     /// Whether indexing is throttled now (Elasticsearch's `is_throttled`).
@@ -1765,7 +1783,7 @@ impl Shard {
             // unless memory is far over budget (then they wait for it: stall control).
             let far = self.indexing_bytes() > self.inner.cfg.max_buffer_bytes.saturating_mul(2);
             if far {
-                self.convert(false, false)?;
+                thread_time::waits(|| self.convert(false, false))?;
             } else if self.inner.cfg.merge_threads > 0 {
                 // With background threads, a thread of its own writes it: the write that crossed
                 // the budget (and the bulk request waiting on it) doesn't pay a whole segment
@@ -1816,14 +1834,14 @@ impl Shard {
         self.check_open()?;
         let buffered = {
             let (si, hash) = stripe_of(id);
-            let st = self.inner.state.read();
-            let stripe = self.inner.stripes[si].lock();
+            let st = self.state_for_doc();
+            let stripe = self.stripe_for_doc(si);
             matches!(Self::resolve(&st, &stripe, id, hash, None), Current::Live { loc: Loc::Buffer(..), .. })
         };
         if buffered {
-            self.write_buffers()?;
+            thread_time::waits(|| self.write_buffers())?;
         }
-        let st = self.inner.state.read();
+        let st = self.state_for_doc();
         Ok(Self::make_searcher(&st, 0))
     }
 
@@ -1838,8 +1856,8 @@ impl Shard {
     pub fn note_realtime_get(&self, id: &[u8]) -> Result<()> {
         let buffered_seq = {
             let (si, hash) = stripe_of(id);
-            let st = self.inner.state.read();
-            let stripe = self.inner.stripes[si].lock();
+            let st = self.state_for_doc();
+            let stripe = self.stripe_for_doc(si);
             match Self::resolve(&st, &stripe, id, hash, None) {
                 Current::Live { loc: Loc::Buffer(..), seq_no, .. } => Some(seq_no),
                 _ => None,
@@ -1854,7 +1872,7 @@ impl Shard {
         } else if seq_no >= from {
             return Ok(());
         }
-        self.write_buffers()
+        thread_time::waits(|| self.write_buffers())
     }
 
     fn convert(&self, all: bool, publish: bool) -> Result<bool> {

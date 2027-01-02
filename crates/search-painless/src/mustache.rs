@@ -507,9 +507,11 @@ impl Template {
         if self.depth <= INLINE_RENDER_DEPTH {
             return run();
         }
+        let until = thread_time::said();
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new().name("mustache-render".into()).stack_size(crate::guard::COMPILE_THREAD_STACK).spawn_scoped(scope, || {
                 let _scope = crate::guard::StackScope::enter(crate::guard::COMPILE_STACK, crate::guard::max_object_bytes());
+                let _until = thread_time::until(until);
                 run()
             });
             match worker {
@@ -580,6 +582,10 @@ impl Render {
         if crate::guard::stack_exhausted() && self.failed.is_none() {
             // Elasticsearch's mustache.java dies of a `StackOverflowError` here
             self.failed = Some(ScriptError::plain("stack_overflow_error", String::new()));
+        }
+        // (Sections over lists, one in the other, take long and may write nothing.)
+        if thread_time::spend(1).is_err() && self.failed.is_none() {
+            self.failed = Some(ScriptError::plain("time_exceeded_exception", "time exceeded".into()));
         }
         for c in codes {
             if self.failed.is_some() {

@@ -215,15 +215,17 @@ pub fn note_thrown(t: Thrown) {
     }
 }
 
-/// For recursions over script data that cannot return an error: whether to stop here (the
-/// overflow is recorded and surfaces as a `stack_overflow_error` after the library call).
+/// For recursions over script data that cannot return an error: whether to stop here, as the
+/// stack or the time is used up (recorded; it surfaces after the library call, an overflow as a
+/// `stack_overflow_error`).
 #[inline(always)]
 pub fn too_deep() -> bool {
     if stack_exhausted() {
         note_overflow();
         return true;
     }
-    false
+    // (a list that holds another twice, which holds another twice, … is soon longer than any time)
+    !go_on(1)
 }
 
 /// For text built by code that cannot return an error: whether `len` bytes is too much (the
@@ -262,15 +264,46 @@ pub fn reserve_or_note(bytes: u64) -> bool {
     }
 }
 
-/// Looks at the running execution's account from inside a library loop that builds many
-/// objects in one call (a split's pieces, a parsed document's nodes): past the limit the call
-/// fails there, not after it has built them all. One thread-local load and compare.
+/// Looks at the running execution's account, and at its time, from inside a library loop (a
+/// split's pieces, a parsed document's nodes, a stream's elements): past a limit the call fails
+/// there, not after it has made them all. Two thread-local loads and compares.
 #[inline(always)]
 pub fn poll() -> Result<(), Thrown> {
     if memory_exhausted() {
-        return refill(0);
+        refill(0)?;
     }
-    Ok(())
+    work(1)
+}
+
+/// `n` units of the running execution's work are done (one: a call, an element, about 32 limbs
+/// of a big number): fails once its time has passed ([`thread_time`]), which no `catch` holds up.
+#[inline(always)]
+pub fn work(n: u32) -> Result<(), Thrown> {
+    thread_time::spend(n).map_err(timed_out)
+}
+
+/// [`work`] for code that cannot return an error: whether to go on. (The failure is recorded
+/// and surfaces after the library call, see [`take_pending`].)
+#[inline(always)]
+pub fn go_on(n: u32) -> bool {
+    match thread_time::spend(n) {
+        Ok(()) => true,
+        Err(o) => {
+            note_thrown(timed_out(o));
+            false
+        }
+    }
+}
+
+/// The error of an execution whose time has passed, or that nobody waits for any more: what a
+/// host's [`crate::Host::check_cancelled`] fails with.
+#[cold]
+pub fn timed_out(o: thread_time::Over) -> Thrown {
+    let (kind, reason) = match o {
+        thread_time::Over::Late => ("time_exceeded_exception", "time exceeded"),
+        thread_time::Over::Gone => ("task_cancelled_exception", "task cancelled [by user request]"),
+    };
+    crate::vm::cancelled_error(crate::host::HostError { kind, reason: reason.into(), frames: Vec::new(), fields: Vec::new() })
 }
 
 /// Strings built by library code as values, looking at the account as they are made.
