@@ -284,8 +284,8 @@ pub(crate) fn check_request(ctx: &Ctx) -> Result<(), S3Error> {
     }
     if ctx.key.is_none() {
         let action = crate::access::action_of(ctx);
-        let listing = matches!(ctx.method, Method::GET | Method::HEAD) && matches!(action, "s3:ListBucket" | "s3:ListBucketVersions" | "s3:ListBucketMultipartUploads" | "s3:GetBucketLocation");
-        let delete_objects = ctx.method == Method::POST && action == "s3:DeleteObject";
+        let listing = matches!(ctx.method, Method::GET | Method::HEAD) && matches!(action, Some("s3:ListBucket" | "s3:ListBucketVersions" | "s3:ListBucketMultipartUploads" | "s3:GetBucketLocation"));
+        let delete_objects = ctx.method == Method::POST && action == Some("s3:DeleteObject");
         if !listing && !delete_objects {
             return Err(S3Error::msg(Code::InvalidRequest, "This operation isn't supported through an access point: address the bucket itself."));
         }

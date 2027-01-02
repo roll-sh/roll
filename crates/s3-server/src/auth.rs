@@ -156,7 +156,8 @@ impl Ctx {
     /// The request may do what it asks on `bucket`: its key has `need` there, or the bucket's
     /// policy, ACLs or `public` flag allow it (see `access.rs`).
     pub fn require(&self, bucket: &str, need: Need) -> Result<(), S3Error> {
-        crate::access::authorize(self, self.who(), bucket, self.key.as_deref(), crate::access::action_of(self), need)
+        let action = crate::access::action_of(self).ok_or_else(|| S3Error::new(Code::MethodNotAllowed))?;
+        crate::access::authorize(self, self.who(), bucket, self.key.as_deref(), action, need)
     }
 
     /// Reading the source of a copy (`s3:GetObject` on it).

@@ -35,8 +35,8 @@ use crate::auth::Need;
 use crate::ctx::Ctx;
 use crate::error::StoreResult;
 use crate::identity::Identity;
+use crate::op::{BucketOp, ObjectOp};
 use crate::policy::{Context, Named, Policy, Principal, Via};
-use axum::http::Method;
 use s3_proto::{Code, S3Error};
 use s3_store::config::kind;
 use s3_store::{AccessKey, Bucket, PublicAccessBlock, Store};
@@ -499,91 +499,12 @@ pub(crate) fn secure(ctx: &Ctx) -> bool {
     ctx.internal() && ctx.h("x-forwarded-proto").is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
 }
 
-/// The IAM action of the request (what a policy's `Action` names).
-pub(crate) fn action_of(ctx: &Ctx) -> &'static str {
-    let m = &ctx.method;
-    let read = *m == Method::GET || *m == Method::HEAD;
-    let del = *m == Method::DELETE;
-    if ctx.bucket.is_none() {
-        return "s3:ListAllMyBuckets";
-    }
-    if ctx.key.is_some() {
-        let versioned = ctx.has("versionId");
-        return match () {
-            // (Where `object::route` goes on to a Select.)
-            _ if *m == Method::POST && ctx.has("select") && !["uploads", "uploadId", "restore"].iter().any(|s| ctx.has(s)) => {
-                if versioned { "s3:GetObjectVersion" } else { "s3:GetObject" }
-            }
-            _ if ctx.has("tagging") => {
-                if read {
-                    if versioned { "s3:GetObjectVersionTagging" } else { "s3:GetObjectTagging" }
-                } else if del {
-                    "s3:DeleteObjectTagging"
-                } else {
-                    "s3:PutObjectTagging"
-                }
-            }
-            _ if ctx.has("acl") => {
-                if read {
-                    if versioned { "s3:GetObjectVersionAcl" } else { "s3:GetObjectAcl" }
-                } else {
-                    "s3:PutObjectAcl"
-                }
-            }
-            _ if ctx.has("retention") => if read { "s3:GetObjectRetention" } else { "s3:PutObjectRetention" },
-            _ if ctx.has("legal-hold") => if read { "s3:GetObjectLegalHold" } else { "s3:PutObjectLegalHold" },
-            _ if ctx.has("attributes") => if versioned { "s3:GetObjectVersionAttributes" } else { "s3:GetObjectAttributes" },
-            _ if ctx.has("restore") => "s3:RestoreObject",
-            _ if ctx.has("torrent") => "s3:GetObjectTorrent",
-            _ if ctx.has("uploadId") && read => "s3:ListMultipartUploadParts",
-            _ if ctx.has("uploadId") && del => "s3:AbortMultipartUpload",
-            _ if read => if versioned { "s3:GetObjectVersion" } else { "s3:GetObject" },
-            _ if del => if versioned { "s3:DeleteObjectVersion" } else { "s3:DeleteObject" },
-            _ => "s3:PutObject",
-        };
-    }
-    // (subresource, read, write, delete)
-    const SUBS: &[(&str, &str, &str, &str)] = &[
-        ("policyStatus", "s3:GetBucketPolicyStatus", "s3:GetBucketPolicyStatus", "s3:GetBucketPolicyStatus"),
-        ("policy", "s3:GetBucketPolicy", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy"),
-        ("acl", "s3:GetBucketAcl", "s3:PutBucketAcl", "s3:PutBucketAcl"),
-        ("cors", "s3:GetBucketCORS", "s3:PutBucketCORS", "s3:PutBucketCORS"),
-        ("lifecycle", "s3:GetLifecycleConfiguration", "s3:PutLifecycleConfiguration", "s3:PutLifecycleConfiguration"),
-        ("tagging", "s3:GetBucketTagging", "s3:PutBucketTagging", "s3:PutBucketTagging"),
-        ("website", "s3:GetBucketWebsite", "s3:PutBucketWebsite", "s3:DeleteBucketWebsite"),
-        ("logging", "s3:GetBucketLogging", "s3:PutBucketLogging", "s3:PutBucketLogging"),
-        ("versioning", "s3:GetBucketVersioning", "s3:PutBucketVersioning", "s3:PutBucketVersioning"),
-        ("location", "s3:GetBucketLocation", "s3:GetBucketLocation", "s3:GetBucketLocation"),
-        ("publicAccessBlock", "s3:GetBucketPublicAccessBlock", "s3:PutBucketPublicAccessBlock", "s3:PutBucketPublicAccessBlock"),
-        ("ownershipControls", "s3:GetBucketOwnershipControls", "s3:PutBucketOwnershipControls", "s3:PutBucketOwnershipControls"),
-        ("encryption", "s3:GetEncryptionConfiguration", "s3:PutEncryptionConfiguration", "s3:PutEncryptionConfiguration"),
-        ("accelerate", "s3:GetAccelerateConfiguration", "s3:PutAccelerateConfiguration", "s3:PutAccelerateConfiguration"),
-        ("requestPayment", "s3:GetBucketRequestPayment", "s3:PutBucketRequestPayment", "s3:PutBucketRequestPayment"),
-        ("replication", "s3:GetReplicationConfiguration", "s3:PutReplicationConfiguration", "s3:PutReplicationConfiguration"),
-        ("notification", "s3:GetBucketNotification", "s3:PutBucketNotification", "s3:PutBucketNotification"),
-        ("analytics", "s3:GetAnalyticsConfiguration", "s3:PutAnalyticsConfiguration", "s3:PutAnalyticsConfiguration"),
-        ("metrics", "s3:GetMetricsConfiguration", "s3:PutMetricsConfiguration", "s3:PutMetricsConfiguration"),
-        ("inventory", "s3:GetInventoryConfiguration", "s3:PutInventoryConfiguration", "s3:PutInventoryConfiguration"),
-        ("intelligent-tiering", "s3:GetIntelligentTieringConfiguration", "s3:PutIntelligentTieringConfiguration", "s3:PutIntelligentTieringConfiguration"),
-        ("object-lock", "s3:GetBucketObjectLockConfiguration", "s3:PutBucketObjectLockConfiguration", "s3:PutBucketObjectLockConfiguration"),
-        ("versions", "s3:ListBucketVersions", "s3:ListBucketVersions", "s3:ListBucketVersions"),
-        ("uploads", "s3:ListBucketMultipartUploads", "s3:ListBucketMultipartUploads", "s3:ListBucketMultipartUploads"),
-        ("delete", "s3:DeleteObject", "s3:DeleteObject", "s3:DeleteObject"),
-    ];
-    if let Some((_, r, w, d)) = SUBS.iter().find(|(s, ..)| ctx.has(s)) {
-        return if read {
-            r
-        } else if del {
-            d
-        } else {
-            w
-        };
-    }
-    match *m {
-        Method::PUT => "s3:CreateBucket",
-        Method::DELETE => "s3:DeleteBucket",
-        Method::POST => "s3:PutObject",
-        _ => "s3:ListBucket",
+/// The IAM action of the request (what a policy's `Action` names): that of what the router does with it. `None`: nothing, it's refused.
+pub(crate) fn action_of(ctx: &Ctx) -> Option<&'static str> {
+    match (&ctx.bucket, &ctx.key) {
+        (None, _) => Some("s3:ListAllMyBuckets"),
+        (_, Some(_)) => ObjectOp::of(ctx).map(|op| op.action(ctx.has("versionId"))),
+        _ => BucketOp::of(ctx).and_then(BucketOp::action),
     }
 }
 
