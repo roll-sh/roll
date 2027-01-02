@@ -87,7 +87,7 @@ impl Apps {
     }
 
     /// Where a file is until all of it is there. What a process left goes when the next starts ([`Apps::start`]).
-    fn arriving_file(&self) -> PathBuf {
+    pub(crate) fn arriving_file(&self) -> PathBuf {
         self.cfg.home.join("apps/files").join(crate::model::random(16))
     }
 

@@ -216,6 +216,17 @@ fn zip_dir(dir: &Path, out: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Zip an uploaded image's archive to `out`, as `image.tar`.
+fn zip_image(archive: &Path, out: &Path) -> anyhow::Result<()> {
+    use zip::write::SimpleFileOptions;
+    let mut from = std::fs::File::open(archive)?;
+    let mut z = zip::ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(out)?));
+    z.start_file("image.tar", SimpleFileOptions::default().unix_permissions(0o644).large_file(from.metadata()?.len() >= u32::MAX as u64))?;
+    std::io::copy(&mut from, &mut z)?;
+    z.finish()?.flush()?;
+    Ok(())
+}
+
 /// Why a finished build failed, from its phases. A command that failed is said as that alone:
 /// CodeBuild quotes the whole command, which is roll's own, and its output is in the build's log.
 fn failure(b: &Build) -> String {
@@ -505,24 +516,22 @@ impl Builder for CodeBuild {
     /// An uploaded image (its names already taken out), loaded and pushed by a CodeBuild run of
     /// its own (no customer code runs on a fleet node): the archive goes to the bucket in a zip,
     /// the run loads, tags and pushes it to the service's repository.
-    async fn load(&self, archive: &Path, tag: &str, log: &LogSink) -> anyhow::Result<String> {
+    async fn load(&self, archive: crate::image_upload::Archive, tag: &str, log: &LogSink) -> anyhow::Result<String> {
         let (repo, dep) = tag.strip_prefix(super::PREFIX).and_then(|t| t.split_once(':')).ok_or_else(|| anyhow::anyhow!("{tag} isn't a roll apps image name"))?;
         let service = format!("svc_{repo}");
         let id = format!("{repo}-{dep}-{}", crate::model::random(6));
-        let dir = self.cfg.scratch.join(format!("{id}-src"));
-        tokio::fs::create_dir_all(&dir).await?;
         let file = self.cfg.scratch.join(format!("{id}.zip"));
         let key = format!("{}builds/{id}.zip", self.cfg.prefix);
         let r = async {
-            tokio::fs::copy(archive, dir.join("image.tar")).await?;
-            let (d, f) = (dir.clone(), file.clone());
-            tokio::task::spawn_blocking(move || zip_dir(&d, &f)).await??;
+            // (The archive goes from this node's disk as soon as it's packed, and that as soon as it's stored.)
+            let f = file.clone();
+            tokio::task::spawn_blocking(move || zip_image(archive.path(), &f)).await??;
             self.bucket.put_file(&key, &file).await?;
+            let _ = tokio::fs::remove_file(&file).await;
             let spec = |registry: &str, repo_uri: &str| load_spec(&self.cfg.push_role, registry, repo_uri, dep);
             self.run_spec(&service, dep, spec, Vec::new(), std::time::Duration::from_secs(1800), log, &CancellationToken::new(), &key, None).await
         }
         .await;
-        let _ = tokio::fs::remove_dir_all(&dir).await;
         let _ = tokio::fs::remove_file(&file).await;
         self.bucket.delete(&key).await;
         r

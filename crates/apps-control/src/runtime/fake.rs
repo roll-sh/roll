@@ -1388,10 +1388,10 @@ impl Builder for Fake {
     }
 
     /// Records the archive's manifest (what it would load).
-    async fn load(&self, archive: &std::path::Path, tag: &str, log: &LogSink) -> anyhow::Result<String> {
+    async fn load(&self, archive: crate::image_upload::Archive, tag: &str, log: &LogSink) -> anyhow::Result<String> {
         use std::io::Read;
         let mut manifest = String::new();
-        for e in tar::Archive::new(std::fs::File::open(archive)?).entries()? {
+        for e in tar::Archive::new(std::fs::File::open(archive.path())?).entries()? {
             let mut e = e?;
             if e.path()?.to_string_lossy() == "manifest.json" {
                 e.read_to_string(&mut manifest)?;

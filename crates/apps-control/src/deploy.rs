@@ -2420,9 +2420,7 @@ impl Apps {
             if let Some(key) = self.db(move |s| s.deployment_upload(&id)).await?.filter(|k| k.ends_with(".image.tar")) {
                 let (bytes, size) = self.fetch_upload(&key).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?;
                 log.line(format!("loading the uploaded image ({} MiB)", size >> 20));
-                let archive = dir.join("image.tar");
-                let a = archive.clone();
-                let platform = tokio::task::spawn_blocking(move || crate::image_upload::untagged(bytes, &a)).await??;
+                let (archive, platform) = self.images_unpacked.unpack(bytes, self.arriving_file()).await?;
                 // Another processor's image would only fail as "exec format error" once started.
                 if let (Some(image), Some(here)) = (platform, self.deps.runtime.platform())
                     && image != here
@@ -2432,7 +2430,7 @@ impl Apps {
                     );
                 }
                 let tag = format!("roll-apps-{}:{}", svc.id.strip_prefix("svc_").unwrap_or(&svc.id), d.id.strip_prefix("dep_").unwrap_or(&d.id));
-                let image = self.deps.builder.load(&archive, &tag, log).await?;
+                let image = self.deps.builder.load(archive, &tag, log).await?;
                 let (id, img, r) = (d.id.clone(), image.clone(), svc.run.clone());
                 self.db(move |s| s.set_built(&id, &img, None, Some(&r))).await?;
                 return Ok((image, svc.run.clone()));

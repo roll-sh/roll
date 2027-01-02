@@ -5231,8 +5231,11 @@ uploads it anyway, and a gzipped `--image-file` always goes up whole.
 The upload (`--image-file` takes an archive already saved, gzipped or not): the API takes it as
 `application/x-docker-image`, up to the upload limit. Loading an
 archive applies the names inside it on the host, so before it's loaded `image_upload.rs` takes
-them out: `manifest.json`'s `RepoTags` emptied, `repositories` left out, the OCI index's name
-annotations removed, and entries that climb out or aren't files refused. Its platform is read
+them out: `manifest.json`'s `RepoTags` and `repositories` left out, the OCI index's name
+annotations removed, and entries that climb out, aren't files or don't have their name in its plain
+form refused. An archive is at most 10 GiB unpacked and has at most 10,000 files. One at a time is
+unpacked on a node, and all that are on its disk take at most half of what it would have free
+without them: past that the deploy fails and says to try again. Its platform is read
 from the config blob the manifest names (`os`/`architecture`), and an image for another one than
 the instances run on (`Runtime::platform`: the host's on Docker, the task architecture on
 Fargate) fails the deploy before anything starts, with the `docker build --platform` to use: an
