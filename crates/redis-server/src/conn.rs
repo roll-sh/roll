@@ -393,6 +393,9 @@ impl Conn {
             }
             if let Some(reply) = self.woken.take() {
                 self.answer_woken(reply).await;
+                if self.obuf_closed {
+                    break;
+                }
                 continue;
             }
             // SYNC/PSYNC turned the connection into a replica link.
@@ -1168,7 +1171,7 @@ impl Conn {
 
     async fn on_block_timeout(&mut self) {
         let Some(db) = self.db().cloned() else { return };
-        // Through the guard: a re-run (e.g. XREADGROUP CLAIM) can write, and effects must ship.
+        // Through the guard: who else is served now can write, and effects must ship. (They hear of it themselves; its own answer wrote nothing.)
         let Some(mut eng) = db.engine_unless_busy_async(0).await else {
             // A busy script holds the engine: the timeout is handled once it lets go.
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1181,8 +1184,7 @@ impl Conn {
                 self.emit(&[], r);
                 self.blocked = None;
             }
-            // Served concurrently (the reply is on its way through the sink), or re-run and
-            // still blocked until the next deadline.
+            // Served concurrently (the reply is on its way through the sink).
             None => self.blocked = Some(eng.block_deadline(self.client.id).unwrap_or(0)),
         }
     }
