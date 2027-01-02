@@ -567,7 +567,7 @@ type Run = {
    *  its ready and unacknowledged messages), or a queue's length in `redis` (a roll Redis on the
    *  service's project that the project stands for: a list's `LLEN`, `sidekiq`'s
    *  `queue:<name>`, `bullmq`'s `bull:<name>:wait`, `celery`'s list; with `due` also Sidekiq's
-   *  `schedule` and `retry` jobs whose time has come; after six failed reads in a row, one
+   *  `schedule` and `retry` jobs whose time has come; after 60 failed reads in a row, one
    *  instance), one per `per_instance` (default 1000), within min_instances–max_instances; read
    *  every 10 s on the owner, scaled in one at a time. Setting one needs read on that stream,
    *  queue or Redis (roll-access); a roll.toml can't set a Redis one. */

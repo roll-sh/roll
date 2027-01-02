@@ -17,12 +17,14 @@ use crate::live::EnvLive;
 use crate::model::RunType;
 use std::sync::Arc;
 
-/// Failed reads in a row (a minute of passes) before a worker stops following its last reading.
-pub const FAILED_READS: u32 = 6;
+/// Failed reads in a row (ten minutes of passes) before a worker stops following its last reading:
+/// while nobody knows how much waits, a busy one isn't taken down to one instance.
+pub const FAILED_READS: u32 = 60;
 
-/// A read of what `l` follows failed (`why`). For [`FAILED_READS`] in a row it keeps what it
-/// last read (a blip); then, or at once when what it follows is gone (a 404), it runs one
-/// instance until a read works again: never stuck at its last scale.
+/// What `l` follows wasn't read (`why`): a read failed, or the service may not follow it (which a
+/// node that's starting, or can't read the workspace, says of its own things too). For
+/// [`FAILED_READS`] in a row it keeps what it last read; then, or at once when what it follows is
+/// gone (a 404), it runs one instance until a read works again: never stuck at its last scale.
 fn unread(l: &EnvLive, why: String, gone: bool) {
     l.forget_backlog();
     if l.read_failed() >= FAILED_READS || gone {
@@ -33,7 +35,8 @@ fn unread(l: &EnvLive, why: String, gone: bool) {
     }
 }
 
-/// Whether a read failed because what it reads is gone: rolld's API answered 404.
+/// Whether a read failed because what it reads is gone: rolld's API answered 404. (A node that's
+/// behind says so too, but the first instance goes only after `scale_down_after` of it.)
 fn gone(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains("answered 404")
 }
@@ -70,8 +73,7 @@ impl Apps {
             let Ok(svc) = self.db(move |s| s.service(&sid)).await else { continue };
             if sc.follows_redis() {
                 if let Err(why) = self.followable(&svc.project, roll_workspace::Kind::Redis, &sc.redis, "redis") {
-                    l.note_scale(&format!("scaling on a Redis queue is off: {why}"));
-                    l.set_wanted(0, None);
+                    unread(&l, format!("scaling on a Redis queue is off: {why}"), false);
                     continue;
                 }
                 let mut depth = Ok(0u64);
@@ -90,8 +92,7 @@ impl Apps {
             }
             if !sc.vhost.is_empty() {
                 if let Err(why) = self.queue_followable(&svc.project, &sc.vhost) {
-                    l.note_scale(&format!("scaling on a queue is off: {why}"));
-                    l.set_wanted(0, None);
+                    unread(&l, format!("scaling on a queue is off: {why}"), false);
                     continue;
                 }
                 match self.deps.resources.depth(&sc.vhost, &sc.queue).await {
@@ -106,8 +107,7 @@ impl Apps {
             // A canvas proves ownership only where the operator placed it (as roll secrets
             // refuses links on a person's project).
             if let Err(why) = self.stream_followable(&svc.project, &sc.stream) {
-                l.note_scale(&format!("scaling on a backlog is off: {why}"));
-                l.set_wanted(0, None);
+                unread(&l, format!("scaling on a backlog is off: {why}"), false);
                 continue;
             }
             match self.deps.resources.backlog(&sc.stream, &sc.group).await {
