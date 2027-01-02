@@ -75,7 +75,7 @@ impl Minute {
     }
 
     fn is_empty(&self) -> bool {
-        self.requests == 0 && self.cpu_seconds == 0.0 && self.gb_seconds == 0.0 && self.cold_starts == 0 && self.instances_max == 0 && self.build_seconds == 0.0
+        self.requests == 0 && self.egress_bytes == 0 && self.cpu_seconds == 0.0 && self.gb_seconds == 0.0 && self.cold_starts == 0 && self.instances_max == 0 && self.build_seconds == 0.0
     }
 }
 
@@ -127,6 +127,11 @@ impl Meter {
         let i = BUCKETS_MS.iter().position(|b| latency_ms <= *b).unwrap_or(15);
         m.hist[i] += 1;
         m.egress_bytes += egress as i64;
+    }
+
+    /// What went out of a connection that goes on.
+    pub fn egress(&mut self, now_ms: i64, bytes: u64) {
+        self.at(now_ms / 60_000).egress_bytes += bytes as i64;
     }
 
     /// A request given to an instance already at its concurrency, every one being busy at

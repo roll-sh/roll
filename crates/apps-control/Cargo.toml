@@ -85,6 +85,7 @@ url.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 # Leaves for a fake interception.
 rcgen.workspace = true
 code-review.workspace = true

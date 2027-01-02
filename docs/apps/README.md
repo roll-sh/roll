@@ -2624,6 +2624,8 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   `GET …/routes?minutes=` (5–60) groups the environment's access log by method and route, an
   id-like segment folded as `:id` (a number, a UUID or hash, a generated `usr_8f3k2j9d`; never a
   word, `v2` or `page-2`) and the query dropped: requests, 5xx, 4xx, p50, p95 and the slowest.
+  A WebSocket counts as a request. How long it was open isn't a latency, here and in every alert
+  and objective; its access line says it.
   It answers the busiest, the most 5xx and the slowest (5 requests or more), 50 of each, read
   from the newest 50,000 lines (`cut` says when it stopped there) with at most 1,000 routes kept
   apart (the rest one `*`). Nothing new is stored: the proxy already writes the line. Numbers'
@@ -2634,9 +2636,13 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   sit beside the live one's, and Numbers shows "By deployment" in Routes, and each instance's in
   Instances, when more than one answered.
 - **Metering**: usage per service and environment per hour: CPU-seconds used, GB-seconds of
-  memory resident while running, requests, egress bytes, build minutes. Suspended and stopped
-  instances meter nothing. A finished minute is written once: while the database can't be reached
-  it isn't kept for later (`Apps::flush_meters`), unlike the other products' usage.
+  memory resident while running, requests, egress bytes, build minutes. A WebSocket's and a TCP
+  connection's bytes are metered once a minute while it's open and the rest when it ends
+  (`carried.rs`): a WebSocket's to the client, a TCP connection's both ways. Connections that break
+  off are counted like any other. What counts is what roll has sent, so of one that breaks off up
+  to a few MB may not have arrived. Suspended and stopped instances meter nothing. A finished
+  minute is written once: while the database can't be reached it isn't kept for later
+  (`Apps::flush_meters`), unlike the other products' usage.
 - **Prices** (roll cloud, per second of real use; the dashboard shows them and the month so
   far):
 
@@ -2902,7 +2908,7 @@ its routes") watches a route
 group as Routes shows it (`/users/:id/orders`; a path given is folded the same way) or every route
 under a prefix (`/api/*`), for one method or all, with a 5xx share (`error_pct`), a p95
 (`p95_ms`) or both. Each is judged with the same minute from the access log's last five minutes
-(20 requests at least), and fires `alert.route` once per route and kind (`errors` or `latency`; an on-call incident each)
+(20 requests at least; WebSockets don't count towards a p95's), and fires `alert.route` once per route and kind (`errors` or `latency`; an on-call incident each)
 until it clears (`alert.resolved` naming the route): a checkout failing while the rest of the
 service is fine, which the service's own share hides. `roll apps set --alert-route 'POST
 /api/checkout 5xx>=2%'` sets one (again for more, `none` for none). An objective for one route

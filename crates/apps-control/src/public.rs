@@ -3158,15 +3158,16 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
         && let Some(client_upgrade) = client_upgrade
     {
         let upstream = hyper::upgrade::on(&mut resp);
-        let live2 = live.clone();
+        let (live2, reached) = (live.clone(), began.elapsed());
         tokio::spawn(async move {
             // The socket counts as a request in flight for as long as it's open.
             let _lease = lease;
-            if let (Ok(a), Ok(b)) = tokio::join!(client_upgrade, upstream)
-                && let Ok((_, down)) = roll_net::both_ways::both_ways(&mut TokioIo::new(a), &mut TokioIo::new(b)).await
-            {
-                live2.meter.lock().request(code_sql::now_ms(), began.elapsed().as_secs_f64() * 1000.0, 101, down);
-                access.write(101, began, down, &instance, &request_id, cold, waited_ms);
+            let mut carried = crate::carried::Carried::new(live2, 101, reached, |(_, down)| down, move |down| {
+                access.count_route(101, reached);
+                access.line(101, began, down, &instance, &request_id, cold, waited_ms);
+            });
+            if let (Ok(a), Ok(b)) = tokio::join!(client_upgrade, upstream) {
+                carried.between(&mut TokioIo::new(a), &mut TokioIo::new(b)).await;
             }
         });
         return resp.map(Body::new);
@@ -3479,11 +3480,11 @@ fn by(why: &'static str, mut r: Response) -> Response {
 impl Access {
     /// A request to a route the environment's objective names (`slo.routes`): counted in that
     /// route's minute, as the line about it is written.
-    fn count_route(&self, status: u16, began: Instant) {
+    fn count_route(&self, status: u16, took: std::time::Duration) {
         let Some(tpl) = self.live.template() else { return };
         let Some(slo) = tpl.run.slo.as_ref().filter(|s| !s.routes.is_empty()) else { return };
         let route = crate::traffic::route_of(&self.seen.path);
-        let (now, ms) = (code_sql::now_ms(), began.elapsed().as_secs_f64() * 1000.0);
+        let (now, ms) = (code_sql::now_ms(), took.as_secs_f64() * 1000.0);
         let mut meter = self.live.route_meter.lock();
         for r in &slo.routes {
             let r = r.route();
@@ -3495,7 +3496,13 @@ impl Access {
 
     #[allow(clippy::too_many_arguments)]
     fn write(&self, status: u16, began: Instant, bytes: u64, instance: &str, request_id: &str, cold: bool, waited_ms: u64) {
-        self.count_route(status, began);
+        self.count_route(status, began.elapsed());
+        self.line(status, began, bytes, instance, request_id, cold, waited_ms);
+    }
+
+    /// Its line. (A socket's says how long it was open.)
+    #[allow(clippy::too_many_arguments)]
+    fn line(&self, status: u16, began: Instant, bytes: u64, instance: &str, request_id: &str, cold: bool, waited_ms: u64) {
         let s = &self.seen;
         let mut line = serde_json::json!({
             "method": s.method, "path": s.path, "status": status, "ms": began.elapsed().as_millis() as u64,
@@ -3518,7 +3525,7 @@ impl Access {
 
     /// An answer from the cache: no instance saw it, its bytes still went out.
     fn write_cached(&self, status: u16, began: Instant, bytes: u64) {
-        self.count_route(status, began);
+        self.count_route(status, began.elapsed());
         let s = &self.seen;
         let mut line = serde_json::json!({
             "method": s.method, "path": s.path, "status": status, "ms": began.elapsed().as_millis() as u64,
@@ -3530,7 +3537,7 @@ impl Access {
 
     /// An answer roll gave itself (no instance saw the request).
     fn write_by(&self, status: u16, began: Instant, by: &str) {
-        self.count_route(status, began);
+        self.count_route(status, began.elapsed());
         let s = &self.seen;
         let mut line = serde_json::json!({
             "method": s.method, "path": s.path, "status": status, "ms": began.elapsed().as_millis() as u64,

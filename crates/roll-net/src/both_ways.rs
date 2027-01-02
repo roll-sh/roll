@@ -1,7 +1,41 @@
 //! Passing one connection on to another, both ways.
 
 use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+
+/// How much was passed on so far, to `b` and to `a`. Anybody may look while it goes on, and it stays right however that ends.
+#[derive(Debug, Default)]
+pub struct Passed {
+    to_b: AtomicU64,
+    to_a: AtomicU64,
+}
+
+impl Passed {
+    pub fn so_far(&self) -> (u64, u64) {
+        (self.to_b.load(Relaxed), self.to_a.load(Relaxed))
+    }
+}
+
+/// Counts what is written.
+struct Counts<'a, W>(W, &'a AtomicU64);
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Counts<'_, W> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        let n = ready!(Pin::new(&mut self.0).poll_write(cx, b))?;
+        // (Nobody else writes here.)
+        self.1.store(self.1.load(Relaxed) + n as u64, Relaxed);
+        Poll::Ready(Ok(n))
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
 
 /// Passes what comes from `a` on to `b` and the other way round, until both have ended or one fails. How much went to `b`, and to `a`. Both
 /// ways have their turn. When one side ends the other is told so, and may go on.
@@ -10,17 +44,28 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    let ((mut from_a, mut to_a), (mut from_b, mut to_b)) = (tokio::io::split(a), tokio::io::split(b));
+    let passed = Passed::default();
+    counted(a, b, &passed).await.map(|()| passed.so_far())
+}
+
+/// [`both_ways`], which counts in `passed` as it goes.
+pub async fn counted<A, B>(a: &mut A, b: &mut B, passed: &Passed) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let ((mut from_a, to_a), (mut from_b, to_b)) = (tokio::io::split(a), tokio::io::split(b));
+    let (mut to_a, mut to_b) = (Counts(to_a, &passed.to_a), Counts(to_b, &passed.to_b));
     let there = async {
-        let n = tokio::io::copy(&mut from_a, &mut to_b).await?;
-        to_b.shutdown().await.map(|()| n)
+        tokio::io::copy(&mut from_a, &mut to_b).await?;
+        to_b.shutdown().await
     };
     let back = async {
-        let n = tokio::io::copy(&mut from_b, &mut to_a).await?;
-        to_a.shutdown().await.map(|()| n)
+        tokio::io::copy(&mut from_b, &mut to_a).await?;
+        to_a.shutdown().await
     };
     // (Each time another one of them is first.)
-    tokio::try_join!(there, back)
+    tokio::try_join!(there, back).map(|_| ())
 }
 
 #[cfg(test)]
@@ -108,5 +153,25 @@ mod tests {
         a.read_to_end(&mut all).await.unwrap();
         assert_eq!(all, b"and answered");
         assert_eq!(passes.await.unwrap().unwrap(), (5, 12));
+    }
+
+    /// One side is gone in the middle: what had gone through by then is known.
+    #[tokio::test]
+    async fn what_was_passed_on_is_counted_however_it_ends() {
+        let ((mut a, mut near), (mut b, mut far)) = (duplex(100), duplex(100));
+        let passed = std::sync::Arc::new(Passed::default());
+        let passes = tokio::spawn({
+            let passed = passed.clone();
+            async move { counted(&mut near, &mut far, &passed).await }
+        });
+        a.write_all(b"asked").await.unwrap();
+        b.read_exact(&mut [0; 5]).await.unwrap();
+        b.write_all(b"and answered").await.unwrap();
+        a.read_exact(&mut [0; 12]).await.unwrap();
+        assert_eq!(passed.so_far(), (5, 12));
+        drop(a);
+        b.write_all(b"more").await.unwrap();
+        assert!(passes.await.unwrap().is_err(), "nobody is there for that");
+        assert_eq!(passed.so_far(), (5, 12));
     }
 }
