@@ -246,6 +246,7 @@ pub async fn execute(
     p: &Prepared,
     params: &QueryParams,
 ) -> Result<Response> {
+    crate::auth::store::known(db).await?;
     let hooks = db.hooks();
     match &p.plan {
         Plan::Select(plan) => {

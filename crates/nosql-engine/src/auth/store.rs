@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use nosql_types::Dialect;
@@ -111,6 +112,8 @@ pub struct State {
     snap: RwLock<Arc<Snapshot>>,
     loaded: AtomicBool,
     dirty: AtomicBool,
+    /// Since when it isn't known what the tables hold: reading them failed, or was given up.
+    unknown: Mutex<Option<Instant>>,
     /// Serialises auth changes and reloads.
     pub(crate) write: tokio::sync::Mutex<()>,
     prepared: Mutex<HashMap<String, Arc<Prepared>>>,
@@ -136,6 +139,39 @@ impl State {
     fn fresh(&self) -> bool {
         self.loaded.load(Ordering::Acquire) && !self.dirty.load(Ordering::Acquire)
     }
+
+    /// An error if reading the tables has just failed.
+    fn may_read(&self) -> Result<()> {
+        match *self.unknown.lock() {
+            Some(since) if since.elapsed() < AGAIN => Err(super::messages::roles_unknown()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Marks the snapshot as one that nobody may go by, unless all was read.
+struct Reads<'a>(&'a State, bool);
+
+impl Drop for Reads<'_> {
+    fn drop(&mut self) {
+        *self.0.unknown.lock() = (!self.1).then(Instant::now);
+        if !self.1 {
+            self.0.mark_dirty();
+        }
+    }
+}
+
+/// So long after the tables couldn't be read nobody tries again: what comes meanwhile is refused at once.
+const AGAIN: Duration = Duration::from_millis(200);
+
+/// Before anything that goes by the roles: if the last change of them couldn't be read, they're read now. Until that has worked nobody's
+/// rights are known, and nothing is allowed.
+pub async fn known(db: &Arc<Database>) -> Result<()> {
+    if db.auth.unknown.lock().is_none() || !super::authorizer::enforcing(db) && !super::authorizer::authenticating(db) {
+        return Ok(());
+    }
+    ensure_fresh(db).await.map_err(|_| super::messages::roles_unknown())?;
+    Ok(())
 }
 
 /// Takes the auth write lock and returns a fresh snapshot.
@@ -155,16 +191,20 @@ pub async fn ensure_fresh(db: &Arc<Database>) -> Result<Arc<Snapshot>> {
     if st.fresh() {
         return Ok(st.snapshot());
     }
+    st.may_read()?;
     let _g = st.write.lock().await;
     if st.fresh() {
         return Ok(st.snapshot());
     }
-    reload(db).await
+    // (Those who stood in line while it failed once more don't try it again one after the other.)
+    st.may_read()?;
+    reload(db).await.inspect_err(|e| tracing::warn!(db = db.cfg.id, error = e.message, "the roles of a nosql database can't be read: nothing is allowed until they can"))
 }
 
 /// Reads every auth table into a new snapshot (call with `State::write` held).
 pub async fn reload(db: &Arc<Database>) -> Result<Arc<Snapshot>> {
     let st = &db.auth;
+    let mut reads = Reads(st, false);
     st.dirty.store(false, Ordering::Release);
     let d = db.dialect();
     let ks = super::tables::names(d).keyspace;
@@ -280,6 +320,7 @@ pub async fn reload(db: &Arc<Database>) -> Result<Arc<Snapshot>> {
     let s = Arc::new(s);
     *st.snap.write() = s.clone();
     st.loaded.store(true, Ordering::Release);
+    reads.1 = true;
     Ok(s)
 }
 

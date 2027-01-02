@@ -214,6 +214,11 @@ pub fn too_many_logins() -> Error {
     Error::new(ErrorCode::Overloaded, "Too many logins at once, try again")
 }
 
+/// Whoever asks while the database's roles can't be read.
+pub fn roles_unknown() -> Error {
+    Error::new(ErrorCode::Overloaded, "The roles of this database can't be read at the moment, try again")
+}
+
 /// roll's own: a longer one isn't hashed.
 pub fn password_too_long(longest: usize) -> Error {
     Error::invalid(format!("A password can't be longer than {longest} bytes"))
