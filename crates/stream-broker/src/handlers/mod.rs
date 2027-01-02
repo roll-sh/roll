@@ -43,6 +43,16 @@ pub fn now(r: impl Into<ResponseKind>) -> Handled {
     Handled { reply: Reply::Now(r.into()), throttle_ms: 0 }
 }
 
+/// Whether a request names something it has named before.
+#[derive(Default)]
+pub struct Again<T>(std::collections::HashSet<T>);
+
+impl<T: Eq + std::hash::Hash> Again<T> {
+    pub fn is(&mut self, name: T) -> bool {
+        !self.0.insert(name)
+    }
+}
+
 /// What a request names, each once: the answer says everything there is of it.
 pub fn once<T: Clone + Eq + std::hash::Hash>(names: impl IntoIterator<Item = T>) -> impl Iterator<Item = T> {
     let mut seen = std::collections::HashSet::new();

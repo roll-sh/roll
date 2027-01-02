@@ -426,6 +426,21 @@ These are planned work, not design limits:
 - **Not yet supported:** the KIP-848 consumer protocol and share groups (classic groups only), fetch
   sessions (KIP-227; clients fall back to full fetches) and ACLs (keys scope a whole stream).
 
+### What one request, connection or group may have
+
+- A batch unpacks to 64 MiB and 500,000 records and headers at most. A stream's requests that unpack
+  batches or write large HTTP answers stand in one line, few streams' at a time; who waits 30 s gets
+  an error that clients retry.
+- A fetch is answered with 55 MiB at most, and waits five minutes at most. Answers that aren't written
+  yet are 128 MiB of a stream and 256 MiB of a node; where that's used up they get smaller. A batch is
+  always whole: a large one waits for room, and one of a stream and two of a node go beyond it.
+- A connection's fetches are answered one after the other. A client that takes less than 64 KiB in five
+  minutes is disconnected.
+- 128 MiB of a stream's chunks and 256 MiB of a node's are loaded from object storage at a time.
+- A group's member brings 50 protocols and 1 MiB at most. What members bring and are assigned is 32 MiB
+  of a group, 128 MiB of a stream's groups and 256 MiB of a node's.
+- A name that a request repeats is answered once (or with an error, where Kafka does that).
+
 ## Code map
 
 | path | what |

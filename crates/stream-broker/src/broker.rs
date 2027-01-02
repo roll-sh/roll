@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use stream_log::{Chunk, CompactionPolicy, Log, LogConfig, Recovered, Retention, TailBudget, batch};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OnceCell, Semaphore, mpsc};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -39,8 +39,14 @@ pub struct Broker {
     /// What's open here with a stream's key, to end when the key is deleted.
     pub open: crate::open::Open,
     pub(crate) remote: RemoteCache,
+    /// The chunks that are being loaded, each once however many want it.
+    loading: Mutex<HashMap<String, Arc<OnceCell<Bytes>>>>,
+    /// MiB of chunks that may be loaded at a time.
+    loads: Semaphore,
     /// Memory for the tail caches of every open partition.
     pub tail_budget: Arc<TailBudget>,
+    /// Of answers with a batch for which there's no room: so many at a time have it all the same ([`Stream::beyond`]).
+    pub beyond: Arc<Semaphore>,
     /// What fetches' answers hold.
     pub answers: Arc<budget::Budget>,
     flush_tx: mpsc::UnboundedSender<FlushJob>,
@@ -66,8 +72,11 @@ pub struct Stream {
     pub egress: Bucket,
     /// Where its requests wait to unpack batches, one at a time ([`crate::records::apart`]).
     pub unpacking: crate::records::Place,
-    /// Of an answer with a batch for which there's no room: one at a time has it all the same.
+    /// Of an answer with a batch for which there's no room: one at a time has it all the same, if the
+    /// node has a place for it too ([`Broker::beyond`]).
     pub beyond: Arc<Semaphore>,
+    /// The same as [`Broker`]'s `loads`, for it alone.
+    loads: Semaphore,
     /// This node's tenure of the stream (the fleet).
     pub tenure: Tenure,
 }
@@ -306,6 +315,36 @@ fn cluster_id_for(stream_id: &str) -> String {
 }
 
 /// Chunks recently read from object storage.
+/// MiB of chunks that are loaded from object storage at a time, for a node and for one stream. (A larger one is
+/// loaded alone.)
+const LOADS: usize = 256;
+const OWN_LOADS: usize = 128;
+
+/// A chunk that's being loaded, until nobody waits for it any more or it's there.
+struct Loading<'a> {
+    b: &'a Broker,
+    key: &'a str,
+    cell: Arc<OnceCell<Bytes>>,
+}
+
+impl<'a> Loading<'a> {
+    fn of(b: &'a Broker, key: &'a str) -> Self {
+        let cell = code_sql::lock(&b.loading).entry(key.to_string()).or_default().clone();
+        Self { b, key, cell }
+    }
+}
+
+impl Drop for Loading<'_> {
+    fn drop(&mut self) {
+        let mut all = code_sql::lock(&self.b.loading);
+        // (The map's, and this one.)
+        let last = self.cell.initialized() || Arc::strong_count(&self.cell) <= 2;
+        if last && all.get(self.key).is_some_and(|c| Arc::ptr_eq(c, &self.cell)) {
+            all.remove(self.key);
+        }
+    }
+}
+
 pub(crate) struct RemoteCache {
     max: usize,
     inner: Mutex<RemoteInner>,
@@ -385,6 +424,9 @@ impl Broker {
         let (flush_tx, flush_rx) = mpsc::unbounded_channel();
         let broker = Arc::new(Self {
             remote: RemoteCache { max: config.remote_cache_bytes, inner: Mutex::default() },
+            loading: Mutex::default(),
+            loads: Semaphore::new(LOADS),
+            beyond: Arc::new(Semaphore::new(2)),
             tail_budget: TailBudget::new(config.tail_cache_total_bytes),
             answers: crate::handlers::fetch::budget(),
             groups: Groups::default(),
@@ -448,6 +490,7 @@ impl Broker {
             egress: Bucket::default(),
             unpacking: Default::default(),
             beyond: Arc::new(Semaphore::new(1)),
+            loads: Semaphore::new(OWN_LOADS),
             tenure: Tenure::default(),
         }
     }
@@ -956,10 +999,19 @@ impl Broker {
         if let Some(b) = self.remote.get(&chunk.key) {
             return Ok(b);
         }
-        stream.usage.gets.fetch_add(1, Ordering::Relaxed);
-        let data = self.objects.get(&chunk.key).await?.ok_or_else(|| MissingChunk(chunk.key.clone()))?;
-        self.remote.put(&chunk.key, data.clone());
-        Ok(data)
+        let load = Loading::of(self, &chunk.key);
+        let data = load.cell.get_or_try_init(|| async {
+            if let Some(b) = self.remote.get(&chunk.key) {
+                return Ok(b);
+            }
+            let size = (chunk.bytes >> 20) as usize + 1;
+            let _places = (stream.loads.acquire_many(size.min(OWN_LOADS) as u32).await?, self.loads.acquire_many(size.min(LOADS) as u32).await?);
+            stream.usage.gets.fetch_add(1, Ordering::Relaxed);
+            let data = self.objects.get(&chunk.key).await?.ok_or_else(|| MissingChunk(chunk.key.clone()))?;
+            self.remote.put(&chunk.key, data.clone());
+            anyhow::Ok(data)
+        });
+        data.await.cloned()
     }
 
     /// Bytes of a chunk for a background scan: from the cache if present, without filling it.

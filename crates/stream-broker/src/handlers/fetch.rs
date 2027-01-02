@@ -19,7 +19,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use stream_log::{AbortedTxn, ReadError, ReadPlan, batch, read_local_within};
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tracing::debug;
 use uuid::Uuid;
 
@@ -121,14 +121,14 @@ pub fn budget() -> Arc<Budget> {
 /// What an answer takes until it's written.
 pub struct Room {
     hold: Hold,
-    /// It's the stream's one that may go beyond the bounds ([`Stream::beyond`]).
-    beyond: Option<OwnedSemaphorePermit>,
+    /// It's the stream's one that may go beyond the bounds ([`Stream::beyond`]), and one of the node's.
+    beyond: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
 }
 
 impl Room {
     /// For `want` bytes, or for less if there isn't so much.
     fn new(ctx: &Ctx, want: usize) -> Self {
-        // (Whose the stream is isn't known here.)
+        // (Nobody knows whose a stream is: only the operator makes them.)
         let who = Who::new(&ctx.stream.id, &ctx.stream.id);
         let mut n = want;
         while n > ALWAYS {
@@ -156,12 +156,13 @@ impl Room {
 
     /// Whether the answer may come to `n` bytes, for a batch of which nothing is read yet. The first
     /// one in it may go beyond the bounds, if no other answer of the stream does.
-    fn has(&mut self, n: usize, first: bool, stream: &Stream) -> bool {
+    fn has(&mut self, n: usize, first: bool, ctx: &Ctx) -> bool {
         if n <= self.size().max(ALWAYS) || self.hold.grow(n - self.size()).is_ok() {
             return true;
         }
         if first && self.beyond.is_none() {
-            self.beyond = stream.beyond.clone().try_acquire_owned().ok();
+            let place = |of: &Arc<Semaphore>| of.clone().try_acquire_owned().ok();
+            self.beyond = place(&ctx.stream.beyond).zip(place(&ctx.b.beyond));
         }
         if first && self.beyond.is_some() {
             self.holds(n);
@@ -180,6 +181,8 @@ struct Slot {
     leader_epoch: i32,
     /// The request has named it before.
     again: bool,
+    /// Its next batch had no room when it was read last, and wants so much.
+    wants: Option<usize>,
 }
 
 /// A request may name so many more partitions than the stream has. (Each is in the answer.)
@@ -216,7 +219,7 @@ async fn run(ctx: Ctx, req: FetchRequest) -> (FetchResponse, Option<Room>) {
     let min_bytes = req.min_bytes.max(0) as usize;
 
     let mut named = HashSet::new();
-    let topics: Vec<(TopicName, Uuid, Vec<Slot>)> = req
+    let mut topics: Vec<(TopicName, Uuid, Vec<Slot>)> = req
         .topics
         .into_iter()
         .map(|t| {
@@ -232,6 +235,7 @@ async fn run(ctx: Ctx, req: FetchRequest) -> (FetchResponse, Option<Room>) {
                     offset: p.fetch_offset,
                     max_bytes: p.partition_max_bytes,
                     leader_epoch: p.current_leader_epoch,
+                    wants: None,
                 })
                 .collect();
             (t.topic, t.topic_id, slots)
@@ -261,7 +265,7 @@ async fn run(ctx: Ctx, req: FetchRequest) -> (FetchResponse, Option<Room>) {
         let mut crowded = false;
         let mut errors = false;
         let mut responses = Vec::with_capacity(topics.len());
-        for (name, id, slots) in &topics {
+        for (name, id, slots) in &mut topics {
             let mut tr = FetchableTopicResponse::default().with_topic(name.clone()).with_topic_id(*id);
             for slot in slots {
                 let mut pd = PartitionData::default()
@@ -285,15 +289,28 @@ async fn run(ctx: Ctx, req: FetchRequest) -> (FetchResponse, Option<Room>) {
                             continue;
                         }
                         let mut whole = room.size().max(ALWAYS).saturating_sub(total);
+                        // (It isn't read again only to see that there's no room yet.)
+                        if let (Some(n), Ok(log)) = (slot.wants, ctx.b.log(topic, p)) {
+                            if !room.has(total + n, total == 0, &ctx) {
+                                crowded = true;
+                                pd.high_watermark = log.high_watermark();
+                                pd.last_stable_offset = log.last_stable();
+                                pd.log_start_offset = log.log_start();
+                                tr.partitions.push(pd);
+                                continue;
+                            }
+                            whole = whole.max(n);
+                        }
                         let read = loop {
                             let r = read_raw(&ctx.b, &ctx.stream, topic, p, slot.offset, budget.max(1), whole, committed).await;
                             match r.as_ref().ok().and_then(|r| r.needs) {
-                                Some(n) if room.has(total + n, total == 0, &ctx.stream) => whole = n,
+                                Some(n) if room.has(total + n, total == 0, &ctx) => whole = n,
                                 _ => break r,
                             }
                         };
                         match read {
                             Ok(r) => {
+                                slot.wants = r.needs;
                                 crowded |= r.needs.is_some();
                                 total += r.records.len();
                                 if budget < slot.max_bytes.max(0) as usize {
