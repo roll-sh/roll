@@ -278,6 +278,42 @@ async fn consumer_group_rebalance_and_resume() {
     .await;
 }
 
+/// The stream's other groups have all the room there is for groups. A consumer that joins meanwhile tries again by itself, and has its
+/// messages once one of them goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consumer_waits_for_room_that_other_groups_have() {
+    let tb = TestBroker::start("rdk-group-room").await;
+    let addr = tb.addr.clone();
+    blocking(move || {
+        create_topic(&addr, "t", 1, &[]);
+        let p = producer(&addr, &[]);
+        send(&p, "t", "k", "v");
+        p.flush(T).unwrap();
+    })
+    .await;
+    let mut c = common::client::Conn::connect(&tb.addr).await;
+    let mut first = None;
+    for n in 0..4 {
+        let (join, sync, member) = c.group_of(&format!("g{n}"), (32 << 20) - 1).await;
+        assert_eq!((join, sync), (0, 0));
+        first.get_or_insert(member);
+    }
+    let waits = consumer(&tb.addr, "late", &[]);
+    waits.subscribe(&["t"]).unwrap();
+    let waits = blocking(move || {
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            if let Some(got) = waits.poll(Duration::from_millis(100)) {
+                panic!("it has no room yet: {:?}", got.map(|m| m.offset()));
+            }
+        }
+        waits
+    })
+    .await;
+    c.leave_group("g0", first.unwrap()).await;
+    assert_eq!(blocking(move || drain(&waits, 1)).await.len(), 1);
+}
+
 /// Offsets of which nothing is left, as compaction leaves them: at the end of the log and before more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_without_records_is_read_past() {

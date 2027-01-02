@@ -1,7 +1,7 @@
 //! A bare Kafka wire client for protocol tests: exact versions, raw frames, pipelining.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use kafka_protocol::messages::{ApiKey, RequestHeader, RequestKind, ResponseHeader, ResponseKind};
+use kafka_protocol::messages::{ApiKey, GroupId, JoinGroupRequest, LeaveGroupRequest, RequestHeader, RequestKind, ResponseHeader, ResponseKind, SyncGroupRequest, join_group_request, sync_group_request};
 use kafka_protocol::protocol::{Decodable, Encodable, HeaderVersion, Request, StrBytes};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -77,6 +77,25 @@ impl Conn {
         h.encode(&mut buf, R::header_version(version)).unwrap();
         req.encode(&mut buf, version).unwrap();
         (id, buf)
+    }
+
+    /// Join `group` as its only member, which brings next to nothing and is assigned `bytes`: what joining and syncing said, and its id.
+    pub async fn group_of(&mut self, group: &str, bytes: usize) -> (i16, i16, StrBytes) {
+        let id = GroupId(StrBytes::from_string(group.to_string()));
+        let one = join_group_request::JoinGroupRequestProtocol::default().with_name(StrBytes::from_static_str("p"));
+        let join = JoinGroupRequest::default().with_group_id(id.clone()).with_session_timeout_ms(60_000).with_rebalance_timeout_ms(5_000).with_protocol_type(StrBytes::from_static_str("consumer")).with_protocols(vec![one]);
+        let r = self.call(3, &join).await;
+        if r.error_code != 0 {
+            return (r.error_code, 0, r.member_id);
+        }
+        let to = sync_group_request::SyncGroupRequestAssignment::default().with_member_id(r.member_id.clone()).with_assignment(Bytes::from(vec![0; bytes]));
+        let sync = SyncGroupRequest::default().with_group_id(id).with_generation_id(r.generation_id).with_member_id(r.member_id.clone()).with_assignments(vec![to]);
+        (0, self.call(3, &sync).await.error_code, r.member_id)
+    }
+
+    pub async fn leave_group(&mut self, group: &str, member: StrBytes) {
+        let id = GroupId(StrBytes::from_string(group.to_string()));
+        assert_eq!(self.call(0, &LeaveGroupRequest::default().with_group_id(id).with_member_id(member)).await.error_code, 0);
     }
 
     pub async fn send<R: Request>(&mut self, version: i16, req: &R) -> i32 {

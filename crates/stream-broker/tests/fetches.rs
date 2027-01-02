@@ -206,9 +206,17 @@ async fn a_large_batch_waits_for_room() {
     let waits = tokio::spawn(async move { Conn::connect(&addr).await.call(12, &fetch("t", &[0], 1, 1, 1, 30_000)).await });
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(!waits.is_finished());
-    drop(idle);
+    // (The node has such places too. Without one it goes on waiting, whatever the stream has.)
+    let taken = tokio::spawn(tb.broker.beyond.clone().acquire_many_owned(2));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    idle.remove(2);
+    let taken = taken.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!waits.is_finished() && held() <= 101_000_000, "{}", held());
+    drop(taken);
     let r = sizes(&waits.await.unwrap());
     assert!(r[0].0 == 0 && r[0].1 > 50_000_000, "{r:?}");
+    drop(idle);
     eventually("the room is given back", || held() == 0).await;
 }
 
@@ -280,4 +288,43 @@ async fn a_fetch_names_so_many_partitions() {
     assert!(r.len() == 10_001 && r[0].0 == 0 && r[1].0 == ResponseError::UnknownTopicOrPartition.code());
     c.send(12, &names(10_002)).await;
     assert!(c.closed_within(Duration::from_secs(5)).await);
+}
+
+/// Many want the same chunk of object storage at once: it's loaded once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chunk_is_loaded_once() {
+    let tb = TestBroker::start_with("fetch-chunk", |c| c.remote_cache_bytes = 1 << 20).await;
+    let mut c = Conn::connect(&tb.addr).await;
+    create(&mut c, "t", 1).await;
+    for _ in 0..8 {
+        produce(&mut c, "t", 0, 20_000_000).await;
+    }
+    let stream = tb.broker.find_stream("test").unwrap();
+    let log = stream.topic("t").unwrap().partition(0).unwrap().loaded().unwrap();
+    eventually("a chunk", || !log.chunks().is_empty()).await;
+    let chunk = log.chunks()[0].clone();
+    let gets = || stream.usage.gets.load(std::sync::atomic::Ordering::Relaxed);
+    let before = gets();
+    let all = futures::future::join_all((0..50).map(|_| tb.broker.chunk(&stream, &chunk))).await;
+    assert!(all.iter().all(|r| r.as_ref().unwrap().len() as u64 == chunk.bytes));
+    assert_eq!(gets() - before, 1);
+    // (It doesn't fit in the cache. Who comes later loads it again.)
+    tb.broker.chunk(&stream, &chunk).await.unwrap();
+    assert_eq!(gets() - before, 2);
+    // So many wait as don't fit, by the size that the catalog has. Who gives up isn't in the way.
+    let claims = |mib: u64| stream_log::Chunk { bytes: mib << 20, ..chunk.clone() };
+    let some = stream.loads.acquire_many(40).await.unwrap();
+    for _ in 0..3 {
+        assert!(tokio::time::timeout(Duration::from_millis(200), tb.broker.chunk(&stream, &claims(100))).await.is_err(), "it doesn't wait");
+    }
+    assert_eq!(gets() - before, 2);
+    drop(some);
+    tb.broker.chunk(&stream, &claims(100)).await.unwrap();
+    tb.broker.chunk(&stream, &claims(10_000)).await.unwrap();
+    assert_eq!(gets() - before, 4);
+    // All hear of an error, from one try.
+    let nowhere = stream_log::Chunk { key: "nowhere".into(), ..chunk.clone() };
+    let all = futures::future::join_all((0..50).map(|_| tb.broker.chunk(&stream, &nowhere))).await;
+    assert!(all.iter().all(|r| r.is_err()));
+    assert_eq!(gets() - before, 5);
 }
