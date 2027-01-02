@@ -919,10 +919,7 @@ impl Drop for Handle {
 const PATIENCE: Duration = Duration::from_millis(3);
 
 fn lock_for_doc<T>(m: &Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
-    m.try_lock_for(PATIENCE).unwrap_or_else(|| {
-        thread_time::takes_long();
-        m.lock()
-    })
+    m.try_lock_for(PATIENCE).unwrap_or_else(|| thread_time::waits(|| m.lock()))
 }
 
 /// The version-map stripe of an id and the id's term hash (the codec's Bloom hash, so segment
@@ -1383,12 +1380,9 @@ impl Shard {
     }
 
     /// The writer state, for one document: another document that takes long may hold it, when a refresh waits behind that one. Who
-    /// has to wait says so ([`thread_time::takes_long`]), as it may stand on a thread that others need.
+    /// has to wait says so ([`thread_time::waits`]), as it may stand on a thread that others need.
     fn state_for_doc(&self) -> parking_lot::RwLockReadGuard<'_, State> {
-        self.inner.state.try_read_for(PATIENCE).unwrap_or_else(|| {
-            thread_time::takes_long();
-            self.inner.state.read()
-        })
+        self.inner.state.try_read_for(PATIENCE).unwrap_or_else(|| thread_time::waits(|| self.inner.state.read()))
     }
 
     /// The stripe of a document's id, likewise.
@@ -1691,10 +1685,7 @@ impl Shard {
                 let (fields, vectors) = match loc {
                     Loc::Buffer(slot, d) => {
                         let mut bytes = Vec::new();
-                        let buf = slot.buf.try_read_for(PATIENCE).unwrap_or_else(|| {
-                            thread_time::takes_long();
-                            slot.buf.read()
-                        });
+                        let buf = slot.buf.try_read_for(PATIENCE).unwrap_or_else(|| thread_time::waits(|| slot.buf.read()));
                         buf.stored(d, &mut bytes);
                         let mut v: Vec<(u32, OwnedStoredValue)> = Vec::new();
                         decode_doc(&bytes, &mut v)?;
@@ -1792,8 +1783,7 @@ impl Shard {
             // unless memory is far over budget (then they wait for it: stall control).
             let far = self.indexing_bytes() > self.inner.cfg.max_buffer_bytes.saturating_mul(2);
             if far {
-                thread_time::takes_long();
-                self.convert(false, false)?;
+                thread_time::waits(|| self.convert(false, false))?;
             } else if self.inner.cfg.merge_threads > 0 {
                 // With background threads, a thread of its own writes it: the write that crossed
                 // the budget (and the bulk request waiting on it) doesn't pay a whole segment
@@ -1849,8 +1839,7 @@ impl Shard {
             matches!(Self::resolve(&st, &stripe, id, hash, None), Current::Live { loc: Loc::Buffer(..), .. })
         };
         if buffered {
-            thread_time::takes_long();
-            self.write_buffers()?;
+            thread_time::waits(|| self.write_buffers())?;
         }
         let st = self.state_for_doc();
         Ok(Self::make_searcher(&st, 0))
@@ -1883,8 +1872,7 @@ impl Shard {
         } else if seq_no >= from {
             return Ok(());
         }
-        thread_time::takes_long();
-        self.write_buffers()
+        thread_time::waits(|| self.write_buffers())
     }
 
     fn convert(&self, all: bool, publish: bool) -> Result<bool> {

@@ -42,6 +42,8 @@ thread_local! {
     /// What to do when the work goes on for long, and when that is.
     static LONG: Cell<Option<fn()>> = const { Cell::new(None) };
     static THEN: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// What it waited since the last [`until`].
+    static WAITED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
 /// Work that goes on for so long is long, and it's said again every [`AGAIN`].
@@ -54,6 +56,7 @@ pub struct Said {
     before: Until,
     over: Option<Over>,
     long: Option<fn()>,
+    waited: Duration,
     #[cfg(debug_assertions)]
     thread: std::thread::ThreadId,
 }
@@ -66,6 +69,7 @@ pub fn until(until: Until) -> Said {
         before,
         over: OVER.take(),
         long: LONG.get(),
+        waited: WAITED.take(),
         #[cfg(debug_assertions)]
         thread: std::thread::current().id(),
     }
@@ -75,9 +79,14 @@ impl Drop for Said {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]
         assert!(std::thread::panicking() || self.thread == std::thread::current().id(), "said on one thread, taken back on another");
-        UNTIL.replace(std::mem::take(&mut self.before));
+        // (What it waited in between, whoever said so then, isn't the outer work's time either.)
+        let waited = WAITED.get();
+        let mut before = std::mem::take(&mut self.before);
+        before.at = before.at.and_then(|at| at.checked_add(waited));
+        UNTIL.replace(before);
         OVER.set(self.over);
         LONG.set(self.long);
+        WAITED.set(self.waited + waited);
         look_soon();
     }
 }
@@ -95,12 +104,23 @@ pub fn when_long(f: fn()) {
     LONG.set(Some(f));
 }
 
-/// From here on it takes long, whoever looks at the clock or not: it waits for somebody else's work, or writes much.
-pub fn takes_long() {
-    if let Some(f) = LONG.get() {
+/// `f` waits, for somebody else's work or a disk. That may take long, and isn't the work's own time: its end moves on by as much.
+pub fn waits<T>(f: impl FnOnce() -> T) -> T {
+    if let Some(long) = LONG.get() {
         THEN.set(Some(Instant::now() + AGAIN));
-        f();
+        long();
     }
+    let began = Instant::now();
+    let r = f();
+    let took = began.elapsed();
+    WAITED.set(WAITED.get() + took);
+    UNTIL.with_borrow_mut(|u| u.at = u.at.and_then(|at| at.checked_add(took)));
+    r
+}
+
+/// How long the work has waited since the last [`until`].
+pub fn waited() -> Duration {
+    WAITED.get()
 }
 
 /// Whether the work since the last [`until`] had anything to [`spend`].
@@ -196,6 +216,19 @@ mod tests {
             drop(said);
             assert_eq!((spend(1), over()), (Ok(()), None));
         }
+    }
+
+    #[test]
+    fn waiting_isnt_work() {
+        let outer = until(in_ms(50));
+        {
+            let _inner = until(super::said());
+            waits(|| std::thread::sleep(Duration::from_millis(100)));
+            assert_eq!(spend(1), Ok(()));
+        }
+        assert_eq!(spend(1), Ok(()));
+        assert!(waited() >= Duration::from_millis(100));
+        drop(outer);
     }
 
     #[test]

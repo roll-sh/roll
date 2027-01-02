@@ -14,6 +14,12 @@ fn of_process(key: &str) -> usize {
     s.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)).unwrap().parse().unwrap()
 }
 
+/// The processor time of the process, in seconds, in steps of 10 ms. (Less at the mercy of what else the machine does than a rate.)
+fn processor() -> f64 {
+    let s = std::fs::read_to_string("/proc/self/stat").unwrap();
+    s.rsplit(')').next().unwrap().split_whitespace().skip(11).take(2).map(|t| t.parse::<f64>().unwrap()).sum::<f64>() / 100.0
+}
+
 fn bulk(from: usize, n: usize) -> String {
     (from..from + n).map(|i| format!("{{\"index\":{{}}}}\n{{\"k\":\"k{}\",\"n\":{i},\"s\":\"some words of text number {i} and word{}\"}}\n", i % 100, i % 1000)).collect()
 }
@@ -57,7 +63,7 @@ async fn ordinary_requests_at_once() {
         ("PUT and DELETE index", |i| (if i % 2 == 0 { "PUT" } else { "DELETE" }, format!("/new{}", i / 2), String::new())),
     ];
     for (name, make) in kinds {
-        let (next, began) = (Arc::new(AtomicUsize::new(0)), Instant::now());
+        let (next, began, cpu) = (Arc::new(AtomicUsize::new(0)), Instant::now(), processor());
         // (Two that belong together stay with one asker.)
         let pairs = name.starts_with("PUT and");
         let askers: Vec<_> = (0..AT_ONCE)
@@ -88,10 +94,10 @@ async fn ordinary_requests_at_once() {
             took.extend(t);
             threads = threads.max(m);
         }
-        let all = began.elapsed();
+        let (all, cpu) = (began.elapsed(), processor() - cpu);
         took.sort_unstable();
         let at = |p: f64| took[((took.len() - 1) as f64 * p) as usize].as_secs_f64() * 1e3;
-        println!("{name:<22} {:>8.0} /s  p50 {:>7.3} ms  p99 {:>7.3} ms  threads {threads:>3}  memory {:>4} MB", took.len() as f64 / all.as_secs_f64(), at(0.5), at(0.99), of_process("VmRSS:") / 1024);
+        println!("{name:<22} {:>8.0} /s  processor {:>7.1} us  p50 {:>7.3} ms  p99 {:>7.3} ms  threads {threads:>3}  memory {:>4} MB", took.len() as f64 / all.as_secs_f64(), cpu * 1e6 / took.len() as f64, at(0.5), at(0.99), of_process("VmRSS:") / 1024);
     }
 }
 

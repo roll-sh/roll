@@ -107,7 +107,7 @@ pub(crate) fn timed<T>(cluster: &Cluster, f: impl FnOnce() -> T) -> (T, Option<L
     let r = f();
     let (Some(share), Some(left)) = (share, left) else { return (r, None) };
     if thread_time::looked() {
-        let took = began.elapsed().as_nanos() as u64;
+        let took = began.elapsed().saturating_sub(thread_time::waited()).as_nanos() as u64;
         let _ = share.left.try_update(Relaxed, Relaxed, |left| Some(left.saturating_sub(took)));
     }
     let behind = share.many && left < share.most / 2;

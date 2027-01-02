@@ -437,6 +437,10 @@ impl JavaRegex {
             }
             return true;
         }
+        // (A search of its own may take few steps, and there may be very many.)
+        if thread_time::spend(1).is_err() {
+            return false;
+        }
         let mut bt = Backtracker::new(text, self.groups, start, &mut caps.scratch);
         let mut s = start;
         let found = loop {
