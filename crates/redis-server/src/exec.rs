@@ -10,6 +10,7 @@ use redis_engine::commands::replication::ServerAction;
 use redis_engine::commands::scripting::is_kill;
 use redis_engine::{Client, Outcome, Reply, Sink};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use tokio::sync::mpsc;
 
 pub struct Detached {
@@ -19,6 +20,18 @@ pub struct Detached {
     pub db: Arc<Database>,
     rx: mpsc::UnboundedReceiver<Msg>,
 }
+
+/// What was written may be stored or not: its database left this node before that was known.
+#[derive(Clone, Copy, Debug)]
+pub struct Unsure;
+
+impl std::fmt::Display for Unsure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ERR the database went to another node before this was known to be stored, so it may be stored or not: look before you send it again")
+    }
+}
+
+impl std::error::Error for Unsure {}
 
 impl Detached {
     pub fn new(session: &Session, addr: &str) -> Self {
@@ -33,7 +46,20 @@ impl Detached {
 
     /// Run `cmds` in order, waiting out any that block. Replies of blocked commands come back
     /// as `Reply::Raw` (already RESP-encoded for the client's protocol).
-    pub async fn run(&mut self, cmds: Vec<Vec<Bytes>>) -> Vec<Reply> {
+    ///
+    /// If one wrote and the database keeps its writes before it answers (`sync_writes`), the replies are only there once that is stored, as on
+    /// a connection. If it never is, nothing of them may be told.
+    pub async fn run(&mut self, cmds: Vec<Vec<Bytes>>) -> Result<Vec<Reply>, Unsure> {
+        let (out, wrote) = self.run_all(cmds).await;
+        match wrote {
+            Some(until) if !self.db.kept(until).await => Err(Unsure),
+            _ => Ok(out),
+        }
+    }
+
+    /// The replies, and up to where the write stream has what was written, if anything was.
+    async fn run_all(&mut self, cmds: Vec<Vec<Bytes>>) -> (Vec<Reply>, Option<u64>) {
+        let mut wrote = None;
         let mut out = Vec::with_capacity(cmds.len());
         let mut it = cmds.into_iter().peekable();
         while it.peek().is_some() {
@@ -51,6 +77,8 @@ impl Detached {
                 match ran {
                     Ok(ran) => {
                         actions = ran.actions;
+                        // (It's published as the engine is let go of, which has happened by now.)
+                        wrote = ran.wrote.then(|| self.db.stream_offset()).or(wrote);
                         match ran.out {
                             Outcome::Reply(r) => out.push(r),
                             Outcome::Blocked => blocked = Some(ran.deadline.unwrap_or(0)),
@@ -82,23 +110,35 @@ impl Detached {
                         break;
                     }
                 }
+                let writes = eng.wrote();
+                drop(eng);
+                wrote = writes.then(|| self.db.stream_offset()).or(wrote);
             }
             if actions.iter().any(|a| matches!(a, ServerAction::Restart { .. } | ServerAction::LdbFork { .. }))
                 && let Some(r) = out.last_mut()
             {
                 *r = Reply::error("ERR this needs a connection of its own");
             }
+            let (before, acts) = (self.db.stream_offset(), !actions.is_empty());
             if let Err(e) = crate::conn::carry_out(&self.db, actions, crate::repl::psync::DEFAULT_PORT).await
                 && let Some(r) = out.last_mut()
             {
                 *r = e;
             }
+            let after = self.db.stream_offset();
+            wrote = (acts && after > before).then_some(after).or(wrote);
             self.db.touch(1);
             if let Some(deadline) = blocked {
                 out.push(self.wait_unblock(deadline).await);
+                // (Whoever woke it took something for it, or a timeout did nothing. That is told before it's published: the engine is theirs until
+                // then.)
+                if self.db.sync_writes.load(Relaxed) {
+                    drop(self.db.engine_async(0).await);
+                    wrote = Some(self.db.stream_offset());
+                }
             }
         }
-        out
+        (out, wrote)
     }
 
     async fn wait_unblock(&mut self, mut deadline: i64) -> Reply {

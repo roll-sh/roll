@@ -13,6 +13,7 @@
 //! over with nothing lost and nothing but one reconnect for its clients; two nodes that both serve
 //! a database can't both make writes durable.
 
+
 use bytes::Bytes;
 use redis_control::cluster::Front;
 use redis_control::store::Store;

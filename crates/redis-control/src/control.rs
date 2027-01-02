@@ -781,7 +781,8 @@ impl Control {
         let user = db.acl.read().default_user();
         let session = redis_server::Session::new(db, user).ok_or_else(|| ControlError::Conflict("database is restarting; retry".into()))?;
         let mut x = redis_server::exec::Detached::new(&session, "console");
-        Ok(x.run(vec![args]).await.pop().unwrap_or(redis_engine::Reply::Nil))
+        let mut replies = x.run(vec![args]).await.map_err(anyhow::Error::from)?;
+        Ok(replies.pop().unwrap_or(redis_engine::Reply::Nil))
     }
 
     pub fn usage(&self, id: &str, days: i64) -> Result<Usage> {

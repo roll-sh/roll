@@ -1031,11 +1031,7 @@ impl Conn {
             db.touch(n);
             if db.sync_writes.load(Ordering::Relaxed) {
                 let after = db.stream_offset();
-                let durability = db.durability.lock().clone();
-                if after > before
-                    && let Some(d) = durability
-                    && !d.wait(after, None).await
-                {
+                if after > before && !db.kept(after).await {
                     // It never became durable here (another node took the database over):
                     // nothing of this batch may be acknowledged.
                     self.drop_output();
@@ -1108,7 +1104,7 @@ impl Conn {
         let client = std::mem::replace(&mut self.client, Client::new(0));
         let (client, args, ran) = crate::long::command(db, client, args).await;
         self.client = client;
-        let Ran { out, pushes, actions: acts, deadline } = match ran {
+        let Ran { out, pushes, actions: acts, deadline, .. } = match ran {
             Ok(ran) => ran,
             Err(why) => {
                 if why == Refused::Busy && db.shard(0).scripts.debugging.load(Ordering::SeqCst) {

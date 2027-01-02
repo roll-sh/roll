@@ -19,7 +19,7 @@
 
 use crate::database::Database;
 use crate::directory::{AuthError, AuthRequest, Directory, Session};
-use crate::exec::Detached;
+use crate::exec::{Detached, Unsure};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
@@ -397,9 +397,17 @@ fn resp2_response(session: &Session, replies: &[Reply]) -> Response {
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream")], out.freeze()).into_response()
 }
 
+/// (Not one that clients send again by themselves.)
+fn unsure(e: Unsure) -> Response {
+    error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
 async fn single(session: &Session, addr: &str, cmd: Vec<Bytes>, opts: &Opts) -> Response {
     let mut d = Detached::new(session, addr);
-    let replies = d.run(vec![cmd]).await;
+    let replies = match d.run(vec![cmd]).await {
+        Ok(r) => r,
+        Err(e) => return unsure(e),
+    };
     if opts.resp2 {
         return resp2_response(session, &replies);
     }
@@ -412,7 +420,10 @@ async fn single(session: &Session, addr: &str, cmd: Vec<Bytes>, opts: &Opts) -> 
 
 async fn pipeline(session: &Session, addr: &str, cmds: Vec<Vec<Bytes>>, opts: &Opts) -> Response {
     let mut d = Detached::new(session, addr);
-    let replies = d.run(cmds).await;
+    let replies = match d.run(cmds).await {
+        Ok(r) => r,
+        Err(e) => return unsure(e),
+    };
     if opts.resp2 {
         return resp2_response(session, &replies);
     }
@@ -426,7 +437,10 @@ async fn multi_exec(session: &Session, addr: &str, cmds: Vec<Vec<Bytes>>, opts: 
     all.push(vec![Bytes::from_static(b"MULTI")]);
     all.extend(cmds);
     all.push(vec![Bytes::from_static(b"EXEC")]);
-    let mut replies = d.run(all).await;
+    let mut replies = match d.run(all).await {
+        Ok(r) => r,
+        Err(e) => return unsure(e),
+    };
     let exec = replies.pop().unwrap_or(Reply::Nil);
     if let Some(e) = error_text(&exec) {
         // EXECABORT: report the queueing error that caused it.
@@ -446,7 +460,10 @@ async fn multi_exec(session: &Session, addr: &str, cmds: Vec<Vec<Bytes>>, opts: 
 /// Server-Sent Events: `data: message,<channel>,<payload>` per message (Upstash's format).
 async fn stream(session: &Session, addr: &str, cmd: Vec<Bytes>) -> Response {
     let mut d = Detached::new(session, addr);
-    let replies = d.run(vec![cmd]).await;
+    let replies = match d.run(vec![cmd]).await {
+        Ok(r) => r,
+        Err(e) => return unsure(e),
+    };
     let mut first = Vec::new();
     for r in &replies {
         if let Some(e) = error_text(r) {
