@@ -233,6 +233,18 @@ fn git_response(content_type: &'static str, body: Body) -> Response {
     r
 }
 
+/// A client that waits for its pack hears so much so often: git gives up on a server that sends less than `http.lowSpeedLimit` bytes a second for
+/// `http.lowSpeedTime`, and people set 1,000.
+const ALIVE_EVERY: Duration = Duration::from_secs(1);
+const ALIVE_BYTES: usize = 1500;
+/// An empty packet of the pack, as git's own server sends while it packs (`uploadpack.keepAlive`): every client knows it, and nobody is told of it.
+const ALIVE: &[u8] = b"0005\x01";
+/// An empty one of progress, for where lines of the protocol are still to come, in the same band as the pack. Some clients' libraries hand
+/// each of these on.
+const ALIVE_BEFORE: &[u8] = b"0005\x02";
+/// Each time so many have gone by, who wants to see progress is told in words.
+const SAYS_EVERY: u32 = 10;
+
 /// How long a client may take nothing of an answer that was ready at once.
 const TAKES_WITHIN: Duration = Duration::from_secs(300);
 
@@ -1094,6 +1106,7 @@ async fn stream_pack(
     // Without sideband-all, shallow-info must precede the first multiplexed packet.
     let shallow = f.deepen_requested || !f.req.client_shallow.is_empty();
     let early = !shallow || f.sideband_all;
+    let alive = if shallow && f.sideband_all { ALIVE_BEFORE } else { ALIVE };
     let (tx, rx) = mpsc::channel::<Frame>(FRAMES);
     let rx = Arc::new(Mutex::new(Some(rx)));
     let place = Arc::new(place);
@@ -1121,7 +1134,7 @@ async fn stream_pack(
             if progress {
                 pktline::write_band(&mut prefix, BAND_PROGRESS, b"roll: enumerating objects\n");
             } else if f.sideband_all && shallow {
-                prefix.extend_from_slice(b"0005\x02");
+                prefix.extend_from_slice(ALIVE_BEFORE);
             }
             if tx.send(Ok(prefix.split().freeze())).await.is_err() {
                 return;
@@ -1381,6 +1394,8 @@ async fn stream_pack(
         if sideband {
             pktline::flush(&mut last);
         }
+        // (After its end nothing may come any more, so the channel closes right behind it.)
+        drop(objects);
         let _ = tx.send(Ok(last.freeze())).await;
     };
     tokio::spawn(async move {
@@ -1393,15 +1408,14 @@ async fn stream_pack(
             () = gone.closed() => {}
         }
     });
-    // Keep an idle HTTP connection alive even for --quiet. An empty band 2 is
-    // git's keepalive. Never interleave it with raw pack bytes or shallow-info.
-    let keepalive = if progress {
-        let mut packet = BytesMut::new();
-        pktline::write_band(&mut packet, BAND_PROGRESS, b"roll: preparing pack...\r");
-        packet.freeze()
-    } else {
-        Bytes::from_static(b"0005\x02")
-    };
+    // Keep an idle HTTP connection alive even for --quiet. Never interleave it with raw pack bytes or shallow-info.
+    let keepalive = Bytes::from(alive.repeat(ALIVE_BYTES.div_ceil(alive.len())));
+    let mut says = BytesMut::new();
+    if progress {
+        pktline::write_band(&mut says, BAND_PROGRESS, b"roll: preparing pack...\r");
+    }
+    says.extend_from_slice(&keepalive);
+    let says = says.freeze();
     // (Locked only while it's looked at, so that a client that takes nothing can be given up.)
     let client = Client(rx);
     let next = move || {
@@ -1411,15 +1425,22 @@ async fn stream_pack(
             None => std::task::Poll::Ready(Some(Err(std::io::ErrorKind::TimedOut.into()))),
         })
     };
-    Ok(Body::from_stream(futures::stream::unfold((next, early, keepalive), move |(next, ready, keepalive)| async move {
-        let item = if sideband && ready {
-            tokio::time::timeout(Duration::from_secs(10), next()).await
-                .unwrap_or_else(|_| Some(Ok(keepalive.clone())))
-        } else {
-            next().await
-        };
-        item.map(|item| (item, (next, true, keepalive)))
-    })))
+    let alive = move |idle: u32| if idle.is_multiple_of(SAYS_EVERY) { says.clone() } else { keepalive.clone() };
+    // The first piece is always waited for: it says what follows, and git reads that before it looks for packets of progress.
+    let first = futures::stream::once(next());
+    let rest = futures::stream::unfold((next, 0), move |(next, idle)| {
+        let alive = alive.clone();
+        async move {
+            if !sideband {
+                return next().await.map(|item| (item, (next, 0)));
+            }
+            match tokio::time::timeout(ALIVE_EVERY, next()).await {
+                Ok(item) => item.map(|item| (item, (next, 0))),
+                Err(_) => Some((Ok(alive(idle + 1)), (next, idle + 1))),
+            }
+        }
+    });
+    Ok(Body::from_stream(first.filter_map(std::future::ready).chain(rest)))
 }
 
 fn fail(sideband: bool, msg: &str) -> Bytes {

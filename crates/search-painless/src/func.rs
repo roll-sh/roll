@@ -174,6 +174,7 @@ fn check_target(vm: &mut Vm, target: &Target, param: Ty) -> Result<(), Thrown> {
 
 /// Calls a function value with arguments.
 pub fn call(vm: &mut Vm, f: &Value, args: &[Value]) -> VR {
+    crate::guard::work(1)?;
     let fr = match f {
         Value::Obj(o) => match &**o {
             Obj::Function(fr) => fr,

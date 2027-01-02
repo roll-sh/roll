@@ -234,6 +234,41 @@ async fn idempotency_key_and_message_id_dedup() {
     assert_eq!(m[0]["headers"]["x-deduplication-header"], "d1");
 }
 
+/// A message that wasn't confirmed is published when its request is sent again, under the same key or with the same id. One that was
+/// confirmed isn't published twice.
+#[tokio::test]
+async fn what_wasnt_confirmed_is_published_when_it_is_sent_again() {
+    let h = H::start().await;
+    h.queue("small", json!({"arguments": {"x-max-length": 2, "x-overflow": "reject-publish"}})).await;
+    let path = "/v1/vhosts/%2F/queues/small/messages";
+    let three = json!({"messages": [{"body": "a"}, {"body": "b"}, {"body": "c"}]});
+    let keyed = || h.send(h.http.post(h.url(path)).basic_auth("guest", Some("guest")).header("Idempotency-Key", "k").json(&three));
+    let stored = |v: &Value| v["results"].as_array().unwrap().iter().map(|r| r["confirmed"] == true).collect::<Vec<_>>();
+    let taken = async || {
+        let got = h.receive("small", json!({"max": 10})).await;
+        let (s, v) = h.post("/v1/vhosts/%2F/queues/small/ack", json!({"receipts": got.iter().map(|m| &m["receipt"]).collect::<Vec<_>>()})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        got.iter().map(|m| m["body"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let (_, first) = keyed().await;
+    assert_eq!(stored(&first), [true, true, false]);
+    let (_, full) = h.post(path, json!({"id": "one", "body": "d"})).await;
+    assert_eq!(full["confirmed"], false);
+    assert_eq!(taken().await, ["a", "b"]);
+
+    let (_, again) = keyed().await;
+    assert_eq!(stored(&again), [true, true, true]);
+    assert_eq!((&again["results"][0], &again["results"][1]), (&first["results"][0], &first["results"][1]));
+    let (_, one) = h.post(path, json!({"id": "one", "body": "d"})).await;
+    assert_eq!(one, json!({"id": "one", "routed": true, "confirmed": true}));
+    assert_eq!(taken().await, ["c", "d"]);
+
+    // Now that all of it is confirmed it's only answered.
+    assert_eq!(keyed().await.1, again);
+    assert_eq!(h.post(path, json!({"id": "one", "body": "d"})).await.1["duplicate"], true);
+    h.wait_depth("small", (0, 0)).await;
+}
+
 #[tokio::test]
 async fn long_poll_wakes_on_publish() {
     let h = Arc::new(H::start().await);

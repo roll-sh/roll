@@ -11,6 +11,7 @@ pub(crate) mod dml;
 mod expr;
 pub(crate) use expr::{argument_values, domain_tag, numeric_const};
 pub(crate) mod fold;
+pub(crate) mod kept_rules;
 pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, body_of, conflict_of, NO_COLLATION, wants_collation, indeterminate_eq, no_collation, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
 pub use expr::{check_folds, is_whole_row, nullable_whole_row};
@@ -863,7 +864,7 @@ impl HashKey {
 }
 
 /// What pull_up_sublinks and pull_up_subqueries ask of a sub-select's query that its plan no longer tells.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Written {
     /// Its FROM clause reads the query around: a condition of a JOIN, a LATERAL sub-select, a function's argument.
     from_reads: bool,

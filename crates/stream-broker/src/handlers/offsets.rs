@@ -31,7 +31,7 @@ pub async fn offset_for_timestamp(b: &Broker, stream: &Stream, topic: &Topic, p:
 /// Read forward from `offset` to the first record at or after `ts`.
 async fn scan(b: &Broker, stream: &Stream, topic: &Topic, p: &Partition, mut offset: i64, ts: i64) -> anyhow::Result<Option<(i64, i64)>> {
     for _ in 0..10_000 {
-        let r = read_raw(b, stream, topic, p, offset, SCAN_BYTES, false).await.map_err(|(e, _, _)| anyhow::anyhow!(e.message()))?;
+        let r = read_raw(b, stream, topic, p, offset, SCAN_BYTES, usize::MAX, false).await.map_err(|(e, _, _)| anyhow::anyhow!(e.message()))?;
         if r.records.is_empty() {
             return Ok(None);
         }
@@ -48,7 +48,7 @@ async fn scan(b: &Broker, stream: &Stream, topic: &Topic, p: &Partition, mut off
                 });
                 read.map(|()| found)
             };
-            let found = records::apart(h.compression() != 0, find).await?;
+            let found = records::apart(&stream.unpacking, h.compression() != 0, find).await?;
             if let Some(found) = found.with_context(|| format!("the batch at offset {}", h.base_offset))? {
                 return Ok(Some(found));
             }

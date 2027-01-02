@@ -827,6 +827,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
     if s.table.foreign.is_some() {
         return open_foreign(s, need, ctx);
     }
+    super::sizing::opens(s.table.oid, ctx)?;
     let raw_need = need;
     let need = scan_need(s, need, ctx);
     // (What the nodes above read, when the scan decodes a mask: before its filter's columns. Only
@@ -10012,6 +10013,7 @@ impl Node for ScanNode {
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
         // `open_scan`'s check, then its ranges and binding (`rescan_index`'s).
         let s: &ScanPlan = &self.plan;
+        super::sizing::opens(s.table.oid, ctx)?;
         // (The catalog by reference: a count every session's statements write.)
         if let Some(name) = ctx.with_catalog(|cat| cat.views.get(&s.table.oid).filter(|v| !v.populated).map(|v| v.name.clone())) {
             return Err(Error::new(

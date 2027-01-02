@@ -779,7 +779,9 @@ also from a clone of an older default branch. It doesn't help a clone that has o
 
 Upload-pack starts the pack section before planning when the protocol permits. Protocol v2
 clients that negotiate `sideband-all` can also receive progress before shallow boundaries.
-An idle sideband sends a keepalive every ten seconds. A disconnect drops the producer.
+While a pack is prepared, an idle sideband sends 1,500 bytes of empty data packets every second, as git's own server
+sends one every five seconds. No client shows them. So a client with
+`http.lowSpeedLimit` at 1,000 stays, however long the plan takes. A disconnect drops the producer.
 
 Git reads run on blocking threads, including routing, synchronous SQL, planning, prefetch and
 compression. The HTTP runtime can still serve health checks. Each node starts eight reads at a

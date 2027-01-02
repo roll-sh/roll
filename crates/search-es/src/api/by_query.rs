@@ -955,7 +955,7 @@ fn run_doc_script(ctx: &Ctx, bound: &crate::scripting::Bound, kind: CtxKind, d: 
     let mut inst = sc.instance();
     inst.set_params(&bound.params);
     inst.set_var("ctx", cv.clone());
-    inst.execute(&mut NoHost).map_err(crate::scripting::script_error)?;
+    crate::computing::for_a_document(ctx.cluster, || inst.execute(&mut NoHost).map_err(crate::scripting::script_error))?;
     let c = ctx_of(&cv).ok_or_else(|| EsError::illegal_state("script lost its ctx"))?;
     match c.op().unwrap_or_default().as_str() {
         "noop" | "none" => Ok(Op::Noop),

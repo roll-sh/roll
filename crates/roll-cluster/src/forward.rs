@@ -2,7 +2,7 @@
 
 use crate::cluster::{Ask, Cluster, Guard, Node, Route, Said};
 use crate::hop::answer;
-use crate::keep::{Counted, Filled, Keep, Passed, Place, Visitor, fill, read_off};
+use crate::keep::{Counted, Filled, Keep, Once, Passed, Place, Visitor, fill, read_off};
 use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, INDEXING_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER, UNAVAILABLE_HEADER, VerifyError};
 use crate::{Error, Result};
 use axum::body::{Body, HttpBody};
@@ -252,6 +252,64 @@ fn path_and_query(uri: &axum::http::Uri, ext: &axum::http::Extensions) -> String
     uri.path_and_query().map_or("/", |p| p.as_str()).to_string()
 }
 
+/// The answer to a request for a host where somebody's own pages are (a preview, a sandbox), if its path is under `/internal`, which is roll's.
+pub fn kept_for_nodes(req: &Request) -> Option<Response> {
+    let path = path_and_query(req.uri(), req.extensions());
+    let path = path.split('?').next().unwrap_or_default();
+    (path == "/internal" || path.starts_with("/internal/")).then(|| plain(StatusCode::NOT_FOUND, "paths that begin with /internal/ can't be opened at this address\n"))
+}
+
+/// Where a request with this path and query goes on at `node` (its URL), and the path and query as they're sent. `None`: written as a
+/// URL they'd be another address than the one that was asked for. (A parser may write a character another way, `'` as `%27`; the
+/// address stays the same.)
+fn onward(node: &str, path_and_query: &str) -> Option<(reqwest::Url, String)> {
+    let node = node.trim_end_matches('/');
+    let url = reqwest::Url::parse(&format!("{node}{path_and_query}")).ok()?;
+    let sent = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_string(),
+    };
+    let base = reqwest::Url::parse(node).ok()?;
+    let sent_here = match base.path() {
+        "/" => sent.as_str(),
+        under => sent.strip_prefix(under)?,
+    };
+    let same = |a: &str, b: &str| unescaped(a) == unescaped(b) && a.matches('/').count() == b.matches('/').count();
+    let (asked, is) = (path_and_query.split_once('?'), sent_here.split_once('?'));
+    let whole = path_and_query.starts_with('/')
+        && url.origin() == base.origin()
+        && url.fragment().is_none()
+        && match (asked, is) {
+            (Some((path, query)), Some((p, q))) => same(path, p) && same(query, q),
+            (None, None) => same(path_and_query, sent_here),
+            _ => false,
+        };
+    whole.then_some((url, sent))
+}
+
+/// The bytes that `s` stands for, `%2F` and the like undone.
+fn unescaped(s: &str) -> Vec<u8> {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
+    while i < b.len() {
+        let hex = |at: usize| b.get(at).and_then(|c| char::from(*c).to_digit(16));
+        match (b[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(a), Some(c)) => {
+                out.push((a * 16 + c) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn no_way_on() -> Response {
+    plain(StatusCode::BAD_REQUEST, "the address can't be passed on as it is: it holds `.` or `..` parts, or characters that an address can't have\n")
+}
+
 const HOP_BY_HOP: [&str; 10] =
     ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "expect"];
 
@@ -301,6 +359,9 @@ impl Cluster {
         let carry = Carry::of(req.extensions());
         let (parts, body) = req.into_parts();
         let pq = path_and_query(&parts.uri, &parts.extensions);
+        if onward(&to.url, &pq).is_none() {
+            return no_way_on();
+        }
         if is_upgrade(&parts.headers) {
             for attempt in 0..2 {
                 match self.send_upgrade(to, &parts, &pq, hops, &carry).await {
@@ -409,6 +470,10 @@ impl Cluster {
                             return disagree();
                         }
                         let p = parts.as_ref().expect("parts are taken only on return");
+                        // (Before any of its body is read.)
+                        if onward(&node.url, &pq).is_none() {
+                            return no_way_on();
+                        }
                         if is_upgrade(&p.headers) {
                             // An upgrade (a WebSocket) carries no body: nothing to buffer or spend.
                             match self.send_upgrade(&node, p, &pq, hops, &carry).await {
@@ -603,15 +668,8 @@ impl Cluster {
         hops: u8,
         carry: &Carry,
     ) -> std::result::Result<Response, Failed> {
-        let url = match reqwest::Url::parse(&format!("{}{}", to.url.trim_end_matches('/'), pq)) {
-            Ok(u) => u,
-            Err(e) => return Ok(plain(StatusCode::BAD_GATEWAY, format!("bad node url {}: {e}\n", to.url))),
-        };
-        // Sign what will actually be on the wire (the URL parser may normalize the path).
-        let sent_pq = match url.query() {
-            Some(q) => format!("{}?{q}", url.path()),
-            None => url.path().to_string(),
-        };
+        // (Signed is what goes on the wire.)
+        let Some((url, sent_pq)) = onward(&to.url, pq) else { return Ok(no_way_on()) };
         let mut headers = HeaderMap::new();
         copy_headers(&parts.headers, &mut headers, true, buffered);
         if !headers.contains_key(header::HOST)
@@ -628,7 +686,7 @@ impl Cluster {
             r = req.send() => r,
             () = self.inner.gone(&to.url) => {
                 let why = "it is gone, and hadn't answered";
-                return if buffered && idempotent(&parts.method) { Err(Failed::Connect(why.into())) } else { Ok(forward_failed(to, why)) };
+                return if buffered && idempotent(parts) { Err(Failed::Connect(why.into())) } else { Ok(forward_failed(to, why)) };
             }
         };
         match answered {
@@ -652,7 +710,7 @@ impl Cluster {
             }
             // A pooled connection the other side closed as we reused it (or one that broke
             // before an answer came): an idempotent request whose body we kept can go again.
-            Err(e) if buffered && idempotent(&parts.method) => {
+            Err(e) if buffered && idempotent(parts) => {
                 tracing::info!(to = %to.id, error = %chain(&e), "forwarded request failed before an answer; it will be sent again");
                 Err(Failed::Connect(chain(&e)))
             }
@@ -667,20 +725,14 @@ impl Cluster {
     /// upgraded, bytes are copied both ways until either side closes. Any other answer comes back
     /// as it is.
     async fn send_upgrade(&self, to: &Node, parts: &Parts, pq: &str, hops: u8, carry: &Carry) -> std::result::Result<Response, Failed> {
-        let url = match reqwest::Url::parse(&format!("{}{}", to.url.trim_end_matches('/'), pq)) {
-            Ok(u) => u,
-            Err(e) => return Ok(plain(StatusCode::BAD_GATEWAY, format!("bad node url {}: {e}\n", to.url))),
-        };
+        // (Signed is what goes on the wire.)
+        let Some((url, sent_pq)) = onward(&to.url, pq) else { return Ok(no_way_on()) };
         let (Some(host), Some(port)) = (url.host_str().map(str::to_string), url.port_or_known_default()) else {
             return Ok(plain(StatusCode::BAD_GATEWAY, format!("bad node url {}\n", to.url)));
         };
         if url.scheme() != "http" {
             return Ok(plain(StatusCode::BAD_GATEWAY, format!("upgrades are forwarded over http only, not to {}\n", to.url)));
         }
-        let sent_pq = match url.query() {
-            Some(q) => format!("{}?{q}", url.path()),
-            None => url.path().to_string(),
-        };
         let connect = tokio::time::timeout(self.inner.cfg.connect_timeout, tokio::net::TcpStream::connect((host.as_str(), port)));
         let stream = match connect.await {
             Ok(Ok(s)) => s,
@@ -725,7 +777,7 @@ impl Cluster {
         };
         let mut resp = match answered {
             Ok(r) => r,
-            Err(e) if idempotent(&parts.method) => return Err(Failed::Connect(e)),
+            Err(e) if idempotent(parts) => return Err(Failed::Connect(e)),
             // It may have run: also what asks for an upgrade isn't sent again then.
             Err(e) => return Ok(forward_failed(to, &e)),
         };
@@ -831,10 +883,10 @@ fn never_sent(e: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
-/// Methods that may be sent twice: they don't change anything (RFC 9110 safe methods; PUT and
-/// DELETE are idempotent in principle but answer differently the second time).
-fn idempotent(m: &Method) -> bool {
-    matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS)
+/// Requests that may be sent twice: their methods don't change anything (RFC 9110 safe methods; PUT and
+/// DELETE are idempotent in principle but answer differently the second time), and nobody said that this one may ([`Once`]).
+fn idempotent(p: &Parts) -> bool {
+    matches!(p.method, Method::GET | Method::HEAD | Method::OPTIONS) && p.extensions.get::<Once>().is_none()
 }
 
 /// An HTTP/1.1 upgrade request: `Connection: upgrade` and an `Upgrade` protocol.
@@ -944,4 +996,52 @@ fn accept(req: &mut Request, f: Forwarded) {
         roll_auth::mcp::from_hop(req.extensions_mut(), via);
     }
     req.extensions_mut().insert(f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_of_somebodys_pages_has_no_path_of_the_nodes() {
+        let kept = |uri: &str| kept_for_nodes(&Request::builder().uri(uri).body(Body::empty()).unwrap()).map(|r| r.status());
+        for theirs in ["/", "/internals", "/a/internal/b", "/?a=/internal/b", "//internal/a", "/Internal/a", "http://a.example/internal-docs"] {
+            assert_eq!(kept(theirs), None, "{theirs}");
+        }
+        for ours in ["/internal", "/internal/", "/internal?a", "/internal/a/b?c", "http://a.example/internal/a"] {
+            assert_eq!(kept(ours), Some(StatusCode::NOT_FOUND), "{ours}");
+        }
+        // By the path it goes on with, whatever a router took off it.
+        let mut nested = Request::builder().uri("/a").body(Body::empty()).unwrap();
+        nested.extensions_mut().insert(OriginalUri("/internal/a".parse().unwrap()));
+        assert!(kept_for_nodes(&nested).is_some());
+    }
+
+    /// What arrives is what was asked for, however a character of it is written; what would be another address isn't passed on.
+    #[test]
+    fn a_request_goes_on_with_the_address_it_came_with() {
+        let sent = |pq: &str| onward("http://10.0.0.2:7070", pq).map(|(url, sent)| {
+            assert!(url.as_str().starts_with("http://10.0.0.2:7070/") && url.as_str().ends_with(&sent), "{url}");
+            sent
+        });
+        for as_it_is in [
+            "/", "/?", "/a", "/a/", "//", "//a//b//", "/a%2Fb", "/a%2fb", "/a%25b", "/%2525", "/a+b?c+d", "/?a=%20b+c&&d", "/a?b?c/../d", "/~a%7Eb", "/a:b@c;d=e,f!$&()*",
+            "/a.b/..c/d../.../e", "/a%2E%2Eb/%2e%2e%2e", "/a?q=%2e%2e/..", "/a%5Cb", "/a%00b%0Ac", "/%zz%2", "/a%C3%A9", "/a%ff",
+        ] {
+            assert_eq!(sent(as_it_is).as_deref(), Some(as_it_is), "{as_it_is}");
+        }
+        for (came, goes) in [("/?q=select'a'", "/?q=select%27a%27"), ("/a'b", "/a'b"), ("/a\"b", "/a%22b"), ("/{a}<b>", "/%7Ba%7D%3Cb%3E"), ("/?q=\"a\"<b>", "/?q=%22a%22%3Cb%3E"), ("/a|b^c`d", "/a|b^c%60d")] {
+            let got = sent(came);
+            assert_eq!(got.as_deref().map(unescaped), Some(unescaped(came)), "{came}: {got:?}, as {goes}");
+        }
+        for other in [
+            "/a/../b", "/a/..", "/..", "/.", "/./a", "/a/.", "/a/./b", "/a/%2e%2e/b", "/a/%2E%2E/b", "/a/%2e./b", "/a/.%2E/b", "/a/%2e/b", "/a\\b", "/a/..\\b", "/a\tb", "/a\nb", "/a\r/b", "/a?b\nc", "/a#b", "/a?b#c",
+            "", "a", "*", "@elsewhere/", ":80/", ".elsewhere/",
+        ] {
+            assert_eq!(sent(other), None, "{other:?}");
+        }
+        // A node's own URL may have a path of its own.
+        assert_eq!(onward("http://10.0.0.2:7070/under/", "/a?b").map(|o| o.1).as_deref(), Some("/under/a?b"));
+        assert!(onward("http://10.0.0.2:7070/under", "/../a").is_none());
+    }
 }

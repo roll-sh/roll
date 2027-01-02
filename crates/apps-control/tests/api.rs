@@ -8,6 +8,7 @@ use apps_control::{Apps, AppsConfig, Deps};
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse;
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -1237,6 +1238,8 @@ async fn a_provider_signs_visitors_in_by_their_domain_or_organisation() {
     let (st, page) = call(&w.api, "GET", &format!("{env}/fetch?path=/pages/home%3Fx%3D1"), None).await;
     let body: Value = serde_json::from_str(page["body"].as_str().unwrap_or("")).unwrap_or(Value::Null);
     assert_eq!((st, page["status"].as_u64(), &body["path"], &page["truncated"]), (StatusCode::OK, Some(200), &json!("/pages/home"), &json!(false)), "{page}");
+    let (st, part) = call(&w.api, "GET", &format!("{env}/fetch?path=/breaks"), None).await;
+    assert_eq!((st, &part["body"], &part["truncated"]), (StatusCode::OK, &json!("the first piece"), &json!(true)), "a part isn't taken for the whole");
     assert_eq!(call(&w.api, "GET", &format!("{env}/fetch?path=//evil.example/"), None).await.0, StatusCode::BAD_REQUEST);
 }
 
@@ -11902,7 +11905,18 @@ async fn cron_fires_on_its_schedule_and_skips_while_the_last_run_goes() {
         w.apps.cron_pass(t + m * 60_000).await;
     }
     assert_eq!(call(&w.api, "GET", &runs, None).await.1.as_array().unwrap().len(), 2, "nothing runs while paused");
-    call(&w.api, "PUT", &env, Some(json!({ "paused": false }))).await;
+    // (The service's own pass, every ten seconds, sets a paused schedule's clock to the real time,
+    // an hour before these: again until one of these was the last before it's resumed.)
+    let (clock, paused_until) = (format!("cron:{cid}/production"), t + 12 * 60_000);
+    for tries in 1.. {
+        call(&w.api, "PUT", &env, Some(json!({ "paused": false }))).await;
+        if w.apps.store.get_state(&clock).unwrap() == Some(paused_until.to_string()) {
+            break;
+        }
+        assert!(tries < 10, "{:?}", w.apps.store.get_state(&clock));
+        call(&w.api, "PUT", &env, Some(json!({ "paused": true }))).await;
+        w.apps.cron_pass(paused_until).await;
+    }
     w.apps.cron_pass(t + 12 * 60_000 + 1_000).await;
     w.apps.cron_pass(t + 13 * 60_000).await;
     let one = get_until(&w.api, &runs, |r| r[0]["status"] == "running").await;
@@ -17343,4 +17357,273 @@ async fn a_pages_resized_pictures_all_come() {
     assert!(page("bob").await.iter().all(|(st, how)| *st == StatusCode::OK && how == "hit"), "made once for the same bytes");
     call(&w.api, "PUT", &format!("/v1/apps/services/{id}/environments/production"), Some(json!({"access": {"token": "a-token-that-is-long-enough-1"}}))).await;
     assert!(page("bob").await.iter().all(|(st, _)| *st == StatusCode::UNAUTHORIZED));
+}
+
+/// A picture through `/__roll/image`: the answer's status, and whether it was at hand (`hit`) or made (`miss`).
+async fn resized(w: &World, host: &str, path: &str, headers: &[(&str, &str)]) -> (u16, String) {
+    let url = url::form_urlencoded::byte_serialize(path.as_bytes()).collect::<String>();
+    let mut r = Request::builder().uri(format!("/__roll/image?url={url}&w=640&f=png")).header("host", host);
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    let mut r = r.body(Body::empty()).unwrap();
+    // (Who comes from `from` comes from there.)
+    let from = headers.iter().find(|(k, _)| *k == "x-from").map_or("198.51.100.7:4000", |(_, v)| v);
+    r.extensions_mut().insert(axum::extract::ConnectInfo(from.parse::<std::net::SocketAddr>().unwrap()));
+    let r = w.public.clone().oneshot(r).await.unwrap();
+    assert!(!r.headers().contains_key("x-roll-alike"), "nodes say that to each other");
+    (r.status().as_u16(), r.headers().get("x-roll-image").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default())
+}
+
+/// What's made of a picture goes to the next visitor only when the app's answer is everyone's: by what it
+/// says of itself, and for somebody whom the app may know only when it says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resized_picture_goes_to_others_when_its_everyones() {
+    let w = world().await;
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let h = host(&svc["environments"][0]["url"]);
+    let (ada, bob) = ([("cookie", "who=ada")], [("cookie", "who=bob")]);
+    let of = |headers: &[&str]| format!("/portraits/a?{}", headers.iter().map(|h| format!("h={}", h.replace(' ', "%20"))).collect::<Vec<_>>().join("&"));
+    for (says, everyones) in [
+        (&[][..], false),
+        (&["cache-control:max-age=60"], false),
+        (&["cache-control:private"], false),
+        (&["cache-control:no-store"], false),
+        (&["cache-control:public, no-cache"], false),
+        (&["cache-control:public", "set-cookie:seen=1"], false),
+        (&["cache-control:public", "vary:cookie"], false),
+        (&["cache-control:public", "vary:accept-language"], false),
+        (&["cache-control:public", "vary:*"], false),
+        (&["cache-control:public"], true),
+        (&["cache-control:public, max-age=0", "vary:accept-encoding, origin"], true),
+        (&["cache-control:s-maxage=60"], true),
+    ] {
+        assert_eq!(resized(&w, &h, &of(says), &ada).await, (200, "miss".into()), "{says:?}");
+        assert_eq!(resized(&w, &h, &of(says), &bob).await, (200, if everyones { "hit" } else { "miss" }.into()), "{says:?}");
+    }
+    // A stranger's is the next stranger's, and not that of somebody the app may know.
+    for (who, how) in [(&[][..], "miss"), (&[], "hit"), (&ada, "miss"), (&[("authorization", "Bearer b")], "miss")] {
+        assert_eq!(resized(&w, &h, "/portraits/b", who).await, (200, how.into()), "{who:?}");
+    }
+}
+
+/// Whoever asks for a picture that's at hand meets the environment's gates as for the app's own. And what
+/// an environment that isn't open to all answers is for its visitor's browser alone to keep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_environment_that_closes_keeps_its_answers_from_others() {
+    let w = world().await;
+    let token = "a-token-that-is-long-enough-1";
+    let with_token = format!("roll_access_production={token}; __Host-roll_access_production={token}");
+    let body = json!({ "project": w.project, "name": "web", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80}, "variables": {"FAKE_CACHE": "public, max-age=600, s-maxage=60"} });
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(body)).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let (env, h) = (format!("/v1/apps/services/{id}/environments/production"), host(&svc["environments"][0]["url"]));
+    let set = async |to: Value| {
+        let (st, e) = call(&w.api, "PUT", &env, Some(to)).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+    };
+    let path = "/portraits/a?h=cache-control:public";
+    assert_eq!(resized(&w, &h, path, &[]).await.1, "miss");
+    assert_eq!(resized(&w, &h, path, &[]).await.1, "hit");
+    for (closes, opens, status) in [
+        (json!({"access": {"token": token}}), json!({"access": null}), 401),
+        (json!({"allow_ips": ["203.0.113.0/24"]}), json!({"allow_ips": []}), 403),
+        (json!({"firewall": [{"action": "deny", "path": "/portraits/*"}]}), json!({"firewall": []}), 403),
+        (json!({"maintenance": {"message": "back soon"}}), json!({"maintenance": null}), 503),
+        (json!({"paused": true}), json!({"paused": false}), 503),
+    ] {
+        set(closes.clone()).await;
+        assert_eq!(resized(&w, &h, path, &[]).await.0, status, "{closes}");
+        set(opens).await;
+    }
+    let kept_by = async |path: &str, cookie: &str| {
+        let r = w.public.clone().oneshot(Request::builder().uri(path).header("host", &h).header("cookie", cookie).body(Body::empty()).unwrap()).await.unwrap();
+        let said = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_string());
+        (said("cache-control").unwrap_or_default(), said("cdn-cache-control"))
+    };
+    let (own, none) = ("no-store".to_string(), String::new());
+    let open = kept_by("/", "").await;
+    assert_eq!(open, ("public, max-age=600, s-maxage=60".into(), None));
+    set(json!({"access": {"token": token}})).await;
+    // Who's let in gets the one at hand, as theirs.
+    assert_eq!(resized(&w, &h, path, &[("cookie", &with_token)]).await, (200, "hit".into()));
+    let picture = format!("/__roll/image?url={}&w=640&f=png", url::form_urlencoded::byte_serialize(path.as_bytes()).collect::<String>());
+    for (path, says) in [("/", "private, max-age=600"), ("/portraits/b", "private"), ("/portraits/b?h=cache-control:no-store", "no-store"), (&picture, "private")] {
+        assert_eq!(kept_by(path, &with_token).await, (says.into(), Some(own.clone())), "{path}");
+    }
+    // A header of the environment's own doesn't open it again.
+    set(json!({"headers": [{"path": "/*", "set": {"Cache-Control": "public, max-age=60"}, "replace": true}]})).await;
+    assert_eq!(kept_by("/", &with_token).await, ("private, max-age=60".into(), Some(own)));
+    set(json!({"headers": [], "access": null})).await;
+    assert_eq!((kept_by("/", "").await, kept_by("/portraits/b", "").await), (open, (none, None)), "open again, as the app says it");
+    // What nodes ask each other, a visitor can't.
+    let r = w.public.clone().oneshot(Request::builder().uri("/hello").header("host", &h).header("x-roll-ask", "1").header("x-roll-alike", "?").body(Body::empty()).unwrap()).await.unwrap();
+    assert!(r.status() == StatusCode::OK && !r.headers().contains_key("x-roll-alike"));
+}
+
+/// Nothing is kept where something behind the gates still looks at who asks: an edge function, a rewrite
+/// to a service with gates of its own, a site's rule with a condition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resized_picture_isnt_kept_where_a_guard_comes_later() {
+    let w = world().await;
+    // A server's middleware that lets in who has its cookie.
+    let (_, api) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "api", "source": {"kind": "upload"} }))).await;
+    let id = api["id"].as_str().unwrap().to_string();
+    let tree = tempfile::tempdir().unwrap();
+    for (name, text) in [("package.json", r#"{"name":"api","scripts":{"start":"node server.js"}}"#), ("server.js", "x"), ("middleware.ts", "export default () => new Response('no');\nexport const config = { matcher: [\"/portraits/members/*\"] };\n")] {
+        std::fs::write(tree.path().join(name), text).unwrap();
+    }
+    let mut bundle = Vec::new();
+    roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
+    let req = Request::post(format!("/v1/apps/services/{id}/environments/production/deploys")).header("content-type", "application/gzip").body(Body::from(bundle)).unwrap();
+    let d: Value = serde_json::from_slice(&w.api.clone().oneshot(req).await.unwrap().into_body().collect().await.unwrap().to_bytes()).unwrap();
+    settled(&w, &id, "production", d["id"].as_str().unwrap()).await;
+    let h = host(&call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await.1["url"]);
+    let body = json!({ "project": w.project, "name": "api-functions", "source": {"kind": "image", "image": "nginx:1.27"}, "build": {"builder": "functions"}, "run": {"port": 80, "min_instances": 1}, "functions_for": id, "variables": {"FAKE_GUARD": "1"} });
+    let (st, functions) = call(&w.api, "POST", "/v1/apps/services", Some(body)).await;
+    assert_eq!(st, StatusCode::CREATED, "{functions}");
+    let fid = functions["id"].as_str().unwrap().to_string();
+    settled(&w, &fid, "production", functions["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let (members, open) = ("/portraits/members/a?h=cache-control:public", "/portraits/a?h=cache-control:public");
+    // (The functions are found a moment after they're there.)
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while resized(&w, &h, members, &[]).await.0 != 403 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(resized(&w, &h, members, &[("cookie", "let=in")]).await.0, 200);
+    assert_eq!(resized(&w, &h, members, &[]).await.0, 403);
+    assert_eq!((resized(&w, &h, open, &[]).await.1, resized(&w, &h, open, &[]).await.1), ("miss".into(), "hit".into()), "a path without one");
+    // The function gone, nothing from its time is there.
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{fid}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_ne!(resized(&w, &h, members, &[]).await.1, "hit");
+
+    // A site: one rule to a service, and one for who has a cookie, to another site.
+    let (pics, _) = image_service(&w, "pics", json!({"port": 80})).await;
+    let origin = axum::Router::new().fallback(|| async { ([("content-type", "image/png"), ("cache-control", "public")], apps_control::runtime::fake::PICTURE) });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(axum::serve(l, origin).into_future());
+    *w.fake.site_redirects.lock() = format!("/pics/* service:pics/portraits/:splat?h=cache-control:public 200\n/assets/* http://{at}/:splat 200 Cookie=member\n");
+    w.code.push("edededededed", "site", &[("package.json", r#"{"name":"site","scripts":{"build":"vite build"},"devDependencies":{"vite":"5.0.0"}}"#)]);
+    let (_, site) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    settled(&w, site["id"].as_str().unwrap(), "production", site["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let h = host(&site["environments"][0]["url"]);
+    assert_eq!(resized(&w, &h, "/pics/a", &[]).await.0, 200);
+    let (st, e) = call(&w.api, "PUT", &format!("/v1/apps/services/{}/environments/production", pics["id"].as_str().unwrap()), Some(json!({"allow_ips": ["198.51.100.0/24"]}))).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    assert_eq!((resized(&w, &h, "/pics/a", &[]).await.0, resized(&w, &h, "/pics/a", &[("x-from", "203.0.113.1:4000")]).await.0), (200, 403), "the service's allow list");
+    // The rule reads a path as it was asked, also where a file has the plain one.
+    for path in ["/assets/members.png", "/assets/app.js;x", "/assets/%2e%2e/assets/app.js"] {
+        let (member, stranger) = (resized(&w, &h, path, &[("cookie", "member=1")]).await.0, resized(&w, &h, path, &[]).await.0);
+        assert!(member == 200 && stranger != 200, "{path}: {member}, {stranger}");
+    }
+}
+
+/// A static site's rewrite to another site passes both bodies on as they come, within their limits: what
+/// says it's longer is refused, and what turns out to be breaks off, never as if it were whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_site_passes_on_keeps_its_length_or_breaks_off() {
+    let w = world().await;
+    let origin = axum::Router::new().fallback(|req: Request<Body>| async move {
+        let (path, method) = (req.uri().path().to_string(), req.method().clone());
+        let said = req.headers().get("content-length").map(|v| v.to_str().unwrap().to_string());
+        let mb = |n: usize| futures::stream::iter((0..n * 16).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![7u8; 64 << 10]))));
+        match path.strip_prefix("/v2/").unwrap() {
+            "echo" => {
+                let n = req.into_body().collect().await.map(|b| b.to_bytes().len());
+                format!("{method} {said:?} {n:?}").into_response()
+            }
+            "whole" => ([("content-length", (20 << 20).to_string())], Body::from_stream(mb(20))).into_response(),
+            "unsaid" => Body::from_stream(mb(20)).into_response(),
+            "more" => Body::from_stream(mb(21)).into_response(),
+            "says-more" => ([("content-length", (21 << 20).to_string())], Body::from_stream(mb(21))).into_response(),
+            "breaks" => Body::from_stream(futures::StreamExt::chain(mb(1), futures::stream::iter([Err(std::io::Error::other("gone"))]))).into_response(),
+            _ => StatusCode::NO_CONTENT.into_response(),
+        }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    tokio::spawn(axum::serve(l, origin).into_future());
+    *w.fake.site_redirects.lock() = format!("/ext/* http://{at}/v2/:splat 200\n");
+    w.code.push("e9e9e9e9e9e9", "site", &[("package.json", r#"{"name":"site","scripts":{"build":"vite build"},"devDependencies":{"vite":"5.0.0"}}"#)]);
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    let h = host(&svc["environments"][0]["url"]);
+    let ask = |method: &'static str, path: &'static str, length: Option<usize>, body: Body| {
+        let mut r = Request::builder().method(method).uri(format!("/ext/{path}")).header("host", &h);
+        if let Some(n) = length {
+            r = r.header("content-length", n);
+        }
+        let answer = w.public.clone().oneshot(r.body(body).unwrap());
+        async move {
+            let r = answer.await.unwrap();
+            let (st, said) = (r.status().as_u16(), r.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse::<usize>().ok()));
+            (st, said, r.into_body().collect().await.ok().map(|b| b.to_bytes()))
+        }
+    };
+    let text = |b: Option<bytes::Bytes>| String::from_utf8(b.unwrap().to_vec()).unwrap();
+    let pieces = |mb: usize| Body::from_stream(futures::stream::iter((0..mb * 16).map(|_| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![1u8; 64 << 10])))));
+    // Both ways whole, with the length when it's said.
+    assert_eq!(text(ask("GET", "echo", None, Body::empty()).await.2), "GET None Ok(0)");
+    assert_eq!(text(ask("POST", "echo", Some(5), Body::from("hello")).await.2), r#"POST Some("5") Ok(5)"#);
+    assert_eq!(text(ask("POST", "echo", None, pieces(10)).await.2), format!("POST None Ok({})", 10 << 20));
+    assert_eq!(text(ask("GET", "echo", None, pieces(1)).await.2), format!("GET None Ok({})", 1 << 20), "a GET's body too");
+    for (path, said) in [("whole", Some(20 << 20)), ("unsaid", None)] {
+        let (st, n, body) = ask("GET", path, None, Body::empty()).await;
+        assert_eq!((st, n, body.map(|b| b.len())), (200, said, Some(20 << 20)), "{path}");
+    }
+    assert_eq!((ask("HEAD", "whole", None, Body::empty()).await, ask("GET", "nothing", None, Body::empty()).await.0), ((200, Some(20 << 20), Some(bytes::Bytes::new())), 204));
+    assert_eq!(ask("HEAD", "unsaid", None, Body::empty()).await.1, None, "no length is made up");
+    // Past the limits.
+    assert_eq!(ask("GET", "says-more", None, Body::empty()).await.0, 502);
+    assert_eq!(ask("POST", "echo", Some(11 << 20), pieces(11)).await.0, 413);
+    assert_eq!(ask("POST", "echo", None, pieces(11)).await.0, 413);
+    for path in ["more", "breaks"] {
+        let (st, _, body) = ask("GET", path, None, Body::empty()).await;
+        assert!(st == 200 && body.is_none(), "{path} breaks off");
+    }
+}
+
+/// A schedule that no date matches (the 30th of February) is refused where it's set: in the API and in
+/// roll.toml. One that was set before that stays as it is, its service goes on, and its log says once why
+/// nothing runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schedule_that_never_comes_is_refused() {
+    let w = world().await;
+    let never = |name: &str, at: &str| json!({"name": name, "schedule": at, "command": "x"});
+    let why = |v: &Value| v["error"].as_str().unwrap_or_default().to_string();
+    let (st, e) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "nightly", "source": {"kind": "image", "image": "busybox:1.37"}, "run": {"type": "cron", "schedule": "0 0 30 2 *"} }))).await;
+    assert_eq!((st, why(&e).as_str()), (StatusCode::BAD_REQUEST, r#"run.schedule "0 0 30 2 *" never runs: no date matches it"#));
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let (at, env) = (format!("/v1/apps/services/{id}"), format!("/v1/apps/services/{id}/environments/production"));
+    let (st, e) = call(&w.api, "PATCH", &at, Some(json!({"run": {"schedules": [never("leap", "0 0 29 2 *"), never("odd", "0 0 31 4,6 *")]}}))).await;
+    assert_eq!((st, why(&e).as_str()), (StatusCode::BAD_REQUEST, r#"run.schedules.odd: "0 0 31 4,6 *" never runs: no date matches it"#));
+    // Set before it was asked.
+    let mut row = w.apps.store.service(&id).unwrap();
+    row.run.schedules = serde_json::from_value(json!([never("old", "0 0 30 2 *")])).unwrap();
+    w.apps.store.update_service(&row).unwrap();
+    let (st, e) = call(&w.api, "PATCH", &at, Some(json!({"run": {"concurrency": 7}}))).await;
+    assert_eq!((st, e["run"]["concurrency"].as_u64()), (StatusCode::OK, Some(7)), "{e}");
+    let (st, e) = call(&w.api, "PATCH", &at, Some(json!({"run": {"schedules": [never("renamed", "0 0 30 2 *"), never("new", "0 9 * * 1")]}}))).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    assert_eq!(call(&w.api, "PATCH", &at, Some(json!({"run": {"schedules": [never("renamed", "0 1 30 2 *")]}}))).await.0, StatusCode::BAD_REQUEST, "changed");
+    let (_, d) = call(&w.api, "POST", &format!("{env}/redeploy"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "production", d["id"].as_str().unwrap()).await["status"], "active");
+    let t = code_sql::now_ms();
+    for m in 0..4 {
+        w.apps.cron_pass(t + m * 60_000).await;
+    }
+    let (_, log) = call(&w.api, "GET", &format!("{env}/logs"), None).await;
+    assert_eq!(log.to_string().matches("never runs: no date matches it").count(), 1, "{log}");
+    let (_, e) = call(&w.api, "GET", &env, None).await;
+    let next = |n: &str| e["schedules"].as_array().unwrap().iter().find(|s| s["name"] == n).unwrap()["next_run_at"].clone();
+    assert!(next("renamed").is_null() && next("new").is_number(), "{e}");
+    // In the code: the deploy says so.
+    w.code.push("ecececececec", "a schedule", &[("roll.toml", "[[app.run.schedules]]\nname = \"odd\"\nschedule = \"0 0 30 2 *\"\ncommand = \"x\"\n")]);
+    let (_, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "code", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    let d = settled(&w, svc["id"].as_str().unwrap(), "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert!(d["status"] == "failed" && d["error"].as_str().is_some_and(|e| e.contains("roll.toml [app.run]: ") && e.contains("run.schedules.odd: \"0 0 30 2 *\" never runs")), "{d}");
 }

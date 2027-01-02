@@ -331,7 +331,8 @@ AMQP publisher confirms.
 - `confirmed`: every queue that received it has stored it. A message that is unroutable is
   still `confirmed: true`, because there was nothing to store. `confirmed: false` means the
   broker refused the message, for example because a queue with `x-overflow: reject-publish`
-  is full or storage failed. Retry it.
+  is full or storage failed. Send it again: with the same `Idempotency-Key` or the same `id`, if it had one. It can arrive
+  twice then, as some of the queues may have stored it, or storage may have and its answer didn't come.
 
 ### Idempotency-Key
 
@@ -341,8 +342,12 @@ response, with the header `Idempotent-Replayed: true`, and publishes nothing.
 
 - Keys are scoped to the user (or token) and the endpoint.
 - Using a key again with a different body gives `422`.
-- Using it while the first request is still running gives `409`.
+- Using it while the first request is still running gives `409`, if both reach the same node. On two nodes both may run, so
+  wait for an answer, or for your own time limit, before you repeat a request.
+- If roll can't tell whether a key was used before, it answers `503` and publishes nothing.
 - Failed requests aren't stored, so you can fix the request and retry with the same key.
+- If a response has messages with `confirmed: false`, repeating the request publishes those again, and only those. The
+  response then has all results, the earlier ones too.
 - On a single machine without a shared metadata store, a power cut can take the last stored responses. A request repeated
   after it may then be carried out again, so give its messages an `id` that your consumers know.
 
@@ -356,7 +361,7 @@ curl -u guest:guest $ROLL/v1/vhosts/%2F/queues/orders/messages \
 A message published with an explicit `id` (or `properties.message_id`) within the last 5
 minutes, to the same exchange with the same routing key, isn't published again. You get the
 first result back with `"duplicate": true`. This covers retries that happen without an
-`Idempotency-Key`.
+`Idempotency-Key`. A message that wasn't confirmed is published again.
 
 If the queue has `x-message-deduplication: true`, or the exchange is an
 `x-message-deduplication` exchange, the id is also set as the `x-deduplication-header` header,
@@ -691,7 +696,7 @@ Only users (with HTTP Basic) can manage tokens; a token can't create other token
 | ------------ | --------------------------------------------------------------------- |
 | `name`       | a label                                                               |
 | `vhost`      | the one vhost the token works in                                      |
-| `scopes`     | a list of `publish:<exchange-regex>`, `consume:<queue-regex>` and `manage:<name-regex>` |
+| `scopes`     | a list of `publish:<exchange-regex>`, `consume:<queue-regex>` and `manage:<name-regex>`: up to 100, each up to 1,024 bytes and 1 MB once it's compiled |
 | `expires_in` | optional, in seconds                                                  |
 | `user`       | optional, administrators only: create the token for another user      |
 

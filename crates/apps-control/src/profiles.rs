@@ -337,7 +337,7 @@ impl Apps {
     /// the window has (each one's count) and whether it stopped short.
     async fn merged_profile(self: &Arc<Self>, service: &str, env: &str, kind: Kind, minutes: i64, deployment: Option<&str>) -> Result<(Stacks, usize, Vec<Value>, bool)> {
         self.service_env(service, env).await?;
-        let _turn = self.profile_merges.acquire().await.map_err(anyhow::Error::from)?;
+        let mut turn = self.profile_merges.clone().acquire_owned().await.map_err(anyhow::Error::from)?;
         let since = code_sql::now_ms() - minutes * 60_000;
         let (keys, cut, seen) = self.kept_profiles(service, env, kind, since, deployment).await;
         use futures::StreamExt;
@@ -354,7 +354,8 @@ impl Apps {
             batch.extend(next.flatten());
             if batch.len() == 16 || (last && !batch.is_empty()) {
                 let read = std::mem::take(&mut batch);
-                (merged, n) = tokio::task::spawn_blocking(move || {
+                // (The turn goes along: it lasts as long as the work.)
+                (merged, n, turn) = tokio::task::spawn_blocking(move || {
                     for b in read {
                         // Each was written by roll; one that doesn't read (cut short) is skipped.
                         if let Ok((k, s)) = pprof::decode(&b)
@@ -364,7 +365,7 @@ impl Apps {
                             n += 1;
                         }
                     }
-                    (merged, n)
+                    (merged, n, turn)
                 })
                 .await
                 .map_err(anyhow::Error::from)?;

@@ -397,5 +397,5 @@ pub async fn consume(api: &Api, stream: &Stream, topic: &Topic, group: &str, q: 
     let commit: Vec<Value> = pos.iter().map(|(p, o)| json!({ "topic": topic.name, "partition": p, "offset": o })).collect();
     let size = records.iter().map(|r| r.size).sum();
     let lease_ms = lease.as_millis() as u64;
-    answer(Consumed { commit, consumer, group: group.into(), lease_ms, partitions: parts, records: Records(records), topic: topic.name.clone() }, size).await
+    answer(stream, Consumed { commit, consumer, group: group.into(), lease_ms, partitions: parts, records: Records(records), topic: topic.name.clone() }, size).await
 }

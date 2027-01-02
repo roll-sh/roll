@@ -61,9 +61,10 @@ pub fn note_interrupted(e: Error) {
     INTERRUPTED.with(|i| *i.borrow_mut() = Some(e));
 }
 
-/// Takes the interruption [`note_interrupted`] recorded on this thread, if any.
+/// Takes the interruption [`note_interrupted`] recorded on this thread, if any, or that of a loop
+/// that looked at the thread's time itself ([`thread_time::spend`]).
 pub fn take_interrupted() -> Option<Error> {
-    INTERRUPTED.with(|i| i.borrow_mut().take())
+    INTERRUPTED.with(|i| i.borrow_mut().take()).or_else(|| thread_time::over().map(Error::from))
 }
 
 /// The deadline / cancellation of the search running on this thread, if it has one (see
@@ -74,7 +75,7 @@ pub fn ambient_control() -> Option<SearchControl> {
 }
 
 /// Restores the previous ambient control when dropped.
-pub struct AmbientGuard(Option<SearchControl>);
+pub struct AmbientGuard(Option<SearchControl>, #[allow(dead_code)] thread_time::Said);
 
 impl Drop for AmbientGuard {
     fn drop(&mut self) {
@@ -85,10 +86,13 @@ impl Drop for AmbientGuard {
 
 /// Makes `ctl` this thread's ambient control until the guard drops: [`Searcher::search`] and
 /// [`Searcher::count`] then honour it, and [`search_partitions`] hands it on to the threads
-/// that run slices of a concurrent search.
+/// that run slices of a concurrent search. Loops too deep in a script's library, a pattern or a
+/// number to be handed it look at the same instant through [`thread_time`].
 pub fn set_ambient_control(ctl: Option<SearchControl>) -> AmbientGuard {
     let ctl = ctl.filter(|c| !c.is_noop() || c.ext.is_some());
-    AmbientGuard(AMBIENT.with(|a| std::mem::replace(&mut *a.borrow_mut(), ctl)))
+    let until = ctl.as_ref().map(|c| thread_time::Until { at: c.deadline.into_iter().chain(c.limit).min(), gone: c.cancelled.clone() });
+    let said = thread_time::until(until.unwrap_or_default());
+    AmbientGuard(AMBIENT.with(|a| std::mem::replace(&mut *a.borrow_mut(), ctl)), said)
 }
 
 /// Records an error raised inside a scorer (a script failing, a function producing an

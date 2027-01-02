@@ -29,6 +29,9 @@ pub enum ControlError {
     Invalid(String),
     #[error("{0}")]
     Conflict(String),
+    /// The same of a database that closed here before it was opened: nothing was done ([`nosql_server::NotOpened`]).
+    #[error("{0}")]
+    Moving(String),
     #[error("{0}")]
     Forbidden(String),
     #[error(transparent)]
@@ -78,6 +81,8 @@ pub struct NosqlConfig {
     pub alternator_https_port: Option<u16>,
     /// DNS suffix of Alternator host names (`alternator.example.com` → `<id>.alternator.example.com`).
     pub alternator_domain: Option<String>,
+    /// Whether databases that enable user-defined functions can make and call them here.
+    pub functions: bool,
     /// ScyllaDB's REST API (`nodetool`).
     pub rest_port: Option<u16>,
     /// The CQL listeners use TLS.
@@ -139,6 +144,7 @@ impl NosqlConfig {
             alternator_port: Some(58000),
             alternator_https_port: None,
             alternator_domain: None,
+            functions: true,
             rest_port: Some(59100),
             tls: false,
             domain: None,
@@ -320,6 +326,7 @@ pub fn spec_for(cfg: &NosqlConfig, d: &NosqlDb) -> Result<DbSpec> {
     c.datacenter = d.datacenter.clone();
     c.rack = d.rack.clone();
     c.native_port = cfg.cql_port;
+    c.functions = cfg.functions;
     if let Ok(ip) = cfg.public_host.parse() {
         c.address = ip;
     }
@@ -524,7 +531,7 @@ impl Control {
     pub async fn lease(&self, d: &NosqlDb) -> Result<Lease> {
         let spec = Arc::new(self.spec(d)?);
         Directory::open(self.node.as_ref(), &spec).await.map_err(|e| match e {
-            nosql_server::directory::OpenError::Closing => ControlError::Conflict(e.to_string()),
+            nosql_server::directory::OpenError::Closing => ControlError::Moving(e.to_string()),
             nosql_server::directory::OpenError::Unavailable(m) => ControlError::Internal(anyhow::anyhow!("{m}")),
         })
     }
@@ -1104,7 +1111,7 @@ impl Control {
     async fn login_now(&self, d: &NosqlDb) -> Result<Login> {
         let stored = match self.lease(d).await {
             Ok(l) => eng::auth::salted_hash(l.db(), &d.superuser).await.map_err(engine_err)?,
-            Err(e @ ControlError::Conflict(_)) => return Err(e),
+            Err(e @ (ControlError::Conflict(_) | ControlError::Moving(_))) => return Err(e),
             Err(e) => {
                 tracing::warn!(db = d.id, error = %e, "a nosql database didn't open before it was put back; its superuser gets the password roll shows");
                 None

@@ -2335,6 +2335,23 @@ impl Run {
     pub fn merged(&self, patch: Option<&serde_json::Value>) -> Result<Run> {
         merge(self, patch, "run").and_then(Run::normalized)
     }
+
+    /// Every schedule comes round, unless one of `before` has it already: what's set stays as it is
+    /// (and never runs), so nothing else of its service waits for it.
+    pub fn schedules_come(&self, before: &[&Run]) -> Result<()> {
+        fn all(r: &Run) -> impl Iterator<Item = (Option<&str>, &str, Option<&str>)> {
+            let own = r.schedule.iter().map(|s| (None, s.as_str(), r.timezone.as_deref()));
+            own.chain(r.schedules.iter().map(|s| (Some(s.name.as_str()), s.schedule.as_str(), s.timezone.as_deref())))
+        }
+        for (name, s, tz) in all(self) {
+            let had = before.iter().flat_map(|b| all(b)).any(|(_, b, z)| (b, z) == (s, tz));
+            if !had && !crate::cron::Schedule::parse(s, tz)?.comes() {
+                let of = name.map_or("run.schedule".to_string(), |n| format!("run.schedules.{n}:"));
+                return Err(Error::BadRequest(format!("{of} {s:?} never runs: no date matches it")));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `base` with the fields of the JSON object `patch` replaced, parsed back as `T` (unknown

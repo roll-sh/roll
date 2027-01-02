@@ -20,7 +20,7 @@ const TEXTS: ((path: string) => string | undefined)[] = [pricingText, docText, c
 
 const START = `## Start
 
-Paste this into your coding agent: "${AGENT_PROMPT}" It signs you up, sets roll up and asks before it puts anything online. Or connect over MCP: ${MCP_URL}`;
+Paste this into your coding agent: "${AGENT_PROMPT}" It gives you a link to sign in or sign up, sets roll up and asks before it puts anything online. Or connect over MCP: ${MCP_URL}`;
 
 const questions = () => `## Questions\n\n${QUESTIONS.map(({ q, a }) => `### ${q}\n\n${a}`).join("\n\n")}`;
 const catalogue = () => PRODUCTS.map((p) => `- [${p.name}](${SITE}${productHref(p.slug)}): ${p.what}${p.status ? " Not open yet." : ""}`).join("\n");

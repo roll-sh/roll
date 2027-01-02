@@ -246,6 +246,9 @@ pub async fn route(State(code): State<Arc<Code>>, req: Request, next: Next) -> R
         Some((d, at))
     });
     let Some((domain, at)) = named else { return next.run(req).await };
+    if let Some(no) = roll_cluster::kept_for_nodes(&req) {
+        return no;
+    }
     let started = Instant::now();
     let r = serve(code, domain, at, req).await;
     // Never the host, the path or a header: they name the sandbox and what's on it.

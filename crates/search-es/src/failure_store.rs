@@ -152,7 +152,7 @@ pub async fn redirect(
     let fid = crate::meta::names::time_based_id();
     let prepared = crate::write::prepare(cluster, idx, &fid, None, &bytes, &doc, None).await?;
     let args = WriteArgs { create: true, internal: true, ..Default::default() };
-    let mut out = crate::write::apply_index(prepared, &args, true, &fid)?;
+    let mut out = crate::write::apply_index(cluster, prepared, &args, true, &fid)?;
     out.failure_store = Some("used");
     Ok(out)
 }

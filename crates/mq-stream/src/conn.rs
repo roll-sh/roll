@@ -726,8 +726,9 @@ impl Conn {
     fn forget_publisher(&mut self, p: Publisher) {
         let Some(rf) = p.reference else { return };
         self.pub_refs.remove(&(p.stream.clone(), rf.clone()));
-        let (store, vhost) = (self.server.store.clone(), self.vhost_name.clone());
+        let (store, vhost, at_work) = (self.server.store.clone(), self.vhost_name.clone(), self.server.broker.at_work());
         tokio::spawn(async move {
+            let _at_work = at_work;
             if let Ok(seq) = p.queue.stream_writer_sequence(&rf, 0).await
                 && seq > 0
             {

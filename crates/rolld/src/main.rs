@@ -753,6 +753,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let holds = &mut memory.held;
     let weak = std::sync::Arc::downgrade(&room);
     holds.push(("requests", Box::new(move || Some(weak.upgrade()?.held() as u64))));
+    if let Some(r) = &redis {
+        let weak = std::sync::Arc::downgrade(&r.control);
+        holds.push(("redis", Box::new(move || Some(weak.upgrade()?.node.loaded().iter().map(|d| d.used_memory() as u64).sum()))));
+    }
     if let Some(s) = &streams {
         let weak = std::sync::Arc::downgrade(&s.broker);
         holds.push(("streams", Box::new(move || Some(weak.upgrade()?.tail_budget.used() as u64))));
@@ -844,6 +848,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         router = router.merge(t.api_routes());
     }
     if let Some(c) = &code {
+        logs::watch_code_places(cluster.node_id().to_string(), &c.code);
         router = router.merge(code_control::api::router(c.code.clone()));
     }
     if let Some(q) = &queues {
@@ -1011,7 +1016,6 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     homes::guard(&workspace, &access, products_api.clone(), on, cluster.clone());
     // People's accounts in the audit log (sign-ins, invites, SSO and SCIM changes).
     accounts.set_audit(std::sync::Arc::new(accounts::AccessAudit(access.clone())));
-    accounts.set_devices(std::sync::Arc::new(accounts::AgentDevices(access.clone())));
     // A chat identity linked to an account (roll code's chat ops) takes a session that proved who
     // it is lately, mails the account, and is in the same audit log.
     if let Some(c) = &code {

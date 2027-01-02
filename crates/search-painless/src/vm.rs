@@ -751,6 +751,7 @@ impl<'a> Vm<'a> {
         let prog: &'a Program = self.prog;
         let reg: &'static Registry = self.reg;
         let floor = self.st.frames.len();
+        crate::guard::work(1)?;
         let mut cur = Frame { f, base, pc: 0, counter: self.loop_budget(&prog.functions[f as usize]), ret: 0 };
         loop {
             let func = &prog.functions[cur.f as usize];
@@ -775,7 +776,9 @@ impl<'a> Vm<'a> {
                 }
                 Ok(Exit::Call { f: callee, d, a, n }) => {
                     let cf = &prog.functions[callee as usize];
-                    if self.st.depth >= MAX_DEPTH || self.stack.len() + cf.nregs as usize > MAX_STACK {
+                    if let Err(t) = crate::guard::work(1) {
+                        t
+                    } else if self.st.depth >= MAX_DEPTH || self.stack.len() + cf.nregs as usize > MAX_STACK {
                         stack_overflow()
                     } else {
                         let nb = self.stack.len();
@@ -1056,6 +1059,8 @@ impl<'a> Vm<'a> {
                 if crate::guard::memory_exhausted() {
                     self.memory_poll()?;
                 }
+                // and everything that takes long: a loop's statements say nothing of its calls
+                crate::guard::work(1)?;
                 if let Some(exit) = exit {
                     return Ok(exit);
                 }

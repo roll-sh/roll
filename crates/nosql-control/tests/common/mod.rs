@@ -61,8 +61,12 @@ impl Env {
     /// The server that comes after this one, on the same files and storage: it knows what's stored
     /// there and nothing else.
     pub async fn next_server(self) -> Env {
+        self.next_server_with(|_| {}).await
+    }
+
+    pub async fn next_server_with(self, f: impl FnOnce(&mut NosqlConfig)) -> Env {
         let objects = self.control.objects().clone();
-        serve(self.home, objects, |_| {}).await
+        serve(self.home, objects, f).await
     }
 
     pub async fn call(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {

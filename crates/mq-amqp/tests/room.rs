@@ -1,5 +1,5 @@
-//! What a node keeps of messages that no queue has yet: half messages, full mailboxes, open transactions. A raw client, since a
-//! library sends its messages whole.
+//! What a node keeps of messages that no queue has yet: half messages, full mailboxes, open transactions. And what becomes of them
+//! and of its clients when it drains. A raw client, since a library sends its messages whole.
 
 use mq_amqp::method::{FRAME_BODY, FRAME_HEADER, FRAME_HEARTBEAT, FRAME_METHOD, Method, PROTOCOL_HEADER};
 use mq_core::auth::{Permission, User};
@@ -331,4 +331,117 @@ async fn who_never_pauses_gives_way_too() {
     println!("{closed:?} after {:?}", began.elapsed());
     assert!(matches!(closed, Some((1, Method::ChannelClose { reply_code: 406, .. }))) && !writes.is_finished(), "{closed:?}");
     writes.abort();
+}
+
+/// Answers once it's asked to close, and says after how long that was, and how many publishes were confirmed by then.
+fn answers(mut c: Client, began: std::time::Instant) -> tokio::task::JoinHandle<(Duration, u64)> {
+    tokio::spawn(async move {
+        let mut confirmed = 0;
+        loop {
+            match c.rd.next().await {
+                Some((0, Method::ConnectionClose { .. })) => break,
+                Some((_, Method::BasicAck { delivery_tag, multiple })) => confirmed = if multiple { delivery_tag } else { confirmed + 1 },
+                Some(_) => {}
+                None => panic!("the connection ended without a word"),
+            }
+        }
+        let asked = began.elapsed();
+        c.method(0, Method::ConnectionCloseOk {}).await;
+        (asked, confirmed)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_is_over_once_the_clients_are_gone() {
+    // (Each on a broker of its own: one that drains takes no more clients.)
+    let one = async {
+        let (broker, addr) = start(BrokerConfig::default()).await;
+        let began = std::time::Instant::now();
+        let c = answers(Client::open(addr, "guest", "/", 0, 1).await, began);
+        broker.drain(Duration::from_secs(10)).await;
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?} for one client", began.elapsed());
+        c.await.unwrap();
+    };
+    let silent = async {
+        let (broker, addr) = start(BrokerConfig::default()).await;
+        let _c = Client::open(addr, "guest", "/", 0, 1).await;
+        let began = std::time::Instant::now();
+        broker.drain(Duration::from_secs(10)).await;
+        assert!((Duration::from_millis(2500)..Duration::from_millis(5500)).contains(&began.elapsed()), "{:?} for a silent one", began.elapsed());
+    };
+    let short = async {
+        let (broker, addr) = start(BrokerConfig::default()).await;
+        let _c = Client::open(addr, "guest", "/", 0, 1).await;
+        let began = std::time::Instant::now();
+        broker.drain(Duration::from_secs(1)).await;
+        assert!((Duration::from_millis(900)..Duration::from_millis(1500)).contains(&began.elapsed()), "{:?} in a window of 1 s", began.elapsed());
+    };
+    let many = async |clients: usize, window: Duration, spread: Duration| {
+        let (broker, addr) = start(BrokerConfig::default()).await;
+        let mut open = Vec::new();
+        for _ in 0..clients {
+            open.push(Client::open(addr, "guest", "/", 0, 1).await);
+        }
+        let began = std::time::Instant::now();
+        let open: Vec<_> = open.into_iter().map(|c| answers(c, began)).collect();
+        broker.drain(window).await;
+        let took = began.elapsed();
+        let mut asked = Vec::new();
+        for c in open {
+            asked.push(c.await.unwrap().0);
+        }
+        asked.sort();
+        let half = asked[clients / 2];
+        assert!(half >= spread / 3 && *asked.last().unwrap() >= spread * 9 / 10, "asked after {asked:?}");
+        assert!(took < window + Duration::from_millis(500) && took < spread + Duration::from_secs(1), "{clients} clients took {took:?}");
+    };
+    tokio::join!(one, silent, short, many(20, Duration::from_secs(10), Duration::from_millis(950)), many(60, Duration::from_secs(1), Duration::from_millis(780)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_node_has_read_is_passed_on_before_its_drain_is_over() {
+    // Slow enough that the channel still has most of them when the client has gone.
+    let (broker, addr) = start(BrokerConfig { vhost_publish_rate: 200, ..Default::default() }).await;
+    let ready = |q: &str| broker.vhost("/").unwrap().queue(q).unwrap().shared.ready.load(std::sync::atomic::Ordering::Relaxed);
+    let (mut open, mut gone) = (Vec::new(), None);
+    for (q, confirms) in [("confirmed", true), ("sent", false), ("left", false)] {
+        let mut c = Client::open(addr, "guest", "/", 0, 1).await;
+        c.declare(q).await;
+        if confirms {
+            c.confirms(1).await;
+        }
+        for _ in 0..200 {
+            c.wr.write_all(&[head(1, q, 5, 0), body(1, 5)].concat()).await.unwrap();
+        }
+        if q == "left" {
+            // It closes by itself, and isn't among the connections any more.
+            c.method(0, Method::ConnectionClose { reply_code: 200, reply_text: String::new(), class_id: 0, method_id: 0 }).await;
+            assert!(matches!(c.rd.within(10).await, Some((0, Method::ConnectionCloseOk {}))));
+            gone = Some(c);
+        } else {
+            open.push(c);
+        }
+    }
+    while broker.connections().len() > 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let read = || broker.connections().iter().map(|c| c.recv_cnt.load(std::sync::atomic::Ordering::Relaxed)).min().unwrap();
+    while read() < 600 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let now = || (ready("confirmed"), ready("sent"), ready("left"));
+    let before = now();
+    let began = std::time::Instant::now();
+    let open: Vec<_> = open.into_iter().map(|c| answers(c, began)).collect();
+    broker.drain(Duration::from_secs(10)).await;
+    let after = now();
+    println!("{before:?} before, {after:?} after {:?}", began.elapsed());
+    assert!(before.1 < 200 && before.2 < 200, "nothing was left to do");
+    assert_eq!(after, (200, 200, 200));
+    let mut confirmed = Vec::new();
+    for c in open {
+        confirmed.push(c.await.unwrap().1);
+    }
+    assert!(confirmed[0] <= 200 && confirmed[1] == 0, "{confirmed:?}");
+    drop(gone);
 }

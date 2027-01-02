@@ -408,7 +408,7 @@ impl Fake {
 }
 
 /// One pixel, as a PNG.
-const PICTURE: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9ccph8\x00\x00\x02\x84\x01\x81&\x97\xa7+\x00\x00\x00\x00IEND\xaeB`\x82";
+pub const PICTURE: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9ccph8\x00\x00\x02\x84\x01\x81&\x97\xa7+\x00\x00\x00\x00IEND\xaeB`\x82";
 
 fn var<'a>(spec: &'a InstanceSpec, k: &str) -> Option<&'a str> {
     spec.vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
@@ -421,6 +421,7 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
     let missing = var(&spec, "FAKE_MISSING").map(str::to_string);
     let cache = var(&spec, "FAKE_CACHE").and_then(|v| axum::http::HeaderValue::from_str(v).ok());
     let log_auth = var(&spec, "FAKE_LOG_AUTH").is_some();
+    let guarded = var(&spec, "FAKE_GUARD").is_some();
     let answered = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let asked: Arc<Mutex<HashMap<String, u64>>> = Arc::default();
     let echo: Vec<(String, String)> = var(&spec, "FAKE_ECHO")
@@ -491,6 +492,33 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
             // `/pictures/<n>`: a picture, each of other bytes.
             if let Some(n) = req.uri().path().strip_prefix("/pictures/") {
                 return ([(axum::http::header::CONTENT_TYPE, "image/png")], [PICTURE, n.as_bytes()].concat()).into_response();
+            }
+            // `/portraits/<n>`: a picture of its asker's own (their cookie and credential are in its bytes, as the address is). `?h=<name>: <value>`
+            // are its headers. And an edge function's (`/.roll/edge/<name>`) with `FAKE_GUARD`: for who has the cookie `let=in`.
+            let guards = guarded && req.uri().path().starts_with("/.roll/edge/");
+            if guards || req.uri().path().starts_with("/portraits/") {
+                let said = |h: &str| req.headers().get(h).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                let who = said("cookie") + &said("authorization");
+                if guards && !who.contains("let=in") {
+                    return axum::http::StatusCode::FORBIDDEN.into_response();
+                }
+                let mut r = ([(axum::http::header::CONTENT_TYPE, "image/png")], [PICTURE, req.uri().to_string().as_bytes(), who.as_bytes()].concat()).into_response();
+                let asked = req.uri().query().unwrap_or(if guards { "h=cache-control:public" } else { "" });
+                for (k, v) in url::form_urlencoded::parse(asked.as_bytes()).filter(|(k, _)| k == "h").filter_map(|(_, h)| h.split_once(':').map(|(k, v)| (k.to_string(), v.trim().to_string()))) {
+                    r.headers_mut().append(axum::http::HeaderName::from_bytes(k.as_bytes()).expect("a name"), axum::http::HeaderValue::from_str(&v).expect("a value"));
+                }
+                return r;
+            }
+            // `/breaks`: an answer that breaks off a moment after its first piece.
+            if req.uri().path() == "/breaks" {
+                let pieces = futures::stream::unfold(0u8, |n| async move {
+                    if n == 0 {
+                        return Some((Ok(bytes::Bytes::from_static(b"the first piece")), 1));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Some((Err(std::io::Error::other("gone")), n + 1))
+                });
+                return axum::response::Response::new(axum::body::Body::from_stream(pieces));
             }
             // `/ws`: a WebSocket that says everything back.
             if req.uri().path() == "/ws" {
@@ -1371,10 +1399,10 @@ impl Builder for Fake {
     }
 
     /// Records the archive's manifest (what it would load).
-    async fn load(&self, archive: &std::path::Path, tag: &str, log: &LogSink) -> anyhow::Result<String> {
+    async fn load(&self, archive: crate::image_upload::Archive, tag: &str, log: &LogSink) -> anyhow::Result<String> {
         use std::io::Read;
         let mut manifest = String::new();
-        for e in tar::Archive::new(std::fs::File::open(archive)?).entries()? {
+        for e in tar::Archive::new(std::fs::File::open(archive.path())?).entries()? {
             let mut e = e?;
             if e.path()?.to_string_lossy() == "manifest.json" {
                 e.read_to_string(&mut manifest)?;

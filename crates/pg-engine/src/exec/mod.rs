@@ -674,6 +674,11 @@ pub fn set_client_end(f: Option<Box<dyn Fn() -> Option<ClientEnd>>>) {
     CLIENT_END.with(|c| *c.borrow_mut() = f);
 }
 
+/// Whether this thread serves a connection.
+pub(crate) fn serves_client() -> bool {
+    CLIENT_END.with(|c| c.borrow().is_some())
+}
+
 /// Whether this thread's session is over (None: it isn't, or the thread serves no connection).
 pub fn client_end() -> Option<ClientEnd> {
     CLIENT_END.with(|c| c.borrow().as_ref().and_then(|f| f()))
@@ -806,7 +811,7 @@ pub struct RoutesNow {
 }
 
 /// statement_timeout is over.
-fn timed_out(deadline: Option<Instant>) -> Result<()> {
+pub(crate) fn timed_out(deadline: Option<Instant>) -> Result<()> {
     match deadline {
         Some(d) if Instant::now() > d => Err(Error::new(code::QUERY_CANCELED, "canceling statement due to statement timeout")),
         _ => Ok(()),
@@ -1548,6 +1553,7 @@ fn reads_cte(p: &crate::sql::plan::Plan) -> bool {
 pub fn arm_statement_timeout(t: &mut crate::txn::Txn, settings: &crate::session::settings::Settings) {
     let (st, tt) = (settings.statement_timeout(), settings.hot().transaction_timeout);
     t.deadline = (st > 0 && (tt <= 0 || st < tt)).then(|| Instant::now() + std::time::Duration::from_millis(st as u64));
+    crate::txn::Ends::with(t);
 }
 
 impl<'a> ExecCtx<'a> {
@@ -2329,6 +2335,7 @@ impl<'a> ExecCtx<'a> {
     #[inline(never)]
     pub(crate) fn check_now(&self) -> Result<()> {
         self.txn.borrow().check_cancel()?;
+        crate::lastnet::check()?;
         timed_out(self.deadline)
     }
 

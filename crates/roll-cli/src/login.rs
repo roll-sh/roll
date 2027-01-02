@@ -34,15 +34,18 @@ pub struct Login {
     /// container). Over SSH it's the default.
     #[arg(long)]
     no_browser: bool,
-    /// For an AI agent signing its person up: roll emails them a 6-digit code (it makes their
-    /// account), and prints a link for someone who has an account. Finish with `--code` or `--wait`.
+    /// For an AI agent connecting its person: print a link and return. They open it, sign in or make
+    /// their account, and press Allow. Finish with `--wait`.
+    #[arg(long, conflicts_with = "no_browser")]
+    link: bool,
+    /// The same as `--link`: the address isn't used.
     #[arg(long, value_name = "ADDRESS", conflicts_with = "no_browser")]
     email: Option<String>,
-    /// Finish `--email`: the code they read to you.
-    #[arg(long, value_name = "CODE", conflicts_with_all = ["email", "wait", "no_browser"])]
+    /// Says to finish with the link: agents are connected by it, with no code.
+    #[arg(long, hide = true, value_name = "CODE", conflicts_with_all = ["link", "email", "wait", "no_browser"])]
     code: Option<String>,
-    /// Finish `--email`: they opened the link and allowed it.
-    #[arg(long, conflicts_with_all = ["email", "no_browser"])]
+    /// Finish `--link`: wait until they've pressed Allow, 90 seconds at most.
+    #[arg(long, conflicts_with_all = ["link", "email", "no_browser"])]
     wait: bool,
 }
 
@@ -577,8 +580,12 @@ fn open_browser(url: &str) -> bool {
 
 pub async fn login(api: &str, json_out: bool, l: Login) -> anyhow::Result<()> {
     let http = &oauth_client();
-    if l.code.is_some() || l.wait {
-        return finish_agent(http, json_out, l.code.as_deref()).await;
+    if l.code.is_some() {
+        let p = waiting()?;
+        bail!("roll gives agents no code. They open this and press Allow:\n\n  {}\n\nthen run `roll login --wait`", p.link);
+    }
+    if l.wait {
+        return finish_agent(http, json_out).await;
     }
     let meta = get_json(http, &format!("{api}/.well-known/oauth-authorization-server")).await.context("this roll doesn't sign in through the browser")?;
     let server = Server {
@@ -596,8 +603,8 @@ pub async fn login(api: &str, json_out: bool, l: Login) -> anyhow::Result<()> {
     let remote = std::env::var_os("SSH_CONNECTION").is_some() && std::env::var_os("BROWSER").is_none();
     // This login's own key: its tokens are bound to it.
     let key = roll_auth::dpop::Key::generate().map_err(anyhow::Error::msg)?;
-    if let Some(email) = &l.email {
-        return start_agent(api, http, json_out, server, email.trim(), &l.scope, &key).await;
+    if l.link || l.email.is_some() {
+        return start_agent(api, http, json_out, server, &l.scope, &key).await;
     }
     let saved = match &server.device {
         Some(device) if l.no_browser || remote => device_flow(http, &server, device, &l.scope, &key).await?,
@@ -679,19 +686,16 @@ async fn device_flow(http: &reqwest::Client, server: &Server, endpoint: &str, sc
     }
 }
 
-/// A sign-in an AI agent started for its person (`--email`), kept until a second command finishes
-/// it: an agent's shell doesn't wait while someone reads their mail.
+/// A sign-in an AI agent started for its person (`--link`), kept until a second command finishes
+/// it: an agent's shell doesn't wait while someone signs up.
 #[derive(Serialize, Deserialize)]
 struct Pending {
     api: String,
-    email: String,
     server: Server,
     client_id: String,
     device_code: String,
-    /// Where someone with an account allows it.
+    /// Where its person allows it.
     link: String,
-    /// The mailed code's; none when no code went out.
-    challenge: Option<String>,
     interval: u64,
     /// ms.
     expires_at: i64,
@@ -706,87 +710,57 @@ fn pending_path() -> anyhow::Result<PathBuf> {
     Ok(logins_path()?.with_file_name("pending-login.json"))
 }
 
-/// `roll login --email`: the device request, and a code mailed that will allow it (docs/accounts.md,
-/// "Signing up from an agent"). Says what to tell the person, and returns.
-async fn start_agent(api: &str, http: &reqwest::Client, json_out: bool, server: Server, email: &str, scope: &str, key: &roll_auth::dpop::Key) -> anyhow::Result<()> {
+/// `roll login --link`: the device request (docs/accounts.md, "Signing up from an agent"). Says what
+/// to give the person, and returns.
+async fn start_agent(api: &str, http: &reqwest::Client, json_out: bool, server: Server, scope: &str, key: &roll_auth::dpop::Key) -> anyhow::Result<()> {
     let device = server.device.clone().context("this roll signs in through its own browser only: run `roll login`")?;
     let d = start_device(http, &server, &device, scope).await?;
-    let url = format!("{api}/v1/accounts/agent/start");
-    let res = http.post(&url).json(&json!({ "email": email, "user_code": d.user_code })).send().await.with_context(|| format!("can't reach {api}"))?;
-    let status = res.status();
-    let v: Value = res.json().await.unwrap_or(Value::Null);
-    let challenge = match v["challenge"].as_str() {
-        Some(c) if status.is_success() => Some(c.to_string()),
-        // A bad address, or one that has no way in.
-        _ if status == reqwest::StatusCode::BAD_REQUEST || v["code"] == "domain_not_allowed" => bail!("{}", v["error"].as_str().unwrap_or("that address was refused")),
-        // No code from this roll (no mail, their company's own sign-in): the link still works.
-        _ => None,
-    };
     let p = Pending {
         api: api.to_string(),
-        email: email.to_string(),
         client_id: d.client_id,
         device_code: d.device_code,
         link: d.link,
-        challenge,
         interval: d.interval,
         expires_at: now_ms() + d.expires_in as i64 * 1000,
         key: key.pkcs8(),
         server,
     };
     write_private(&pending_path()?, serde_json::to_string_pretty(&p)?.as_bytes())?;
-    let (mailed, link) = (p.challenge.is_some(), &p.link);
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&json!({ "status": "waiting", "email": p.email, "code_mailed": mailed, "link": link, "expires_at": p.expires_at }))?);
+        println!("{}", serde_json::to_string_pretty(&json!({ "status": "waiting", "link": p.link, "user_code": d.user_code, "expires_at": p.expires_at }))?);
         return Ok(());
     }
     let minutes = (d.expires_in / 60).max(1);
-    if mailed {
-        println!("Tell them this:\n\n  roll just emailed you a 6-digit code. Read it to me and I'll set up your account.\n  Already have a roll account? Open this and press Allow instead: {link}\n");
-        println!("Then, within {minutes} minutes:\n\n  roll login --code <code>   they read you the code\n  roll login --wait          they pressed Allow");
-    } else {
-        println!("No code was sent. Tell them this:\n\n  Open this and press Allow to connect me to roll: {link}\n\nThen, within {minutes} minutes:\n\n  roll login --wait");
-    }
+    println!("Tell them this:\n\n  Open this, sign in or make your account, and press Allow: {}\n  The page shows the code {}.\n", p.link, d.user_code);
+    println!("Then, within {minutes} minutes:\n\n  roll login --wait");
     Ok(())
 }
 
-/// The second command: with the code they read out, or once they allowed the link.
-async fn finish_agent(http: &reqwest::Client, json_out: bool, code: Option<&str>) -> anyhow::Result<()> {
+/// The sign-in `--link` started; one that ran out is forgotten.
+fn waiting() -> anyhow::Result<Pending> {
     let path = pending_path()?;
-    let again = "no sign-in is waiting, or it ran out: start with `roll login <url> --email <address>`";
+    let again = "no sign-in is waiting, or it ran out: start with `roll login <url> --link`, and give your person the link it prints";
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("{again}"),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let p: Pending = serde_json::from_str(&text).with_context(|| format!("{} isn't a waiting sign-in", path.display()))?;
-    let forget = || drop(std::fs::remove_file(&path));
     if p.expires_at <= now_ms() {
-        forget();
+        drop(std::fs::remove_file(&path));
         bail!("{again}");
     }
+    Ok(p)
+}
+
+/// `roll login --wait`: signed in once they allowed the link.
+async fn finish_agent(http: &reqwest::Client, json_out: bool) -> anyhow::Result<()> {
+    let p = waiting()?;
+    let path = pending_path()?;
+    let forget = || drop(std::fs::remove_file(&path));
     let key = roll_auth::dpop::Key::from_pkcs8(&p.key).map_err(anyhow::Error::msg)?;
-    if let Some(code) = code {
-        let challenge = p.challenge.as_deref().with_context(|| format!("no code was sent for this sign-in: they open {} and press Allow, then `roll login --wait`", p.link))?;
-        let url = format!("{}/v1/accounts/agent/verify", p.api);
-        let res = http.post(&url).json(&json!({ "challenge": challenge, "code": code.trim() })).send().await.with_context(|| format!("can't reach {}", p.api))?;
-        let ok = res.status().is_success();
-        let v: Value = res.json().await.unwrap_or(Value::Null);
-        match v["code"].as_str() {
-            _ if ok => {}
-            Some("beta_requested") => {
-                forget();
-                bail!("not signed in yet: roll is in beta, and {} is on the list now. roll emails them when it's their turn; run `roll login {} --email {}` again then", p.email, p.api, p.email);
-            }
-            // They may have allowed the link as well as read out the code: the poll says.
-            Some("approve_in_browser") => eprintln!("{}", v["error"].as_str().unwrap_or("allow it in the browser")),
-            Some("bad_code") => bail!("that code isn't right, or it was used: check it with them and run this again (five wrong tries end it)"),
-            _ => bail!("{}", v["error"].as_str().unwrap_or("the code was refused")),
-        }
-    }
     let mut interval = p.interval;
-    // The code allowed it already: one look is enough.
-    let until = std::time::Instant::now() + if code.is_some() { std::time::Duration::ZERO } else { WAIT };
+    let until = std::time::Instant::now() + WAIT;
     let v = loop {
         match poll_device(http, &p.server.token, &p.client_id, &p.device_code, &key, &mut interval).await {
             Ok(Some(v)) => break v,

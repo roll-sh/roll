@@ -68,6 +68,10 @@ pub struct Counted;
 #[derive(Clone, Copy, Debug)]
 pub struct Visitor;
 
+/// On a request that may change something though its method says it doesn't (`GET /incr/n`): once it may have run, it isn't sent again.
+#[derive(Clone, Copy, Debug)]
+pub struct Once;
+
 /// A body in memory, to be sent as often as it takes.
 pub struct Kept {
     bytes: Bytes,

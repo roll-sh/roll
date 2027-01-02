@@ -880,8 +880,8 @@ pub trait Builder: Send + Sync {
     /// and its build cache).
     async fn forget_service(&self, _service: &str) {}
     /// An image built elsewhere, its archive's names already taken out
-    /// ([`crate::image_upload::untagged`]), loaded and tagged `tag`: the image reference.
-    async fn load(&self, _archive: &std::path::Path, _tag: &str, _log: &LogSink) -> anyhow::Result<String> {
+    /// ([`crate::image_upload`]), loaded and tagged `tag`: the image reference.
+    async fn load(&self, _archive: crate::image_upload::Archive, _tag: &str, _log: &LogSink) -> anyhow::Result<String> {
         anyhow::bail!("this node's builder can't take an uploaded image yet: push it to a registry and deploy it by name")
     }
     /// The known vulnerabilities in an image this node has (a pinned scanner, offline, with no

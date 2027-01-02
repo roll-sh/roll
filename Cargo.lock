@@ -6038,7 +6038,6 @@ dependencies = [
  "mq-core",
  "parking_lot",
  "percent-encoding",
- "regex",
  "reqwest",
  "roll-auth",
  "rusqlite",
@@ -6069,6 +6068,7 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "steps",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls 0.26.6",
@@ -6090,7 +6090,6 @@ dependencies = [
  "mq-amqp",
  "mq-core",
  "parking_lot",
- "regex",
  "reqwest",
  "roll-crypto",
  "roll-net",
@@ -6120,7 +6119,6 @@ dependencies = [
  "mq-core",
  "parking_lot",
  "percent-encoding",
- "regex",
  "reqwest",
  "serde_json",
  "tempfile",
@@ -7642,6 +7640,7 @@ name = "pg-engine"
 version = "0.1.0"
 dependencies = [
  "aes 0.8.4",
+ "allocator-api2",
  "anyhow",
  "base64 0.22.1",
  "bigdecimal",
@@ -10758,6 +10757,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "thread-time",
 ]
 
 [[package]]
@@ -10775,6 +10775,7 @@ dependencies = [
  "search-test-support",
  "serde_json",
  "smallvec",
+ "thread-time",
  "unicode-normalization",
  "unicode-segmentation",
  "zstd 0.14.3",
@@ -10921,6 +10922,7 @@ dependencies = [
  "serde_yaml_ng",
  "socket2 0.6.5",
  "steps",
+ "thread-time",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
@@ -10949,6 +10951,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror 2.0.21",
+ "thread-time",
  "tracing",
  "unicode-segmentation",
 ]
@@ -10979,6 +10982,7 @@ dependencies = [
  "search-test-support",
  "serde_json",
  "thread-heap",
+ "thread-time",
  "unicode-normalization",
 ]
 
@@ -12265,6 +12269,10 @@ dependencies = [
 
 [[package]]
 name = "thread-heap"
+version = "0.1.0"
+
+[[package]]
+name = "thread-time"
 version = "0.1.0"
 
 [[package]]

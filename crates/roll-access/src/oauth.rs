@@ -1123,26 +1123,6 @@ pub async fn device_view(State(a): S, ext: Extensions, axum::extract::Path(code)
     })))
 }
 
-/// `person`, whose account an AI agent just made with the code mailed to them (docs/accounts.md,
-/// "Signing up from an agent"), lets that agent in: the device request `user_code`, by roll's own
-/// CLI only, with full access. Their account is empty and theirs alone, which is why nobody asks
-/// them what the agent may do; the consent's policy, lifetime caps and mail hold all the same.
-pub async fn allow_newcomer(a: &Arc<Access>, user_code: &str, person: roll_auth::SignedIn, ip: Option<std::net::IpAddr>) -> crate::Result<()> {
-    let mut ext = Extensions::new();
-    ext.insert(person);
-    if let Some(ip) = ip {
-        ext.insert(roll_auth::ClientIp(ip));
-    }
-    let r = device_lookup(a, &ext, user_code).await?;
-    if !known_client(a, &r.client_id).await?.is_some_and(|c| crate::store::first_party(&c)) {
-        return Err(Error::Forbidden("only roll's own command line signs someone up".into()));
-    }
-    let full = crate::api::presets().as_array().into_iter().flatten().find(|p| p["id"] == "full").map(|p| p["rules"].clone()).unwrap_or_default();
-    // As long as the consent screen offers first.
-    let body = json!({ "rules": full, "expires_at": code_sql::now_ms() + 90 * 24 * 3600 * 1000 }).to_string();
-    device_approve(State(a.clone()), ext, axum::extract::Path(r.user_code), body.into()).await.map(|_| ())
-}
-
 /// `POST /v1/access/oauth/devices/{code}`: the person allows the device what the body says (as
 /// the consent screen's `Allowed`); its next poll takes the tokens.
 pub async fn device_approve(State(a): S, ext: Extensions, axum::extract::Path(code): axum::extract::Path<String>, body: axum::body::Bytes) -> crate::Result<Response> {

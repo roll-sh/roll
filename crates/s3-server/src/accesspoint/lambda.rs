@@ -218,7 +218,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
 pub(crate) fn authorize_olap(ctx: &Ctx) -> Result<(), S3Error> {
     let Some(r) = &ctx.access_point else { return Ok(()) };
     let Some((_, arn, policy)) = &r.olap else { return Ok(()) };
-    let action = crate::access::action_of(ctx);
+    let action = crate::access::action_of(ctx).ok_or_else(|| S3Error::new(Code::MethodNotAllowed))?;
     let need = if matches!(ctx.method, Method::GET | Method::HEAD) { Need::Read } else { Need::Write };
     let who = ctx.who();
     let resource = crate::access::resource_arn(&r.ap.bucket, ctx.key.as_deref());

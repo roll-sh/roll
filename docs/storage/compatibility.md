@@ -299,7 +299,9 @@ prelude and message CRCs. Errors after the stream started are error messages in 
 | SSE-C objects | ✅ with the key's headers |
 
 Records and results are at most 1 MiB each (`OverMaxRecordSize`), as on S3, and a request's
-memory is bounded whatever the object's size. Directory buckets don't have S3 Select, as on S3.
+memory is bounded whatever the object's size: what one expression keeps at a time, and the running `MIN`s
+and `MAX`es of a query, may take 4 MiB for CSV and 32 MiB for JSON (`OverMaxRecordSize`).
+Directory buckets don't have S3 Select, as on S3.
 Requests are metered as class B, and the results as egress.
 
 ## Torrents

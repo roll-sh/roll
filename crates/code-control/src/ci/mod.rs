@@ -47,6 +47,7 @@ pub use store::{Counters, SCHEMA};
 
 use crate::db::now;
 use crate::model::{Change, Check, CheckStatus, Decision, DecisionKind, LandPolicy, RepoRow};
+use crate::places::{Asker, SHORTLY};
 use crate::review::pattern::{Pattern, any_match};
 use crate::settings::{CheckRule, FILE, Select, Settings};
 use crate::{Code, Runner, cs_id};
@@ -1751,17 +1752,15 @@ impl Code {
     /// `paths` patterns that match no file on the default branch's head (beyond the ones whose
     /// fixed part is missing, which [`Code::ci_view`] names): a typo after a wildcard
     /// (`crates/*/srcc/**`) can't be told from a pattern for files to come, so it isn't guessed
-    /// at when deciding, only shown. Reads the head's file list, bounded like `GET …/paths`.
-    pub async fn ci_unmatched(&self, r: &RepoRow, settings: &Settings) -> crate::Result<Vec<String>> {
+    /// at when deciding, only shown. Reads the head's file list, bounded like `GET …/paths`. (Without a place to
+    /// read it in, none is named this time.)
+    pub(crate) async fn ci_unmatched(&self, asker: &Asker, r: &RepoRow, settings: &Settings) -> crate::Result<Vec<String>> {
         let Some(head) = self.head(r)? else { return Ok(Vec::new()) };
         // Once per default-branch head (the settings come from it too).
         let key = (r.id.clone(), head);
         if let Some(v) = UNMATCHED.lock().get(&key) {
             return Ok((**v).clone());
         }
-        let listing = self.paths(r, &cs_id(&head)).await?;
-        let files: Vec<String> = listing["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-        let truncated = listing["truncated"].as_bool().unwrap_or(false);
         let mut patterns: Vec<(String, String)> = Vec::new();
         for (name, rule) in &settings.ci.checks {
             for p in &rule.paths {
@@ -1770,6 +1769,15 @@ impl Code {
                 }
             }
         }
+        if patterns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let listing = match self.paths(asker, SHORTLY, r, &cs_id(&head)).await {
+            Err(crate::Error::Busy(_)) => return Ok(Vec::new()),
+            listing => listing?,
+        };
+        let files: Vec<String> = listing["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        let truncated = listing["truncated"].as_bool().unwrap_or(false);
         let branch = r.default_branch.clone();
         // Off the async threads, and bounded: patterns × files matches at most.
         let out = tokio::task::spawn_blocking(move || {

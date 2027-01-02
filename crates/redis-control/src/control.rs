@@ -24,6 +24,9 @@ pub enum ControlError {
     Invalid(String),
     #[error("{0}")]
     Conflict(String),
+    /// The database left this node before it was opened: nothing was done ([`redis_server::NotOpened`]).
+    #[error("database is restarting; retry")]
+    Moved,
     #[error("{0}")]
     Forbidden(String),
     #[error(transparent)]
@@ -777,11 +780,15 @@ impl Control {
             return Err(ControlError::Invalid("empty command".into()));
         }
         let spec = spec_for(&self.store, &d.id)?.ok_or_else(|| ControlError::NotFound(d.id.clone()))?;
-        let db = self.node.open(&spec).await?;
+        let db = self.node.open(&spec).await.map_err(|e| match e.downcast_ref() {
+            Some(redis_server::node::Refused::Elsewhere(_)) => ControlError::Moved,
+            _ => e.into(),
+        })?;
         let user = db.acl.read().default_user();
-        let session = redis_server::Session::new(db, user).ok_or_else(|| ControlError::Conflict("database is restarting; retry".into()))?;
+        let session = redis_server::Session::new(db, user).ok_or(ControlError::Moved)?;
         let mut x = redis_server::exec::Detached::new(&session, "console");
-        Ok(x.run(vec![args]).await.pop().unwrap_or(redis_engine::Reply::Nil))
+        let mut replies = x.run(vec![args]).await.map_err(anyhow::Error::from)?;
+        Ok(replies.pop().unwrap_or(redis_engine::Reply::Nil))
     }
 
     pub fn usage(&self, id: &str, days: i64) -> Result<Usage> {

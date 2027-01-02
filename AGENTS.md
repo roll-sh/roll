@@ -834,6 +834,10 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     fields, read as observed in what it writes, never from its source); `search-store` is object storage (WAL, segments, manifests, branches, GC);
     `search-es` is the REST API; `search-server` the multi-tenant node; `search-control`
     `/v1/search`, metering and the fleet; `search-yaml` the YAML REST runner.
+  - How long a request computes is the sender's choice, so it has an end: `thread-time` knows when,
+    on the thread. A loop whose length the input decides asks it (`thread_time::spend`), and a
+    write computes for a document inside `search_es::computing::for_a_document`. A new API runs
+    aside under the cap unless `rest::stays_on_reactor` names it.
   - On a fleet a cluster is loaded only on the holder of its lease `search:cluster:<name>`
     (`search_control::cluster`), and every request for it runs there (`Cluster::dispatch`). Writes
     are fenced by the ownership markers in object storage (`Store::claim_next`), never by the

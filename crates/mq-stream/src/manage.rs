@@ -163,7 +163,7 @@ pub fn partition_index(vh: &VHost, super_stream: &str, stream: &str) -> i64 {
 pub fn route(vh: &VHost, super_stream: &str, routing_key: &str) -> Result<Vec<String>, u16> {
     let ex = vh.exchange(super_stream).ok_or(STREAM_DOES_NOT_EXIST)?;
     let msg = Message::new(super_stream, routing_key, Properties::default(), Bytes::new());
-    Ok(vh.route(&ex, &msg).into_iter().filter(|q| exists(vh, q)).collect())
+    Ok(vh.route(&ex, &msg).map_err(|_| PRECONDITION_FAILED)?.into_iter().filter(|q| exists(vh, q)).collect())
 }
 
 /// Create a super stream: a direct exchange (`x-super-stream: true`) with one stream per

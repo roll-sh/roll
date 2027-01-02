@@ -370,7 +370,7 @@ fn unblock(cx: &mut Cx, args: &[Bytes]) -> CmdResult {
     let resp = cx.eng.blocking.waiters[&target].client.resp;
     match cx.eng.unblock(target, error) {
         Some(r) => {
-            sink.unblock(r.to_bytes(resp));
+            sink.unblock(r.to_bytes(resp), false);
             Ok(Reply::Int(1))
         }
         None => Ok(Reply::Int(0)),

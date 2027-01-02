@@ -428,7 +428,8 @@ docs/members.md is the design; these are its v1 routes.
   it's at home in a project they're an admin of (`Workspace::hands_over`; never an app, which roll
   apps moves). So whoever runs both projects moves it, also to another owner's: that owner pays for
   it from then on, and its card goes along in the same write (`resource.removed`, reason `moved`, and
-  `resource.placed`). Moving a home away from another project takes being that project's admin, and, for a
+  `resource.placed`). Out of an operator's project it's placed on the new owner's canvas the same way,
+  and the operator's own card stays. Moving a home away from another project takes being that project's admin, and, for a
   resource that's still a person's own (`Owners::has_person_owner`: a home being settled), being
   that person (403 otherwise; the operator may). A kind outside `HOME_KINDS` is a 400.
 - A product's hook runs after a home is set (`on_homed`), in another database: a crash between

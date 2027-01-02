@@ -585,7 +585,17 @@ impl Engine {
     }
 
     pub fn used_memory(&self) -> usize {
-        self.dbs.iter().map(|d| d.used_bytes()).sum::<usize>() + self.overhead + self.scripting.memory() + self.scripting.functions_memory()
+        self.keys_memory() + self.scripts_hold()
+    }
+
+    /// What the keys take, and what's kept beside them.
+    fn keys_memory(&self) -> usize {
+        self.dbs.iter().map(|d| d.used_bytes()).sum::<usize>() + self.overhead
+    }
+
+    /// What scripts and functions have in Lua.
+    fn scripts_hold(&self) -> usize {
+        self.scripting.memory() + self.scripting.functions_memory()
     }
 
     pub fn total_keys(&self) -> usize {
@@ -1403,7 +1413,7 @@ impl Engine {
                 e.stats.killed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             if let Some(sink) = &w.client.sink {
-                sink.unblock(r.to_bytes(w.client.resp));
+                sink.unblock(r.to_bytes(w.client.resp), false);
             }
         }
     }
@@ -1440,12 +1450,13 @@ impl Engine {
                     let (current, defer) = (self.clients.current, self.clients.defer_current);
                     self.clients.current = id;
                     self.clients.defer_current = false;
+                    let effects = self.effects.len();
                     match self.dispatch(&mut client, &args, now, Mode::Unblock) {
                         Outcome::Blocked => {}
                         Outcome::Reply(r) => {
                             self.unregister_waiter(id);
                             if let Some(sink) = &client.sink {
-                                sink.unblock(r.to_bytes(client.resp));
+                                sink.unblock(r.to_bytes(client.resp), self.effects.len() > effects);
                             }
                             self.clients.flush_pending();
                         }
@@ -1542,12 +1553,27 @@ impl Engine {
         if all == 0 || self.replica || self.used_memory() <= max {
             return true;
         }
+        if self.scripting.running.is_none() {
+            self.scripting.collect();
+        }
+        // What Lua holds is no reason for keys to go, nor to refuse a step of a script or a transaction. Before a command it counts
+        // where no key may go, without what the last scripts left behind. Elsewhere only what functions keep beyond any use does, as
+        // nothing else ends that yet.
+        let lua = match self.cfg.maxmemory_policy {
+            _ if more > 0 => 0,
+            Policy::NoEviction => self.scripts_hold(),
+            _ => self.scripting.kept().saturating_sub(KEPT),
+        };
+        let fits = |e: &Self| e.keys_memory() + lua <= max;
+        if fits(self) {
+            return true;
+        }
         if self.cfg.maxmemory_policy == Policy::NoEviction || self.cfg.import_mode || self.pause_active(now) {
             return false;
         }
         let start = Instant::now();
         let mut freed_any = false;
-        while self.used_memory() > max {
+        while !fits(self) {
             let Some((db, key)) = self.pick_victim(now) else { break };
             self.dbs[db as usize].remove(&key);
             self.stats.evicted_keys += 1;
@@ -1566,14 +1592,14 @@ impl Engine {
         let ms = start.elapsed().as_millis() as u64;
         self.stats.total_eviction_exceeded_time_ms += ms;
         self.latency_monitor.add_if_needed(self.cfg.latency_monitor_threshold, "eviction-cycle", ms, now / 1000);
-        self.used_memory() <= max
+        fits(self)
     }
 
-    /// Whether the database takes an eighth more than it may. So far a script or a transaction that began within the limit goes on,
+    /// Whether the keys take an eighth more than they may. So far a script or a transaction that began within the limit goes on,
     /// as nothing is to stop it half way.
     pub fn is_over(&self) -> bool {
         let max = self.cfg.maxmemory as usize;
-        max > 0 && !self.replica && self.used_memory() > max + max / 8
+        max > 0 && !self.replica && self.keys_memory() > max + max / 8
     }
 
     fn pick_victim(&mut self, now: i64) -> Option<(u16, Str)> {
@@ -1756,6 +1782,8 @@ impl Engine {
 pub const LRU_CLOCK_MAX: u32 = (1 << 24) - 1;
 const LFU_INIT_VAL: u32 = 5;
 const EVPOOL_SIZE: usize = 16;
+/// What scripts and functions may keep in Lua before keys go for it.
+const KEPT: usize = 128 << 20;
 /// A caller's argument vector on its way into the command's effect ([`Engine::call_lending`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lending {

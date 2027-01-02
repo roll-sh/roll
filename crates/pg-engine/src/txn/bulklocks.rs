@@ -364,6 +364,15 @@ impl KeySet {
         })
     }
 
+    /// The bytes one of the next `keys` new keys takes at once, if it makes the slots grow and they are large (else 0): whoever adds
+    /// them asks first (`lastnet::ask`).
+    pub fn grows_by(&self, keys: usize) -> usize {
+        match (self.len + self.dead + keys) * 4 > self.slots.len() * 3 {
+            true => Some(self.slots.len() * 2 * size_of::<u64>()).filter(|n| *n >= crate::lastnet::LARGE).unwrap_or(0),
+            false => 0,
+        }
+    }
+
     /// Double the slots (or drop the dead entries, when they are most of them) and index
     /// the entries again.
     fn grow(&mut self) {
@@ -382,6 +391,9 @@ impl KeySet {
         }
         // (A slot's own hash bits give its place: no key is read or hashed again.)
         let n = (self.slots.len() * 2).max(16);
+        if n * 8 >= crate::lastnet::LARGE {
+            crate::lastnet::grew(n * 8);
+        }
         let mut slots = vec![0u64; n];
         let mask = n - 1;
         for &s in self.slots.iter().filter(|&&s| s != 0) {

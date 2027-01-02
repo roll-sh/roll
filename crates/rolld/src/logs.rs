@@ -463,6 +463,38 @@ pub fn checkout_root(m: code_control::prepared::Metrics) {
     write_line(line("INFO", "metrics", "checkout", fields));
 }
 
+// ---- roll code's places ----
+
+/// Every minute from now on (JSON logs only): how often somebody was told that the server is busy looking through repositories, or with
+/// code searches ([`code_control::places`]).
+pub fn watch_code_places(node: String, code: &Arc<code_control::Code>) {
+    if !json_on() {
+        return;
+    }
+    let code = Arc::downgrade(code);
+    tokio::spawn(async move {
+        let mut before = code_control::places::Busy::default();
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let Some(now) = code.upgrade().map(|c| c.busy_so_far()) else { return };
+            write_line(line("INFO", "metrics", "code places", code_places_fields(&node, now, before)));
+            before = now;
+        }
+    });
+}
+
+fn code_places_fields(node: &str, now: code_control::places::Busy, before: code_control::places::Busy) -> Map<String, Value> {
+    let mut f = Map::new();
+    f.insert("node".into(), node.into());
+    f.insert("service".into(), SERVICE.into());
+    f.insert("CodeLooksBusy".into(), (now.looks - before.looks).into());
+    f.insert("CodeSearchesBusy".into(), (now.searches - before.searches).into());
+    f.insert("_aws".into(), emf(&[("CodeLooksBusy", "Count"), ("CodeSearchesBusy", "Count")], &[&["service"]]));
+    f
+}
+
 // ---- the system database ----
 
 /// Every minute from now on (JSON logs only): for how many seconds of it the system database didn't answer, how many calls ended for
@@ -1279,6 +1311,10 @@ mod tests {
         let l = line("INFO", "metrics", "secrets", SecretsMetrics::fields("i-1", now, last));
         check_emf(&l);
         assert_eq!((l["SecretsReads"].as_u64(), l["SecretsSyncFailures"].as_u64(), l["SecretsLeasesLive"].as_u64()), (Some(15), Some(0), Some(3)));
+        let busy = |looks, searches| code_control::places::Busy { looks, searches };
+        let l = line("INFO", "metrics", "code places", code_places_fields("i-1", busy(9, 4), busy(2, 4)));
+        check_emf(&l);
+        assert_eq!((l["CodeLooksBusy"].as_u64(), l["CodeSearchesBusy"].as_u64()), (Some(7), Some(0)));
         // The MCP gateway's line names an upstream by its id alone.
         let l = line("INFO", "metrics", "mcp gateway", GatewayMetrics::fields("mcpu_1", roll_mcp::gateway::Counts { calls: 7, tool_errors: 1, unreachable: 2, limited: 3 }));
         check_emf(&l);

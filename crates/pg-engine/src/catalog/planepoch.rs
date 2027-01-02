@@ -16,7 +16,7 @@ thread_local! {
 }
 
 /// See `naming`.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Named {
     /// The relations of its regclass constants (fix_expr_common: a plan depends on them).
     pub rels: Vec<u32>,
@@ -34,6 +34,19 @@ pub fn naming<R>(f: impl FnOnce() -> R) -> (R, Named) {
     let _g = crate::scoped::set_ref(&NAMED, Some(Named::default()), "planepoch::NAMED");
     let r = f();
     (r, NAMED.take().unwrap_or_default())
+}
+
+/// What was bound before with the names `n` is part of what is bound now.
+pub fn note_all(n: &Named) {
+    let Named { rels, row_types, sql_bodies, absent } = n;
+    NAMED.with_borrow_mut(|to| {
+        if let Some(to) = to {
+            to.rels.extend(rels);
+            to.row_types |= row_types;
+            to.sql_bodies |= sql_bodies;
+            to.absent |= absent;
+        }
+    });
 }
 
 /// Relation `oid` is a regclass constant.

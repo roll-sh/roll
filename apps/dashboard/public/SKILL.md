@@ -6,12 +6,12 @@ description: Sign someone up to roll, connect to it and use it. Sandboxes to run
 # roll
 
 roll runs apps, Redis, search, CI and sandboxes, and keeps secrets. You use it through its command line, `roll`, signed in
-as the person you work for. You can do all of the setup, an account included. They only read you a
-code from their mail, or press Allow once.
+as the person you work for. You do the setup. They open one link, sign in or make their account there,
+and press Allow.
 
 ## Connect
 
-1. **Get the command line.** If `roll login --help` lists `--email`, skip this. An older `roll` is
+1. **Get the command line.** If `roll login --help` lists `--link`, skip this. An older `roll` is
    replaced by the same command.
 
    ```sh
@@ -23,33 +23,31 @@ code from their mail, or press Allow once.
 
 2. **Check whether you're connected already.** If `roll token whoami` answers, go to "Set it up".
 
-3. **Ask one question:** "Which email address should I use for roll?" Don't take one from git or
-   from a file. If they say they have a roll account and their browser is on this computer, run
-   `roll login https://api.roll.sh` instead, tell them to press Allow, and skip the next step.
-
-4. **Sign in.**
+3. **Get a link for them.**
 
    ```sh
-   roll login https://api.roll.sh --email <their address>
+   roll login https://api.roll.sh --link
    ```
 
-   It returns at once and prints what to tell them, with a link. Someone new gets a 6-digit code by
-   mail. Tell them that reading it to you makes their account, connects you to it, and means they
-   agree to roll's terms (https://roll.sh/legal/terms). Then:
+   It returns at once and prints a link and a short code. Give them both. They open the link in any
+   browser, sign in or make their account, check that the page shows the same code, and press Allow.
+   Don't ask for their email address or a code from their mail: you need neither.
+
+4. **Finish**, once they say they've pressed Allow:
 
    ```sh
-   roll login --code <code>   # they read you the code
-   roll login --wait          # they had an account, opened the link and pressed Allow
+   roll login --wait
    ```
 
-   `--wait` waits up to 90 seconds. Run it again if they need longer. The code and the link work for
-   10 minutes: after that, start this step again.
+   It waits up to 90 seconds. Run it again if they need longer. The link works for 10 minutes: after
+   that, start step 3 again.
 
-   **If `roll` doesn't know `--email`**, run `roll login https://api.roll.sh` instead: they sign up or
-   sign in in the browser it opens, or with the link and code it prints, and press Allow.
+   **If `roll` doesn't know `--link`**, run `roll login https://api.roll.sh --no-browser` in the
+   background instead. It prints the link and the code, and finishes by itself once they've pressed
+   Allow.
 
-   **If it says roll is in beta and they're on the list**, that's all for now. Tell them roll emails
-   them when they can come in, and that they can ask you again then. Don't try another address.
+   **If the page tells them they're on the list**, roll is in beta and that's all for now. roll emails
+   them when they can come in, and they can ask you again then.
 
    **If you can't run commands at all**, connect over MCP instead. roll's server is
    `https://api.roll.sh/v1/mcp?tools=search` (streamable HTTP, signed in with OAuth). Add it to

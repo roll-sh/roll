@@ -41,6 +41,8 @@ pub struct Broker {
     pub(crate) remote: RemoteCache,
     /// Memory for the tail caches of every open partition.
     pub tail_budget: Arc<TailBudget>,
+    /// What fetches' answers hold.
+    pub answers: Arc<budget::Budget>,
     flush_tx: mpsc::UnboundedSender<FlushJob>,
     flush_rx: Mutex<Option<mpsc::UnboundedReceiver<FlushJob>>>,
     /// Read-held across a transaction's marker and its `aborted_txns` row, write-held while a
@@ -62,6 +64,10 @@ pub struct Stream {
     pub usage: Usage,
     pub ingress: Bucket,
     pub egress: Bucket,
+    /// Where its requests wait to unpack batches, one at a time ([`crate::records::apart`]).
+    pub unpacking: crate::records::Place,
+    /// Of an answer with a batch for which there's no room: one at a time has it all the same.
+    pub beyond: Arc<Semaphore>,
     /// This node's tenure of the stream (the fleet).
     pub tenure: Tenure,
 }
@@ -262,7 +268,7 @@ impl Stream {
     pub fn name(&self) -> String {
         self.row.read().unwrap().name.clone()
     }
-    fn partition_total(&self) -> i32 {
+    pub fn partition_total(&self) -> i32 {
         self.topics.read().unwrap().by_name.values().map(|t| t.partition_count()).sum()
     }
 }
@@ -380,6 +386,7 @@ impl Broker {
         let broker = Arc::new(Self {
             remote: RemoteCache { max: config.remote_cache_bytes, inner: Mutex::default() },
             tail_budget: TailBudget::new(config.tail_cache_total_bytes),
+            answers: crate::handlers::fetch::budget(),
             groups: Groups::default(),
             txns: Txns::default(),
             plain: PlainCache::default(),
@@ -439,6 +446,8 @@ impl Broker {
             usage: Usage::default(),
             ingress: Bucket::default(),
             egress: Bucket::default(),
+            unpacking: Default::default(),
+            beyond: Arc::new(Semaphore::new(1)),
             tenure: Tenure::default(),
         }
     }

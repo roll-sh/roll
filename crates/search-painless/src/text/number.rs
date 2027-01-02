@@ -148,9 +148,9 @@ fn shortest(d: f64) -> (Vec<u8>, i32, bool, bool) {
     let mut lhs = dec;
     let mut rhs = BigInt::from_u64(m);
     if k >= 0 {
-        lhs = lhs.mul(&BigInt::pow10(k as u32));
+        lhs = lhs.mul(&BigInt::pow10(k as u64));
     } else {
-        rhs = rhs.mul(&BigInt::pow10((-k) as u32));
+        rhs = rhs.mul(&BigInt::pow10(k.unsigned_abs() as u64));
     }
     if e >= 0 {
         rhs = rhs.shift_left(e);

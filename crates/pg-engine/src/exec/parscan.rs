@@ -5032,10 +5032,13 @@ impl ParScan {
         };
         let workers = (0..workers)
             .filter_map(|i| {
-                let (rx, d, stop, tail) = (rx.clone(), d.clone(), stop.clone(), tail_tx.clone());
+                let (rx, d, stop, tail, ends) = (rx.clone(), d.clone(), stop.clone(), tail_tx.clone(), crate::txn::Ends::here());
                 std::thread::Builder::new()
                     .name(format!("roll-scan-{i}"))
-                    .spawn(move || work(rx, d, stop, tail))
+                    .spawn(move || {
+                        crate::txn::Ends::set(ends);
+                        work(rx, d, stop, tail)
+                    })
                     .ok()
             })
             .collect::<Vec<_>>();

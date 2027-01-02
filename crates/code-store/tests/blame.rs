@@ -70,6 +70,10 @@ fn put(dir: &Path, path: &str, lines: &[&str]) {
     std::fs::write(dir.join(path), lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
 }
 
+fn later() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(600)
+}
+
 #[tokio::test]
 async fn blame_matches_git_first_parent() {
     let tmp = tempfile::tempdir().unwrap();
@@ -109,7 +113,7 @@ async fn blame_matches_git_first_parent() {
     store.create_repo(REPO).unwrap();
     store.import_git(REPO, all_objects(&w)).await.unwrap();
     let head_cs = store.changeset_of_git(REPO, &head.parse::<Oid>().unwrap()).unwrap().unwrap();
-    let blame = store.blame(REPO, &head_cs, "f.txt", 1000).await.unwrap().unwrap();
+    let blame = store.blame(REPO, &head_cs, "f.txt", 1000, later()).await.unwrap().unwrap();
     assert!(blame.complete && !blame.binary);
     let mut ours = Vec::new();
     for r in &blame.ranges {
@@ -125,12 +129,15 @@ async fn blame_matches_git_first_parent() {
     assert!(blame.ranges.windows(2).all(|p| p[0].changeset != p[1].changeset || p[0].end + 1 != p[1].start));
 
     // A walk cut short says so, and still covers every line.
-    let short = store.blame(REPO, &head_cs, "f.txt", 1).await.unwrap().unwrap();
+    let short = store.blame(REPO, &head_cs, "f.txt", 1, later()).await.unwrap().unwrap();
     assert!(!short.complete);
     assert_eq!(short.ranges.last().unwrap().end, short.lines);
     // Missing files and binary files.
-    assert!(store.blame(REPO, &head_cs, "nope.txt", 10).await.unwrap().is_none());
+    // Out of time: as far as it got, and it says so.
+    let late = store.blame(REPO, &head_cs, "f.txt", 1000, std::time::Instant::now()).await.unwrap().unwrap();
+    assert!(late.late && !late.complete && late.lines == blame.lines);
+    assert!(store.blame(REPO, &head_cs, "nope.txt", 10, later()).await.unwrap().is_none());
     let bin = commit(&store, REPO, Some(head_cs), "bin", vec![write("b.bin", "a\0b\n")]).await;
-    let b = store.blame(REPO, &bin, "b.bin", 10).await.unwrap().unwrap();
+    let b = store.blame(REPO, &bin, "b.bin", 10, later()).await.unwrap().unwrap();
     assert!(b.binary && b.ranges.is_empty());
 }

@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use mq_core::auth::{Permission, User};
+use mq_core::auth::{self, Permission, User};
 use mq_core::exchange::{Dest, DestKind};
 use mq_core::message::Properties;
 use mq_core::policy::{self, Policy, Target};
@@ -1160,7 +1160,7 @@ async fn put_permission(State(c): State<AppState>, At((vh, user)): At<(String, S
         return Err(ApiError::not_found(format!("no user '{user}'")));
     }
     for re in [&b.configure, &b.write, &b.read] {
-        regex::Regex::new(re).map_err(|e| ApiError::bad(format!("invalid regex '{re}': {e}")))?;
+        auth::check_pattern(re).map_err(|e| ApiError::bad(format!("invalid regex '{}': {e}", auth::shown(re))))?;
     }
     c.broker.set_permission(&vh, &user, Permission { configure: b.configure.clone(), write: b.write.clone(), read: b.read.clone() }).await?;
     Ok(Json(json!({ "vhost": vh, "user": user, "configure": b.configure, "write": b.write, "read": b.read })))

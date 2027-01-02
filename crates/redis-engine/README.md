@@ -87,6 +87,11 @@ non-deterministic must be rewritten with `cx.propagate_as(args)`:
 - `XADD *` → the generated ID; `XREADGROUP`/`XCLAIM` → `XCLAIM … JUSTID`-style deterministic forms
   (match what Redis propagates).
 
+A database made with `durability: sync` answers a write once its effects are stored, on a connection
+and over HTTP (commands, pipelines, transactions and the console), and so is a command that waited
+for a key and then wrote (`BLPOP`, `BLMOVE`, `XREADGROUP`). Reads don't wait, on either: a read can
+see a write of somebody else's that isn't stored yet.
+
 Replicas replay effects with `Mode::Replay` (no expiry checks, no rewriting). `cx.no_propagate()`
 skips the command itself (EXEC, EVAL propagate their inner effects instead).
 
@@ -137,6 +142,9 @@ it does). `mem()` must be O(1).
   a transaction and in a script, where Valkey lets them through.
 - `SRANDMEMBER`, `HRANDFIELD` and `ZRANDMEMBER` with a negative count, `SORT` with many `GET`s and `KEYS` answer with an error
   if the reply would take some hundred MB.
+- What scripts and functions hold in Lua is part of `used_memory`, which it isn't in Valkey. With `noeviction` it counts towards
+  `maxmemory` before a command, without what the last scripts left behind. With the other policies only what functions keep beyond
+  128 MB does, so a key goes for nothing else than keys.
 - A bare byte 0xff in an inline command, or in the first line of a script or function, is kept, as
   Valkey on arm64 does. Valkey on x86-64 drops it (`sdsparsearg` reads it as "no character").
 - A script's answer that is in itself is the error `reached lua stack limit`. One that takes more than 256 MB, as a value can be

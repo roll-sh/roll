@@ -51,6 +51,8 @@ function SearchPage() {
       )}
       {!found ? null: "indexing" in found ? (
         <p className="px-5 py-[10vh] text-center text-[13.5px] text-muted">{INDEXING}</p>
+      ) : "busy" in found ? (
+        <p role="status" className="px-5 py-[10vh] text-center text-[13.5px] text-muted">{found.busy}</p>
       ) : "error" in found ? (
         <p role="alert" className="px-5 py-[10vh] text-center text-[13.5px] text-danger">{found.error}</p>
       ) : (

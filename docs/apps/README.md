@@ -1059,6 +1059,8 @@ whole. The environment's log
     deploys in flight and doesn't switch an environment it no longer owns; on a shared cluster
     backend the switch is fenced too (`fences`: the service's lease epoch, checked in the
     switch's own transaction), so an older owner finishing late can't move the pointer.
+    The next owner begins them again, but after three runs that ended with their node
+    (`deployments.runs`; a node that stops in good order says that its run ended) a deploy fails.
 - **Idle states**, cheapest last:
   1. **running**: serving, billed per second of CPU and memory it actually uses.
   2. **suspended**: after `suspend_after` (default 30 s) without a request, the instance is
@@ -1149,6 +1151,10 @@ whole. The environment's log
   environment's log. The environment's `schedules` say when each is next due and the job it last
   started (Heroku Scheduler's "Next due"): Jobs shows both with a Run now (the same
   command as a job, its schedule untouched), `roll apps jobs` lists them.
+  A schedule that no date matches (`0 0 30 2 *`, the 30th of February) is refused where it's set, in
+  the API and in roll.toml, a cron service's too; one that was set before stays as it is and never
+  runs, which the environment's log says once. vercel.json's are left out of the deploy, its log
+  saying so.
 - **An environment whose schedules don't run** (Heroku review apps don't get the scheduler):
   `scheduled: false` on an environment skips what falls due on it, a cron service's schedule and
   `run.schedules` alike, and nothing is made up when it's turned back on. Deploys and Run now
@@ -5229,8 +5235,11 @@ uploads it anyway, and a gzipped `--image-file` always goes up whole.
 The upload (`--image-file` takes an archive already saved, gzipped or not): the API takes it as
 `application/x-docker-image`, up to the upload limit. Loading an
 archive applies the names inside it on the host, so before it's loaded `image_upload.rs` takes
-them out: `manifest.json`'s `RepoTags` emptied, `repositories` left out, the OCI index's name
-annotations removed, and entries that climb out or aren't files refused. Its platform is read
+them out: `manifest.json`'s `RepoTags` and `repositories` left out, the OCI index's name
+annotations removed, and entries that climb out, aren't files or don't have their name in its plain
+form refused. An archive is at most 10 GiB unpacked and has at most 10,000 files. One at a time is
+unpacked on a node, and all that are on its disk take at most half of what it would have free
+without them: past that the deploy fails and says to try again. Its platform is read
 from the config blob the manifest names (`os`/`architecture`), and an image for another one than
 the instances run on (`Runtime::platform`: the host's on Docker, the task architecture on
 Fargate) fails the deploy before anything starts, with the `docker build --platform` to use: an
@@ -5303,8 +5312,10 @@ A 200 to another site's URL proxies it (Netlify's 200 proxies, Vercel's external
 followed: a 3xx goes back to the visitor; HTTPS, plain HTTP only where private targets are
 allowed). The visitor's method, headers and body (at most 10 MiB) go on, without roll's own
 (`x-roll-*`, its `roll_…` cookies, hop-by-hop headers) and with `X-Forwarded-Host`/`-Proto`; the
-answer comes back as it came (at most 20 MiB, read whole: metered as egress, in the access log as
-`external`). The rule's host is its own: a placeholder in it (`https://:host/`) isn't taken, so a
+answer comes back as it came (at most 20 MiB: metered as egress, in the access log as `external`).
+Both go through piece by piece: the other site has 30 s to begin its answer once it has the request,
+and a pause of a minute, on either side, ends it. An answer that says it's longer than 20 MiB is a
+502; one that turns out to be breaks off. The rule's host is its own: a placeholder in it (`https://:host/`) isn't taken, so a
 visitor can't make the site a proxy to anywhere. `a_single_page_apps_deep_links_answer_its_index`,
 `site_rules::tests`.
 

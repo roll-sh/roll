@@ -651,19 +651,24 @@ pub(crate) async fn call_check(apps: Arc<Apps>, service: &str, env: &str, host: 
         let (status, headers) = (r.status().as_u16(), r.headers().clone());
         // At most `max` read; the rest dropped, so its instance's lease and meter end with it.
         let mut body = r.into_body().into_data_stream();
-        let mut out = Vec::new();
+        let (mut out, mut broke) = (Vec::new(), false);
         use futures::StreamExt;
-        while let Some(Ok(chunk)) = body.next().await {
+        while let Some(chunk) = body.next().await {
+            let Ok(chunk) = chunk else {
+                broke = true;
+                break;
+            };
             let room = max.saturating_sub(out.len());
             out.extend_from_slice(&chunk[..chunk.len().min(room)]);
             if out.len() >= max {
                 break;
             }
         }
-        (status, headers, out)
+        // (A part of an answer isn't one.)
+        if broke { Err("its answer broke off".to_string()) } else { Ok((status, headers, out)) }
     })
     .await
-    .map_err(|_| format!("it didn't answer within {} s", timeout.as_secs()))
+    .map_err(|_| format!("it didn't answer within {} s", timeout.as_secs()))?
 }
 
 /// A request to an environment for its owner's API (`…/fetch`; Vercel MCP's
@@ -681,7 +686,12 @@ pub(crate) async fn call_fetch(apps: Arc<Apps>, service: &str, env: &str, host: 
         let mut body = r.into_body().into_data_stream();
         let (mut out, mut cut) = (Vec::new(), false);
         use futures::StreamExt;
-        while let Some(Ok(chunk)) = body.next().await {
+        while let Some(chunk) = body.next().await {
+            // (One that breaks off is cut short too.)
+            let Ok(chunk) = chunk else {
+                cut = true;
+                break;
+            };
             let room = max.saturating_sub(out.len());
             out.extend_from_slice(&chunk[..chunk.len().min(room)]);
             if chunk.len() > room {
@@ -815,9 +825,13 @@ async fn rewrite_of(apps: &Arc<Apps>, key: String, path: String, query: Option<S
     }
 }
 
-/// A site's body to another site, and the answer it reads back, at most.
-const EXTERNAL_BODY: usize = 10 << 20;
-const EXTERNAL_ANSWER: usize = 20 << 20;
+/// A site's body to another site, and the answer it passes back, at most.
+const EXTERNAL_BODY: u64 = 10 << 20;
+const EXTERNAL_ANSWER: u64 = 20 << 20;
+/// How long another site may take to begin its answer, once it has all of the request.
+const EXTERNAL_BEGINS: std::time::Duration = std::time::Duration::from_secs(30);
+/// The longest pause in a body, on either side.
+const EXTERNAL_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Headers that are one connection's, not the request's or the answer's.
 pub(crate) const HOP: [&str; 9] = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade", "host", "content-length"];
@@ -825,22 +839,26 @@ pub(crate) const HOP: [&str; 9] = ["connection", "keep-alive", "proxy-connection
 /// A static site's proxy rewrite to another site (`/api/* https://api.example.com/:splat 200`):
 /// fetched as any URL a tenant chose is (public addresses only, no redirects followed: a 3xx
 /// goes back to the visitor), the visitor's method, headers and body (at most 10 MiB) sent on
-/// without roll's own (`x-roll-*`, its cookies), the answer read whole (at most 20 MiB), metered
-/// and in the access log as `external`.
+/// without roll's own (`x-roll-*`, its cookies), the answer (at most 20 MiB) passed back. Both go
+/// through piece by piece ([`crate::flow`]), metered and in the access log as `external` when the
+/// answer has ended.
 async fn proxy_external(apps: &Arc<Apps>, live: &Arc<crate::live::EnvLive>, service: &str, env: &str, url: String, req: Request) -> Response {
     let began = Instant::now();
     let access = Access { log: apps.logs.sink(format!("http:{service}/{env}"), crate::logs::Stream::Http), seen: Seen::of(&req), span: None, deployment: Default::default(), live: live.clone() };
     let request_id = req.headers().get("x-request-id").and_then(|v| v.to_str().ok()).map(|v| v.chars().take(64).collect::<String>()).unwrap_or_else(|| crate::model::random(16));
-    let done = |status: u16, bytes: u64| {
-        live.meter.lock().request(code_sql::now_ms(), began.elapsed().as_secs_f64() * 1000.0, status, bytes);
+    let metered = live.clone();
+    let done = move |status: u16, bytes: u64| {
+        metered.meter.lock().request(code_sql::now_ms(), began.elapsed().as_secs_f64() * 1000.0, status, bytes);
         access.write(status, began, bytes, "external", &request_id, false, 0);
     };
     let (parts, body) = req.into_parts();
     let host = parts.headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let Ok(body) = axum::body::to_bytes(body, EXTERNAL_BODY).await else {
+    let length = |h: &axum::http::HeaderMap| h.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
+    let too_much = || page(StatusCode::PAYLOAD_TOO_LARGE, "Too much", "This request is bigger than a proxied one may be.");
+    if length(&parts.headers).is_some_and(|n| n > EXTERNAL_BODY) {
         done(413, 0);
-        return page(StatusCode::PAYLOAD_TOO_LARGE, "Too much", "This request is bigger than a proxied one may be.");
-    };
+        return too_much();
+    }
     // HTTPS only, as any URL a tenant chose (plain HTTP where private targets are allowed:
     // local development and tests).
     if !url.starts_with("https://") && !apps.cfg.allow_private {
@@ -861,29 +879,73 @@ async fn proxy_external(apps: &Arc<Apps>, live: &Arc<crate::live::EnvLive>, serv
         out = out.header(header::COOKIE, jar.join("; "));
     }
     out = out.header("x-forwarded-host", host).header("x-forwarded-proto", apps.cfg.scheme.as_str());
-    let res = match out.body(body).send().await {
+    // The visitor's body, as it comes, its length as they said it: when it had ended, and how.
+    let sent = Arc::new(parking_lot::Mutex::new(Some((Instant::now(), crate::flow::End::Whole))));
+    if http_body::Body::size_hint(&body).exact() != Some(0) {
+        out = match length(&parts.headers) {
+            Some(n) => out.header(header::CONTENT_LENGTH, n),
+            // (Said, or the client takes a GET for one without a body.)
+            None => out.header(header::TRANSFER_ENCODING, "chunked"),
+        };
+        *sent.lock() = None;
+        let ended = sent.clone();
+        let pace = crate::flow::Pace { pause: EXTERNAL_PAUSE, until: None };
+        out = out.body(reqwest::Body::wrap_stream(crate::flow::pass(body.into_data_stream(), EXTERNAL_BODY, pace, move |_, how| *ended.lock() = Some((Instant::now(), how))).into_data_stream()));
+    }
+    let mut answer = std::pin::pin!(out.send());
+    // It has its time to begin from when it has all of the request; until then the request's own pauses count.
+    let res = loop {
+        let until = sent.lock().map_or_else(Instant::now, |(at, _)| at) + EXTERNAL_BEGINS;
+        match tokio::time::timeout_at(until.into(), &mut answer).await {
+            Ok(r) => break r.map_err(|e| e.without_url().to_string()),
+            Err(_) if sent.lock().is_some_and(|(at, _)| at + EXTERNAL_BEGINS <= Instant::now()) => break Err("it said nothing".to_string()),
+            Err(_) => {}
+        }
+    };
+    let how = sent.lock().map(|(_, how)| how);
+    let res = match res {
         Ok(r) => r,
+        Err(_) if how == Some(crate::flow::End::TooMuch) => {
+            done(413, 0);
+            return too_much();
+        }
+        Err(_) if how == Some(crate::flow::End::Silent) => {
+            done(408, 0);
+            return page(StatusCode::REQUEST_TIMEOUT, "Too slow", "The rest of this request didn't come.");
+        }
         Err(e) => {
             done(502, 0);
-            tracing::debug!(service, error = %e.without_url(), "apps: a site's proxy rewrite didn't answer");
+            tracing::debug!(service, error = %e, "apps: a site's proxy rewrite didn't answer");
             return page(StatusCode::BAD_GATEWAY, "Not answering", "The site this page proxies to didn't answer.");
         }
     };
-    let status = res.status();
-    let headers = res.headers().clone();
-    let bytes = crate::net::read_bounded(res, EXTERNAL_ANSWER + 1).await;
-    if bytes.len() > EXTERNAL_ANSWER {
+    let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    // (A HEAD's length is the answer's that a GET would have.)
+    let bodiless = parts.method == axum::http::Method::HEAD || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
+    let long = length(res.headers());
+    if !bodiless && long.is_some_and(|n| n > EXTERNAL_ANSWER) {
         done(502, 0);
         return page(StatusCode::BAD_GATEWAY, "Too much", "The site this page proxies to answered more than a proxied answer may be.");
     }
-    let mut r = Response::new(Body::from(bytes.clone()));
-    *r.status_mut() = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    for (k, v) in headers.iter() {
-        if !HOP.contains(&k.as_str()) && !k.as_str().starts_with("x-roll-") {
-            r.headers_mut().append(k.clone(), v.clone());
-        }
+    let mut headers = axum::http::HeaderMap::new();
+    for (k, v) in res.headers().iter().filter(|(k, _)| !HOP.contains(&k.as_str()) && !k.as_str().starts_with("x-roll-")) {
+        headers.append(k.clone(), v.clone());
     }
-    done(status.as_u16(), bytes.len() as u64);
+    if let Some(n) = long.filter(|_| status != StatusCode::NO_CONTENT) {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(n));
+    }
+    let code = status.as_u16();
+    let body = if bodiless {
+        done(code, 0);
+        // (Of no known length: one that the other site didn't say isn't made up.)
+        Body::from_stream(futures::stream::empty::<Result<bytes::Bytes, std::convert::Infallible>>())
+    } else {
+        let pace = crate::flow::Pace { pause: EXTERNAL_PAUSE, until: None };
+        crate::flow::pass(res.bytes_stream(), EXTERNAL_ANSWER, pace, move |bytes, _| done(code, bytes))
+    };
+    let mut r = Response::new(body);
+    *r.status_mut() = status;
+    *r.headers_mut() = headers;
     r
 }
 

@@ -114,7 +114,7 @@ impl Cx<'_> {
     }
 
     fn enabled(&self) -> bool {
-        self.db.config().settings.user_defined_functions_enabled
+        self.db.config().functions_enabled()
     }
 
     /// The system-keyspace check (ScyllaDB answers it before authorization, Cassandra after).

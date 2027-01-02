@@ -330,6 +330,67 @@ async fn requests_and_connections_reach_the_owner() {
     assert_eq!((s, v["state"].as_str()), (200, Some("running")), "{v}");
 }
 
+/// A request of the DynamoDB API that hasn't opened its database yet when that is to go elsewhere doesn't keep it: its next owner has it at
+/// once, and does what was asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_has_yet_to_open_a_database_doesnt_keep_it() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use tokio::sync::Notify;
+    let f = Fleet::new("yet-to-open", 2, "scylla").await;
+    let db = f.create(&f.nodes[0], "app", "sync").await;
+    let id = db["id"].as_str().unwrap().to_string();
+    let (s, creds) = f.call(&f.nodes[0], reqwest::Method::GET, &format!("/v1/nosql/databases/{id}/alternator"), None).await;
+    assert_eq!(s, 200, "{creds}");
+    let (s, v) = f.call(&f.nodes[0], reqwest::Method::POST, &format!("/v1/nosql/databases/{id}/cql"), Some(json!({ "query": "SELECT * FROM system.local" }))).await;
+    assert_eq!(s, 200, "{v}");
+    let owner = f.owner(&id).await;
+    // The first request stands still on its way from the lease to the database.
+    let (came, goes_on, first) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(AtomicBool::new(true)));
+    let (tells, waits) = (came.clone(), goes_on.clone());
+    let stands = move |req: axum::extract::Request, next: axum::middleware::Next| {
+        let (tells, waits, first) = (tells.clone(), waits.clone(), first.clone());
+        async move {
+            if first.swap(false, SeqCst) {
+                tells.notify_one();
+                waits.notified().await;
+            }
+            next.run(req).await
+        }
+    };
+    let app = nosql_server::alternator::router(owner.control.node.clone(), Default::default()).layer(axum::middleware::from_fn(stands));
+    let app = nosql_control::cluster::on_the_owner(owner.control.clone(), app);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let sdk = {
+        use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region, retry::RetryConfig};
+        let conf = aws_sdk_dynamodb::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .endpoint_url(at)
+            .retry_config(RetryConfig::disabled())
+            .credentials_provider(Credentials::new(creds["access_key_id"].as_str().unwrap(), creds["secret_access_key"].as_str().unwrap(), None, None, "test"))
+            .build();
+        aws_sdk_dynamodb::Client::from_conf(conf)
+    };
+    let asks = tokio::spawn(async move { sdk.list_tables().send().await });
+    let soon = Duration::from_secs(5) * f.scale();
+    tokio::time::timeout(soon, came.notified()).await.expect("it has come");
+    let key = nosql_control::cluster::key(&id);
+    let had = owner.cluster.tenure(&key).expect("it runs on the owner");
+    assert!(owner.cluster.handoff(&key));
+    let moved = async {
+        while owner.cluster.tenure(&key) == Some(had) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    // (A lease waits ten seconds here for whoever holds it.)
+    tokio::time::timeout(soon, moved).await.expect("the request doesn't keep it");
+    goes_on.notify_one();
+    let tables = tokio::time::timeout(soon * 2, asks).await.expect("an answer").unwrap().unwrap();
+    assert!(tables.table_names().is_empty(), "{tables:?}");
+}
+
 /// A branch's reset breaks off on its owner, which dies then: just before the one write that makes the
 /// parent's state the branch's, or just after it. The node that takes over opens the branch as it was,
 /// or as the parent is, with its own password and nothing of the other. Reset there, it's the parent's.

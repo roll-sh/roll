@@ -314,11 +314,11 @@ fn cassandra_overrides(ctx: &VirtualContext) -> BTreeMap<&'static str, Option<St
     set("enable_sasi_indexes", s.sasi_indexes_enabled.to_string());
     set(
         "user_defined_functions_enabled",
-        s.user_defined_functions_enabled.to_string(),
+        cfg.functions_enabled().to_string(),
     );
     set(
         "enable_user_defined_functions",
-        s.user_defined_functions_enabled.to_string(),
+        cfg.functions_enabled().to_string(),
     );
     set(
         "dynamic_data_masking_enabled",
@@ -429,9 +429,9 @@ fn config(_t: &Table, ctx: &VirtualContext) -> Result<Vec<VRow>> {
     );
     o.insert(
         "enable_user_defined_functions",
-        s.user_defined_functions_enabled.to_string(),
+        cfg.functions_enabled().to_string(),
     );
-    if s.user_defined_functions_enabled {
+    if cfg.functions_enabled() {
         o.insert("experimental_features", "[\"udf\"]".into());
     }
     o.insert(

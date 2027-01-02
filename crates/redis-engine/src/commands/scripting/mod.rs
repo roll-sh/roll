@@ -190,6 +190,8 @@ pub struct Library {
 /// Only EVAL scripts count towards this; the oldest are dropped first.
 const MAX_EVAL_SCRIPTS: usize = 500;
 const LOAD_TIMEOUT_MS: u64 = 500;
+/// A script during which Lua had more than this is logged.
+const LOGGED: usize = 40 << 20;
 
 /// Per-shard scripting state: the EVAL VM and script cache, the functions VM and libraries.
 #[derive(Default)]
@@ -208,6 +210,9 @@ pub struct Scripting {
     pub ctl: Arc<ScriptCtl>,
     /// The Lua debugger.
     pub(crate) ldb: ldb::Ldb,
+    /// The most bytes Lua had during a script, as far as it was much and isn't logged yet, and what was last logged.
+    most: usize,
+    logged: Option<(Instant, usize)>,
 }
 
 /// The running script, as command dispatch needs to see it.
@@ -236,6 +241,27 @@ impl Scripting {
     /// Bytes used by the functions VM (`used_memory_vm_functions`).
     pub fn functions_memory(&self) -> usize {
         self.fn_vm.as_ref().map_or(0, Vm::memory)
+    }
+
+    /// The most bytes Lua had during a script, if that's to be logged now: at most once a minute, unless it's half as much again.
+    pub fn most_to_log(&mut self) -> Option<usize> {
+        if self.most == 0 || self.logged.is_some_and(|(at, bytes)| at.elapsed() < Duration::from_secs(60) && self.most <= bytes + bytes / 2) {
+            return None;
+        }
+        self.logged = Some((Instant::now(), self.most));
+        Some(std::mem::take(&mut self.most))
+    }
+
+    /// Collect what scripts and functions left behind, if it may be much. Not while one runs.
+    pub fn collect(&mut self) {
+        for vm in [&mut self.eval_vm, &mut self.fn_vm].into_iter().flatten() {
+            vm.collect_much();
+        }
+    }
+
+    /// What was still in use when that was last done: what scripts and functions keep.
+    pub fn kept(&self) -> usize {
+        [&self.eval_vm, &self.fn_vm].into_iter().flatten().map(|vm| vm.in_use).sum()
     }
 
     /// Script bodies and their bookkeeping (`used_memory_scripts_eval`).
@@ -863,6 +889,10 @@ unsafe fn invoke(cx: &mut Cx, l: *mut lua_State, cmd: &[Bytes], nkeys: usize, na
     let counted = run.error_counted;
     drop(run);
     cx.eng.scripting.running = None;
+    let most = unsafe { roll_take_most(l) };
+    if most > LOGGED {
+        cx.eng.scripting.most = cx.eng.scripting.most.max(most);
+    }
     ctl.busy.store(false, Ordering::SeqCst);
     ctl.long.store(false, Ordering::SeqCst);
     *ctl.info.lock() = None;

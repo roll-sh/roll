@@ -1669,6 +1669,42 @@ async fn requests_wait_while_their_stream_moves() {
     assert_eq!(http_read(&other.http, "steady").await.len(), 2);
 }
 
+/// Whoever waits until a node serves a stream, over HTTP or on a connection, doesn't keep it from its next owner, and is served there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn who_waits_to_be_served_doesnt_keep_the_stream() {
+    let mut f = Fleet::new(Kind::Memory, "yet-to-serve").unwrap();
+    f.handoff_timeout = Some(Duration::from_secs(20));
+    let nodes = f.nodes(&["a", "b"]).await;
+    let (owner, other) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    create_topic(owner, "steady", serde_json::json!({})).await;
+    eventually("its owner", T, || serving(owner, &id)).await;
+    // It has the lease, and doesn't serve the stream.
+    owner.broker.give_up(&id).await;
+    assert!(owner.cluster.owns(&fleet::key(&id)) && !serving(owner, &id));
+    let asked = tokio::spawn({
+        let base = owner.http.clone();
+        async move { http_produce(&base, "steady", "x").await.status().as_u16() }
+    });
+    let connects = tokio::spawn({
+        let b = owner.broker.clone();
+        let stream = b.stream(&id).unwrap();
+        async move { matches!(b.route_stream(&stream).await, fleet::Routed::Forward(_)) }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!asked.is_finished() && !connects.is_finished());
+    let drained = tokio::spawn({
+        let c = owner.cluster.clone();
+        async move { c.drain(Duration::from_secs(20)).await }
+    });
+    // (Each of them waits fifteen seconds to be served.)
+    let both = async { (asked.await.unwrap(), connects.await.unwrap()) };
+    let (status, forward) = tokio::time::timeout(Duration::from_secs(8), both).await.expect("they keep the stream");
+    assert!((200..300).contains(&status) && forward, "{status} {forward}");
+    drained.await.unwrap();
+    assert_eq!(http_read(&other.http, "steady").await, ["x"]);
+}
+
 /// The stream moves while a client that reads slowly has a large answer to take, and a produce's behind it: it has both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_slow_client_has_its_answers_when_the_stream_moves() {
@@ -2075,8 +2111,15 @@ async fn what_a_producer_has_no_answer_for_isnt_stored() {
         let (owner, other) = owner_and_other(&nodes);
         create_topic(other, "steady", serde_json::json!({})).await;
         let id = stream_id(owner);
+        // (An owner says for a moment yet that it serves the stream when it's the next one's.)
+        let tenure = |n: &TestNode| match n.broker.stream(&id)?.tenure.serving() {
+            fleet::Serving::Yes { generation, .. } => Some(generation),
+            _ => None,
+        };
+        let mut had = None;
         for round in 0..3 {
-            let now = nodes.iter().find(|n| serving(n, &id)).unwrap();
+            let now = nodes.iter().find(|n| tenure(n) > had).unwrap();
+            had = tenure(now);
             let end = |n: &TestNode| n.broker.log(&n.broker.stream(&id).unwrap().topic("steady").unwrap(), &n.broker.stream(&id).unwrap().topic("steady").unwrap().partition(0).unwrap()).unwrap().log_end();
             let before = end(now);
             let (mut answers, mut asks) = tokio::io::split(connected(by, now, nodes.iter().find(|n| n.id != now.id).unwrap()).await);
@@ -2107,13 +2150,15 @@ async fn what_a_producer_has_no_answer_for_isnt_stored() {
                 heard
             };
             let moves = async {
+                // (Until it's served it would only wait for the next owner.)
+                eventually("its connection", T, || now.broker.stream(&id).is_some_and(|s| s.tenure.active() > 0)).await;
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 assert!(now.cluster.handoff(&fleet::key(&id)));
             };
             let (heard, ()) = tokio::join!(hears, moves);
             asking.abort();
-            eventually("the next owner", T, || nodes.iter().any(|n| serving(n, &id))).await;
-            let stored = end(nodes.iter().find(|n| serving(n, &id)).unwrap()) - before;
+            eventually("the next owner", T, || nodes.iter().any(|n| tenure(n) > had)).await;
+            let stored = end(nodes.iter().find(|n| tenure(n) > had).unwrap()) - before;
             assert!(heard > 0 && heard == stored, "{by:?}, round {round}: {heard} answers, {stored} stored");
         }
     }

@@ -164,7 +164,7 @@ fn run_script(ctx: &Ctx, script: &Script, kind: CtxKind, source: &str, index: &s
     let mut inst = sc.instance();
     inst.set_params(&bound.params);
     inst.set_var("ctx", cv.clone());
-    inst.execute(&mut NoHost).map_err(|e| script_failed(crate::scripting::script_error(e)))?;
+    crate::computing::for_a_document(ctx.cluster, || inst.execute(&mut NoHost).map_err(|e| script_failed(crate::scripting::script_error(e))))?;
     let c = ctx_of(&cv).ok_or_else(|| EsError::illegal_state("update script lost its ctx"))?;
     let op = c.op().unwrap_or_default();
     let created = kind == CtxKind::Upsert;
@@ -348,7 +348,7 @@ async fn update_attempt(ctx: &Ctx<'_>, expr: &str, id: &str, args: &WriteArgs, b
     };
     let value = document::parse_doc(&new_source)?;
     let prepared = write::prepare(ctx.cluster, idx.clone(), id, routing.as_deref(), &new_source, &value, None).await?;
-    let out = write::apply_index(prepared, &a, false, id)?;
+    let out = write::apply_index(ctx.cluster, prepared, &a, false, id)?;
     Ok(UpdateOutcome { write: out, source: Some(new_source) })
 }
 

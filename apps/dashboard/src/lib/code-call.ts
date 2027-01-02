@@ -33,11 +33,26 @@ export class ApiError extends Error {
 export const INDEXING = "Search isn't ready for this repository yet. It's being prepared, try again in a few minutes.";
 export const isIndexing = (e: unknown) => e instanceof ApiError && e.status === 503 && (e.body as { indexing?: unknown } | null)?.indexing === true;
 
+/** The server has as many of these going as it can (docs/code/http-api.md, "Places"): it says so, and to try again. */
+export const isBusy = (e: unknown): e is ApiError => e instanceof ApiError && e.status === 429 && e.code === "busy";
+/** `ask`, and twice more a moment later while the server is busy, before a page says so. */
+export async function patiently<T>(ask: () => Promise<T>): Promise<T> {
+  for (let n = 1; ; n++) {
+    try {
+      return await ask();
+    } catch (e) {
+      if (!isBusy(e) || n > 2) throw e;
+      await new Promise((r) => setTimeout(r, n * 1000));
+    }
+  }
+}
+
 /**
  * Requests against `base`. Requests aren't cached; pass `token` (or a function that reads it) for
  * private repos and writes. `before` runs ahead of every request. `onUnauthorized` hears every 401.
+ * `more`: headers every request has besides.
  */
-export function codeCall(base: string, token?: string | (() => string | undefined), before?: () => Promise<unknown>, onUnauthorized?: () => void) {
+export function codeCall(base: string, token?: string | (() => string | undefined), before?: () => Promise<unknown>, onUnauthorized?: () => void, more?: () => Record<string, string>) {
   const auth = (): Record<string, string> => {
     const t = typeof token === "function" ? token() : token;
     return t ? { authorization: `Bearer ${t}` } : {};
@@ -45,7 +60,7 @@ export function codeCall(base: string, token?: string | (() => string | undefine
   const request = async (method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> => {
     await before?.();
     await readyToWrite(method);
-    const headers: Record<string, string> = auth();
+    const headers: Record<string, string> = { ...more?.(), ...auth() };
     if (body !== undefined) headers["content-type"] = "application/json";
     return reaching(fetchRoll(
       `${base}${apiPath(path)}`,

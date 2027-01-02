@@ -10,7 +10,7 @@ import { Button, Heard, Lost, Say } from "../states";
 import { oftenOf } from "../tasks/words";
 import { calledBy } from "./data";
 import type { Desk } from "./desk";
-import { asBefore, byHand, isBad, looksLikePath, rowsOf, toneOf, wentOf, wrongTimes, wrongZone, type Ran, type Row } from "./jobs-model";
+import { asBefore, byHand, isBad, looksLikePath, rowsOf, toneOf, wentOf, neverComes, wrongTimes, wrongZone, type Ran, type Row } from "./jobs-model";
 import { NewJob } from "./jobs-new";
 import { Output } from "./jobs-output";
 import { useDoing, type Doing } from "./jobs-save";
@@ -403,7 +403,7 @@ function How({ desk, doing, s, live }: { desk: Desk; doing: Doing; s: Scheduled;
   const change = (to: { [K in keyof Scheduled]?: Scheduled[K] | null }) => doing.change(clean({ ...s, ...to }) as Scheduled);
   return (
     <Folded title="When and how it runs">
-      <Text name="When" hint={oftenOf(s.schedule, s.timezone)} may={may} value={s.schedule} none="0 9 * * *" wrong={wrongTimes} save={(v) => v && change({ schedule: v })} />
+      <Text name="When" hint={neverComes(s.schedule) ? "It never runs: no date is like that." : oftenOf(s.schedule, s.timezone)} may={may} value={s.schedule} none="0 9 * * *" wrong={wrongTimes} save={(v) => v && change({ schedule: v })} />
       <Text name="Time zone" may={may} value={s.timezone} none="UTC" wrong={wrongZone} save={(timezone) => change({ timezone })} />
       {s.path ? <Text name="What it calls" may={may} value={s.path} none="/api/cron" wrong={(v) => (looksLikePath(v) ? undefined : "It starts with /")} save={(v) => v && change({ path: v })} /> : <Text name="Command" may={may} value={s.command} none="npm run report" save={(v) => v && change({ command: v })} />}
       <Count name="At most" may={may} value={s.timeout_s && Math.round(s.timeout_s / 6) / 10} unit="minutes" none={s.path ? "5 minutes" : "60 minutes"} most={1440} set={(n) => change({ timeout_s: n && n * 60 })} />

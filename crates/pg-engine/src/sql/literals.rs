@@ -472,6 +472,11 @@ pub(crate) fn set_templates_bytes(bytes: usize) {
     drop(TEMPLATES.set_capacity(bytes));
 }
 
+/// Empty it: memory is short (`lru::let_all_go`).
+pub(crate) fn let_templates_go() {
+    drop(TEMPLATES.clear());
+}
+
 /// A query's statements: its trees, or its template and literals (one statement read
 /// through a template), whose tree is made only when something needs it (`instantiate`):
 /// a statement run with a plan kept for its template needs none.

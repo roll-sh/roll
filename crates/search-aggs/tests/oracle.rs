@@ -715,7 +715,7 @@ fn time_series_order_comes_from_tsid() {
 /// centroids by dimension, per shard first, as Elasticsearch's reduce does.
 #[test]
 fn shapes_match_brute_force() {
-    use search_aggs::bucket::shape_grid::{HashTiler, TileTiler};
+    use search_aggs::bucket::shape_grid::{Cells, HashTiler, TileTiler};
     use search_aggs::shape_field::{CentroidCalculator, Coords, Geometry, ShapeValue, encode_centroid, shape_triangles};
     let mapping = Json::parse(r#"{"properties":{"s":{"type":"geo_shape"},"k":{"type":"keyword"}}}"#).unwrap();
     let index = TestIndex::from_mapping(&mapping);
@@ -778,19 +778,19 @@ fn shapes_match_brute_force() {
         let mut hexes: BTreeMap<i64, i64> = BTreeMap::new();
         let mut cells = Vec::new();
         for v in values.iter().flatten() {
-            TileTiler { precision: 5, bounds: None }.cells(v, &mut cells).unwrap();
+            TileTiler { precision: 5, bounds: None }.cells(v, &mut Cells::new(&mut cells, &mut search_aggs::memory::MemTracker::with_label(None, ""), 0)).unwrap();
             cells.sort_unstable();
             cells.dedup();
             for &c in &cells {
                 *tiles.entry(c).or_default() += 1;
             }
-            HashTiler { precision: 2, valid: None }.cells(v, &mut cells).unwrap();
+            HashTiler { precision: 2, valid: None }.cells(v, &mut Cells::new(&mut cells, &mut search_aggs::memory::MemTracker::with_label(None, ""), 0)).unwrap();
             cells.sort_unstable();
             cells.dedup();
             for &c in &cells {
                 *hashes.entry(c).or_default() += 1;
             }
-            search_aggs::bucket::shape_hex::HexTiler { precision: 1, bounds: None }.cells(v, &mut cells).unwrap();
+            search_aggs::bucket::shape_hex::HexTiler { precision: 1, bounds: None }.cells(v, &mut Cells::new(&mut cells, &mut search_aggs::memory::MemTracker::with_label(None, ""), 0)).unwrap();
             cells.sort_unstable();
             cells.dedup();
             for &c in &cells {

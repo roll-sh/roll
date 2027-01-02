@@ -420,6 +420,15 @@ impl Store {
         Ok(parents)
     }
 
+    /// The same of its first parent only, for a walk down one line.
+    pub fn line_ahead(&self, repo: &str, id: &ChangesetId, ahead: &mut Ahead) -> anyhow::Result<Option<ChangesetId>> {
+        let parent = self.meta_or_404(repo, id)?.cs.parents.first().copied();
+        if let Some(p) = &parent {
+            self.read_ahead(repo, p, ahead)?;
+        }
+        Ok(parent)
+    }
+
     /// How long the stored record of `id` is (0: there's none), without reading it.
     pub fn record_bytes(&self, repo: &str, id: &ChangesetId) -> anyhow::Result<usize> {
         let bytes = self.db.query_row("SELECT length(data) FROM changesets WHERE repo = ? AND id = ?", params![repo, &id.0[..]], |r| r.get::<_, i64>(0)).optional()?;

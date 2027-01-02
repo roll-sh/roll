@@ -26,6 +26,10 @@ use tracing::{info, warn};
 /// What a deploy that isn't over is stored as. The service's owner begins it from any of them: a
 /// node that lost the service may have moved it on just before.
 const UNDER_WAY: [DeployStatus; 3] = [DeployStatus::Queued, DeployStatus::Building, DeployStatus::Deploying];
+/// A deployment isn't begun again once so many of its runs ended with the node they ran on.
+const RUNS_LOST: usize = 3;
+/// How long a node that gives a service back takes at most to say that a run of it isn't lost.
+const SAYS_SO: Duration = Duration::from_secs(3);
 
 impl Apps {
     fn queue(&self, service: &str, env: &str) -> (Arc<Notify>, bool) {
@@ -1341,15 +1345,53 @@ impl Apps {
         }
     }
 
+    /// A deployment's run begins here: how many of its runs ended with their node.
+    async fn begin_deploy_run(self: &Arc<Self>, deployment: &str) -> usize {
+        let run = crate::model::random(12);
+        self.deploy_runs.lock().insert(deployment.to_string(), run.clone());
+        let id = deployment.to_string();
+        let r = run.clone();
+        let lost = self.db(move |s| s.begin_deploy_run(&id, &r)).await.unwrap_or(0);
+        // Given back while that was written: said again, now that it's there.
+        if self.deploy_runs.lock().get(deployment) != Some(&run) {
+            let id = deployment.to_string();
+            let _ = self.db(move |s| s.end_deploy_run(&id, &run)).await;
+        }
+        if lost < RUNS_LOST {
+            return lost;
+        }
+        // A node that just gave the service back may still be saying so.
+        tokio::time::sleep(SAYS_SO).await;
+        let id = deployment.to_string();
+        self.db(move |s| s.deploy_runs(&id)).await.map_or(lost, |n| n.saturating_sub(1))
+    }
+
+    /// It ended here, or the service leaves this node in good order.
+    async fn end_deploy_run(self: &Arc<Self>, deployment: &str) {
+        let Some(run) = self.deploy_runs.lock().remove(deployment) else { return };
+        let id = deployment.to_string();
+        if let Err(e) = self.db(move |s| s.end_deploy_run(&id, &run)).await {
+            warn!(deployment, error = %e, "apps: a deployment's run that ended stays counted as lost");
+        }
+    }
+
     async fn run(self: &Arc<Self>, d: Deployment) {
         let stay = self.stay(&d.service);
         let cancel = CancellationToken::new();
         self.cancels.lock().insert(d.id.clone(), cancel.clone());
         let log = self.deploy_log(&d.id);
         let began = Instant::now();
-        self.report(&d, "pending", "deploying").await;
-        self.provisioning(&d, None, true).await;
-        let result = self.run_inner(&d, &log, cancel.clone(), stay).await;
+        // (Beside each other: it waits in the queue until it's begun, where a newer one replaces it.)
+        let said = async {
+            self.report(&d, "pending", "deploying").await;
+            self.provisioning(&d, None, true).await;
+        };
+        let ((), lost) = tokio::join!(said, self.begin_deploy_run(&d.id));
+        let result = match lost < RUNS_LOST {
+            true => self.run_inner(&d, &log, cancel.clone(), stay).await,
+            false => Err(anyhow::anyhow!("the server it ran on stopped {RUNS_LOST} times before it was done, so it isn't begun again: deploy it again, and if that ends like this too, tell roll")),
+        };
+        self.end_deploy_run(&d.id).await;
         self.cancels.lock().remove(&d.id);
         let goes_on = result.is_err() && self.goes_on(&d, stay, &cancel).await;
         let id = d.id.clone();
@@ -2378,9 +2420,7 @@ impl Apps {
             if let Some(key) = self.db(move |s| s.deployment_upload(&id)).await?.filter(|k| k.ends_with(".image.tar")) {
                 let (bytes, size) = self.fetch_upload(&key).await?.ok_or_else(|| anyhow::anyhow!("the upload is gone"))?;
                 log.line(format!("loading the uploaded image ({} MiB)", size >> 20));
-                let archive = dir.join("image.tar");
-                let a = archive.clone();
-                let platform = tokio::task::spawn_blocking(move || crate::image_upload::untagged(bytes, &a)).await??;
+                let (archive, platform) = self.images_unpacked.unpack(bytes, self.arriving_file()).await?;
                 // Another processor's image would only fail as "exec format error" once started.
                 if let (Some(image), Some(here)) = (platform, self.deps.runtime.platform())
                     && image != here
@@ -2390,7 +2430,7 @@ impl Apps {
                     );
                 }
                 let tag = format!("roll-apps-{}:{}", svc.id.strip_prefix("svc_").unwrap_or(&svc.id), d.id.strip_prefix("dep_").unwrap_or(&d.id));
-                let image = self.deps.builder.load(&archive, &tag, log).await?;
+                let image = self.deps.builder.load(archive, &tag, log).await?;
                 let (id, img, r) = (d.id.clone(), image.clone(), svc.run.clone());
                 self.db(move |s| s.set_built(&id, &img, None, Some(&r))).await?;
                 return Ok((image, svc.run.clone()));
@@ -2458,6 +2498,12 @@ impl Apps {
             Some(app) => {
                 let (b, r, said) = app.apply(&svc.build, &svc.run, Some(scope)).map_err(|e| anyhow::anyhow!("{e}"))?;
                 self.cfg.check_run(&r).map_err(|e| anyhow::anyhow!("roll.toml [app.run]: {e}"))?;
+                if r.schedules_come(&[&svc.run]).is_err() {
+                    // One that runs with it already may go on deploying as it is.
+                    let sid = svc.id.clone();
+                    let live = self.db(move |s| Ok(s.environments(&sid)?.into_iter().filter_map(|e| s.deployment(&e.active?).ok()).map(|d| d.run).collect::<Vec<_>>())).await?;
+                    r.schedules_come(&live.iter().chain([&svc.run]).collect::<Vec<_>>()).map_err(|e| anyhow::anyhow!("roll.toml [app.run]: {e}"))?;
+                }
                 for l in said {
                     log.line(l);
                 }
@@ -2672,7 +2718,9 @@ impl Apps {
         if run.kind == RunType::Web && !run.tcp && !run.udp {
             for (i, c) in plan.crons.iter().enumerate() {
                 let name = format!("vercel-{}", i + 1);
-                if run.schedules.len() < 20 && !run.schedules.iter().any(|s| s.path.as_deref() == Some(c.path.as_str()) || s.name == name) {
+                if crate::cron::Schedule::parse(&c.schedule, None).is_ok_and(|s| !s.comes()) {
+                    log.line(format!("plan: vercel.json's cron {} for {} is left out: it never runs, as no date matches it", c.schedule, c.path));
+                } else if run.schedules.len() < 20 && !run.schedules.iter().any(|s| s.path.as_deref() == Some(c.path.as_str()) || s.name == name) {
                     log.line(format!("plan: vercel.json's cron {} calls {}", c.schedule, c.path));
                     run.schedules.push(crate::model::Scheduled { name, schedule: c.schedule.clone(), command: String::new(), path: Some(c.path.clone()), timezone: None, timeout_s: None, auth: None, cpu: None, memory_mb: None });
                 }
@@ -3396,6 +3444,7 @@ impl Apps {
                 if let Some(t) = self.cancels.lock().get(&d.id) {
                     t.cancel();
                 }
+                self.end_deploy_run(&d.id).await;
             }
         }
         // On a runtime the nodes share, what runs stays for the next owner to keep (stopping it
@@ -4689,6 +4738,8 @@ impl Apps {
         let unscheduled = self.db(|s| s.unscheduled()).await.unwrap_or_default();
         for svc in services.into_iter().filter(|s| s.run.kind == RunType::Cron && self.owns(&s.id) && !self.capped(&s.id)) {
             let Some(schedule) = svc.run.schedule.as_deref().and_then(|s| crate::cron::Schedule::parse(s, svc.run.timezone.as_deref()).ok()) else { continue };
+            // (Whoever else waits for this thread goes between two services.)
+            tokio::task::yield_now().await;
             let sid = svc.id.clone();
             let Ok(envs) = self.db(move |s| s.environments(&sid)).await else { continue };
             for e in envs.into_iter().filter(|e| e.active.is_some()) {
@@ -4707,7 +4758,10 @@ impl Apps {
                     let _ = self.db(move |s| s.set_state(&k, &v)).await;
                     continue;
                 }
-                let Some(due) = schedule.next_after(last) else { continue };
+                let Some(due) = schedule.next_after(last) else {
+                    self.never_runs(&key, &svc.id, &e.name, "its schedule", svc.run.schedule.as_deref().unwrap_or_default()).await;
+                    continue;
+                };
                 if due > now {
                     continue;
                 }
@@ -4722,12 +4776,33 @@ impl Apps {
         }
     }
 
+    /// Says in its environment's log, once, that a schedule (`what`, of these `times`) never comes round.
+    async fn never_runs(self: &Arc<Self>, key: &str, service: &str, env: &str, what: &str, times: &str) {
+        if !self.never.lock().insert((key.to_string(), times.to_string())) {
+            return;
+        }
+        let (k, t) = (format!("sched-never:{key}"), times.to_string());
+        let new = self
+            .db(move |s| {
+                let new = s.get_state(&k)?.as_deref() != Some(t.as_str());
+                if new {
+                    s.set_state(&k, &t)?;
+                }
+                Ok(new)
+            })
+            .await;
+        if new.unwrap_or(true) {
+            self.logs.sink(format!("env:{service}/{env}"), Stream::System).line(format!("{what} {times:?} never runs: no date matches it"));
+        }
+    }
+
     /// Any owned service's `run.schedules` (the environment's own run first): each due one
     /// starts a job, unless the last it started still runs; a paused environment's move on.
     async fn schedules_pass(self: &Arc<Self>, services: &[crate::store::ServiceRow], now: i64) {
         // One read of every environment a pass, not one per service.
         let Ok((all_envs, unscheduled)) = self.db(|s| Ok((s.all_environments()?, s.unscheduled()?))).await else { return };
         for svc in services.iter().filter(|s| self.owns(&s.id) && !self.capped(&s.id)) {
+            tokio::task::yield_now().await;
             // A preview environment never runs production's schedules (one per open pull request).
             // In maintenance, nothing is called on a schedule (it would be answered roll's page).
             for e in all_envs.iter().filter(|e| e.service == svc.id && e.active.is_some() && !e.ephemeral && e.maintenance.is_none()) {
@@ -4748,7 +4823,13 @@ impl Apps {
                         let _ = self.db(move |s| s.set_state(&k, &v)).await;
                         continue;
                     };
-                    let Some(due) = schedule.next_after(last).filter(|d| *d <= now) else { continue };
+                    let Some(due) = schedule.next_after(last) else {
+                        self.never_runs(&key, &svc.id, &e.name, &format!("scheduled {}:", sc.name), &sc.schedule).await;
+                        continue;
+                    };
+                    if due > now {
+                        continue;
+                    }
                     // The latest due time that has passed: after an outage one run, not every one missed.
                     let due = latest_due(&schedule, due, now);
                     let (k, v) = (key.clone(), due.to_string());
@@ -4979,8 +5060,13 @@ impl Apps {
     }
 
     /// Stop the background work and write what's metered (SIGTERM).
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(self: &Arc<Self>) {
         self.stop.cancel();
+        // What is still being deployed begins again when this node is back: that isn't a run that was lost.
+        let here: Vec<String> = self.deploy_runs.lock().keys().cloned().collect();
+        for d in here {
+            self.end_deploy_run(&d).await;
+        }
     }
 }
 

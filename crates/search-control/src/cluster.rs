@@ -12,7 +12,7 @@
 //!   second apart, so they're only sure to order the holders while the row is there.
 //! - **Requests** for a cluster run on its owner ([`dispatch`]): here, or forwarded to the owner's
 //!   `/internal/search/rest/…` ([`REST_FORWARDED`]) and served there as if they had come in on its
-//!   own REST port. The control plane's own requests to a cluster (a link's credential, which
+//!   own REST port. They hold the lease only through the cluster they have open ([`uses`]). The control plane's own requests to a cluster (a link's credential, which
 //!   rolld's apps glue asks any node for) go the same way ([`to_owner`]).
 //! - **Client addresses** (a cluster's IP allowlist, docs/search/architecture.md, "Client
 //!   addresses and IP allowlists"): the node a client reached decides its address (the edge's,
@@ -720,11 +720,25 @@ async fn send(cluster: &Cluster, key: &str, mut req: axum::extract::Request, for
         .dispatch(key, req, |mut req, guard| async move {
             *req.uri_mut() = original.clone();
             req.extensions_mut().insert(axum::extract::OriginalUri(original));
-            let r = local(node, req).await;
-            // (A node that stops stays in the cluster until the answer is sent: another may be passing it on.)
-            guard.let_go().until_sent(r)
+            // (Boxed: what runs here is a deep future already, and a debug build's stack is small.)
+            uses(guard, Box::pin(local(node, req))).await
         })
         .await
+}
+
+/// A REST request lets go of the lease before it opens its cluster. What is loaded keeps the lease ([`ClusterLeases`]) until nothing runs on it
+/// any more, and a write is confirmed only while that one holds. But whoever had yet to open the cluster when it was to move would keep the
+/// lease from its next owner, and wait for that.
+///
+/// One that finds the cluster on another node did nothing, and is asked of that one. The node stays in the cluster until the answer is sent:
+/// another may be passing it on.
+async fn uses(guard: Guard, answer: impl std::future::Future<Output = axum::response::Response>) -> axum::response::Response {
+    let stay = guard.let_go();
+    let r = answer.await;
+    if r.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE && r.headers().contains_key(search_server::node::OWNER_HEADER) {
+        return roll_cluster::unavailable(Duration::from_millis(50));
+    }
+    stay.until_sent(r)
 }
 
 /// Serves a request on this node, as its own REST port does.

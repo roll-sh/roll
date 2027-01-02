@@ -9,7 +9,7 @@
 //! - **HTTP**: `/v1/nosql/databases/{id}/…` runs on the database's owner ([`route`]), retried for
 //!   about a lease while the database moves; Alternator requests (named by `Host` or by the SigV4
 //!   access key `role@db`) too ([`alternator`]), forwarded to the owner's
-//!   `/internal/nosql/alternator/…`.
+//!   `/internal/nosql/alternator/…`. Those, and the console's queries, hold the lease only through the database they have open.
 //! - **Background work** runs on owners: a database's imports on its owner (or, when nobody owns
 //!   it, on the node it belongs on, which takes it), expired branches deleted by their owner the
 //!   same way, garbage collection on one node (`singleton:nosql-gc`). An owner gives an idle
@@ -25,8 +25,9 @@ use bytes::{Bytes, BytesMut};
 use futures::future::BoxFuture;
 use nosql_server::conn::{Accepted, Io};
 use nosql_server::{Located, Node, Residence};
-use roll_cluster::{Attached, Cluster, Guard, Ownership, Route, while_client_is_there};
+use roll_cluster::{Attached, Cluster, Guard, Ownership, Route, Stay, while_client_is_there};
 use roll_sign_in::{Place, SignIns};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
@@ -286,7 +287,37 @@ pub async fn route(State(control): State<Arc<Control>>, req: Request, next: Next
     let Some(cluster) = control.cluster().cloned() else { return next.run(req).await };
     let Some(named) = db_in_path(req.uri().path()) else { return next.run(req).await };
     let Ok(d) = control.get(&urlencoding::decode(named).map(|s| s.into_owned()).unwrap_or_else(|_| named.to_string())) else { return next.run(req).await };
-    cluster.dispatch_waiting(&key(&d.id), req, move |req| async move { roll_cluster::ran(next.run(req).await) }).await
+    // (What else is asked of a database here changes more than what it has open.)
+    let (method, path) = (req.method(), req.uri().path());
+    let only_uses_it = *method == axum::http::Method::POST && path.ends_with("/cql") || *method == axum::http::Method::GET && path.ends_with("/schema");
+    cluster
+        .dispatch_waiting_with(&key(&d.id), req, move |req, guard| async move {
+            if only_uses_it {
+                return uses(guard, async { roll_cluster::ran(next.run(req).await) }).await;
+            }
+            let r = roll_cluster::ran(next.run(req).await);
+            drop(guard);
+            r
+        })
+        .await
+}
+
+/// A request that only uses its database lets go of the lease before it opens that. What is open keeps the lease ([`Held`]) until nobody uses
+/// it any more, and a write is confirmed only once storage has said that the database is this node's still. But whoever had yet to open it
+/// when it was to move would keep the lease from its next owner, and wait for that.
+///
+/// One that finds it closed did nothing, and is asked of the next owner. The node stays in the cluster until the answer is sent: another may
+/// be passing it on.
+async fn uses(guard: Guard, answer: impl Future<Output = Response>) -> Response {
+    let stay = guard.let_go();
+    answered(stay, answer.await)
+}
+
+fn answered(stay: Stay, r: Response) -> Response {
+    if r.extensions().get::<nosql_server::NotOpened>().is_some() {
+        return roll_cluster::unavailable(Duration::from_millis(50));
+    }
+    stay.until_sent(r)
 }
 
 /// Where forwarded Alternator requests arrive on the owner.
@@ -295,8 +326,12 @@ pub const ALTERNATOR_INTERNAL: &str = "/internal/nosql/alternator";
 /// Alternator (the DynamoDB API) for `control`'s databases: in a cluster, each request runs on
 /// its database's owner (named by its SigV4 access key `role@db`, else its `Host`).
 pub fn alternator(control: Arc<Control>, opts: nosql_server::alternator::AlternatorOptions) -> axum::Router {
-    let base = nosql_server::alternator::router(control.node.clone(), opts);
-    base.layer(axum::middleware::from_fn_with_state(control, route_alternator))
+    on_the_owner(control.clone(), nosql_server::alternator::router(control.node.clone(), opts))
+}
+
+/// Alternator's requests to `app`, each on its database's owner.
+pub fn on_the_owner(control: Arc<Control>, app: axum::Router) -> axum::Router {
+    app.layer(axum::middleware::from_fn_with_state(control, route_alternator))
 }
 
 /// Forwarded Alternator requests, on the internal API (signed by the forwarding node).
@@ -304,7 +339,13 @@ pub fn internal_routes(control: Arc<Control>, opts: nosql_server::alternator::Al
     let Some(cluster) = control.cluster().cloned() else { return axum::Router::new() };
     axum::Router::new()
         .nest(ALTERNATOR_INTERNAL, nosql_server::alternator::router(control.node.clone(), opts))
+        .layer(axum::middleware::from_fn_with_state(cluster.clone(), passed_on))
         .layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::require_signed))
+}
+
+/// The same as [`uses`] for a request that another node passed on, and that never had a guard here.
+async fn passed_on(State(cluster): State<Arc<Cluster>>, req: Request, next: Next) -> Response {
+    answered(cluster.stay(), next.run(req).await)
 }
 
 async fn route_alternator(State(control): State<Arc<Control>>, req: Request, next: Next) -> Response {
@@ -321,19 +362,23 @@ async fn route_alternator(State(control): State<Arc<Control>>, req: Request, nex
     // (What can't be looked up is answered there, too.)
     let Ok(Some(spec)) = dir.route_alternator(host.as_deref(), access_key.as_deref()).await else { return next.run(req).await };
     let original = req.uri().clone();
-    // Forwarded to the owner's internal route (the path comes back off there); run here as is.
-    let (mut parts, body) = req.into_parts();
     // `/` is the nest's own path (`/internal/nosql/alternator`, no trailing slash).
     let path = Some(original.path()).filter(|p| *p != "/").unwrap_or("");
     let query = original.query().map(|q| format!("?{q}")).unwrap_or_default();
-    parts.uri = format!("{ALTERNATOR_INTERNAL}{path}{query}").parse().unwrap_or(original.clone());
+    let Ok(forwarded) = format!("{ALTERNATOR_INTERNAL}{path}{query}").parse() else {
+        return axum::response::IntoResponse::into_response((axum::http::StatusCode::BAD_REQUEST, "the address is too long"));
+    };
+    // Forwarded to the owner's internal route (the path comes back off there); run here as is.
+    let (mut parts, body) = req.into_parts();
+    parts.uri = forwarded;
     parts.extensions.remove::<axum::extract::OriginalUri>();
     let req = Request::from_parts(parts, body);
-    cluster.dispatch_waiting(&key(&spec.id), req, move |mut req: Request| {
-        *req.uri_mut() = original;
-        next.run(req)
-    })
-    .await
+    cluster
+        .dispatch_waiting_with(&key(&spec.id), req, move |mut req: Request, guard| {
+            *req.uri_mut() = original;
+            uses(guard, next.run(req))
+        })
+        .await
 }
 
 #[cfg(test)]

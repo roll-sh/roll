@@ -32,6 +32,8 @@ pub struct Config {
     pub max_request_bytes: usize,
     /// Pipelined requests per connection.
     pub max_in_flight: usize,
+    /// A client that takes nothing of its answers for so long is disconnected.
+    pub takes_nothing_timeout: Duration,
     /// How long a connection has to sign in, its TLS handshake included (`roll_sign_in`).
     pub sign_in_timeout: Duration,
     /// How many connections may be signing in at once.
@@ -187,6 +189,7 @@ impl Config {
                 finish_after_ms: 60_000,
             },
             max_request_bytes: 100 << 20,
+            takes_nothing_timeout: Duration::from_secs(120),
             max_in_flight: 64,
             sign_in_timeout: Duration::from_secs(30),
             sign_in_places: 1_000,

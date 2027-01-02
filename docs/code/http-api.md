@@ -353,7 +353,8 @@ GET /tree/{rev}/{*path}?fold= → {rev, changeset, path,
                    and roll's /tree/<sha>, GitLab's /-/tree/<sha>, Bitbucket's /src/<sha>/, Gitea's and Forgejo's
                    /src/commit/<sha>, Azure DevOps' ?version=GC<sha>; null for a host roll can't tell (link `url`) */}}],
       last_change_limit: null | "entries" /* a folder of more than 200: none looked up */ | "history" /* some
-      changed before the newest 5,000 changesets the scan reads: theirs are null */}
+      changed before the newest 5,000 changesets the scan reads: theirs are null */ | "busy" /* no place ("Places", below) to
+      look past the newest 1,000 just now: theirs are null */}
 GET /paths/{rev} → {changeset, paths: string[] /* every file path, for the file finder */, truncated: bool /* capped at 50k */}
 GET /blob/{rev}/{*path} → raw bytes (Content-Type sniffed; X-Roll-Changeset header). `HEAD` answers the same headers
     without reading the file (Content-Length its size, Content-Type by its name): the dashboard asks before it downloads
@@ -384,13 +385,14 @@ GET /log?rev=&path=&author=&q=&since=&until=&follow=&limit=&cursor= → {items: 
      author: the author's name or email holds it, or it's the handle (`@` or not) of the person who made it (Author, below); q: the message holds it (any case); since/until: authored at or
      after / before (unix seconds). A page reads at most 20,000 changesets: cursor is where the next one starts whenever
      history goes on, so a page shorter than limit with a cursor stopped there (the filters matched nothing more in it).
+     Past the first 1,000 it takes a place ("Places", below).
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
       ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: Author,
                 time, message /* first line */, before: id | null, before_path: string | null}]}
       first-parent history (`git blame --first-parent`); `before` is the range's changeset's first parent when
       the file was there or where the changeset moved it from (an exact rename: `before_path` is its name there); null where
       the changeset added the file; `complete: false` when the walk stopped early (2,000
-      changesets touching the file), with the remaining lines given to the oldest changeset reached; binary
+      changesets touching the file, or 8 seconds), with the remaining lines given to the oldest changeset reached; binary
       files and files over 1 MiB come back `binary: true` with no ranges; 404 for a missing file or revision.
 GET /changesets/{id} → Changeset
 GET /compare/{base}...{head} → {base, head, merge_base: id | null, merge_base_missing: "unrelated" | "too_far" | null, behind: number | null,
@@ -436,6 +438,15 @@ FileDiff = {path, old_path: string | null /* a renamed file's old name */, chang
       show: over the size limit, or over 20,000 lines removed and added together in it, or left once the
       answer's files took 10 s to compare. A renamed file's is "" when only its name changed */}
 ```
+
+### Places
+
+Work that may take long and that anybody may ask for has places on the node: 4 for looking through a repo (`/log` past its first 1,000
+changesets, `/blame`, `/paths`, a `/compare` whose common base is further than 1,000 changesets away, and the last changes in `/tree` past the newest 1,000) and 4 for code searches (`/search`, and each repo's part of
+`/v1/code/search` with files). Whoever asks has 2 of each at most: an account (a token counts for its owner; the operator by address), or without one an address (an IPv6 /48),
+and the last free one goes to somebody who has none. All without an account leave one free. Others wait in order, 32 of one caller's at most. After 5 seconds without a place, or where that many wait
+already, the answer is a 429 with `code: "busy"` and `Retry-After`: ask again then. (`/tree` waits a second, and answers without what's missing;
+`/v1/code/search` names the repo in `skipped` as `unavailable`.)
 
 ## Saved replies
 
@@ -1541,7 +1552,8 @@ GET   /v1/code/repos/{owner}/{repo}/search?q=&regex=&case=&path=&limit=&rev=&con
       `truncated: true`, no matches doesn't mean there are none. `after` (an answer's `next`, with the same other
       parameters) goes on from there; 400 for one that isn't. Files over 1 MB aren't searched. A `regex` isn't matched
       with lines over 4 KB, and one that takes more than 256 KB compiled not with lines over 1 KB. One over 1 MB is a 400,
-      as is a bad one (`\w` and `\d` are all of Unicode's: `[A-Za-z0-9_]` and `[0-9]` take far less).
+      as is a bad one (`\w` and `\d` are all of Unicode's: `[A-Za-z0-9_]` and `[0-9]` take far less). 429 `busy` without a
+      place ("Places").
 GET   /v1/code/repos/{owner}/{repo}/symbols/{name} →
       {name, head: string | null /* the indexed head (default branch) */, definitions: [{name, path, line, kind}],
        references: [{path, count, lines: number[] /* its first few */}], definitions_truncated, references_truncated}

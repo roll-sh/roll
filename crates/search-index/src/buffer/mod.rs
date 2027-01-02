@@ -722,10 +722,19 @@ impl Buffer {
         let max = self.max_doc_analysis_bytes;
         let mut meter = DocMeter { left: &mut self.doc_analysis_left, max, budget: budget.as_deref(), charged: &mut self.doc_charged };
         let mut seen = analyzed_ram(pool, fb);
+        let mut tokens = 0u32;
         // The field's name goes into Lucene's position errors (`IndexingChain.invertTokenStream`).
         let name = self.schema.field(number).map_or("", |f| f.name.as_str());
         let r = analyzer.try_analyze_field_until(name, values, &mut |t| {
             any = true;
+            // A short text can have very many of them (n-grams).
+            tokens = tokens.wrapping_add(1);
+            if tokens.is_multiple_of(64)
+                && let Err(o) = thread_time::spend(1)
+            {
+                err = Some(o.into());
+                return std::ops::ControlFlow::Break(());
+            }
             let pos = base_pos + t.position as i64;
             last_abs = t.position as i64;
             if let Err(e) = invert_token(
@@ -760,6 +769,10 @@ impl Buffer {
         }
         // Stopped only with `err` set.
         let _ = r?;
+        // A pattern that was told to end half way gave other terms than the text has.
+        if let Some(o) = thread_time::over() {
+            return Err(o.into());
+        }
         // State after the values: Lucene adds the final increment (0 here), the final offset
         // and the gap after each value.
         let gap = analyzer.position_increment_gap() as i64;

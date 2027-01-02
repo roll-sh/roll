@@ -4333,6 +4333,12 @@ impl Store {
     /// Flush everything to SSTs and stop accepting commits. After this the store holds no
     /// memory beyond what the caller keeps alive.
     pub fn close(self: &Arc<Self>) -> Result<()> {
+        self.close_tidy(true)
+    }
+
+    /// `close`. Not `tidy`: whoever stops the server waits no longer, so L0 isn't compacted for its many files alone (a minute for a
+    /// gigabyte with little processor time); the next memtable that fills up has it done.
+    pub fn close_tidy(self: &Arc<Self>, tidy: bool) -> Result<()> {
         self.closing.store(true, Ordering::Release);
         let _r = self.reclaim.lock();
         // Range deletions still pending are applied first (compacted, collected, their
@@ -4343,7 +4349,7 @@ impl Store {
         // (And L0 at its compaction trigger: only a memtable filled up runs compaction, so a
         // session of a few writes left its close's file to the next, and every restart added
         // one that nothing merged: 413 after 400 restarts, each in every point read.)
-        let l0_full = |v: &View| v.l0.len() + v.imm.len() >= self.opts.l0_compaction_trigger;
+        let l0_full = |v: &View| tidy && v.l0.len() + v.imm.len() >= self.opts.l0_compaction_trigger;
         let pending = {
             let v = self.view();
             !v.rdels.is_empty() || linked(&v) || l0_full(&v)

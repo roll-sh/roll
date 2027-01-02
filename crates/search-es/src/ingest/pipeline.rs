@@ -509,6 +509,8 @@ fn run_traced_pipeline(cluster: &Cluster, p: &Compiled, name: &processors::Templ
 /// Runs one processor (condition, failure handling).
 /// Runs one processor. Recurses once per nested processor or pipeline.
 pub fn run_one(cluster: &Cluster, p: &Compiled, d: &mut IngestDoc, depth: usize) -> EsResult<Flow> {
+    // (A `foreach` in a `foreach` is as many of them as the document's lists multiply to.)
+    thread_time::spend(1).map_err(|o| crate::engine::convert::index_error(o.into()))?;
     crate::stack::maybe_grow(|| run_one_at(cluster, p, d, depth))
 }
 
@@ -834,7 +836,7 @@ async fn run_write_counted(
             pl.metrics.ingested.fetch_add(request_bytes(args.id.as_deref(), source_len), Ordering::Relaxed);
             *first_metrics = Some(pl.metrics.clone());
         }
-        match run_pipeline(cluster, &pl, &mut d, 0) {
+        match crate::computing::for_a_document(cluster, || run_pipeline(cluster, &pl, &mut d, 0)) {
             Ok(Flow::Drop) => return Ok(Outcome::Dropped(current.index.name.clone())),
             Ok(Flow::Continue) => {}
             Err(e) => return Err(fail(e, vec![pid.clone()])),

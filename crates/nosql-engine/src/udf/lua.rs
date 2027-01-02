@@ -10,10 +10,10 @@
 //! no files, no output, text-only `load`) and runs on its main thread through `lua_resume`, as
 //! ScyllaDB does (`coroutine.running()` is the main thread and yieldable). Limits are ScyllaDB's
 //! defaults: [`ALLOCATION_LIMIT`] on what the call allocates (`not enough memory`) and
-//! [`TIME_LIMIT_MS`] of running time, enforced by a count hook that yields the call once the
-//! deadline passes (`pcall` can't intercept a yield; a yield from a non-yieldable spot raises
-//! Lua's own `attempt to yield from outside a coroutine`, as on the reference). The result must
-//! be exactly one value (`N values returned, expected 1`).
+//! [`TIME_LIMIT_MS`] of running time, enforced by a count hook, and by Lua's C functions
+//! themselves, which yield the call once the deadline passes (`pcall` can't intercept a yield; a
+//! yield from a non-yieldable spot raises Lua's own `attempt to yield from outside a coroutine`, as
+//! on the reference). The result must be exactly one value (`N values returned, expected 1`).
 //!
 //! **Values.** Integers of every width, `counter`, `date` (days since the epoch + 2^31), `time`
 //! (nanoseconds since midnight) and `timestamp` (milliseconds) are Lua integers; `float` and
@@ -158,8 +158,8 @@ impl Drop for Vm {
     fn drop(&mut self) {
         // SAFETY: the state, its bounds and host were created together in `new`.
         unsafe {
-            (*self.bounds).armed = 0;
-            lua::lua_close(self.l);
+            lua::nl_close(self.l);
+            debug_assert_eq!((*self.bounds).used, 0, "all that was allocated is freed");
             drop(Box::from_raw(self.bounds));
             drop(Box::from_raw(self.host));
         }
@@ -525,13 +525,23 @@ unsafe fn classify(l: *mut lua::lua_State, idx: c_int) -> Lv {
                 }
                 let b = std::slice::from_raw_parts(p.cast::<u8>(), len);
                 match Decimal::from_bytes(b) {
-                    Some(d) => Lv::Dec(d),
-                    None => Lv::Other(lua::LUA_TUSERDATA),
+                    Some(d) if fits(&d) => Lv::Dec(d),
+                    _ => Lv::Other(lua::LUA_TUSERDATA),
                 }
             }
             t => Lv::Other(t),
         }
     }
+}
+
+/// Digits a number may have to be calculated with or converted, before and after its point. More take
+/// longer than a call may.
+const MOST_DIGITS: usize = 10_000;
+
+fn fits(d: &Decimal) -> bool {
+    // (Nearly ten bits are three digits.)
+    d.scale.unsigned_abs() as usize <= MOST_DIGITS
+        && d.unscaled.magnitude().bits() <= MOST_DIGITS as u64 * 10 / 3
 }
 
 /// A Lua number.
@@ -546,6 +556,9 @@ enum Num {
 /// # Safety
 /// A valid state with a free stack slot.
 unsafe fn str_number(l: *mut lua::lua_State, s: &[u8]) -> Option<Num> {
+    if s.len() > 2 * MOST_DIGITS {
+        return None;
+    }
     let c = CString::new(s).ok()?;
     // SAFETY: per the contract; the conversion pushes a number (no allocation) on success.
     unsafe {
@@ -680,6 +693,7 @@ unsafe fn decimal(l: *mut lua::lua_State, v: &Lv) -> Result<Decimal, Failure> {
                     None => std::str::from_utf8(s)
                         .ok()
                         .and_then(Decimal::parse)
+                        .filter(fits)
                         .map(canonical)
                         .ok_or_else(|| invalid(NOT_DECIMAL)),
                 },

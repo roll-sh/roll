@@ -15,6 +15,8 @@ thread_local! {
     /// How many steps have begun here, one inside the other (a request that asks the same routes in process), and since when they hold
     /// nobody up any more.
     static HERE: Cell<(u32, Option<Instant>)> = const { Cell::new((0, None)) };
+    /// Whether what runs here runs [`aside`].
+    static ASIDE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// What is over sooner didn't free the thread: the runtime takes its queue back if no other thread has come for it yet.
@@ -29,13 +31,46 @@ pub fn aside<T>(f: impl FnOnce() -> T) -> T {
             let (_, was) = HERE.get();
             let began = Instant::now();
             HERE.set((HERE.get().0, was.or(Some(began))));
+            struct Was(bool);
+            impl Drop for Was {
+                fn drop(&mut self) {
+                    ASIDE.set(self.0);
+                }
+            }
+            let outer = Was(ASIDE.replace(true));
             let r = tokio::task::block_in_place(f);
+            drop(outer);
             if was.is_none() && began.elapsed() < SHORT {
                 HERE.set((HERE.get().0, None));
             }
             r
         }
         _ => f(),
+    }
+}
+
+/// For who finds out in the middle of a step that it takes long: from now until the task next waits, whatever else this thread has to
+/// do goes on on another one. It takes until another thread has come for the queue: some hundred microseconds, more on a busy machine.
+/// If none came in 10 ms, nothing has changed. Where there is only this thread, or no runtime, or who calls it is aside already, it does
+/// nothing.
+pub fn leave() {
+    if ASIDE.get() {
+        return;
+    }
+    let Ok(h) = tokio::runtime::Handle::try_current() else { return };
+    if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+        let was = HERE.get();
+        let left = aside(|| {
+            // The runtime's threads for blocking work take turns: whoever does this comes after the one that came for the queue.
+            let (here, came) = std::sync::mpsc::channel();
+            h.spawn_blocking(move || here.send(()));
+            let left = came.recv_timeout(Duration::from_millis(10)).is_ok();
+            std::thread::sleep(SHORT);
+            left
+        });
+        if !left {
+            HERE.set(was);
+        }
     }
 }
 
@@ -127,6 +162,13 @@ mod tests {
         let (went_on, held) = work(|| sleep(MS * 200)).await;
         assert!(!went_on && held >= MS * 200, "{held:?}");
         let (went_on, held) = work(|| aside(|| sleep(MS * 200))).await;
+        assert!(went_on && held < MS * 200, "{held:?}");
+        let found_out = || {
+            sleep(MS * 5);
+            leave();
+            sleep(MS * 200);
+        };
+        let (went_on, held) = work(found_out).await;
         assert!(went_on && held < MS * 200, "{held:?}");
         // The next step counts again.
         let (_, held) = tokio::spawn(longest(async {
