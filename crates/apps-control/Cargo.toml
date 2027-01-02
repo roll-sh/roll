@@ -93,3 +93,4 @@ s3-store.workspace = true
 s3-server.workspace = true
 s3-control.workspace = true
 aws-sdk-s3.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
