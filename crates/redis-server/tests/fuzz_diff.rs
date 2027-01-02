@@ -13,7 +13,7 @@
 //! last one still differs) and reported once per signature.
 //!
 //! ```text
-//! ROLL_FUZZ_REDIS=127.0.0.1:55701 cargo test -p redis-server --test fuzz_diff -- --nocapture
+//! ROLL_FUZZ_REDIS=127.0.0.1:55701 cargo test -p redis-server --test fuzz_diff -- --ignored --nocapture
 //! ROLL_FUZZ_SEED=7            first seed (default 1); sequence n of seed s is reproducible
 //! ROLL_FUZZ_ITERS=500         sequences (default 200)
 //! ROLL_FUZZ_LEN=60            commands per sequence (default 50)
@@ -26,7 +26,7 @@
 //! ROLL_FUZZ_NOTIFY=1          also compare the keyspace events each command fires
 //! ```
 //!
-//! Without `ROLL_FUZZ_REDIS` the test returns at once. Failures are printed as compat script
+//! Failures are printed as compat script
 //! lines (`tests/compat/*.txt` syntax) to paste into a regression file.
 
 use bytes::BytesMut;
@@ -1898,11 +1898,9 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a Valkey: ROLL_FUZZ_REDIS"]
 async fn fuzz_diff() {
-    let Ok(ref_addr) = std::env::var("ROLL_FUZZ_REDIS") else {
-        eprintln!("fuzz: skipped (set ROLL_FUZZ_REDIS=host:port to a throwaway valkey/valkey:9.2.2-alpine)");
-        return;
-    };
+    let ref_addr = std::env::var("ROLL_FUZZ_REDIS").expect("ROLL_FUZZ_REDIS=host:port of a throwaway valkey/valkey:9.2.2-alpine");
     let env_u64 = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     let seed = env_u64("ROLL_FUZZ_SEED", 1);
     let iters = env_u64("ROLL_FUZZ_ITERS", 200);

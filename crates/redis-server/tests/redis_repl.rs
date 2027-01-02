@@ -1,6 +1,7 @@
 //! Redis' replication protocol against real Valkey (Docker): a Valkey replica following roll,
 //! `valkey-cli --rdb`, roll following a Valkey primary with REPLICAOF, and failover both ways with
-//! partial resynchronization. Skipped without Docker unless ROLL_COMPAT_REQUIRED is set.
+//! partial resynchronization. They need Docker, so they're ignored unless they're asked for
+//! (`-- --ignored`).
 
 use redis_engine::{Config, Reply};
 use redis_server::client::RespClient;
@@ -115,14 +116,9 @@ async fn start_single_on(db: std::sync::Arc<Database>, port: u16) -> SocketAddr 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Docker, for a Valkey"]
 async fn redis_replication_protocol() {
-    let Some((ctr, master_addr)) = Container::start() else {
-        if std::env::var("ROLL_COMPAT_REQUIRED").is_ok() {
-            panic!("redis_repl: Docker unavailable");
-        }
-        eprintln!("redis_repl: skipped (no Docker)");
-        return;
-    };
+    let Some((ctr, master_addr)) = Container::start() else { panic!("redis_repl: no Docker") };
     let mut master = None;
     for _ in 0..100 {
         if let Ok(mut c) = RespClient::connect(&master_addr).await
@@ -235,7 +231,6 @@ async fn redis_replication_protocol() {
     let mport = master_addr.rsplit(':').next().unwrap().to_string();
     cmd(&mut r2, &["SET", "stale", "x"]).await;
     assert_eq!(text(&cmd(&mut r2, &["REPLICAOF", "127.0.0.1", &mport]).await), "OK");
-    assert_eq!(text(&cmd(&mut r2, &["REPLICAOF", "127.0.0.1", &mport]).await), "OK Already connected to specified master");
     eventually_async("roll to sync from Redis", || {
         let addr = r2_addr;
         async move {
@@ -244,6 +239,8 @@ async fn redis_replication_protocol() {
         }
     })
     .await;
+    // (A link that isn't up starts over.)
+    assert_eq!(text(&cmd(&mut r2, &["REPLICAOF", "127.0.0.1", &mport]).await), "OK Already connected to specified master");
     assert_eq!(text(&cmd(&mut r2, &["GET", "m1"]).await), "v");
     assert_eq!(cmd(&mut r2, &["EXISTS", "stale"]).await, Reply::Int(0));
     assert_eq!(text(&cmd(&mut r2, &["HGET", "mh", "b"]).await), "2");
@@ -334,14 +331,9 @@ async fn redis_replication_protocol() {
 /// paused while waiting for the replica to catch up, the PSYNC FAILOVER handshake making it the
 /// primary, roll following it, and the history continuing on both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Docker, for a Valkey"]
 async fn redis_failover_command() {
-    let Some((ctr, redis_addr)) = Container::start() else {
-        if std::env::var("ROLL_COMPAT_REQUIRED").is_ok() {
-            panic!("redis_repl: Docker unavailable");
-        }
-        eprintln!("redis_repl: skipped (no Docker)");
-        return;
-    };
+    let Some((ctr, redis_addr)) = Container::start() else { panic!("redis_repl: no Docker") };
     let mut redis = None;
     for _ in 0..100 {
         if let Ok(mut c) = RespClient::connect(&redis_addr).await

@@ -40,8 +40,9 @@
 //!
 //! `ROLL_COMPAT_REDIS=host:port` uses an existing reference server (`ROLL_COMPAT_DEBUG_REDIS` for
 //! `tests/compat_debug`, one with `enable-debug-command yes`); otherwise a private Docker
-//! container is started for the run. `ROLL_COMPAT_FILTER=lists` runs matching files only. Without
-//! Docker the test is skipped unless `ROLL_COMPAT_REQUIRED=1`. `ROLL_COMPAT_DIR` runs scripts from
+//! container is started for the run. `ROLL_COMPAT_FILTER=lists` runs matching files only. They need
+//! one of the two, so they're ignored unless they're asked for:
+//! `cargo test -p redis-server --test compat _with_valkey -- --ignored`. `ROLL_COMPAT_DIR` runs scripts from
 //! another directory. `ROLL_COMPAT_TRACE=1` prints each line
 //! before running it (to find a hang).
 //!
@@ -654,6 +655,7 @@ impl SendRead for RespClient {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a Valkey: Docker, or ROLL_COMPAT_REDIS"]
 async fn compat_with_valkey() {
     run_suite("ROLL_COMPAT_REDIS", &[], "tests/compat", Config::default()).await;
 }
@@ -661,6 +663,7 @@ async fn compat_with_valkey() {
 /// DEBUG needs `enable-debug-command` (immutable, so a server of its own): `tests/compat_debug`
 /// runs against `ROLL_COMPAT_DEBUG_REDIS` or a container started with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a Valkey: Docker, or ROLL_COMPAT_DEBUG_REDIS"]
 async fn compat_debug_with_valkey() {
     let cfg = Config { enable_debug_command: redis_engine::config::PROTECTED_YES, ..Config::default() };
     run_suite("ROLL_COMPAT_DEBUG_REDIS", &["--enable-debug-command", "yes"], "tests/compat_debug", cfg).await;
@@ -669,7 +672,7 @@ async fn compat_debug_with_valkey() {
 /// roll alone on `ROLL_COMPAT_SERVE`, debug commands enabled, until killed; `ROLL_SERVE_WORKERS`
 /// runtime threads (4 by default).
 #[test]
-#[ignore]
+#[ignore = "serves until it's killed"]
 fn serve() {
     let addr: std::net::SocketAddr = std::env::var("ROLL_COMPAT_SERVE").expect("ROLL_COMPAT_SERVE=host:port").parse().unwrap();
     let workers = std::env::var("ROLL_SERVE_WORKERS").ok().and_then(|w| w.parse().ok()).unwrap_or(4);
@@ -684,13 +687,7 @@ fn serve() {
 }
 
 async fn run_suite(env: &str, args: &[&str], scripts: &str, cfg: Config) {
-    let Some((ref_addr, _guard)) = reference(env, args) else {
-        if std::env::var("ROLL_COMPAT_REQUIRED").is_ok() {
-            panic!("compat: no reference server (Docker unavailable)");
-        }
-        eprintln!("compat: skipped (no Docker); set {env}=host:port to use a running server");
-        return;
-    };
+    let (ref_addr, _guard) = reference(env, args).unwrap_or_else(|| panic!("compat: no reference server (no Docker); set {env}=host:port to use a running one"));
     // Wait for the reference to accept connections.
     let mut ready = false;
     for _ in 0..100 {

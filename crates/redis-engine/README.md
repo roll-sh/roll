@@ -118,9 +118,11 @@ it does). `mem()` must be O(1).
    syntax at the top of `crates/redis-server/tests/compat.rs`.
 
    ```sh
-   ROLL_COMPAT_FILTER=lists cargo test -p redis-server --test compat   # one file
-   cargo test -p redis-server --test compat                            # all
+   ROLL_COMPAT_FILTER=lists cargo test -p redis-server --test compat _with_valkey -- --ignored   # one file
+   cargo test -p redis-server --test compat _with_valkey -- --ignored                            # all
    ```
+
+   (They need Docker, so without `--ignored` they're listed as ignored.)
 
    Each run starts its own throwaway container. To poke at real Valkey by hand, start your own
    (`docker run -d --rm --name <unique-name> valkey/valkey:9.2.2-alpine`, then `docker exec <name> valkey-cli …`).
